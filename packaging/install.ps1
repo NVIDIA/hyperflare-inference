@@ -19,7 +19,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$DefaultRepo = 'NVIDIA/hyperflare-inference'
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         throw 'LOCALAPPDATA is not set.'
@@ -107,34 +106,74 @@ function Add-ToUserPath {
         $entries = @($current -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     $present = $entries | Where-Object { $_.Trim().TrimEnd('\') -ieq $normalized }
+    $added = $false
     if (-not $present) {
         $updated = if ($entries.Count -gt 0) { ($entries + $Directory) -join ';' } else { $Directory }
         Set-RawUserPath -Value $updated
+        $added = $true
     }
     $sessionEntries = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $sessionPresent = $sessionEntries | Where-Object { $_.Trim().TrimEnd('\') -ieq $normalized }
     if (-not $sessionPresent) {
         $env:Path = "$Directory;$env:Path"
     }
+    return $added
+}
+
+function Read-InstallMetadata {
+    param([string]$Directory)
+    $metaPath = Join-Path $Directory 'install.json'
+    if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+        if ($meta.schema_version -eq 1 -and $meta.method -eq 'installer') {
+            return $meta
+        }
+        return $null
+    } catch {
+        return $null
+    }
 }
 
 function Test-InstallerOwnedDir {
     param([string]$Directory)
-    $metaPath = Join-Path $Directory 'install.json'
-    if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) {
-        return $false
+    return ($null -ne (Read-InstallMetadata -Directory $Directory))
+}
+
+function Assert-InstallDirAvailable {
+    param([string]$Directory)
+    if (-not (Test-Path -LiteralPath $Directory)) {
+        return
     }
-    try {
-        $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
-        return ($meta.method -eq 'installer')
-    } catch {
-        return $false
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
+        throw "Refusing to install into ${Directory}: path exists and is not a directory."
     }
+    $firstEntry = Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop | Select-Object -First 1
+    if ($null -ne $firstEntry -and -not (Test-InstallerOwnedDir -Directory $Directory)) {
+        throw "Refusing to install into ${Directory}: directory is not empty and lacks installer install.json (method=installer)."
+    }
+}
+
+function Get-UpdateLockPath {
+    param([string]$Directory)
+    $trimmed = $Directory.TrimEnd('\', '/')
+    $parent = [System.IO.Path]::GetDirectoryName($trimmed)
+    $name = [System.IO.Path]::GetFileName($trimmed)
+    if ([string]::IsNullOrEmpty($parent) -or [string]::IsNullOrEmpty($name)) {
+        throw "Invalid install directory: '$Directory'."
+    }
+    return (Join-Path $parent ".$name.flare-update.lock")
 }
 
 function Try-AcquireUpdateLock {
     param([string]$Directory)
-    $lockPath = Join-Path $Directory '.update.lock'
+    $lockPath = Get-UpdateLockPath -Directory $Directory
+    $lockParent = [System.IO.Path]::GetDirectoryName($lockPath)
+    if (-not [string]::IsNullOrEmpty($lockParent)) {
+        New-Item -ItemType Directory -Path $lockParent -Force | Out-Null
+    }
     try {
         return [System.IO.File]::Open(
             $lockPath,
@@ -156,6 +195,13 @@ if ($Uninstall) {
         $updateLock = Try-AcquireUpdateLock -Directory $InstallDir
     }
     try {
+        $existingMeta = $null
+        if (Test-Path -LiteralPath $InstallDir) {
+            $existingMeta = Read-InstallMetadata -Directory $InstallDir
+            if ($null -eq $existingMeta) {
+                throw "Refusing to remove ${InstallDir}: missing installer install.json (method=installer)."
+            }
+        }
         if (-not [string]::IsNullOrEmpty($ShortcutPath) -and (Test-Path -LiteralPath $ShortcutPath)) {
             $removeShortcut = $false
             try {
@@ -176,10 +222,8 @@ if ($Uninstall) {
                 Write-Host "Skipped $ShortcutPath (target is outside $InstallDir)"
             }
         }
-        Remove-FromUserPath -Directory $InstallDir
-        if ($null -ne $updateLock) {
-            $updateLock.Dispose()
-            $updateLock = $null
+        if ($null -ne $existingMeta -and $existingMeta.added_to_path -eq $true) {
+            Remove-FromUserPath -Directory $InstallDir
         }
         if (Test-Path -LiteralPath $InstallDir) {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force
@@ -314,6 +358,8 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
+Assert-InstallDirAvailable -Directory $InstallDir
+
 $arch = Get-HostArch
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
     Assert-ValidVersion -Value $Version
@@ -360,41 +406,74 @@ try {
         throw "Downloaded flare.exe reported '$reported'; expected 'flare $resolvedVersion'."
     }
 
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $updateLock = Try-AcquireUpdateLock -Directory $InstallDir
 
+    $existingMeta = $null
     try {
+        Assert-InstallDirAvailable -Directory $InstallDir
+        $existingMeta = Read-InstallMetadata -Directory $InstallDir
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
         # Best-effort sweep of prior backup executables.
         Get-ChildItem -LiteralPath $InstallDir -Filter '*.old.exe' -File -ErrorAction SilentlyContinue | ForEach-Object {
             try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
         }
 
-        # Rename running executables aside before copying replacements.
-        $movedBackups = @()
-        foreach ($exeName in @('flare.exe', 'flare-app.exe')) {
-            $existingExe = Join-Path $InstallDir $exeName
-            if (Test-Path -LiteralPath $existingExe -PathType Leaf) {
-                $base = [System.IO.Path]::GetFileNameWithoutExtension($exeName)
-                $backup = Join-Path $InstallDir "$base.$PID.old.exe"
-                Move-Item -LiteralPath $existingExe -Destination $backup -Force
-                $movedBackups += [pscustomobject]@{ Original = $existingExe; Backup = $backup }
+        $nonce = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $stagedItems = @(Get-ChildItem -LiteralPath $stagedDir -Force)
+        $backupTargets = New-Object System.Collections.Generic.List[string]
+        foreach ($name in @('flare.exe', 'flare-app.exe', 'licenses', 'third_party')) {
+            if (-not $backupTargets.Contains($name)) {
+                $backupTargets.Add($name)
+            }
+        }
+        foreach ($item in $stagedItems) {
+            if (-not $backupTargets.Contains($item.Name)) {
+                $backupTargets.Add($item.Name)
             }
         }
 
+        # Keep the complete old set until all staged replacements land.
+        $movedBackups = New-Object System.Collections.Generic.List[object]
+        $placedPaths = New-Object System.Collections.Generic.List[string]
         try {
-            # Replace notice directories cleanly, then copy all staged files into $InstallDir.
-            foreach ($dirName in @('licenses', 'third_party')) {
-                $existingSub = Join-Path $InstallDir $dirName
-                if (Test-Path -LiteralPath $existingSub) {
-                    Remove-Item -LiteralPath $existingSub -Recurse -Force
+            foreach ($name in $backupTargets) {
+                $existingPath = Join-Path $InstallDir $name
+                if (Test-Path -LiteralPath $existingPath) {
+                    $backupPath = if ($name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+                        $base = [System.IO.Path]::GetFileNameWithoutExtension($name)
+                        Join-Path $InstallDir "$base.$PID.$nonce.old.exe"
+                    } else {
+                        Join-Path $InstallDir ".$name.$PID.$nonce.old"
+                    }
+                    Move-Item -LiteralPath $existingPath -Destination $backupPath -Force
+                    $movedBackups.Add([pscustomobject]@{ Original = $existingPath; Backup = $backupPath })
                 }
             }
-            Get-ChildItem -LiteralPath $stagedDir -Force | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Recurse -Force
+            foreach ($item in $stagedItems) {
+                $destPath = Join-Path $InstallDir $item.Name
+                Copy-Item -LiteralPath $item.FullName -Destination $destPath -Recurse -Force
+                $placedPaths.Add($destPath)
             }
         } catch {
-            foreach ($entry in $movedBackups) {
-                if (Test-Path -LiteralPath $entry.Backup -PathType Leaf) {
+            for ($i = $placedPaths.Count - 1; $i -ge 0; $i--) {
+                $placed = $placedPaths[$i]
+                if (Test-Path -LiteralPath $placed) {
+                    try {
+                        Remove-Item -LiteralPath $placed -Recurse -Force -ErrorAction Stop
+                    } catch {
+                        $failedPath = "$placed.$PID.$nonce.failed"
+                        try { Move-Item -LiteralPath $placed -Destination $failedPath -Force } catch {}
+                    }
+                }
+            }
+            for ($i = $movedBackups.Count - 1; $i -ge 0; $i--) {
+                $entry = $movedBackups[$i]
+                if (Test-Path -LiteralPath $entry.Backup) {
+                    if (Test-Path -LiteralPath $entry.Original) {
+                        $failedPath = "$($entry.Original).$PID.$nonce.failed"
+                        try { Move-Item -LiteralPath $entry.Original -Destination $failedPath -Force } catch {}
+                    }
                     try { Move-Item -LiteralPath $entry.Backup -Destination $entry.Original -Force } catch {}
                 }
             }
@@ -402,16 +481,26 @@ try {
         }
 
         foreach ($entry in $movedBackups) {
-            try { Remove-Item -LiteralPath $entry.Backup -Force -ErrorAction Stop } catch {}
+            try { Remove-Item -LiteralPath $entry.Backup -Recurse -Force -ErrorAction Stop } catch {}
+        }
+
+        $addedToPath = $false
+        if ($null -ne $existingMeta -and $existingMeta.added_to_path -eq $true) {
+            $addedToPath = $true
+        }
+        if (-not $NoPath) {
+            if (Add-ToUserPath -Directory $InstallDir) {
+                $addedToPath = $true
+            }
         }
 
         $installMeta = [ordered]@{
             schema_version    = 1
             method            = 'installer'
-            repo              = $DefaultRepo
             install_root      = $InstallDir
             auto_update       = (-not $NoAutoUpdate.IsPresent)
             installed_version = $resolvedVersion
+            added_to_path     = $addedToPath
         }
         $installJsonTmp = Join-Path $InstallDir ".install.json.$PID.tmp"
         $installJsonPath = Join-Path $InstallDir 'install.json'
@@ -425,10 +514,6 @@ try {
         }
     } finally {
         $updateLock.Dispose()
-    }
-
-    if (-not $NoPath) {
-        Add-ToUserPath -Directory $InstallDir
     }
 
     $desktopExe = Join-Path $InstallDir 'flare-app.exe'

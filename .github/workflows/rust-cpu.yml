@@ -50,7 +50,7 @@ jobs:
             fi
             changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-code|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-code|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|packaging/install\.ps1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

@@ -153,6 +153,7 @@ def test_install_sh_installs_upgrades_prunes_and_uninstalls(tmp_path: pathlib.Pa
         meta = json.loads((install_dir / "install.json").read_text())
         assert meta["schema_version"] == 1
         assert meta["method"] == "installer"
+        assert "repo" not in meta
         assert meta["auto_update"] is True
         assert meta["installed_version"] == "0.7.10"
         assert (install_dir / "current/LICENSE").is_file()
@@ -342,7 +343,7 @@ def test_install_sh_respects_update_lock(tmp_path: pathlib.Path):
     (install_dir / "install.json").write_text(
         json.dumps({"schema_version": 1, "method": "installer", "installed_version": "0.8.0"})
     )
-    lock_path = install_dir / ".update.lock"
+    lock_path = install_dir.parent / f".{install_dir.name}.flare-update.lock"
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = subprocess.run(
@@ -362,3 +363,60 @@ def test_install_sh_respects_update_lock(tmp_path: pathlib.Path):
         assert result.returncode != 0
         assert "in progress" in result.stderr
         assert (install_dir / "install.json").is_file()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="install.sh targets Linux")
+def test_install_sh_refuses_populated_destination_and_unmanaged_bin_link(tmp_path: pathlib.Path):
+    releases = {"v0.8.0": (_build_release_tgz("0.8.0"), None)}
+    populated = tmp_path / "shared-tools"
+    populated.mkdir()
+    sentinel = populated / "keep.txt"
+    sentinel.write_text("keep")
+    bin_dir = tmp_path / "bin"
+
+    with _ReleaseServer(releases, latest_tag="v0.8.0") as server:
+        refused_dir = subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--install-dir",
+                str(populated),
+                "--bin-dir",
+                str(bin_dir),
+                "--release-base-url",
+                server.base_url,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert refused_dir.returncode != 0
+        assert "not empty" in refused_dir.stderr
+        assert sentinel.is_file()
+        assert not (populated / "install.json").exists()
+
+        fresh_dir = tmp_path / "share/flare"
+        bin_dir.mkdir(parents=True)
+        existing_bin = bin_dir / "flare"
+        existing_bin.write_text("#!/bin/sh\necho unmanaged\n")
+        existing_bin.chmod(0o755)
+
+        refused_bin = subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--install-dir",
+                str(fresh_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--release-base-url",
+                server.base_url,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert refused_bin.returncode != 0
+        assert "not a symlink into" in refused_bin.stderr
+        assert existing_bin.read_text() == "#!/bin/sh\necho unmanaged\n"
+        assert not (fresh_dir / "install.json").exists()

@@ -25,8 +25,6 @@ use sha2::{Digest, Sha256};
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-/// Official GitHub repository publishing Flare binary release archives.
-pub const DEFAULT_RELEASE_REPO: &str = "NVIDIA/hyperflare-inference";
 /// Default base URL for GitHub Release redirects and downloads (avoids unauthenticated REST API rate limits).
 pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/NVIDIA/hyperflare-inference/releases";
 
@@ -46,8 +44,8 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024;
 pub struct InstallMetadata {
     pub schema_version: u32,
     pub method: String,
-    #[serde(default = "default_repo")]
-    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub install_root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_link: Option<PathBuf>,
@@ -55,6 +53,18 @@ pub struct InstallMetadata {
     pub auto_update: bool,
     #[serde(default)]
     pub installed_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_to_path: Option<bool>,
+}
+
+/// Persisted transaction record written before activating a new release so a
+/// post-swap metadata write failure can be reconciled on the next launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingCommit {
+    from: String,
+    to: String,
+    background: bool,
+    checked_unix: u64,
 }
 
 /// Persisted background update check state and one-shot startup swap notice.
@@ -87,15 +97,22 @@ pub struct UpdateOptions {
 /// Outcome of an update or check invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    UpToDate { current: String, latest: String },
-    UpdateAvailable { current: String, latest: String },
-    Updated { from: String, to: String },
+    UpToDate {
+        current: String,
+        latest: String,
+    },
+    UpdateAvailable {
+        current: String,
+        latest: String,
+        pinned: bool,
+        force: bool,
+    },
+    Updated {
+        from: String,
+        to: String,
+    },
     SkippedNotEligible,
     SkippedBusy,
-}
-
-fn default_repo() -> String {
-    DEFAULT_RELEASE_REPO.to_owned()
 }
 
 fn default_true() -> bool {
@@ -121,8 +138,34 @@ fn update_state_path(install_root: &Path) -> PathBuf {
     install_root.join("update-state.json")
 }
 
-fn update_lock_path(install_root: &Path) -> PathBuf {
-    install_root.join(".update.lock")
+fn pending_commit_path(install_root: &Path) -> PathBuf {
+    install_root.join("pending-commit.json")
+}
+
+/// Persistent lock file placed alongside `install_root` so its inode/handle
+/// survives deleting `install_root` during uninstall and serializes uninstall
+/// against concurrent background updaters.
+fn update_lock_path(install_root: &Path) -> Result<PathBuf, Failure> {
+    let parent = install_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("invalid install root {}", install_root.display()))?;
+    let name = install_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("invalid install root {}", install_root.display()))?;
+    Ok(parent.join(format!(".{name}.flare-update.lock")))
+}
+
+fn read_install_metadata(install_root: &Path) -> Option<InstallMetadata> {
+    let raw = fs::read_to_string(install_json_path(install_root)).ok()?;
+    let meta = serde_json::from_str::<InstallMetadata>(&raw).ok()?;
+    if meta.schema_version == 1 && meta.method == "installer" {
+        Some(meta)
+    } else {
+        None
+    }
 }
 
 /// Locate the standalone `install.json` governing `exe`, if any.
@@ -143,18 +186,115 @@ pub fn discover_install(exe: &Path) -> Option<(PathBuf, InstallMetadata)> {
         candidates.push(root.to_path_buf());
     }
     for root in candidates {
-        let path = install_json_path(&root);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_str::<InstallMetadata>(&raw) else {
-            continue;
-        };
-        if meta.schema_version == 1 && meta.method == "installer" {
+        if let Some(meta) = read_install_metadata(&root) {
             return Some((root, meta));
         }
     }
     None
+}
+
+/// Return the version currently activated by `<install_root>/current` on Unix,
+/// falling back to `fallback` on Windows or when `current` is absent.
+fn active_version_for_install(install_root: &Path, fallback: &str) -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(target) = fs::read_link(install_root.join("current"))
+            && let Some(name) = target.file_name().and_then(|n| n.to_str())
+            && !name.is_empty()
+        {
+            return name.to_owned();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = install_root;
+    fallback.to_owned()
+}
+
+/// On Unix, return `true` when `exe` resides under the active `current` target
+/// rather than a retained older `versions/<ver>/` directory.
+fn is_active_install_binary(install_root: &Path, exe: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let current_link = install_root.join("current").join("flare");
+        if current_link.exists() {
+            let Ok(active_exe) = fs::canonicalize(&current_link) else {
+                return false;
+            };
+            let Ok(this_exe) = fs::canonicalize(exe) else {
+                return false;
+            };
+            return active_exe == this_exe;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (install_root, exe);
+    true
+}
+
+fn read_pending_commit(install_root: &Path) -> Option<PendingCommit> {
+    fs::read_to_string(pending_commit_path(install_root))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+/// Reconcile a staged `pending-commit.json` once the lock is held. Returns `true`
+/// when all metadata writes are complete (or no pending record existed).
+fn reconcile_pending_commit(
+    install_root: &Path,
+    meta: &mut InstallMetadata,
+    state: &mut UpdateState,
+    active_version: &str,
+) -> bool {
+    let Some(pending) = read_pending_commit(install_root) else {
+        return true;
+    };
+    if active_version != pending.to {
+        // The active binary does not match the pending commit (for example, a
+        // previous swap rolled back or crashed before activation). Drop the stale record.
+        let _ = fs::remove_file(pending_commit_path(install_root));
+        return true;
+    }
+
+    let mut install_ok = true;
+    if meta.installed_version != pending.to {
+        meta.installed_version = pending.to.clone();
+        install_ok = write_json_atomic(&install_json_path(install_root), meta).is_ok();
+    }
+
+    let mut state_dirty = false;
+    if pending.background && pending.from != pending.to {
+        if state.pending_swap_notice.is_none() {
+            state.pending_swap_notice = Some(SwapNotice {
+                from: pending.from.clone(),
+                to: pending.to.clone(),
+            });
+            state_dirty = true;
+        }
+    } else if state.pending_swap_notice.is_some() {
+        state.pending_swap_notice = None;
+        state_dirty = true;
+    }
+    if state.last_check_unix.is_none_or(|ts| ts < pending.checked_unix) {
+        state.last_check_unix = Some(pending.checked_unix);
+        state_dirty = true;
+    }
+    if state.last_error_unix.is_some() {
+        state.last_error_unix = None;
+        state_dirty = true;
+    }
+
+    let state_ok = if state_dirty {
+        write_json_atomic(&update_state_path(install_root), state).is_ok()
+    } else {
+        true
+    };
+
+    if install_ok && state_ok {
+        let _ = fs::remove_file(pending_commit_path(install_root));
+        true
+    } else {
+        false
+    }
 }
 
 fn read_update_state(install_root: &Path) -> UpdateState {
@@ -482,6 +622,7 @@ fn validate_archive_relpath(raw: &str) -> Result<Option<PathBuf>, Failure> {
     if rel.to_str().is_some_and(|s| {
         s.eq_ignore_ascii_case("install.json")
             || s.eq_ignore_ascii_case("update-state.json")
+            || s.eq_ignore_ascii_case("pending-commit.json")
             || s.eq_ignore_ascii_case(".update.lock")
     }) {
         return Err(format!("archive entry {raw:?} collides with installer metadata").into());
@@ -1090,8 +1231,13 @@ struct UpdateLock {
 
 impl UpdateLock {
     fn try_acquire(install_root: &Path) -> Result<Option<Self>, Failure> {
-        fs::create_dir_all(install_root)?;
-        let path = update_lock_path(install_root);
+        let path = update_lock_path(install_root)?;
+        let Some(parent) = path.parent() else {
+            return Err(format!("lock path {} has no parent directory", path.display()).into());
+        };
+        if !parent.is_dir() {
+            return Err(format!("install root parent {} does not exist", parent.display()).into());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd as _;
@@ -1140,6 +1286,28 @@ fn apply_extracted_unix(
     target_version: &str,
     previous_version: &str,
 ) -> Result<(), Failure> {
+    apply_extracted_unix_with_hook(
+        install_root,
+        meta,
+        staged_dir,
+        target_version,
+        previous_version,
+        |_| Ok(()),
+    )
+}
+
+#[cfg(unix)]
+fn apply_extracted_unix_with_hook<H>(
+    install_root: &Path,
+    meta: &InstallMetadata,
+    staged_dir: &Path,
+    target_version: &str,
+    previous_version: &str,
+    mut hook: H,
+) -> Result<(), Failure>
+where
+    H: FnMut(&str) -> Result<(), Failure>,
+{
     use std::os::unix::fs::symlink;
 
     let versions_dir = install_root.join("versions");
@@ -1168,10 +1336,28 @@ fn apply_extracted_unix(
     }
 
     let tmp_current = install_root.join(format!(".current.{}.{}", std::process::id(), random_nonce()));
-    symlink(Path::new("versions").join(target_version), &tmp_current)?;
-    if let Err(err) = fs::rename(&tmp_current, install_root.join("current")) {
+    let activate_result = (|| -> Result<(), Failure> {
+        hook("before_symlink")?;
+        symlink(Path::new("versions").join(target_version), &tmp_current)?;
+        hook("before_current_rename")?;
+        fs::rename(&tmp_current, install_root.join("current"))?;
+        Ok(())
+    })();
+    if let Err(err) = activate_result {
         let _ = fs::remove_file(&tmp_current);
-        return Err(err.into());
+        if let Some(backup) = replaced_dir {
+            let failed = versions_dir.join(format!(
+                ".failed-{target_version}-{}-{}",
+                std::process::id(),
+                random_nonce()
+            ));
+            let _ = fs::rename(&target_dir, &failed);
+            let _ = fs::rename(&backup, &target_dir);
+            let _ = fs::remove_dir_all(&failed);
+        } else {
+            let _ = fs::remove_dir_all(&target_dir);
+        }
+        return Err(err);
     }
 
     if let Some(bin_link) = &meta.bin_link
@@ -1220,6 +1406,12 @@ fn cleanup_stale_backups_in(install_root: &Path) {
         };
         if name_str.ends_with(".old.exe") {
             let _ = fs::remove_file(entry.path());
+        } else if name_str.starts_with('.') && name_str.ends_with(".old") {
+            if entry.path().is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            } else {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -1230,48 +1422,103 @@ fn apply_extracted_windows(
     staged_dir: &Path,
     previous_version: &str,
 ) -> Result<(), Failure> {
+    apply_extracted_windows_with_hook(install_root, staged_dir, previous_version, |_| Ok(()))
+}
+
+/// Transactional in-place replacement used on Windows (compiled in tests on Unix
+/// so rollback paths are verified on every host). Keeps the complete old set of
+/// executables, notices, and overwritten files until every replacement lands.
+#[cfg(any(windows, test))]
+fn apply_extracted_windows_with_hook<H>(
+    install_root: &Path,
+    staged_dir: &Path,
+    previous_version: &str,
+    mut hook: H,
+) -> Result<(), Failure>
+where
+    H: FnMut(&str) -> Result<(), Failure>,
+{
     cleanup_stale_backups_in(install_root);
 
     let pid = std::process::id();
     let nonce = random_nonce();
+    let staged_entries: Vec<(std::ffi::OsString, PathBuf)> = fs::read_dir(staged_dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|e| (e.file_name(), e.path()))
+        .collect();
+
+    let mut backup_names: Vec<std::ffi::OsString> = vec![
+        "flare.exe".into(),
+        "flare-app.exe".into(),
+        "licenses".into(),
+        "third_party".into(),
+    ];
+    for (name, _) in &staged_entries {
+        if !backup_names.contains(name) {
+            backup_names.push(name.clone());
+        }
+    }
+
     let mut moved_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed_paths: Vec<PathBuf> = Vec::new();
 
     let swap_result = (|| -> Result<(), Failure> {
-        for exe_name in ["flare.exe", "flare-app.exe"] {
-            let existing = install_root.join(exe_name);
-            if existing.is_file() {
-                let stem = exe_name.trim_end_matches(".exe");
-                let backup =
-                    install_root.join(format!("{stem}.{previous_version}.{pid}.{nonce}.old.exe"));
+        for (idx, name) in backup_names.iter().enumerate() {
+            let existing = install_root.join(name);
+            if existing.exists() {
+                hook(&format!("backup:{idx}:{}", name.to_string_lossy()))?;
+                let name_str = name.to_string_lossy();
+                let backup = if let Some(stem) = name_str.strip_suffix(".exe") {
+                    install_root.join(format!("{stem}.{previous_version}.{pid}.{nonce}.old.exe"))
+                } else {
+                    install_root.join(format!(".{name_str}.{previous_version}.{pid}.{nonce}.old"))
+                };
                 fs::rename(&existing, &backup)?;
                 moved_backups.push((existing, backup));
             }
         }
-        for dir_name in ["licenses", "third_party"] {
-            let old_dir = install_root.join(dir_name);
-            if old_dir.exists() {
-                fs::remove_dir_all(&old_dir)?;
-            }
-        }
-        for entry in fs::read_dir(staged_dir)? {
-            let entry = entry?;
-            let src = entry.path();
-            let dst = install_root.join(entry.file_name());
-            if dst.exists() {
-                if dst.is_dir() {
-                    fs::remove_dir_all(&dst)?;
-                } else {
-                    fs::remove_file(&dst)?;
-                }
-            }
-            fs::rename(&src, &dst)?;
+        for (idx, (name, src)) in staged_entries.iter().enumerate() {
+            hook(&format!("place:{idx}:{}", name.to_string_lossy()))?;
+            let dst = install_root.join(name);
+            fs::rename(src, &dst)?;
+            placed_paths.push(dst);
         }
         Ok(())
     })();
 
     if let Err(err) = swap_result {
-        for (original, backup) in moved_backups {
-            if !original.exists() && backup.exists() {
+        for placed in placed_paths.into_iter().rev() {
+            if placed.exists() {
+                let removed = if placed.is_dir() {
+                    fs::remove_dir_all(&placed)
+                } else {
+                    fs::remove_file(&placed)
+                };
+                if removed.is_err() {
+                    let failed = install_root.join(format!(
+                        ".{}.{pid}.{nonce}.failed",
+                        placed
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("entry")
+                    ));
+                    let _ = fs::rename(&placed, &failed);
+                }
+            }
+        }
+        for (original, backup) in moved_backups.into_iter().rev() {
+            if backup.exists() {
+                if original.exists() {
+                    let failed = install_root.join(format!(
+                        ".{}.{pid}.{nonce}.failed",
+                        original
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("entry")
+                    ));
+                    let _ = fs::rename(&original, &failed);
+                }
                 let _ = fs::rename(&backup, &original);
             }
         }
@@ -1279,7 +1526,11 @@ fn apply_extracted_windows(
     }
 
     for (_, backup) in moved_backups {
-        let _ = fs::remove_file(backup);
+        if backup.is_dir() {
+            let _ = fs::remove_dir_all(&backup);
+        } else {
+            let _ = fs::remove_file(&backup);
+        }
     }
     Ok(())
 }
@@ -1312,13 +1563,22 @@ pub fn take_pending_swap_notice() -> Option<SwapNotice> {
 pub(crate) fn take_pending_swap_notice_for(exe: &Path, current_version: &str) -> Option<SwapNotice> {
     let (install_root, _meta) = discover_install(exe)?;
     let _lock = UpdateLock::try_acquire(&install_root).ok().flatten()?;
+    let mut meta = read_install_metadata(&install_root)?;
     let mut state = read_update_state(&install_root);
-    let notice = state.pending_swap_notice.take()?;
-    if notice.to != current_version || notice.from == notice.to {
-        // Clear stale notice pointing at a different version without displaying it.
+    let active_version = active_version_for_install(&install_root, current_version);
+    reconcile_pending_commit(&install_root, &mut meta, &mut state, &active_version);
+    let notice = state.pending_swap_notice.clone()?;
+    if notice.from == notice.to {
+        // Clear no-op self-notice.
+        state.pending_swap_notice = None;
         let _ = write_json_atomic(&update_state_path(&install_root), &state);
         return None;
     }
+    if notice.to != current_version {
+        // Preserve the notice for the active version if a retained older binary starts first.
+        return None;
+    }
+    state.pending_swap_notice = None;
     let _ = write_json_atomic(&update_state_path(&install_root), &state);
     Some(notice)
 }
@@ -1336,6 +1596,9 @@ pub(crate) fn should_spawn_background_check(
     let Some((install_root, meta)) = discover_install(exe) else {
         return false;
     };
+    if !is_active_install_binary(&install_root, exe) {
+        return false;
+    }
     let auto_enabled = config_auto.unwrap_or(meta.auto_update);
     if !auto_enabled {
         return false;
@@ -1416,7 +1679,7 @@ pub(crate) fn run_update_with_base<F>(
 where
     F: Fn(&Path) -> Result<String, Failure>,
 {
-    let Some((install_root, mut meta)) = discover_install(exe) else {
+    let Some((install_root, _initial_meta)) = discover_install(exe) else {
         if options.background {
             return Ok(UpdateOutcome::SkippedNotEligible);
         }
@@ -1427,13 +1690,6 @@ where
         .into());
     };
 
-    if options.background {
-        let auto_enabled = config_auto.unwrap_or(meta.auto_update);
-        if !auto_enabled || current_version == "0.0.0" || parse_semver(current_version).is_none() {
-            return Ok(UpdateOutcome::SkippedNotEligible);
-        }
-    }
-
     let Some(_lock) = UpdateLock::try_acquire(&install_root)? else {
         if options.background {
             return Ok(UpdateOutcome::SkippedBusy);
@@ -1441,8 +1697,35 @@ where
         return Err("another flare update is already running for this installation".into());
     };
 
+    // Revalidate install.json under the persistent lock so a concurrent uninstall
+    // cannot be resurrected by stale metadata read before locking.
+    let Some(mut meta) = read_install_metadata(&install_root) else {
+        if options.background {
+            return Ok(UpdateOutcome::SkippedNotEligible);
+        }
+        return Err(format!(
+            "cannot self-update {}: installation at {} was removed or lacks valid install.json",
+            exe.display(),
+            install_root.display()
+        )
+        .into());
+    };
+
+    let active_version = active_version_for_install(&install_root, current_version);
+    if options.background {
+        let auto_enabled = config_auto.unwrap_or(meta.auto_update);
+        if !auto_enabled
+            || !is_active_install_binary(&install_root, exe)
+            || active_version == "0.0.0"
+            || parse_semver(&active_version).is_none()
+        {
+            return Ok(UpdateOutcome::SkippedNotEligible);
+        }
+    }
+
     let now = now_unix();
     let mut state = read_update_state(&install_root);
+    reconcile_pending_commit(&install_root, &mut meta, &mut state, &active_version);
     if options.background {
         if let Some(last) = state.last_check_unix
             && now.saturating_sub(last) < AUTO_CHECK_COOLDOWN_SECS
@@ -1461,7 +1744,7 @@ where
         &install_root,
         &mut meta,
         &mut state,
-        current_version,
+        &active_version,
         release_base_url,
         options,
         probe,
@@ -1538,6 +1821,8 @@ where
         return Ok(UpdateOutcome::UpdateAvailable {
             current: current_version.to_owned(),
             latest: target_version,
+            pinned: options.version.is_some(),
+            force: options.force,
         });
     }
 
@@ -1559,6 +1844,12 @@ where
     ));
 
     let apply_result = (|| -> Result<(), Failure> {
+        let pending = PendingCommit {
+            from: current_version.to_owned(),
+            to: target_version.clone(),
+            background: options.background,
+            checked_unix: now,
+        };
         #[cfg(unix)]
         {
             extract_tgz_to_dir(&archive, &staged_dir, arch)?;
@@ -1570,7 +1861,13 @@ where
                 )
                 .into());
             }
-            apply_extracted_unix(install_root, meta, &staged_dir, &target_version, current_version)?;
+            write_json_atomic(&pending_commit_path(install_root), &pending)?;
+            if let Err(err) =
+                apply_extracted_unix(install_root, meta, &staged_dir, &target_version, current_version)
+            {
+                let _ = fs::remove_file(pending_commit_path(install_root));
+                return Err(err);
+            }
         }
         #[cfg(windows)]
         {
@@ -1583,7 +1880,11 @@ where
                 )
                 .into());
             }
-            apply_extracted_windows(install_root, &staged_dir, current_version)?;
+            write_json_atomic(&pending_commit_path(install_root), &pending)?;
+            if let Err(err) = apply_extracted_windows(install_root, &staged_dir, current_version) {
+                let _ = fs::remove_file(pending_commit_path(install_root));
+                return Err(err);
+            }
         }
         Ok(())
     })();
@@ -1593,26 +1894,13 @@ where
     }
     apply_result?;
 
-    meta.installed_version = target_version.clone();
-    let install_json_res = write_json_atomic(&install_json_path(install_root), meta);
-
-    if options.background && current_version != target_version {
-        state.pending_swap_notice = Some(SwapNotice {
-            from: current_version.to_owned(),
-            to: target_version.clone(),
-        });
-    } else {
-        state.pending_swap_notice = None;
-    }
-    state.last_check_unix = Some(now);
-    state.last_error_unix = None;
-    let state_json_res = write_json_atomic(&update_state_path(install_root), state);
+    let reconciled = reconcile_pending_commit(install_root, meta, state, &target_version);
 
     // The new binaries are already committed on disk. In background mode do not
-    // return a post-swap metadata write failure that would record last_error_unix.
-    if !options.background {
-        install_json_res?;
-        state_json_res?;
+    // return a post-swap metadata write failure that would record last_error_unix;
+    // pending-commit.json stays on disk so the next launch reconciles both files.
+    if !options.background && !reconciled {
+        return Err("updated binaries succeeded, but failed persisting install.json or update-state.json; the next launch will reconcile pending-commit.json".into());
     }
 
     Ok(UpdateOutcome::Updated {
@@ -1869,15 +2157,36 @@ mod tests {
             .to_string();
         assert!(err.contains("PE architecture mismatch"), "got: {err}");
 
-        // Path traversal fails closed.
-        let evil_zip = build_zip(&[("flare/../evil.exe", &cli, false)]);
+        // Path traversal fails closed even when flare.exe is valid.
+        let evil_zip = build_zip(&[
+            ("flare/flare.exe", &cli, false),
+            ("flare/../evil.exe", &cli, false),
+        ]);
         let evil_dest = dir.path().join("evil");
-        assert!(extract_zip_to_dir(&evil_zip, &evil_dest, "x86_64").is_err());
+        let evil_err = extract_zip_to_dir(&evil_zip, &evil_dest, "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            evil_err.contains("invalid archive entry path"),
+            "got: {evil_err}"
+        );
+        assert!(!dir.path().join("evil.exe").exists());
 
-        // Case-insensitive installer metadata collision fails closed.
-        let meta_zip = build_zip(&[("flare/INSTALL.JSON", b"{}", false)]);
+        // Case-insensitive installer metadata collision fails closed even when flare.exe is valid.
+        let meta_zip = build_zip(&[
+            ("flare/flare.exe", &cli, false),
+            ("flare/INSTALL.JSON", b"{}", false),
+        ]);
         let meta_dest = dir.path().join("meta-collision");
-        assert!(extract_zip_to_dir(&meta_zip, &meta_dest, "x86_64").is_err());
+        let meta_err = extract_zip_to_dir(&meta_zip, &meta_dest, "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            meta_err.contains("collides with installer metadata"),
+            "got: {meta_err}"
+        );
+        assert!(!meta_dest.join("INSTALL.JSON").exists());
+        assert!(!meta_dest.join("install.json").exists());
     }
 
     #[test]
@@ -1936,11 +2245,12 @@ mod tests {
         let meta = InstallMetadata {
             schema_version: 1,
             method: "installer".into(),
-            repo: DEFAULT_RELEASE_REPO.into(),
+            repo: None,
             install_root: install_root.clone(),
             bin_link: Some(bin_link.clone()),
             auto_update: true,
             installed_version: "0.7.11".into(),
+            added_to_path: None,
         };
         write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
 
@@ -2021,11 +2331,12 @@ mod tests {
         let meta = InstallMetadata {
             schema_version: 1,
             method: "installer".into(),
-            repo: DEFAULT_RELEASE_REPO.into(),
+            repo: None,
             install_root: install_root.clone(),
             bin_link: None,
             auto_update: true,
             installed_version: "0.7.11".into(),
+            added_to_path: None,
         };
         write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
 
@@ -2067,11 +2378,12 @@ mod tests {
         let meta = InstallMetadata {
             schema_version: 1,
             method: "installer".into(),
-            repo: DEFAULT_RELEASE_REPO.into(),
+            repo: None,
             install_root: install_root.clone(),
             bin_link: None,
             auto_update: true,
             installed_version: "0.7.11".into(),
+            added_to_path: None,
         };
         write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
 
@@ -2190,11 +2502,12 @@ mod tests {
         let meta = InstallMetadata {
             schema_version: 1,
             method: "installer".into(),
-            repo: DEFAULT_RELEASE_REPO.into(),
+            repo: None,
             install_root: install_root.clone(),
             bin_link: None,
             auto_update: true,
             installed_version: "0.9.0".into(),
+            added_to_path: None,
         };
         write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
 
@@ -2224,7 +2537,7 @@ mod tests {
 
         // Foreground --check reports when a newer version is available without mutating disk.
         let check = run_update_with_base(
-            &install_root.join("current/flare"),
+            &install_root.join("versions/0.7.11/flare"),
             "0.7.11",
             &base_url,
             &UpdateOptions {
@@ -2236,12 +2549,233 @@ mod tests {
         )
         .unwrap();
         server.join().unwrap();
+        // When `current` points at 0.9.0, checking from any binary compares against the active 0.9.0.
         assert_eq!(
             check,
-            UpdateOutcome::UpdateAvailable {
-                current: "0.7.11".into(),
+            UpdateOutcome::UpToDate {
+                current: "0.9.0".into(),
                 latest: "0.8.0".into(),
             }
         );
+
+        // With `current` pointing at 0.7.11, --check reports 0.8.0 available.
+        let v_old = install_root.join("versions/0.7.11");
+        fs::create_dir_all(&v_old).unwrap();
+        fs::write(v_old.join("flare"), fake_elf(std::env::consts::ARCH, b"old")).unwrap();
+        let _ = fs::remove_file(install_root.join("current"));
+        symlink("versions/0.7.11", install_root.join("current")).unwrap();
+        let (base_url2, server2) = spawn_release_server("v0.8.0", asset_name, Vec::new(), None, 1);
+        let check2 = run_update_with_base(
+            &install_root.join("current/flare"),
+            "0.7.11",
+            &base_url2,
+            &UpdateOptions {
+                check: true,
+                ..Default::default()
+            },
+            None,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        server2.join().unwrap();
+        assert_eq!(
+            check2,
+            UpdateOutcome::UpdateAvailable {
+                current: "0.7.11".into(),
+                latest: "0.8.0".into(),
+                pinned: false,
+                force: false,
+            }
+        );
+    }
+
+    #[test]
+    fn windows_swap_rolls_back_on_second_backup_and_after_first_place() {
+        let setup = |dir: &Path| {
+            let root = dir.join("Flare");
+            let staged = dir.join("staged");
+            fs::create_dir_all(root.join("licenses")).unwrap();
+            fs::create_dir_all(staged.join("licenses")).unwrap();
+            fs::write(root.join("flare.exe"), b"old-cli").unwrap();
+            fs::write(root.join("flare-app.exe"), b"old-app").unwrap();
+            fs::write(root.join("licenses/old.txt"), b"old-lic").unwrap();
+            fs::write(root.join("keep.txt"), b"unrelated").unwrap();
+            fs::write(staged.join("flare.exe"), b"new-cli").unwrap();
+            fs::write(staged.join("flare-app.exe"), b"new-app").unwrap();
+            fs::write(staged.join("licenses/new.txt"), b"new-lic").unwrap();
+            (root, staged)
+        };
+
+        // Failure while backing up the second executable restores the first executable and notices.
+        let dir1 = tempfile::tempdir().unwrap();
+        let (root1, staged1) = setup(dir1.path());
+        let err1 = apply_extracted_windows_with_hook(&root1, &staged1, "0.7.11", |step| {
+            if step == "backup:1:flare-app.exe" {
+                return Err("injected second backup failure".into());
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err1.contains("second backup failure"), "got: {err1}");
+        assert_eq!(fs::read(root1.join("flare.exe")).unwrap(), b"old-cli");
+        assert_eq!(fs::read(root1.join("flare-app.exe")).unwrap(), b"old-app");
+        assert_eq!(fs::read(root1.join("licenses/old.txt")).unwrap(), b"old-lic");
+        assert_eq!(fs::read(root1.join("keep.txt")).unwrap(), b"unrelated");
+
+        // Failure after the first staged entry lands removes the new file and restores the full old set.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (root2, staged2) = setup(dir2.path());
+        let mut place_count = 0usize;
+        let err2 = apply_extracted_windows_with_hook(&root2, &staged2, "0.7.11", |step| {
+            if step.starts_with("place:") {
+                place_count += 1;
+                if place_count == 2 {
+                    return Err("injected second place failure".into());
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("second place failure"), "got: {err2}");
+        assert_eq!(fs::read(root2.join("flare.exe")).unwrap(), b"old-cli");
+        assert_eq!(fs::read(root2.join("flare-app.exe")).unwrap(), b"old-app");
+        assert_eq!(fs::read(root2.join("licenses/old.txt")).unwrap(), b"old-lic");
+        assert!(!root2.join("licenses/new.txt").exists());
+        assert_eq!(fs::read(root2.join("keep.txt")).unwrap(), b"unrelated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_same_version_activation_failure_restores_previous_contents() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_cur = install_root.join("versions/0.8.0");
+        let staged = install_root.join("versions/.staging-0.8.0");
+        fs::create_dir_all(&v_cur).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(v_cur.join("flare"), b"original-0.8.0").unwrap();
+        fs::write(staged.join("flare"), b"replacement-0.8.0").unwrap();
+        symlink("versions/0.8.0", install_root.join("current")).unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: None,
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "0.8.0".into(),
+            added_to_path: None,
+        };
+
+        let err = apply_extracted_unix_with_hook(
+            &install_root,
+            &meta,
+            &staged,
+            "0.8.0",
+            "0.8.0",
+            |step| {
+                if step == "before_current_rename" {
+                    return Err("injected rename failure".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("injected rename failure"), "got: {err}");
+        assert_eq!(
+            fs::read(install_root.join("current/flare")).unwrap(),
+            b"original-0.8.0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_linux_binary_preserves_active_notice_and_refuses_downgrade() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_old = install_root.join("versions/1.0.0");
+        let v_cur = install_root.join("versions/1.2.0");
+        fs::create_dir_all(&v_old).unwrap();
+        fs::create_dir_all(&v_cur).unwrap();
+        fs::write(v_old.join("flare"), fake_elf(std::env::consts::ARCH, b"1.0.0")).unwrap();
+        fs::write(v_cur.join("flare"), fake_elf(std::env::consts::ARCH, b"1.2.0")).unwrap();
+        symlink("versions/1.2.0", install_root.join("current")).unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: None,
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "1.2.0".into(),
+            added_to_path: None,
+        };
+        write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
+        let state = UpdateState {
+            pending_swap_notice: Some(SwapNotice {
+                from: "1.0.0".into(),
+                to: "1.2.0".into(),
+            }),
+            ..Default::default()
+        };
+        write_json_atomic(&update_state_path(&install_root), &state).unwrap();
+
+        // Retained 1.0.0 binary must not spawn background checks or consume 1.2.0's notice.
+        assert!(!should_spawn_background_check(&v_old.join("flare"), "1.0.0", None, 1_000_000));
+        assert!(take_pending_swap_notice_for(&v_old.join("flare"), "1.0.0").is_none());
+        let notice = take_pending_swap_notice_for(&v_cur.join("flare"), "1.2.0").unwrap();
+        assert_eq!(notice.to, "1.2.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_pending_commit_repairs_install_json_and_notice() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_new = install_root.join("versions/0.8.0");
+        fs::create_dir_all(&v_new).unwrap();
+        fs::write(v_new.join("flare"), fake_elf(std::env::consts::ARCH, b"0.8.0")).unwrap();
+        symlink("versions/0.8.0", install_root.join("current")).unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: None,
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "0.7.11".into(),
+            added_to_path: None,
+        };
+        write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
+        let pending = PendingCommit {
+            from: "0.7.11".into(),
+            to: "0.8.0".into(),
+            background: true,
+            checked_unix: 12345,
+        };
+        write_json_atomic(&pending_commit_path(&install_root), &pending).unwrap();
+
+        let notice = take_pending_swap_notice_for(&v_new.join("flare"), "0.8.0").unwrap();
+        assert_eq!(
+            notice,
+            SwapNotice {
+                from: "0.7.11".into(),
+                to: "0.8.0".into(),
+            }
+        );
+        let repaired_meta = read_install_metadata(&install_root).unwrap();
+        assert_eq!(repaired_meta.installed_version, "0.8.0");
+        assert!(!pending_commit_path(&install_root).exists());
+        let repaired_state = read_update_state(&install_root);
+        assert_eq!(repaired_state.last_check_unix, Some(12345));
     }
 }

@@ -286,13 +286,70 @@ abspath() {
     fi
 }
 
-acquire_update_lock() {
-    lock_path="${INSTALL_DIR%/}/.update.lock"
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$lock_path"
-        if ! flock -n 9; then
-            die "another Flare update or install is in progress (lock held: ${lock_path})"
+is_installer_owned_dir() {
+    install_meta="${1%/}/install.json"
+    [ -f "$install_meta" ] && grep -Eq '"method"[[:space:]]*:[[:space:]]*"installer"' "$install_meta"
+}
+
+is_dir_empty() {
+    dir="$1"
+    [ -d "$dir" ] || return 0
+    [ -z "$(ls -A "$dir" 2>/dev/null)" ]
+}
+
+check_install_dir_ownership() {
+    if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
+        die "refusing to install into ${INSTALL_DIR}: path exists and is not a directory"
+    fi
+    if [ -d "$INSTALL_DIR" ] && ! is_dir_empty "$INSTALL_DIR"; then
+        if ! is_installer_owned_dir "$INSTALL_DIR"; then
+            die "refusing to install into ${INSTALL_DIR}: directory is not empty and lacks installer install.json (method=installer)"
         fi
+    fi
+}
+
+link_points_into_install_dir() {
+    link_path="$1"
+    [ -L "$link_path" ] || return 1
+    target=$(readlink "$link_path" || true)
+    norm_target=""
+    case "$target" in
+        /*) norm_target=$(abspath "$target") ;;
+        "") return 1 ;;
+        *) norm_target=$(abspath "${BIN_DIR%/}/${target}") ;;
+    esac
+    case "$norm_target" in
+        "${INSTALL_DIR%/}/"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+check_bin_link_ownership() {
+    bin_link="${BIN_DIR%/}/flare"
+    if [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
+        if ! link_points_into_install_dir "$bin_link"; then
+            die "refusing to overwrite ${bin_link}: existing entry is not a symlink into ${INSTALL_DIR}"
+        fi
+    fi
+}
+
+update_lock_path() {
+    parent=$(dirname "$INSTALL_DIR")
+    name=$(basename "$INSTALL_DIR")
+    if [ -z "$parent" ] || [ -z "$name" ] || [ "$name" = "/" ]; then
+        die "invalid install directory: ${INSTALL_DIR}"
+    fi
+    printf '%s/.%s.flare-update.lock' "${parent%/}" "$name"
+}
+
+acquire_update_lock() {
+    need_cmd flock
+    lock_parent=$(dirname "$INSTALL_DIR")
+    mkdir -p "$lock_parent"
+    lock_path=$(update_lock_path)
+    exec 9>"$lock_path"
+    if ! flock -n 9; then
+        die "another Flare update or install is in progress (lock held: ${lock_path})"
     fi
 }
 
@@ -308,30 +365,24 @@ BIN_DIR=$(abspath "$BIN_DIR")
 
 if [ "$UNINSTALL" = "true" ]; then
     if [ -d "$INSTALL_DIR" ]; then
-        install_meta="${INSTALL_DIR%/}/install.json"
-        if [ ! -f "$install_meta" ] || ! grep -Eq '"method"[[:space:]]*:[[:space:]]*"installer"' "$install_meta"; then
+        if ! is_installer_owned_dir "$INSTALL_DIR"; then
             die "refusing to remove ${INSTALL_DIR}: missing installer install.json (method=installer)"
         fi
         acquire_update_lock
+        # Revalidate ownership under the lock before deleting anything.
+        if [ -d "$INSTALL_DIR" ] && ! is_installer_owned_dir "$INSTALL_DIR"; then
+            die "refusing to remove ${INSTALL_DIR}: missing installer install.json (method=installer)"
+        fi
     fi
     bin_link="${BIN_DIR%/}/flare"
     if [ -L "$bin_link" ]; then
-        target=$(readlink "$bin_link" || true)
-        norm_target=""
-        case "$target" in
-            /*) norm_target=$(abspath "$target") ;;
-            "") ;;
-            *) norm_target=$(abspath "${BIN_DIR%/}/${target}") ;;
-        esac
-        case "$norm_target" in
-            "${INSTALL_DIR%/}/"*)
-                rm -f "$bin_link"
-                printf 'Removed %s\n' "$bin_link"
-                ;;
-            *)
-                printf 'Skipped %s (points to %s, outside %s)\n' "$bin_link" "$target" "$INSTALL_DIR"
-                ;;
-        esac
+        if link_points_into_install_dir "$bin_link"; then
+            rm -f "$bin_link"
+            printf 'Removed %s\n' "$bin_link"
+        else
+            target=$(readlink "$bin_link" || true)
+            printf 'Skipped %s (points to %s, outside %s)\n' "$bin_link" "$target" "$INSTALL_DIR"
+        fi
     fi
     if [ -d "$INSTALL_DIR" ]; then
         rm -rf "$INSTALL_DIR"
@@ -366,6 +417,10 @@ need_cmd tar
 need_cmd awk
 need_cmd sed
 need_cmd mktemp
+need_cmd flock
+
+check_install_dir_ownership
+check_bin_link_ownership
 
 if [ -n "$VERSION" ]; then
     validate_version_arg "$VERSION"
@@ -398,8 +453,10 @@ if [ "$actual_sha" != "$expected_sha" ]; then
     die "SHA-256 mismatch for ${asset}: expected ${expected_sha}, got ${actual_sha}"
 fi
 
-mkdir -p "${INSTALL_DIR}/versions" "$BIN_DIR"
 acquire_update_lock
+check_install_dir_ownership
+check_bin_link_ownership
+mkdir -p "${INSTALL_DIR}/versions" "$BIN_DIR"
 
 previous_target=""
 if [ -L "${INSTALL_DIR}/current" ]; then
@@ -428,23 +485,55 @@ mv "${extract_dir}/flare" "$stage_dir"
 
 version_dir="${INSTALL_DIR}/versions/${resolved_version}"
 replaced_dir=""
+placed_version="false"
+restore_version_dir() {
+    if [ "$placed_version" = "true" ]; then
+        if [ -n "$replaced_dir" ] && [ -e "$replaced_dir" ]; then
+            failed_dir="${INSTALL_DIR}/versions/.failed-${resolved_version}-$$"
+            rm -rf "$failed_dir"
+            mv "$version_dir" "$failed_dir" 2>/dev/null || true
+            mv "$replaced_dir" "$version_dir" 2>/dev/null || true
+            rm -rf "$failed_dir" 2>/dev/null || true
+        else
+            rm -rf "$version_dir" 2>/dev/null || true
+        fi
+    fi
+    rm -rf "$stage_dir" 2>/dev/null || true
+}
+
 if [ -e "$version_dir" ]; then
     replaced_dir="${INSTALL_DIR}/versions/.replaced-${resolved_version}-$$"
     rm -rf "$replaced_dir"
     mv "$version_dir" "$replaced_dir"
 fi
-mv "$stage_dir" "$version_dir"
+if ! mv "$stage_dir" "$version_dir"; then
+    if [ -n "$replaced_dir" ] && [ -e "$replaced_dir" ]; then
+        mv "$replaced_dir" "$version_dir" 2>/dev/null || true
+    fi
+    die "failed to stage version directory ${version_dir}"
+fi
+placed_version="true"
 
 tmp_current="${INSTALL_DIR}/.current.$$"
 rm -f "$tmp_current"
-ln -s "versions/${resolved_version}" "$tmp_current"
-mv -Tf "$tmp_current" "${INSTALL_DIR}/current"
+if ! ln -s "versions/${resolved_version}" "$tmp_current" || ! mv -Tf "$tmp_current" "${INSTALL_DIR}/current"; then
+    rm -f "$tmp_current" 2>/dev/null || true
+    restore_version_dir
+    die "failed to activate ${INSTALL_DIR}/current -> versions/${resolved_version}"
+fi
 
 bin_link="${BIN_DIR%/}/flare"
 tmp_bin_link="${BIN_DIR%/}/.flare.link.$$"
 rm -f "$tmp_bin_link"
-ln -s "${INSTALL_DIR}/current/flare" "$tmp_bin_link"
-mv -Tf "$tmp_bin_link" "$bin_link"
+if ! ln -s "${INSTALL_DIR}/current/flare" "$tmp_bin_link" || ! mv -Tf "$tmp_bin_link" "$bin_link"; then
+    rm -f "$tmp_bin_link" 2>/dev/null || true
+    if [ -n "$previous_target" ]; then
+        rm -f "$tmp_current" 2>/dev/null || true
+        ln -s "versions/${previous_target}" "$tmp_current" 2>/dev/null && mv -Tf "$tmp_current" "${INSTALL_DIR}/current" 2>/dev/null || true
+    fi
+    restore_version_dir
+    die "failed to update binary link ${bin_link}"
+fi
 
 if [ -n "$replaced_dir" ] && [ -d "$replaced_dir" ]; then
     rm -rf "$replaced_dir"
@@ -464,13 +553,11 @@ done
 esc_root=$(json_escape "$INSTALL_DIR")
 esc_bin=$(json_escape "$bin_link")
 esc_ver=$(json_escape "$resolved_version")
-esc_repo=$(json_escape "$DEFAULT_REPO")
 tmp_install_json="${INSTALL_DIR}/.install.json.$$"
 cat >"$tmp_install_json" <<EOF
 {
   "schema_version": 1,
   "method": "installer",
-  "repo": "${esc_repo}",
   "install_root": "${esc_root}",
   "bin_link": "${esc_bin}",
   "auto_update": ${AUTO_UPDATE},
