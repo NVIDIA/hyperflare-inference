@@ -27,6 +27,9 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
    irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
    ```
 
+   The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+   first tagged release published after these scripts are merged.
+
    Standalone installations record `install.json` and update automatically in the
    background (disable with `[updates] auto = false` in `~/.config/flare/config.toml`
    or run `flare update` manually). Alternatively, extract a

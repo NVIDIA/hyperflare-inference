@@ -40,6 +40,9 @@ curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/downlo
 irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
 ```
 
+The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+first tagged release published after these scripts are merged.
+
 Both scripts resolve the release tag via the `/releases/latest` HTTP redirect
 (avoiding unauthenticated GitHub REST API rate limits), verify the platform
 archive against `SHA256SUMS` (failing closed on mismatch), probe

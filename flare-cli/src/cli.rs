@@ -635,8 +635,7 @@ pub struct OrbitArgs {
 pub const DEFAULT_DISCOVER_SECONDS: u64 = 3;
 /// Default rendezvous TCP port used by `flare orbit prepare`.
 pub const DEFAULT_PREPARE_RENDEZVOUS_PORT: u16 = 29600;
-/// Default GitHub repository hosting Flare CLI release archives for `flare orbit update`.
-#[cfg(unix)]
+/// Default GitHub repository hosting Flare CLI release archives for `flare update` and `flare orbit update`.
 pub const DEFAULT_RELEASE_REPO: &str = "NVIDIA/hyperflare-inference";
 
 #[derive(Debug, Subcommand)]

@@ -33,6 +33,7 @@ mod launch;
 mod orbit;
 mod parallax;
 mod plan;
+mod release;
 mod self_update;
 mod trust;
 #[cfg(windows)]

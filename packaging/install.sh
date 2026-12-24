@@ -487,9 +487,6 @@ if [ -L "${INSTALL_DIR}/current" ]; then
 fi
 
 stage_dir="${INSTALL_DIR}/versions/.staging-${resolved_version}-$$"
-rm -rf "$stage_dir"
-mv "${extract_dir}/flare" "$stage_dir"
-
 version_dir="${INSTALL_DIR}/versions/${resolved_version}"
 replaced_dir=""
 placed_version="false"
@@ -515,6 +512,12 @@ restore_version_dir() {
     fi
 }
 
+rm -rf "$stage_dir"
+if ! mv "${extract_dir}/flare" "$stage_dir"; then
+    restore_version_dir
+    die "failed to stage extracted files in ${stage_dir}"
+fi
+
 if [ -e "$version_dir" ]; then
     replaced_dir="${INSTALL_DIR}/versions/.replaced-${resolved_version}-$$"
     rm -rf "$replaced_dir"
@@ -524,13 +527,7 @@ if ! mv "$stage_dir" "$version_dir"; then
     if [ -n "$replaced_dir" ] && [ -e "$replaced_dir" ]; then
         mv "$replaced_dir" "$version_dir" 2>/dev/null || true
     fi
-    if [ -z "$previous_target" ]; then
-        rm -f "${INSTALL_DIR}/current" 2>/dev/null || true
-        rmdir "${INSTALL_DIR}/versions" 2>/dev/null || true
-        if [ "$install_dir_existed" = "false" ]; then
-            rmdir "$INSTALL_DIR" 2>/dev/null || true
-        fi
-    fi
+    restore_version_dir
     die "failed to stage version directory ${version_dir}"
 fi
 placed_version="true"
@@ -562,17 +559,6 @@ if [ -n "$replaced_dir" ] && [ -d "$replaced_dir" ]; then
     rm -rf "$replaced_dir"
 fi
 
-# Keep the active version and the immediately previous version on disk so
-# running servers retain their files and one-step rollback stays local.
-for existing in "${INSTALL_DIR}/versions"/*; do
-    [ -e "$existing" ] || continue
-    base=$(basename "$existing")
-    if [ "$base" = "$resolved_version" ] || [ "$base" = "$previous_target" ]; then
-        continue
-    fi
-    rm -rf "$existing"
-done
-
 esc_root=$(json_escape "$INSTALL_DIR")
 esc_bin=$(json_escape "$bin_link")
 esc_ver=$(json_escape "$resolved_version")
@@ -592,6 +578,17 @@ mv -f "$tmp_install_json" "${INSTALL_DIR}/install.json"
 # Clear any stale background-swap notice or pending commit after an explicit installer run.
 rm -f "${INSTALL_DIR}/update-state.json" "${INSTALL_DIR}/pending-commit.json"
 
+# Keep the active version and the immediately previous version on disk so
+# running servers retain their files and one-step rollback stays local.
+for existing in "${INSTALL_DIR}/versions"/*; do
+    [ -e "$existing" ] || continue
+    base=$(basename "$existing")
+    if [ "$base" = "$resolved_version" ] || [ "$base" = "$previous_target" ]; then
+        continue
+    fi
+    rm -rf "$existing"
+done
+
 printf 'Installed Flare %s to %s\n' "$resolved_version" "$bin_link"
 
 case ":${PATH:-}:" in
@@ -605,5 +602,5 @@ esac
 
 if [ -x "${HOME%/}/.local/lib/flare-agent/flare" ]; then
     printf '\nNote: an Orbit agent is installed at %s.\n' "${HOME%/}/.local/lib/flare-agent/flare"
-    printf 'Refresh a local agent with `flare agent install`.\n'
+    printf 'Refresh a local agent with `flare agent install`, or paired remote agents with `flare orbit update`.\n'
 fi
