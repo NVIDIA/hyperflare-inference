@@ -1358,6 +1358,7 @@ def _compile_forward_body(
     extra_roots,
     sm_budget,
     expected_hardware=None,
+    in_process=False,
 ):
     runtime_patches.apply()
     from .aot import _StageCompilePayload, _save_compiled_function, aot_forward
@@ -1376,7 +1377,7 @@ def _compile_forward_body(
             _verify_worker_hardware(device, expected_hardware)
         # Propagate bound source roots and active SM budgets into compiler workers so
         # guard pickling and active-SM queries match the parent rank.
-        with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget):
+        with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget, replace=in_process):
             # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
             with bind_device(device):
                 loaded = loads(payload)
@@ -1421,7 +1422,7 @@ def _compile_forward(
     try:
         _compile_forward_body(
             payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget,
-            expected_hardware,
+            expected_hardware, in_process=True,
         )
         compile_failed = False
     finally:
@@ -1600,6 +1601,7 @@ class CompilePool:
             raise ValueError("jobs must be a positive integer")
         self.device = torch.device(device)
         self.pool = None
+        self._budget_override_pool = None
         options = _compile_options(options)
         use_helpers, effective_gpus = _resolve_effective_compile_gpus(compile_gpus)
         self._helper_plan: tuple[tuple[_ResolvedCompileGpu, int], ...] | None = None
@@ -1781,18 +1783,23 @@ class CompilePool:
             isolate_outputs=isolate_outputs,
         )
 
-    def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
+    def submit(self, forward, path, *, example_args=None, isolate_outputs=False, sm_budget=None):
         from .forward_metadata import dumps
 
         target = self.compile_payload(
             forward, example_args=example_args, isolate_outputs=isolate_outputs,
         )
-        return self.submit_payload(dumps(target), path)
+        return self.submit_payload(dumps(target), path, sm_budget=sm_budget)
 
-    def submit_payload(self, payload, path):
-        """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
+    def submit_payload(self, payload, path, *, sm_budget=None):
+        """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`.
+
+        When ``sm_budget`` is provided, workers bind that explicit ``(codec_budget, sm_cap)``
+        snapshot (for example, a shared variant's tightest consumer budget or a lending rank's
+        budget) instead of snapshotting this pool's own device budget.
+        """
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
-        from .kv_codec import snapshot_active_sm_budget
+        from .kv_codec import sm_budget_matches_b12x_limit, snapshot_active_sm_budget
         from .source_identity import current_source_roots
 
         if self.pool is None:
@@ -1821,7 +1828,8 @@ class CompilePool:
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
         extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
-        sm_budget = snapshot_active_sm_budget(self.device)
+        if sm_budget is None:
+            sm_budget = snapshot_active_sm_budget(self.device)
         if isinstance(self.pool, _MultiGPUCompilePool):
             return self.pool.submit_compile(
                 payload, self.options, str(path),
@@ -1829,10 +1837,26 @@ class CompilePool:
                 sm_budget,
             )
         if isinstance(self.pool, _DaemonSerialExecutor):
-            return self.pool.submit(
+            if sm_budget_matches_b12x_limit(self.device, sm_budget):
+                return self.pool.submit(
+                    _compile_forward, payload, self.device, self.options, str(path),
+                    torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
+                    sm_budget, None, True,
+                )
+            # Jobs whose target b12x SM limit differs from the parent process's active limit
+            # (such as heterogeneous shared or lent variants) run in a spawned worker so
+            # process-global b12x state is never mutated or relaxed in-process.
+            override_pool = getattr(self, "_budget_override_pool", None)
+            if override_pool is None:
+                if os.name == "nt":
+                    override_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+                else:
+                    override_pool = SubprocPool(1, kind=SubprocKind.SPAWN)
+                self._budget_override_pool = override_pool
+            return override_pool.submit(
                 _compile_forward, payload, self.device, self.options, str(path),
                 torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
-                sm_budget, None, True,
+                sm_budget,
             )
         return self.pool.submit(
             _compile_forward, payload, self.device, self.options, str(path),
@@ -1845,13 +1869,19 @@ class CompilePool:
 
     def __exit__(self, kind, value, traceback):
         pool = self.pool
-        if pool is not None:
-            self.pool = None
-            if isinstance(pool, _DaemonSerialExecutor):
-                # Cancel unstarted queued futures on every exit because ExitStack.close() in
-                # _CompilationHeartbeat.close_compiler passes kind=None on peer-abort teardown too.
-                # An active in-process compile thread cannot be preempted mid-forward, so normal
-                # exit joins it while a timed-out close_compiler can abandon the daemon thread.
-                pool.shutdown(wait=True, cancel_futures=True)
-            else:
-                pool.shutdown()
+        override_pool = getattr(self, "_budget_override_pool", None)
+        self.pool = None
+        self._budget_override_pool = None
+        try:
+            if pool is not None:
+                if isinstance(pool, _DaemonSerialExecutor):
+                    # Cancel unstarted queued futures on every exit because ExitStack.close() in
+                    # _CompilationHeartbeat.close_compiler passes kind=None on peer-abort teardown too.
+                    # An active in-process compile thread cannot be preempted mid-forward, so normal
+                    # exit joins it while a timed-out close_compiler can abandon the daemon thread.
+                    pool.shutdown(wait=True, cancel_futures=True)
+                else:
+                    pool.shutdown()
+        finally:
+            if override_pool is not None:
+                override_pool.shutdown()

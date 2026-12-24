@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import threading
 
+from ignition.errors import PreparationError
+
 from .cubin import compile_cubin
 
 GPU_CODEC_MODULE_NAME = "kv_codec_gpu"
@@ -22,6 +24,20 @@ _STRUCTURED_SM_SPLIT_MIN_DRIVER_VERSION = 13010
 
 _ACTIVE_CODEC_SM_BUDGET_LOCK = threading.RLock()
 _ACTIVE_CODEC_SM_BUDGETS: dict[int, list[CodecSmPartitionBudget]] = {}
+_THREAD_SM_BUDGET_OVERRIDES = threading.local()
+
+
+def _active_thread_sm_override(
+    ordinal: int,
+) -> tuple[bool, CodecSmPartitionBudget | None, int | None, bool]:
+    overrides = getattr(_THREAD_SM_BUDGET_OVERRIDES, "stacks", None)
+    if not overrides:
+        return False, None, None, False
+    stack = overrides.get(ordinal)
+    if not stack:
+        return False, None, None, False
+    budget, sm_cap, track_b12x = stack[-1]
+    return True, budget, sm_cap, track_b12x
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -212,6 +228,9 @@ def active_codec_sm_budget(device: object = None) -> CodecSmPartitionBudget | No
     ordinal = _resolve_cuda_ordinal(device)
     if ordinal is None:
         return None
+    overridden, override_budget, _, _ = _active_thread_sm_override(ordinal)
+    if overridden:
+        return override_budget
     with _ACTIVE_CODEC_SM_BUDGET_LOCK:
         stack = _ACTIVE_CODEC_SM_BUDGETS.get(ordinal)
         if not stack:
@@ -224,6 +243,20 @@ def active_sm_cap(device: object = None) -> int | None:
     ordinal = _resolve_cuda_ordinal(device)
     if ordinal is None:
         return None
+    overridden, override_budget, override_cap, track_b12x = _active_thread_sm_override(ordinal)
+    if overridden:
+        caps: list[int] = []
+        if override_budget is not None and override_budget.feasible:
+            caps.append(override_budget.target_compute_sms)
+        if override_cap is not None:
+            caps.append(int(override_cap))
+        if track_b12x:
+            active_sm_count_limit = _b12x_active_sm_count_limit()
+            if active_sm_count_limit is not None:
+                sm_limit = active_sm_count_limit(ordinal)
+                if sm_limit is not None:
+                    caps.append(int(sm_limit))
+        return min(caps) if caps else None
     caps: list[int] = []
     budget = active_codec_sm_budget(ordinal)
     if budget is not None and budget.feasible:
@@ -243,6 +276,84 @@ def effective_device_sm_count(device: object, physical_sms: int) -> int:
     return min(total, cap) if cap is not None else total
 
 
+def _resolve_sm_budget_snapshot(
+    snapshot: tuple[CodecSmPartitionBudget | None, int | None],
+) -> tuple[CodecSmPartitionBudget | None, int | None]:
+    budget, sm_cap = snapshot
+    effective_budget = budget if (budget is not None and budget.feasible) else None
+    effective_limit = (
+        int(sm_cap)
+        if sm_cap is not None
+        else (effective_budget.target_compute_sms if effective_budget is not None else None)
+    )
+    if effective_budget is not None and effective_limit is not None:
+        effective_limit = min(effective_limit, effective_budget.target_compute_sms)
+    return effective_budget, effective_limit
+
+
+def sm_budget_matches_b12x_limit(
+    device: object,
+    snapshot: tuple[CodecSmPartitionBudget | None, int | None],
+) -> bool:
+    """Return whether ``snapshot``'s effective SM cap matches b12x's current limit on ``device``."""
+    ordinal = _resolve_cuda_ordinal(device)
+    if ordinal is None:
+        return True
+    _, effective_limit = _resolve_sm_budget_snapshot(snapshot)
+    active_sm_count_limit = _b12x_active_sm_count_limit()
+    if active_sm_count_limit is None:
+        return True
+    return active_sm_count_limit(ordinal) == effective_limit
+
+
+@contextmanager
+def _bind_b12x_sm_limit(ordinal: int, sm_limit: int | None):
+    """Bind b12x's active SM limit for ``ordinal`` using only public b12x APIs.
+
+    Fails closed with ``PreparationError`` if asked to clear or widen an already-active
+    process-wide b12x SM cap (which must run in a spawned compiler worker).
+    """
+    active_sm_count_limit = _b12x_active_sm_count_limit()
+    limit_active_sm_count = _b12x_limit_active_sm_count()
+    if active_sm_count_limit is None or limit_active_sm_count is None:
+        yield
+        return
+    current = active_sm_count_limit(ordinal)
+    if current == sm_limit:
+        yield
+        return
+    if sm_limit is not None and (current is None or int(sm_limit) < current):
+        with limit_active_sm_count(int(sm_limit), device=ordinal):
+            yield
+        return
+    raise PreparationError(
+        f"cannot relax active b12x SM cap ({current}) to {sm_limit!r} on cuda:{ordinal} "
+        "in-process; compile in a spawned worker"
+    )
+
+
+@contextmanager
+def _push_thread_sm_override(
+    ordinal: int,
+    *,
+    budget: CodecSmPartitionBudget | None,
+    sm_limit: int | None,
+    track_b12x: bool,
+):
+    overrides = getattr(_THREAD_SM_BUDGET_OVERRIDES, "stacks", None)
+    if overrides is None:
+        overrides = {}
+        _THREAD_SM_BUDGET_OVERRIDES.stacks = overrides
+    stack = overrides.setdefault(ordinal, [])
+    stack.append((budget, sm_limit, track_b12x))
+    try:
+        yield budget
+    finally:
+        stack.pop()
+        if not stack:
+            overrides.pop(ordinal, None)
+
+
 @contextmanager
 def _enter_sm_budget_scope(
     ordinal: int,
@@ -254,7 +365,42 @@ def _enter_sm_budget_scope(
     if limit_active_sm_count is None:
         yield None
         return
+    overridden, cur_budget, cur_limit, cur_track_b12x = _active_thread_sm_override(ordinal)
     with ExitStack() as stack:
+        if overridden:
+            effective_new_budget = budget if (budget is not None and budget.feasible) else None
+            if cur_budget is None:
+                next_budget = effective_new_budget
+            elif effective_new_budget is None:
+                next_budget = cur_budget
+            else:
+                next_budget = min(
+                    cur_budget,
+                    effective_new_budget,
+                    key=lambda entry: entry.target_compute_sms,
+                )
+            limits = [
+                value
+                for value in (
+                    cur_limit,
+                    sm_limit,
+                    next_budget.target_compute_sms if next_budget is not None else None,
+                )
+                if value is not None
+            ]
+            next_limit = min(limits) if limits else None
+            if cur_track_b12x and sm_limit is not None:
+                stack.enter_context(limit_active_sm_count(sm_limit, device=ordinal))
+            stack.enter_context(
+                _push_thread_sm_override(
+                    ordinal,
+                    budget=next_budget,
+                    sm_limit=next_limit,
+                    track_b12x=cur_track_b12x,
+                )
+            )
+            yield budget
+            return
         if sm_limit is not None:
             stack.enter_context(limit_active_sm_count(sm_limit, device=ordinal))
         if budget is not None and budget.feasible:
@@ -293,24 +439,44 @@ def snapshot_active_sm_budget(
 def bind_active_sm_budget(
     device: object,
     snapshot: tuple[CodecSmPartitionBudget | None, int | None] = (None, None),
+    *,
+    replace: bool = False,
+    bind_b12x: bool = True,
 ):
-    """Rebind a parent process's ``snapshot_active_sm_budget`` inside a compiler worker."""
-    budget, sm_cap = snapshot
-    if budget is None and sm_cap is None:
-        yield None
-        return
+    """Rebind a parent process's ``snapshot_active_sm_budget`` inside a compiler worker or loader.
+
+    When ``replace=True``, the snapshot shadows process-global SM budgets on the current thread
+    without mutating ``_ACTIVE_CODEC_SM_BUDGETS``. When ``bind_b12x=True`` (the default), b12x's
+    public active SM limit is verified or narrowed to match ``effective_limit`` (failing closed
+    with ``PreparationError`` if asked to clear or widen a tighter active b12x cap); loaders that
+    only validate ``CompileArtifacts.system_info`` pass ``bind_b12x=False`` to stay purely
+    thread-local without touching b12x.
+    """
     ordinal = _resolve_cuda_ordinal(device)
     if ordinal is None:
         yield None
         return
-    effective_limit = (
-        sm_cap
-        if sm_cap is not None
-        else (budget.target_compute_sms if budget is not None else None)
-    )
+    effective_budget, effective_limit = _resolve_sm_budget_snapshot(snapshot)
+    if replace:
+        with ExitStack() as stack:
+            if bind_b12x:
+                stack.enter_context(_bind_b12x_sm_limit(ordinal, effective_limit))
+            stack.enter_context(
+                _push_thread_sm_override(
+                    ordinal,
+                    budget=effective_budget,
+                    sm_limit=effective_limit,
+                    track_b12x=bind_b12x,
+                )
+            )
+            yield effective_budget
+        return
+    if effective_budget is None and effective_limit is None:
+        yield None
+        return
     with _enter_sm_budget_scope(
         ordinal,
-        budget=budget,
+        budget=effective_budget,
         sm_limit=effective_limit,
     ) as active_budget:
         yield active_budget
