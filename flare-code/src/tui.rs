@@ -458,9 +458,14 @@ impl Composer {
     }
 
     pub fn move_up_or_history(&mut self) {
-        let (row, col) = self.cursor_row_col();
+        self.move_up_or_history_at(usize::MAX);
+    }
+
+    pub fn move_up_or_history_at(&mut self, width: usize) {
+        let width = width.max(1);
+        let (row, col) = self.visual_cursor(width);
         if row > 0 {
-            self.set_cursor_row_col(row - 1, col);
+            self.set_cursor_visual_row_col(row - 1, col, width);
             return;
         }
         if self.history.is_empty() {
@@ -485,10 +490,15 @@ impl Composer {
     }
 
     pub fn move_down_or_history(&mut self) {
-        let lines: Vec<&str> = self.text.split('\n').collect();
-        let (row, col) = self.cursor_row_col();
-        if row + 1 < lines.len() {
-            self.set_cursor_row_col(row + 1, col);
+        self.move_down_or_history_at(usize::MAX);
+    }
+
+    pub fn move_down_or_history_at(&mut self, width: usize) {
+        let width = width.max(1);
+        let total_rows = self.display_rows(width);
+        let (row, col) = self.visual_cursor(width);
+        if row + 1 < total_rows {
+            self.set_cursor_visual_row_col(row + 1, col, width);
             return;
         }
         match self.history_idx {
@@ -557,15 +567,30 @@ impl Composer {
         text_rows.max(cursor_row + 1)
     }
 
-    fn set_cursor_row_col(&mut self, target_row: usize, target_col: usize) {
-        let mut offset = 0usize;
-        for (idx, line) in self.text.split('\n').enumerate() {
+    fn set_cursor_visual_row_col(&mut self, target_row: usize, target_col: usize, width: usize) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let width = width.max(1);
+        for (idx, (start, end)) in composer_visual_row_ranges(&self.text, width).enumerate() {
             if idx == target_row {
-                let char_offset: usize = line.chars().take(target_col).map(char::len_utf8).sum();
-                self.cursor = offset + char_offset;
+                let row_slice = &self.text[start..end];
+                let mut col = 0usize;
+                let mut offset = 0usize;
+                if target_col > 0 {
+                    for (g_idx, g) in row_slice.grapheme_indices(true) {
+                        let g_width = unicode_width::UnicodeWidthStr::width(g);
+                        if col + g_width > target_col && g_idx > 0 {
+                            break;
+                        }
+                        offset = g_idx + g.len();
+                        col += g_width;
+                        if col >= target_col {
+                            break;
+                        }
+                    }
+                }
+                self.cursor = start + offset;
                 return;
             }
-            offset += line.len() + 1;
         }
         self.cursor = self.text.len();
     }
@@ -726,6 +751,8 @@ pub struct TuiState {
     /// only once it scrolls off this window, so nothing a reader is looking at is rewritten above
     /// the viewport.
     pub transcript_window_rows: usize,
+    /// Last rendered composer text width in terminal display cells (used for visual Up/Down motion).
+    pub composer_width: usize,
     pub telemetry: TelemetryView,
     pub pending_approval: Option<PendingApproval>,
 }
@@ -788,6 +815,7 @@ impl TuiState {
             committed_items: 0,
             partial_commit_tail: VecDeque::new(),
             transcript_window_rows: 0,
+            composer_width: composer_text_width(80),
             telemetry: TelemetryView::default(),
             pending_approval: None,
         }
@@ -1465,6 +1493,9 @@ impl TuiState {
                     if tool.worker.as_ref().is_some_and(|w| w.running) =>
                 {
                     active_lanes += 1;
+                    if tool.worker.as_ref().is_some_and(|w| w.thinking) {
+                        thinking_extra_rows += per_thinking_lane;
+                    }
                 }
                 TranscriptItem::Fork(fork) if fork.running => {
                     active_lanes += fork.workers.len().max(1);
@@ -1609,9 +1640,11 @@ impl TuiState {
         let approval_height = if self.pending_approval.is_some() { 4 } else { 0 };
         let pending_steers = self.pending_steers();
         let steer_height = pending_steers.len().min(3) as u16;
+        let text_width = composer_text_width(area.width);
+        self.composer_width = text_width;
         let composer_lines = self
             .composer
-            .display_rows(composer_text_width(area.width))
+            .display_rows(text_width)
             .clamp(1, MAX_COMPOSER_HEIGHT as usize) as u16;
         let composer_block_height = composer_lines + 2; // top hairline + lines + bottom hairline
 
@@ -3687,38 +3720,58 @@ fn composer_text_width(area_width: u16) -> usize {
         .max(1)
 }
 
-/// Yields borrowed visual-row slices of `text` wrapped to at most `width` terminal display cells.
-/// Double-width characters count as two cells and combining marks as zero, matching `ratatui`.
-fn composer_visual_row_slices(text: &str, width: usize) -> impl Iterator<Item = &str> {
+/// Yields byte ranges `(start, end)` of `text` wrapped to at most `width` terminal display cells
+/// on Unicode extended grapheme cluster boundaries so joined emoji never split across rows.
+fn composer_visual_row_ranges(text: &str, width: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    use unicode_segmentation::UnicodeSegmentation;
     let width = width.max(1);
-    let mut lines = text.split('\n');
-    let mut current_line = lines.next().unwrap_or("");
+    let mut line_start = 0usize;
     let mut pos = 0usize;
+    let mut finished = false;
+    let mut line_end = text.find('\n').unwrap_or(text.len());
+    let mut has_next_line = line_end < text.len();
     let mut line_done = false;
 
     std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
         if line_done {
-            current_line = lines.next()?;
-            pos = 0;
+            if !has_next_line {
+                finished = true;
+                return None;
+            }
+            line_start = line_end + 1;
+            line_end = text[line_start..]
+                .find('\n')
+                .map(|rel| line_start + rel)
+                .unwrap_or(text.len());
+            has_next_line = line_end < text.len();
+            pos = line_start;
             line_done = false;
         }
-        if current_line.is_empty() {
+        if line_start == line_end {
             line_done = true;
-            return Some("");
+            return Some((line_start, line_end));
         }
         let start = pos;
         let mut col = 0usize;
-        for (rel_idx, ch) in current_line[start..].char_indices() {
-            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if col + ch_width > width && rel_idx > 0 {
+        for (rel_idx, g) in text[start..line_end].grapheme_indices(true) {
+            let g_width = unicode_width::UnicodeWidthStr::width(g);
+            if col + g_width > width && rel_idx > 0 {
                 pos = start + rel_idx;
-                return Some(&current_line[start..pos]);
+                return Some((start, pos));
             }
-            col += ch_width;
+            col += g_width;
         }
         line_done = true;
-        Some(&current_line[start..])
+        Some((start, line_end))
     })
+}
+
+/// Yields borrowed visual-row slices of `text` wrapped to at most `width` terminal display cells.
+fn composer_visual_row_slices(text: &str, width: usize) -> impl Iterator<Item = &str> {
+    composer_visual_row_ranges(text, width).map(|(start, end)| &text[start..end])
 }
 
 fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
@@ -5583,10 +5636,10 @@ fn handle_key_event(
             {
                 state.composer.set_text(recalled);
             } else {
-                state.composer.move_up_or_history();
+                state.composer.move_up_or_history_at(state.composer_width);
             }
         }
-        KeyCode::Down => state.composer.move_down_or_history(),
+        KeyCode::Down => state.composer.move_down_or_history_at(state.composer_width),
         _ => {}
     }
 }
@@ -6481,6 +6534,68 @@ mod tests {
             last_row,
             "the caret stays on the newest row inside the capped block"
         );
+    }
+
+    #[test]
+    fn composer_up_down_moves_across_wrapped_visual_rows_and_preserves_zwj_emoji() {
+        let mut c = Composer::default();
+        c.push_history("older".into());
+        c.set_text("012345678901234567890123456789".into());
+        // Width 10 produces 3 visual rows (0..10, 10..20, 20..30).
+        let width = 10;
+        assert_eq!(c.visual_cursor(width), (3, 0));
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, None, "Up from wrapped row > 0 must not enter history");
+        assert_eq!(c.visual_cursor(width).0, 2);
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, None);
+        assert_eq!(c.visual_cursor(width).0, 1);
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, None);
+        assert_eq!(c.visual_cursor(width).0, 0);
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, Some(0), "Up from visual row 0 enters history");
+        assert_eq!(c.text(), "older");
+
+        // A ZWJ family emoji stays intact on one visual row instead of splitting scalars.
+        let zwj = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let sample = format!("ab{zwj}cd");
+        let rows: Vec<&str> = composer_visual_row_slices(&sample, 3).collect();
+        assert!(
+            rows.iter().any(|row| row.contains(zwj)),
+            "ZWJ grapheme cluster must not split across visual rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn active_lane_body_rows_budgets_thinking_attached_tool_cards() {
+        let mut state = sample_state();
+        state.transcript_window_rows = 24;
+        state.worker_pane_rows = 12;
+        state.thinking_expanded = true;
+        for idx in 0..2 {
+            state.apply_agent_event(AgentEvent::ToolCall {
+                call_id: format!("c-{idx}"),
+                name: "scout".into(),
+                arguments_json: format!(r#"{{"question":"q{idx}"}}"#),
+            });
+        }
+        state.apply_agent_event(AgentEvent::ForkStarted {
+            fork_id: "f-0".into(),
+            kind: ForkKind::Scout,
+            backend: String::new(),
+            labels: vec!["q0".into(), "q1".into()],
+        });
+        for worker_index in 0..2 {
+            state.apply_agent_event(AgentEvent::WorkerThinking {
+                fork_id: "f-0".into(),
+                worker_index,
+                active: true,
+            });
+        }
+        // Two thinking attached workers reserve 2 * (1 + MAX_FORK_SHELL_TAIL_LINES) = 8 rows out
+        // of the 24-row window, leaving (16 / 2) - 1 = 7 rows per lane.
+        assert_eq!(state.active_lane_body_rows(), 7);
     }
 
     #[test]

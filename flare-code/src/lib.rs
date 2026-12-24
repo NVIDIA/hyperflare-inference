@@ -81,8 +81,9 @@ use crate::{
     },
     safety::{SafetyAction, SafetyScreener, SafetyVerdict},
     session_store::{
-        SessionRecord, SessionStore, SessionSummary, StoreError, StoredMessage, StoredToolCall,
-        capture_git_tree_oid, generate_session_id, now_unix_ms, restore_git_tree_oid,
+        SessionRecord, SessionRevision, SessionStore, SessionSummary, StoreError, StoredMessage,
+        StoredToolCall, capture_git_tree_oid, generate_session_id, now_unix_ms,
+        restore_git_tree_oid,
     },
     tools::{
         ActionAuthorizer, ShellStreamHooks, ToolExecutor, effective_max_image_bytes,
@@ -1181,6 +1182,7 @@ pub struct AgentSession {
     screener: SafetyScreener,
     store: SessionStore,
     record: SessionRecord,
+    persisted_revision: Option<SessionRevision>,
     allow_session: Arc<AtomicBool>,
     approval_lock: Arc<AsyncMutex<()>>,
     last_prompt_tokens: u64,
@@ -1323,11 +1325,11 @@ impl AgentSession {
         let workspace_backend: Arc<dyn WorkspaceBackend> =
             Arc::from(default_workspace_backend(&config.repo_root)?);
 
-        let (record, initial_tokens, continuation_pending) =
+        let (record, persisted_revision, initial_tokens, continuation_pending) =
             if let Some(resume_id) = &config.resume_session_id {
                 match attach {
                     ResumeAttach::Now => {
-                        let (record, tokens) = Self::load_or_rebuild_session(
+                        let (record, rev, tokens) = Self::load_or_rebuild_session(
                             &client,
                             &capabilities,
                             &store,
@@ -1335,14 +1337,17 @@ impl AgentSession {
                             resume_id,
                         )
                         .await?;
-                        (record, tokens, false)
+                        (record, rev, tokens, false)
                     }
-                    ResumeAttach::Deferred => (store.load_session(resume_id)?, 0, true),
+                    ResumeAttach::Deferred => {
+                        let (record, rev) = store.load_session_with_revision(resume_id)?;
+                        (record, rev, 0, true)
+                    }
                 }
             } else {
                 let (record, tokens) =
                     Self::create_fresh_session(&client, &capabilities, &config).await?;
-                (record, tokens, false)
+                (record, None, tokens, false)
             };
 
         let live_trunk = Arc::new(StdMutex::new(LiveTrunkState {
@@ -1362,6 +1367,7 @@ impl AgentSession {
             screener,
             store,
             record,
+            persisted_revision,
             allow_session,
             approval_lock: Arc::new(AsyncMutex::new(())),
             last_prompt_tokens: initial_tokens,
@@ -1565,10 +1571,18 @@ impl AgentSession {
         store: &SessionStore,
         config: &HarnessConfig,
         session_id: &str,
-    ) -> Result<(SessionRecord, u64), HarnessError> {
-        let mut record = store.load_session(session_id)?;
-        let tokens = Self::attach_record(client, capabilities, store, config, &mut record).await?;
-        Ok((record, tokens))
+    ) -> Result<(SessionRecord, Option<SessionRevision>, u64), HarnessError> {
+        let (mut record, mut revision) = store.load_session_with_revision(session_id)?;
+        let tokens = Self::attach_record(
+            client,
+            capabilities,
+            store,
+            config,
+            &mut record,
+            &mut revision,
+        )
+        .await?;
+        Ok((record, revision, tokens))
     }
 
     /// Resolves `record`'s server continuation: keeps the stored continuation when the session's
@@ -1581,6 +1595,7 @@ impl AgentSession {
         store: &SessionStore,
         config: &HarnessConfig,
         record: &mut SessionRecord,
+        revision: &mut Option<SessionRevision>,
     ) -> Result<u64, HarnessError> {
         let expected_fp = Self::prefix_fingerprint(config, capabilities);
         let prefix_matches = record.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
@@ -1616,8 +1631,16 @@ impl AgentSession {
         candidate.model_id = capabilities.model_id.clone();
         candidate.prefix_fingerprint = Some(expected_fp);
         candidate.updated_unix_ms = now_unix_ms();
-        store.save_session(&candidate)?;
+        let (_, new_revision) = match store.save_session_with_revision(&candidate) {
+            Ok(saved) => saved,
+            Err(err) => {
+                // Retire the newly created server continuation so retries do not leak unused records.
+                let _ = client.delete_continuation(rebuilt.continuation_id).await;
+                return Err(err.into());
+            }
+        };
         *record = candidate;
+        *revision = Some(new_revision);
         if !stale_continuation_id.is_empty() && stale_continuation_id != record.continuation_id {
             let _ = client.delete_continuation(stale_continuation_id).await;
         }
@@ -1676,6 +1699,7 @@ impl AgentSession {
         )
         .await?;
         self.record = record;
+        self.persisted_revision = None;
         self.last_prompt_tokens = initial_tokens;
         self.touched_files.clear();
         let mut st = self.live_trunk.lock().unwrap();
@@ -1709,6 +1733,7 @@ impl AgentSession {
             &self.store,
             &self.config,
             &mut self.record,
+            &mut self.persisted_revision,
         )
         .await?;
         self.last_prompt_tokens = tokens;
@@ -1724,8 +1749,9 @@ impl AgentSession {
     /// Switches this session to a saved session's stored record, leaving its server continuation
     /// for [`AgentSession::attach_continuation`].
     pub async fn resume_local(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
-        let record = self.store.load_session(session_id)?;
+        let (record, rev) = self.store.load_session_with_revision(session_id)?;
         self.record = record.clone();
+        self.persisted_revision = rev;
         self.last_prompt_tokens = 0;
         let mut st = self.live_trunk.lock().unwrap();
         st.continuation_pending = true;
@@ -1744,7 +1770,8 @@ impl AgentSession {
     /// the stored transcript before contacting the server should use [`AgentSession::resume_local`]
     /// followed by [`AgentSession::attach_continuation`].
     pub async fn resume(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
-        let mut candidate = self.store.load_session(session_id)?;
+        let (mut candidate, mut candidate_rev) =
+            self.store.load_session_with_revision(session_id)?;
         let latest_caps = self
             .client
             .get_capabilities()
@@ -1756,10 +1783,12 @@ impl AgentSession {
             &self.store,
             &self.config,
             &mut candidate,
+            &mut candidate_rev,
         )
         .await?;
         self.capabilities = latest_caps;
         self.record = candidate.clone();
+        self.persisted_revision = candidate_rev;
         self.last_prompt_tokens = tokens;
         let mut st = self.live_trunk.lock().unwrap();
         st.continuation_pending = false;
@@ -1802,56 +1831,103 @@ impl AgentSession {
         };
         let checkpoint = self.record.checkpoints[target_pos].clone();
 
-        if let Some(oid) = checkpoint.git_tree_oid.as_deref() {
-            restore_git_tree_oid(&self.config.repo_root, oid)?;
-        }
-
-        self.record.transcript_fallback.truncate(checkpoint.transcript_len);
-        self.record.checkpoints.truncate(target_pos);
-
         let expected_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
         let prefix_matches =
             checkpoint.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
                 && self.record.model_id == self.capabilities.model_id;
-        let restored_cont = if prefix_matches
-            && let Ok(info) = self
-                .client
-                .get_continuation(checkpoint.continuation_id.clone())
-                .await
+        let mut newly_created_cont: Option<String> = None;
+        let (restored_cont, restored_tokens, next_caps, next_model_id, next_fp) =
+            if prefix_matches
+                && let Ok(info) = self
+                    .client
+                    .get_continuation(checkpoint.continuation_id.clone())
+                    .await
+            {
+                (
+                    checkpoint.continuation_id.clone(),
+                    info.consumed_tokens,
+                    self.capabilities.clone(),
+                    self.record.model_id.clone(),
+                    self.record.prefix_fingerprint.clone(),
+                )
+            } else {
+                if checkpoint.transcript_len > self.record.transcript_fallback.len() {
+                    return Err(HarnessError::Session {
+                        code: "CHECKPOINT_UNREPLAYABLE".into(),
+                        message: format!(
+                            "checkpoint {} requires {} fallback messages, but the session holds {}",
+                            checkpoint.turn_index,
+                            checkpoint.transcript_len,
+                            self.record.transcript_fallback.len()
+                        ),
+                    });
+                }
+                let latest_caps = self
+                    .client
+                    .get_capabilities()
+                    .await
+                    .unwrap_or_else(|_| self.capabilities.clone());
+                let rebuilt_fp = Self::prefix_fingerprint(&self.config, &latest_caps);
+                let mut messages = vec![text_message(
+                    Role::System,
+                    &Self::main_system_prompt_text(&self.config, &latest_caps),
+                )];
+                for stored in &self.record.transcript_fallback[..checkpoint.transcript_len] {
+                    messages.push(stored_to_proto_message(stored));
+                }
+                let rebuilt = self
+                    .client
+                    .create_continuation(CreateContinuationRequest {
+                        messages,
+                        tools: Self::session_tools(&latest_caps),
+                        core_parameters: BTreeMap::new().into_iter().collect(),
+                        cache_salt: self.record.session_id.clone(),
+                        prefill: true,
+                        reasoning_effort: self.config.reasoning_effort.clone(),
+                    })
+                    .await?;
+                newly_created_cont = Some(rebuilt.continuation_id.clone());
+                (
+                    rebuilt.continuation_id,
+                    rebuilt.consumed_tokens,
+                    latest_caps.clone(),
+                    latest_caps.model_id,
+                    Some(rebuilt_fp),
+                )
+            };
+
+        let mut candidate = self.record.clone();
+        candidate.transcript_fallback.truncate(checkpoint.transcript_len);
+        candidate.checkpoints.truncate(target_pos);
+        candidate.continuation_id = restored_cont;
+        candidate.model_id = next_model_id;
+        candidate.prefix_fingerprint = next_fp;
+        candidate.git_tree_oid = checkpoint.git_tree_oid.clone();
+        candidate.updated_unix_ms = now_unix_ms();
+
+        if let Some(oid) = checkpoint.git_tree_oid.as_deref()
+            && let Err(err) = restore_git_tree_oid(&self.config.repo_root, oid)
         {
-            self.last_prompt_tokens = info.consumed_tokens;
-            checkpoint.continuation_id.clone()
-        } else {
-            self.refresh_capabilities().await;
-            let rebuilt_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
-            let mut messages = vec![text_message(
-                Role::System,
-                &Self::main_system_prompt_text(&self.config, &self.capabilities),
-            )];
-            for stored in &self.record.transcript_fallback {
-                messages.push(stored_to_proto_message(stored));
+            if let Some(cont_id) = newly_created_cont {
+                let _ = self.client.delete_continuation(cont_id).await;
             }
-            let rebuilt = self
-                .client
-                .create_continuation(CreateContinuationRequest {
-                    messages,
-                    tools: Self::session_tools(&self.capabilities),
-                    core_parameters: BTreeMap::new().into_iter().collect(),
-                    cache_salt: self.record.session_id.clone(),
-                    prefill: true,
-                    reasoning_effort: self.config.reasoning_effort.clone(),
-                })
-                .await?;
-            self.record.model_id = self.capabilities.model_id.clone();
-            self.record.prefix_fingerprint = Some(rebuilt_fp);
-            self.last_prompt_tokens = rebuilt.consumed_tokens;
-            rebuilt.continuation_id
+            return Err(err.into());
+        }
+
+        let (_, new_revision) = match self.store.save_session_with_revision(&candidate) {
+            Ok(saved) => saved,
+            Err(err) => {
+                if let Some(cont_id) = newly_created_cont {
+                    let _ = self.client.delete_continuation(cont_id).await;
+                }
+                return Err(err.into());
+            }
         };
 
-        self.record.continuation_id = restored_cont;
-        self.record.git_tree_oid = checkpoint.git_tree_oid.clone();
-        self.record.updated_unix_ms = now_unix_ms();
-        self.store.save_session(&self.record)?;
+        self.capabilities = next_caps;
+        self.record = candidate;
+        self.persisted_revision = Some(new_revision);
+        self.last_prompt_tokens = restored_tokens;
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         Ok(checkpoint)
     }
@@ -1928,7 +2004,8 @@ impl AgentSession {
         self.record.updated_unix_ms = now_unix_ms();
         self.last_prompt_tokens = rebuilt.consumed_tokens;
         if !self.record.transcript_fallback.is_empty() {
-            self.store.save_session(&self.record)?;
+            let (_, rev) = self.store.save_session_with_revision(&self.record)?;
+            self.persisted_revision = Some(rev);
         }
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         Ok(rebuilt.continuation_id)
@@ -2810,11 +2887,14 @@ impl AgentSession {
                 let _ = self.record.checkpoints.pop();
             } else {
                 self.record.updated_unix_ms = now_unix_ms();
-                let _ = self.store.save_session_delta(
+                if let Ok((_, rev)) = self.store.save_session_delta(
                     &self.record,
+                    self.persisted_revision.as_ref(),
                     pre_turn_transcript_len,
                     pre_turn_checkpoint_len,
-                );
+                ) {
+                    self.persisted_revision = Some(rev);
+                }
             }
             return Err(err);
         }
@@ -2832,11 +2912,13 @@ impl AgentSession {
                 let _ = self.record.checkpoints.pop();
             } else {
                 self.record.updated_unix_ms = now_unix_ms();
-                self.store.save_session_delta(
+                let (_, rev) = self.store.save_session_delta(
                     &self.record,
+                    self.persisted_revision.as_ref(),
                     pre_turn_transcript_len,
                     pre_turn_checkpoint_len,
                 )?;
+                self.persisted_revision = Some(rev);
             }
         } else {
             self.record.continuation_id = current_continuation_id.clone();
@@ -2844,11 +2926,13 @@ impl AgentSession {
             self.record.git_tree_oid = capture_git_tree_oid(&self.config.repo_root);
             self.record.updated_unix_ms = now_unix_ms();
             self.last_prompt_tokens = last_prompt_tokens;
-            self.store.save_session_delta(
+            let (_, rev) = self.store.save_session_delta(
                 &self.record,
+                self.persisted_revision.as_ref(),
                 pre_turn_transcript_len,
                 pre_turn_checkpoint_len,
             )?;
+            self.persisted_revision = Some(rev);
             self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
 
             self.compact_if_needed(&cancel_rx, &mut on_event).await?;
@@ -3610,9 +3694,13 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             is_error: false,
             image_urls: Vec::new(),
         }];
+        // Pre-compaction checkpoints reference the discarded transcript layout and cannot safely
+        // replay against the single handoff summary.
+        self.record.checkpoints.clear();
         self.record.updated_unix_ms = now_unix_ms();
         self.last_prompt_tokens = fresh.consumed_tokens;
-        self.store.save_session(&self.record)?;
+        let (_, rev) = self.store.save_session_with_revision(&self.record)?;
+        self.persisted_revision = Some(rev);
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
 
         on_event(AgentEvent::ContextCompacted {

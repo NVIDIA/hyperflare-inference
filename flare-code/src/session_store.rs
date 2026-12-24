@@ -6,20 +6,21 @@
 //! Client-side session metadata storage and non-invasive Git working-tree snapshots.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
+    fmt,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ignore::WalkBuilder;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -197,6 +198,22 @@ impl SessionManifest {
         log_generation: u64,
         log_bytes: u64,
     ) -> Self {
+        Self::from_record_with_user_turns(
+            record,
+            revision,
+            log_generation,
+            log_bytes,
+            user_turn_count(&record.transcript_fallback),
+        )
+    }
+
+    fn from_record_with_user_turns(
+        record: &SessionRecord,
+        revision: u64,
+        log_generation: u64,
+        log_bytes: u64,
+        user_turns: usize,
+    ) -> Self {
         Self {
             session_id: record.session_id.clone(),
             continuation_id: record.continuation_id.clone(),
@@ -210,7 +227,7 @@ impl SessionManifest {
             log_generation,
             message_count: record.transcript_fallback.len(),
             checkpoint_count: record.checkpoints.len(),
-            user_turns: user_turn_count(&record.transcript_fallback),
+            user_turns,
             log_bytes,
         }
     }
@@ -351,8 +368,9 @@ fn fold_committed_transcript_log(
 
 /// Result of inspecting the top-level JSON `"version"` key in a `{session_id}.json` file.
 ///
-/// Checking key presence on `serde_json::Value` keeps an explicit `"version": null` distinct from
-/// an absent `"version"` key so malformed versioned files never fall back to legacy migration.
+/// The streaming visitor skips every other field without materializing the transcript while keeping
+/// an explicit `"version": null` distinct from an absent `"version"` key so malformed versioned
+/// files never fall back to legacy migration.
 enum LayoutKind {
     Legacy,
     ManifestV1,
@@ -360,33 +378,82 @@ enum LayoutKind {
     InvalidVersion(String),
 }
 
+enum VersionField {
+    Absent,
+    U64(u64),
+    Invalid(String),
+}
+
+struct LayoutProbe(VersionField);
+
+impl<'de> Deserialize<'de> for LayoutProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProbeVisitor;
+
+        impl<'de> Visitor<'de> for ProbeVisitor {
+            type Value = LayoutProbe;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON session object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = VersionField::Absent;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "version" {
+                        let raw: serde_json::Value = map.next_value()?;
+                        version = match raw.as_u64() {
+                            Some(n) => VersionField::U64(n),
+                            None => VersionField::Invalid(raw.to_string()),
+                        };
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(LayoutProbe(version))
+            }
+        }
+
+        deserializer.deserialize_any(ProbeVisitor)
+    }
+}
+
 fn classify_layout(path: &Path, bytes: &[u8]) -> Result<LayoutKind, StoreError> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    let Some(obj) = value.as_object() else {
-        return Err(StoreError::CorruptSession {
-            path: path.to_path_buf(),
-            reason: "session file root is not a JSON object".into(),
-        });
+    let probe: LayoutProbe = match serde_json::from_slice(bytes) {
+        Ok(probe) => probe,
+        Err(err) if err.to_string().contains("expected a JSON session object") => {
+            return Err(StoreError::CorruptSession {
+                path: path.to_path_buf(),
+                reason: "session file root is not a JSON object".into(),
+            });
+        }
+        Err(err) => return Err(StoreError::Json(err)),
     };
-    let Some(version_value) = obj.get("version") else {
-        return Ok(LayoutKind::Legacy);
-    };
-    let Some(version_u64) = version_value.as_u64() else {
-        return Ok(LayoutKind::InvalidVersion(version_value.to_string()));
-    };
-    let Ok(version) = u32::try_from(version_u64) else {
-        return Ok(LayoutKind::InvalidVersion(version_value.to_string()));
-    };
-    if version == MANIFEST_VERSION {
-        Ok(LayoutKind::ManifestV1)
-    } else {
-        Ok(LayoutKind::Unsupported(version))
+    match probe.0 {
+        VersionField::Absent => Ok(LayoutKind::Legacy),
+        VersionField::Invalid(raw) => Ok(LayoutKind::InvalidVersion(raw)),
+        VersionField::U64(version_u64) => {
+            let Ok(version) = u32::try_from(version_u64) else {
+                return Ok(LayoutKind::InvalidVersion(version_u64.to_string()));
+            };
+            if version == MANIFEST_VERSION {
+                Ok(LayoutKind::ManifestV1)
+            } else {
+                Ok(LayoutKind::Unsupported(version))
+            }
+        }
     }
 }
 
 /// Compact persisted revision identity for one session's manifest and transcript log.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SessionRevision {
+pub struct SessionRevision {
     revision: u64,
     log_generation: u64,
     log_bytes: u64,
@@ -525,14 +592,13 @@ pub fn default_sessions_base_dir(home: Option<&Path>) -> PathBuf {
 /// generation-named `{session_id}.transcript.{log_generation}.jsonl` log holding its fallback
 /// transcript and turn checkpoints, one JSON entry per line. Saves serialize per session with an
 /// advisory file lock. [`SessionStore::save_session_delta`] appends only the newly added entries
-/// when the on-disk manifest matches this store's recorded revision; [`SessionStore::save_session`]
-/// and conflict fallbacks write a new generation log and atomically publish the manifest that
-/// selects it before removing the previous generation file.
+/// when the on-disk manifest matches the caller-supplied [`SessionRevision`] bound to the record
+/// being extended; [`SessionStore::save_session`] and conflict fallbacks write a new generation
+/// log and atomically publish the manifest that selects it before removing the previous generation
+/// file.
 #[derive(Clone, Debug)]
 pub struct SessionStore {
     repo_dir: PathBuf,
-    /// Persisted revision token last written or loaded per session in this process.
-    written: Arc<Mutex<BTreeMap<String, SessionRevision>>>,
 }
 
 type BeforeManifestCommitHook<'a> = &'a dyn Fn(&Path) -> Result<(), StoreError>;
@@ -546,7 +612,6 @@ impl SessionStore {
         let hash = repo_hash(repo_root);
         Self {
             repo_dir: base_dir.join(hash),
-            written: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -670,20 +735,6 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Records the persisted revision token for `session_id`.
-    fn remember_revision(&self, session_id: &str, rev: SessionRevision) {
-        if let Ok(mut written) = self.written.lock() {
-            written.insert(session_id.to_owned(), rev);
-        }
-    }
-
-    fn known_revision(&self, session_id: &str) -> Option<SessionRevision> {
-        self.written
-            .lock()
-            .ok()
-            .and_then(|written| written.get(session_id).cloned())
-    }
-
     /// Reads the current on-disk v1 manifest envelope, if one exists and is valid.
     fn read_current_manifest(
         &self,
@@ -728,17 +779,17 @@ impl SessionStore {
 
     /// Internal save implementation executed while holding the per-session advisory file lock.
     ///
-    /// When `delta` is `Some((message_base, checkpoint_base))` and the on-disk manifest matches
-    /// the revision this store last wrote/loaded, only entries from those bases onward are encoded
-    /// and appended to the active generation log. Otherwise, a full log is written to a fresh
-    /// generation filename, the manifest is atomically renamed to select it, and the old
-    /// generation log is removed best-effort only after the manifest commits.
+    /// When `delta` is `Some((Some(expected), message_base, checkpoint_base))` and the on-disk
+    /// manifest matches `expected`, only entries from those bases onward are encoded and appended
+    /// to the active generation log. Otherwise, a full log is written to a fresh generation
+    /// filename, the manifest is atomically renamed to select it, and the old generation log is
+    /// removed best-effort only after the manifest commits.
     fn save_locked(
         &self,
         record: &SessionRecord,
-        delta: Option<(usize, usize)>,
+        delta: Option<(Option<&SessionRevision>, usize, usize)>,
         before_manifest_commit: Option<BeforeManifestCommitHook<'_>>,
-    ) -> Result<PathBuf, StoreError> {
+    ) -> Result<(PathBuf, SessionRevision), StoreError> {
         let manifest_path = self.record_path(&record.session_id)?;
         let lock_path = self.lock_path(&record.session_id)?;
         fs::create_dir_all(&self.repo_dir).map_err(|source| StoreError::Io {
@@ -752,9 +803,9 @@ impl SessionStore {
             .as_ref()
             .map_or(1, |m| m.revision.saturating_add(1));
 
-        let try_append = delta.and_then(|(msg_base, cp_base)| {
+        let try_append = delta.and_then(|(expected, msg_base, cp_base)| {
             let cur = current.as_ref()?;
-            let known = self.known_revision(&record.session_id)?;
+            let known = expected?;
             if cur.revision != known.revision
                 || cur.log_generation != known.log_generation
                 || cur.log_bytes != known.log_bytes
@@ -770,44 +821,64 @@ impl SessionStore {
             if on_disk != cur.log_bytes {
                 return None;
             }
-            Some((cur.log_generation, cur.log_bytes, log_path, msg_base, cp_base))
+            Some((
+                cur.log_generation,
+                cur.log_bytes,
+                cur.user_turns,
+                log_path,
+                msg_base,
+                cp_base,
+            ))
         });
 
-        let (old_generation_to_remove, log_generation, log_bytes) =
-            if let Some((generation, base_bytes, log_path, msg_base, cp_base)) = try_append {
-                let payload = encode_log_lines(
-                    &record.transcript_fallback[msg_base..],
-                    &record.checkpoints[cp_base..],
-                )?;
+        let (old_generation_to_remove, log_generation, log_bytes, appended_user_turns) =
+            if let Some((generation, base_bytes, base_user_turns, log_path, msg_base, cp_base)) =
+                try_append
+            {
+                let new_messages = &record.transcript_fallback[msg_base..];
+                let payload = encode_log_lines(new_messages, &record.checkpoints[cp_base..])?;
                 let appended = if payload.is_empty() {
                     Ok(())
                 } else {
                     self.append_log(&log_path, &payload)
                 };
                 match appended {
-                    Ok(()) => (None, generation, base_bytes + payload.len() as u64),
+                    Ok(()) => (
+                        None,
+                        generation,
+                        base_bytes + payload.len() as u64,
+                        Some(base_user_turns + user_turn_count(new_messages)),
+                    ),
                     Err(_) => {
                         let new_gen = generation.saturating_add(1);
                         let (_, bytes) =
                             self.write_generation_log(&record.session_id, new_gen, record)?;
-                        (Some(generation), new_gen, bytes)
+                        (Some(generation), new_gen, bytes, None)
                     }
                 }
             } else {
                 let prev_gen = current.as_ref().map(|m| m.log_generation);
                 let new_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
                 let (_, bytes) = self.write_generation_log(&record.session_id, new_gen, record)?;
-                (prev_gen, new_gen, bytes)
+                (prev_gen, new_gen, bytes, None)
             };
 
         if let Some(hook) = before_manifest_commit {
             hook(&manifest_path)?;
         }
 
-        let manifest =
-            SessionManifest::from_record(record, next_revision, log_generation, log_bytes);
+        let manifest = match appended_user_turns {
+            Some(user_turns) => SessionManifest::from_record_with_user_turns(
+                record,
+                next_revision,
+                log_generation,
+                log_bytes,
+                user_turns,
+            ),
+            None => SessionManifest::from_record(record, next_revision, log_generation, log_bytes),
+        };
         self.write_manifest(&manifest_path, &manifest)?;
-        self.remember_revision(&record.session_id, manifest.revision_token());
+        let revision = manifest.revision_token();
 
         if let Some(old_gen) = old_generation_to_remove
             && let Ok(old_path) = self.log_path(&record.session_id, old_gen)
@@ -815,34 +886,45 @@ impl SessionStore {
             let _ = fs::remove_file(old_path);
         }
 
-        Ok(manifest_path)
+        Ok((manifest_path, revision))
     }
 
     /// Persists `record` as its versioned manifest envelope plus a new generation-named transcript
     /// log, and returns the manifest path.
     ///
     /// Use [`SessionStore::save_session_delta`] for ordinary turn appends whose prefix matches the
-    /// revision this store last wrote or loaded. `save_session` writes a full replacement log under
-    /// a new generation filename, atomically publishes the manifest selecting it, and removes the
-    /// previous generation log only afterward.
+    /// [`SessionRevision`] bound to the loaded record. `save_session` writes a full replacement log
+    /// under a new generation filename, atomically publishes the manifest selecting it, and removes
+    /// the previous generation log only afterward.
     pub fn save_session(&self, record: &SessionRecord) -> Result<PathBuf, StoreError> {
+        let (path, _) = self.save_session_with_revision(record)?;
+        Ok(path)
+    }
+
+    /// Same as [`SessionStore::save_session`], returning the persisted [`SessionRevision`] token
+    /// bound to the written record.
+    pub fn save_session_with_revision(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<(PathBuf, SessionRevision), StoreError> {
         self.save_locked(record, None, None)
     }
 
     /// Appends only entries at or after `(message_base, checkpoint_base)` when the on-disk manifest
-    /// and active generation log still match the revision this store last wrote or loaded.
+    /// and active generation log still match `expected`.
     ///
-    /// When the on-disk revision differs (for example after a concurrent writer, a crash leaving
-    /// uncommitted bytes, or a fresh store handle), this falls back to writing a complete new
-    /// generation log and publishing a new manifest revision so a manifest never references another
-    /// writer's entries.
+    /// When `expected` is `None` or the on-disk revision differs (for example after a concurrent
+    /// writer, another snapshot saved through a cloned store handle, or a crash leaving uncommitted
+    /// bytes), this falls back to writing a complete new generation log and publishing a new
+    /// manifest revision so a manifest never references another writer's entries.
     pub fn save_session_delta(
         &self,
         record: &SessionRecord,
+        expected: Option<&SessionRevision>,
         message_base: usize,
         checkpoint_base: usize,
-    ) -> Result<PathBuf, StoreError> {
-        self.save_locked(record, Some((message_base, checkpoint_base)), None)
+    ) -> Result<(PathBuf, SessionRevision), StoreError> {
+        self.save_locked(record, Some((expected, message_base, checkpoint_base)), None)
     }
 
     /// Loads one persisted [`SessionRecord`] by `session_id`, validating every byte and entry count
@@ -852,142 +934,189 @@ impl SessionStore {
     /// an enveloped manifest plus generation-named transcript log only when its embedded
     /// `session_id` matches the requested filename stem.
     pub fn load_session(&self, session_id: &str) -> Result<SessionRecord, StoreError> {
+        let (record, _) = self.load_session_with_revision(session_id)?;
+        Ok(record)
+    }
+
+    /// Loads one persisted [`SessionRecord`] together with the [`SessionRevision`] token bound to
+    /// that exact record snapshot.
+    ///
+    /// Returns `None` for the revision token when uncommitted trailing bytes existed beyond
+    /// `manifest.log_bytes` or when a concurrent writer migrated a legacy file before this call
+    /// acquired the migration lock, forcing the caller's next delta save to write a full new
+    /// generation.
+    pub fn load_session_with_revision(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionRecord, Option<SessionRevision>), StoreError> {
+        const MAX_GENERATION_RETRIES: usize = 8;
         let manifest_path = self.record_path(session_id)?;
-        let bytes = match fs::read(&manifest_path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StoreError::NotFound(session_id.to_owned()));
-            }
-            Err(source) => {
-                return Err(StoreError::Io {
-                    path: manifest_path,
-                    source,
-                });
-            }
-        };
-        match classify_layout(&manifest_path, &bytes)? {
-            LayoutKind::ManifestV1 => {
-                let envelope: ManifestEnvelope = serde_json::from_slice(&bytes)?;
-                let manifest = envelope.manifest;
-                if manifest.session_id != session_id {
-                    return Err(StoreError::CorruptSession {
+        let mut last_missing_generation: Option<(u64, u64, u64)> = None;
+
+        for attempt in 0..=MAX_GENERATION_RETRIES {
+            let bytes = match fs::read(&manifest_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(StoreError::NotFound(session_id.to_owned()));
+                }
+                Err(source) => {
+                    return Err(StoreError::Io {
                         path: manifest_path,
-                        reason: format!(
-                            "manifest session_id {:?} does not match requested session {:?}",
-                            manifest.session_id, session_id
-                        ),
+                        source,
                     });
                 }
-                let log_path = self.log_path(session_id, manifest.log_generation)?;
-                let log = match fs::read(&log_path) {
-                    Ok(log) => log,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        if manifest.log_bytes == 0
-                            && manifest.message_count == 0
-                            && manifest.checkpoint_count == 0
-                        {
-                            Vec::new()
-                        } else {
-                            return Err(StoreError::CorruptSession {
-                                path: log_path,
-                                reason: format!(
-                                    "missing transcript log for committed span of {} bytes",
-                                    manifest.log_bytes
-                                ),
-                            });
-                        }
-                    }
-                    Err(source) => {
-                        return Err(StoreError::Io {
-                            path: log_path,
-                            source,
+            };
+            match classify_layout(&manifest_path, &bytes)? {
+                LayoutKind::ManifestV1 => {
+                    let envelope: ManifestEnvelope = serde_json::from_slice(&bytes)?;
+                    let manifest = envelope.manifest;
+                    if manifest.session_id != session_id {
+                        return Err(StoreError::CorruptSession {
+                            path: manifest_path,
+                            reason: format!(
+                                "manifest session_id {:?} does not match requested session {:?}",
+                                manifest.session_id, session_id
+                            ),
                         });
                     }
-                };
-                if (log.len() as u64) < manifest.log_bytes {
-                    return Err(StoreError::CorruptSession {
-                        path: log_path,
-                        reason: format!(
-                            "transcript log is {} bytes, shorter than committed {} bytes",
-                            log.len(),
-                            manifest.log_bytes
-                        ),
+                    let log_path = self.log_path(session_id, manifest.log_generation)?;
+                    let log = match fs::read(&log_path) {
+                        Ok(log) => log,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            if manifest.log_bytes == 0
+                                && manifest.message_count == 0
+                                && manifest.checkpoint_count == 0
+                            {
+                                Vec::new()
+                            } else {
+                                let identity = (
+                                    manifest.revision,
+                                    manifest.log_generation,
+                                    manifest.log_bytes,
+                                );
+                                // If a writer replaced the manifest and retired the old generation
+                                // between reading the manifest and opening its log, retry against
+                                // the new manifest. Report corruption only when the manifest still
+                                // selects the same missing generation.
+                                if attempt < MAX_GENERATION_RETRIES
+                                    && last_missing_generation != Some(identity)
+                                    && let Ok(Some(current)) =
+                                        self.read_current_manifest(&manifest_path, session_id)
+                                    && (
+                                        current.revision,
+                                        current.log_generation,
+                                        current.log_bytes,
+                                    ) != identity
+                                {
+                                    last_missing_generation = Some(identity);
+                                    continue;
+                                }
+                                return Err(StoreError::CorruptSession {
+                                    path: log_path,
+                                    reason: format!(
+                                        "missing transcript log for committed span of {} bytes",
+                                        manifest.log_bytes
+                                    ),
+                                });
+                            }
+                        }
+                        Err(source) => {
+                            return Err(StoreError::Io {
+                                path: log_path,
+                                source,
+                            });
+                        }
+                    };
+                    if (log.len() as u64) < manifest.log_bytes {
+                        return Err(StoreError::CorruptSession {
+                            path: log_path,
+                            reason: format!(
+                                "transcript log is {} bytes, shorter than committed {} bytes",
+                                log.len(),
+                                manifest.log_bytes
+                            ),
+                        });
+                    }
+                    let committed_len = manifest.log_bytes as usize;
+                    let (transcript_fallback, checkpoints) =
+                        fold_committed_transcript_log(&log_path, &log[..committed_len])?;
+                    if transcript_fallback.len() != manifest.message_count {
+                        return Err(StoreError::CorruptSession {
+                            path: log_path,
+                            reason: format!(
+                                "manifest expects {} messages, transcript log contains {}",
+                                manifest.message_count,
+                                transcript_fallback.len()
+                            ),
+                        });
+                    }
+                    if checkpoints.len() != manifest.checkpoint_count {
+                        return Err(StoreError::CorruptSession {
+                            path: log_path,
+                            reason: format!(
+                                "manifest expects {} checkpoints, transcript log contains {}",
+                                manifest.checkpoint_count,
+                                checkpoints.len()
+                            ),
+                        });
+                    }
+                    let actual_user_turns = user_turn_count(&transcript_fallback);
+                    if actual_user_turns != manifest.user_turns {
+                        return Err(StoreError::CorruptSession {
+                            path: log_path,
+                            reason: format!(
+                                "manifest expects {} user turns, transcript log contains {}",
+                                manifest.user_turns, actual_user_turns
+                            ),
+                        });
+                    }
+                    let revision = manifest.revision_token();
+                    let record = manifest.into_record(transcript_fallback, checkpoints);
+                    let rev_opt = ((log.len() as u64) == revision.log_bytes).then_some(revision);
+                    return Ok((record, rev_opt));
+                }
+                LayoutKind::Unsupported(version) => {
+                    return Err(StoreError::UnsupportedLayout {
+                        path: manifest_path,
+                        version,
                     });
                 }
-                let committed_len = manifest.log_bytes as usize;
-                let (transcript_fallback, checkpoints) =
-                    fold_committed_transcript_log(&log_path, &log[..committed_len])?;
-                if transcript_fallback.len() != manifest.message_count {
-                    return Err(StoreError::CorruptSession {
-                        path: log_path,
-                        reason: format!(
-                            "manifest expects {} messages, transcript log contains {}",
-                            manifest.message_count,
-                            transcript_fallback.len()
-                        ),
-                    });
-                }
-                if checkpoints.len() != manifest.checkpoint_count {
-                    return Err(StoreError::CorruptSession {
-                        path: log_path,
-                        reason: format!(
-                            "manifest expects {} checkpoints, transcript log contains {}",
-                            manifest.checkpoint_count,
-                            checkpoints.len()
-                        ),
-                    });
-                }
-                let actual_user_turns = user_turn_count(&transcript_fallback);
-                if actual_user_turns != manifest.user_turns {
-                    return Err(StoreError::CorruptSession {
-                        path: log_path,
-                        reason: format!(
-                            "manifest expects {} user turns, transcript log contains {}",
-                            manifest.user_turns, actual_user_turns
-                        ),
-                    });
-                }
-                let revision = manifest.revision_token();
-                let record = manifest.into_record(transcript_fallback, checkpoints);
-                if (log.len() as u64) == revision.log_bytes {
-                    self.remember_revision(session_id, revision);
-                }
-                Ok(record)
-            }
-            LayoutKind::Unsupported(version) => Err(StoreError::UnsupportedLayout {
-                path: manifest_path,
-                version,
-            }),
-            LayoutKind::InvalidVersion(raw) => Err(StoreError::CorruptSession {
-                path: manifest_path,
-                reason: format!("invalid manifest version {raw}"),
-            }),
-            LayoutKind::Legacy => {
-                let record: SessionRecord = serde_json::from_slice(&bytes)?;
-                if record.session_id != session_id {
+                LayoutKind::InvalidVersion(raw) => {
                     return Err(StoreError::CorruptSession {
                         path: manifest_path,
-                        reason: format!(
-                            "legacy session_id {:?} does not match requested session {:?}",
-                            record.session_id, session_id
-                        ),
+                        reason: format!("invalid manifest version {raw}"),
                     });
                 }
-                if let Ok(revision) = self.migrate_record(session_id, &record) {
-                    self.remember_revision(session_id, revision);
+                LayoutKind::Legacy => {
+                    let record: SessionRecord = serde_json::from_slice(&bytes)?;
+                    if record.session_id != session_id {
+                        return Err(StoreError::CorruptSession {
+                            path: manifest_path,
+                            reason: format!(
+                                "legacy session_id {:?} does not match requested session {:?}",
+                                record.session_id, session_id
+                            ),
+                        });
+                    }
+                    let migrated_rev = self.migrate_record(session_id, &record).ok().flatten();
+                    return Ok((record, migrated_rev));
                 }
-                Ok(record)
             }
         }
+        unreachable!("load_session_with_revision loop always returns on the final attempt")
     }
 
     /// Rewrites a validated legacy inline record at `{file_stem}.json` as a versioned manifest
     /// envelope plus generation-named transcript log under the session lock.
+    ///
+    /// Returns `Ok(Some(revision))` only when this call performed the migration itself; returns
+    /// `Ok(None)` if a manifest already existed when the lock was acquired so callers never bind
+    /// another writer's revision token to a locally loaded legacy record.
     fn migrate_record(
         &self,
         file_stem: &str,
         record: &SessionRecord,
-    ) -> Result<SessionRevision, StoreError> {
+    ) -> Result<Option<SessionRevision>, StoreError> {
         if record.session_id != file_stem {
             return Err(StoreError::CorruptSession {
                 path: self.repo_dir.join(format!("{file_stem}.json")),
@@ -1005,13 +1134,13 @@ impl SessionStore {
         })?;
         let _lock = SessionFileLock::acquire(&lock_path)?;
         // Re-check under the lock so a concurrent migration or save is never overwritten.
-        if let Some(existing) = self.read_current_manifest(&manifest_path, file_stem)? {
-            return Ok(existing.revision_token());
+        if self.read_current_manifest(&manifest_path, file_stem)?.is_some() {
+            return Ok(None);
         }
         let (_, log_bytes) = self.write_generation_log(file_stem, 1, record)?;
         let manifest = SessionManifest::from_record(record, 1, 1, log_bytes);
         self.write_manifest(&manifest_path, &manifest)?;
-        Ok(manifest.revision_token())
+        Ok(Some(manifest.revision_token()))
     }
 
     /// Lists persisted sessions for this repository sorted newest-first by `updated_unix_ms`.
@@ -1486,7 +1615,7 @@ mod tests {
         let repo = TempDir::new().unwrap();
         let store = store_in(&base, &repo);
         let mut record = record_with("sess-1", "Refactor parser", 1000);
-        let manifest_path = store.save_session(&record).unwrap();
+        let (manifest_path, rev) = store.save_session_with_revision(&record).unwrap();
         let log_path = active_log_path(&store, "sess-1");
         let log_before = fs::read(&log_path).unwrap();
         assert_eq!(
@@ -1511,7 +1640,7 @@ mod tests {
         });
         record.updated_unix_ms = 2000;
         store
-            .save_session_delta(&record, msg_base, cp_base)
+            .save_session_delta(&record, Some(&rev), msg_base, cp_base)
             .unwrap();
 
         let log_path_after = active_log_path(&store, "sess-1");
@@ -1631,8 +1760,8 @@ mod tests {
         let initial = record_with("sess-race", "Initial", 1000);
         store_a.save_session(&initial).unwrap();
 
-        let mut rec_a = store_a.load_session("sess-race").unwrap();
-        let mut rec_b = store_b.load_session("sess-race").unwrap();
+        let (mut rec_a, rev_a) = store_a.load_session_with_revision("sess-race").unwrap();
+        let (mut rec_b, rev_b) = store_b.load_session_with_revision("sess-race").unwrap();
         let base_msgs = rec_a.transcript_fallback.len();
         let base_cps = rec_a.checkpoints.len();
 
@@ -1641,8 +1770,12 @@ mod tests {
         rec_b.continuation_id = "cont-B".into();
         rec_b.transcript_fallback.push(message("user", "turn-B"));
 
-        store_a.save_session_delta(&rec_a, base_msgs, base_cps).unwrap();
-        store_b.save_session_delta(&rec_b, base_msgs, base_cps).unwrap();
+        store_a
+            .save_session_delta(&rec_a, rev_a.as_ref(), base_msgs, base_cps)
+            .unwrap();
+        store_b
+            .save_session_delta(&rec_b, rev_b.as_ref(), base_msgs, base_cps)
+            .unwrap();
 
         // Store B saw a newer revision than it loaded, so it wrote a new generation log with its
         // own transcript instead of appending onto A's log.
@@ -1663,7 +1796,7 @@ mod tests {
         let repo = TempDir::new().unwrap();
         let store = store_in(&base, &repo);
         let mut record = record_with("sess-1", "Refactor parser", 1000);
-        store.save_session(&record).unwrap();
+        let (_, rev) = store.save_session_with_revision(&record).unwrap();
         let log_path = active_log_path(&store, "sess-1");
 
         // Another writer appended a complete entry behind this store's back, so the log on disk is
@@ -1681,7 +1814,7 @@ mod tests {
             .transcript_fallback
             .push(message("user", "next question"));
         store
-            .save_session_delta(&record, msg_base, cp_base)
+            .save_session_delta(&record, Some(&rev), msg_base, cp_base)
             .unwrap();
 
         let rewritten_path = active_log_path(&store, "sess-1");
@@ -1719,6 +1852,11 @@ mod tests {
             "the incomplete entry beyond log_bytes is ignored and the committed entries are kept"
         );
 
+        let (_, rev_opt) = store.load_session_with_revision("sess-1").unwrap();
+        assert!(
+            rev_opt.is_none(),
+            "uncommitted trailing bytes must suppress delta revision binding"
+        );
         // The next save writes a new generation without the trailing uncommitted bytes.
         let mut extended = record.clone();
         let msg_base = extended.transcript_fallback.len();
@@ -1727,7 +1865,7 @@ mod tests {
             .transcript_fallback
             .push(message("user", "after recovery"));
         store
-            .save_session_delta(&extended, msg_base, cp_base)
+            .save_session_delta(&extended, rev_opt.as_ref(), msg_base, cp_base)
             .unwrap();
         let repaired_path = active_log_path(&store, "sess-1");
         let repaired = fs::read(&repaired_path).unwrap();
@@ -2055,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    fn list_sessions_migration_does_not_retain_revision_state() {
+    fn list_sessions_migrates_legacy_record_statelessly() {
         let base = TempDir::new().unwrap();
         let repo = TempDir::new().unwrap();
         let store = store_in(&base, &repo);
@@ -2069,10 +2207,8 @@ mod tests {
 
         let listed = store.list_sessions().unwrap();
         assert_eq!(listed.len(), 1);
-        assert!(
-            store.written.lock().unwrap().is_empty(),
-            "list_sessions must not cache revision entries for listed sessions"
-        );
+        assert_eq!(listed[0].session_id, "sess-legacy");
+        assert!(store.repo_dir().join("sess-legacy.transcript.1.jsonl").exists());
     }
 
     #[test]
@@ -2176,5 +2312,87 @@ mod tests {
             "real .git/index must remain byte-for-byte untouched across restore"
         );
         assert_eq!(capture_git_tree_oid(repo.path()).as_deref(), Some(oid_v2.as_str()));
+    }
+
+    #[test]
+    fn shared_store_delta_save_never_mixes_equal_count_divergent_records() {
+        let base = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = store_in(&base, &repo);
+        let store_clone = store.clone();
+
+        let initial = record_with("sess-shared", "Initial", 1000);
+        store.save_session(&initial).unwrap();
+
+        let (mut rec_a, rev_a) = store.load_session_with_revision("sess-shared").unwrap();
+        let mut rec_b = initial.clone();
+        rec_b.continuation_id = "cont-B".into();
+        rec_b.transcript_fallback = vec![
+            message("user", "different-user-B"),
+            message("assistant", "different-assistant-B"),
+        ];
+        // Publishing B through the cloned store handle must not redirect A's delta append onto B's log.
+        let (_, _rev_b) = store_clone.save_session_with_revision(&rec_b).unwrap();
+
+        let base_msgs = rec_a.transcript_fallback.len();
+        let base_cps = rec_a.checkpoints.len();
+        rec_a.continuation_id = "cont-A".into();
+        rec_a.transcript_fallback.push(message("user", "suffix-A"));
+        store
+            .save_session_delta(&rec_a, rev_a.as_ref(), base_msgs, base_cps)
+            .unwrap();
+
+        let loaded = store.load_session("sess-shared").unwrap();
+        assert_eq!(loaded.continuation_id, "cont-A");
+        assert_eq!(loaded.transcript_fallback, rec_a.transcript_fallback);
+        assert!(
+            !loaded
+                .transcript_fallback
+                .iter()
+                .any(|m| m.text.contains("different-"))
+        );
+    }
+
+    #[test]
+    fn migrate_record_returns_none_when_another_writer_already_migrated() {
+        let base = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = store_in(&base, &repo);
+
+        let newer = record_with("sess-mig", "Newer", 2000);
+        store.save_session(&newer).unwrap();
+
+        let stale_legacy = record_with("sess-mig", "Stale", 1000);
+        let migrated = store.migrate_record("sess-mig", &stale_legacy).unwrap();
+        assert!(
+            migrated.is_none(),
+            "migrate_record must not return another writer's revision token"
+        );
+        assert_eq!(store.load_session("sess-mig").unwrap(), newer);
+    }
+
+    #[test]
+    fn streaming_layout_probe_classifies_version_presence_without_full_value() {
+        let p = Path::new("sess.json");
+        assert!(matches!(
+            classify_layout(p, br#"{"session_id":"s","transcript_fallback":[1,2,3]}"#).unwrap(),
+            LayoutKind::Legacy
+        ));
+        assert!(matches!(
+            classify_layout(p, br#"{"version":1,"manifest":{}}"#).unwrap(),
+            LayoutKind::ManifestV1
+        ));
+        assert!(matches!(
+            classify_layout(p, br#"{"version":2,"manifest":{}}"#).unwrap(),
+            LayoutKind::Unsupported(2)
+        ));
+        assert!(matches!(
+            classify_layout(p, br#"{"version":null,"session_id":"s"}"#).unwrap(),
+            LayoutKind::InvalidVersion(ref raw) if raw == "null"
+        ));
+        assert!(matches!(
+            classify_layout(p, br#"[]"#),
+            Err(StoreError::CorruptSession { .. })
+        ));
     }
 }

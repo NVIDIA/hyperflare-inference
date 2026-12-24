@@ -1081,6 +1081,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
  "ureq",
  "windows-sys 0.59.0",

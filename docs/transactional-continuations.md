@@ -58,28 +58,40 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `failed_precondition` on any divergence, while `TurnStarted` reports both
   `parent_prefix_tokens` and KV `reused_tokens`. Persistent session transcripts
   live on the client (`flare-code/src/session_store.rs`), one session per
-  `<session_id>.json` manifest in a per-repository directory beside a
-  `<session_id>.transcript.jsonl` log holding its fallback transcript messages
-  and turn checkpoints, one JSON entry per line. A save whose transcript only
-  adds entries after the revision the log already holds appends those entries
-  and rewrites the manifest, which records the log's byte length; a save that
-  shortens or rewrites the transcript, or finds the log at another length,
-  replaces the log through a temporary file and rename. Loading folds the
-  complete lines and drops a final line an interrupted append left unterminated,
-  and a record written with its transcript inline in the `.json` file is
-  migrated to a manifest plus log when first read. Listing reads manifests only,
-  so it does not fold transcripts. Resuming a session, through `--resume` or the
-  session picker, paints the stored transcript and accepts input before the
-  session's server continuation is resolved: the interactive client loads the
-  record and leaves the continuation lookup or rebuild (which reuses the stored
-  continuation when the prefix and model match and the server holds it, and
-  otherwise prefills the fallback transcript) to a background task, reports it
-  as a `Resuming…` footer state, and sends a prompt submitted in the meantime
-  once the continuation resolves, or returns it to the composer if the resolve
-  fails. Until then the session refuses turns, forks, probes, rewinds, `/btw`,
-  and `/clear`, because all of them continue or replace a continuation the
-  server has not yet confirmed. Selene's `--prefix-cache-disk` matches replayed
-  prefixes by token hash across server restarts.
+  versioned `<session_id>.json` manifest envelope (`{ "version": 1, "manifest": { ... } }`)
+  in a per-repository directory beside a generation-named
+  `<session_id>.transcript.<log_generation>.jsonl` log holding its fallback
+  transcript messages and turn checkpoints, one JSON entry per line. Saves
+  serialize per session with an advisory file lock. `save_session_delta` appends
+  only the newly added entries when the on-disk manifest matches the caller's
+  `SessionRevision` bound to the record being extended, and updates `user_turns`
+  incrementally from the appended slice. `save_session` and conflict fallbacks
+  write a complete new generation log through a temporary file and rename,
+  atomically rename the manifest to select that generation, and remove the
+  previous generation log only afterward. Loading validates every entry and the
+  message, checkpoint, and user-turn counts strictly within
+  `..manifest.log_bytes` (returning `CorruptSession` for a missing, short,
+  malformed, or unterminated entry inside that committed span, and retrying if a
+  writer replaced the manifest and retired the previous generation between
+  reading the manifest and opening its log). Bytes strictly beyond
+  `manifest.log_bytes` are ignored. Manifest and log writes use temporary-file
+  rename for atomicity against torn writes and process interruption, without
+  calling `sync_all`, so power-loss durability of the last save is not claimed.
+  A `<session_id>.json` without a `version` key whose embedded `session_id`
+  matches the filename stem is migrated to a versioned manifest plus log on
+  first load or listing; listing reads manifests only and skips unsupported or
+  invalid versioned files without touching transcript logs. Resuming a session,
+  through `--resume` or the session picker, paints the stored transcript and
+  accepts input before the session's server continuation is resolved: the
+  interactive client loads the record and leaves the continuation lookup or
+  rebuild (which reuses the stored continuation when the prefix and model match
+  and the server holds it, and otherwise prefills the fallback transcript) to a
+  background task, reports it as a `Resuming…` footer state, and sends a prompt
+  submitted in the meantime once the continuation resolves, or returns it to the
+  composer if the resolve fails. Until then the session refuses turns, forks,
+  probes, rewinds, `/btw`, and `/clear`, because all of them continue or replace
+  a continuation the server has not yet confirmed. Selene's `--prefix-cache-disk`
+  matches replayed prefixes by token hash across server restarts.
 - **Sleep drain:** `Worker::handle_sleep_inner` flushes pending outbound Selene
   publications and deferred stores before setting `draining_for_sleep` and
   unmapping VMM physical backing.
