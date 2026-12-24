@@ -33,9 +33,57 @@ $ShortcutPath = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
     ''
 }
 
+function Broadcast-EnvironmentChange {
+    try {
+        if (-not ('FlareInstaller.NativeMethods' -as [type])) {
+            Add-Type -Namespace 'FlareInstaller' -Name 'NativeMethods' -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        [void][FlareInstaller.NativeMethods]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result
+        )
+    } catch {
+    }
+}
+
+function Get-RawUserPath {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+    if ($null -eq $key) {
+        return ''
+    }
+    try {
+        $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $raw) {
+            return ''
+        }
+        return [string]$raw
+    } finally {
+        $key.Close()
+    }
+}
+
+function Set-RawUserPath {
+    param([string]$Value)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if ($null -eq $key) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    }
+    try {
+        $key.SetValue('Path', $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally {
+        $key.Close()
+    }
+    Broadcast-EnvironmentChange
+}
+
 function Remove-FromUserPath {
     param([string]$Directory)
-    $current = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $current = Get-RawUserPath
     if ([string]::IsNullOrEmpty($current)) {
         return
     }
@@ -46,14 +94,14 @@ function Remove-FromUserPath {
     })
     $updated = $parts -join ';'
     if ($updated -ne $current) {
-        [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+        Set-RawUserPath -Value $updated
     }
 }
 
 function Add-ToUserPath {
     param([string]$Directory)
     $normalized = $Directory.TrimEnd('\')
-    $current = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $current = Get-RawUserPath
     $entries = @()
     if (-not [string]::IsNullOrEmpty($current)) {
         $entries = @($current -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -61,7 +109,7 @@ function Add-ToUserPath {
     $present = $entries | Where-Object { $_.Trim().TrimEnd('\') -ieq $normalized }
     if (-not $present) {
         $updated = if ($entries.Count -gt 0) { ($entries + $Directory) -join ';' } else { $Directory }
-        [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+        Set-RawUserPath -Value $updated
     }
     $sessionEntries = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $sessionPresent = $sessionEntries | Where-Object { $_.Trim().TrimEnd('\') -ieq $normalized }
@@ -70,10 +118,45 @@ function Add-ToUserPath {
     }
 }
 
+function Test-InstallerOwnedDir {
+    param([string]$Directory)
+    $metaPath = Join-Path $Directory 'install.json'
+    if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+        return ($meta.method -eq 'installer')
+    } catch {
+        return $false
+    }
+}
+
 if ($Uninstall) {
+    if (Test-Path -LiteralPath $InstallDir) {
+        if (-not (Test-InstallerOwnedDir -Directory $InstallDir)) {
+            throw "Refusing to remove ${InstallDir}: missing installer install.json (method=installer)."
+        }
+    }
     if (-not [string]::IsNullOrEmpty($ShortcutPath) -and (Test-Path -LiteralPath $ShortcutPath)) {
-        Remove-Item -LiteralPath $ShortcutPath -Force
-        Write-Host "Removed $ShortcutPath"
+        $removeShortcut = $false
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut($ShortcutPath)
+            $targetPath = [string]$shortcut.TargetPath
+            $dirPrefix = $InstallDir.TrimEnd('\') + '\'
+            if (-not [string]::IsNullOrWhiteSpace($targetPath) -and
+                [System.IO.Path]::GetFullPath($targetPath).StartsWith($dirPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $removeShortcut = $true
+            }
+        } catch {
+        }
+        if ($removeShortcut) {
+            Remove-Item -LiteralPath $ShortcutPath -Force
+            Write-Host "Removed $ShortcutPath"
+        } else {
+            Write-Host "Skipped $ShortcutPath (target is outside $InstallDir)"
+        }
     }
     Remove-FromUserPath -Directory $InstallDir
     if (Test-Path -LiteralPath $InstallDir) {

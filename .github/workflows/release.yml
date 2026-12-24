@@ -442,7 +442,7 @@ jobs:
           }
       - name: Verify install.ps1 against the packaged Windows archive
         run: |
-          python - <<'PY'
+          @'
           import hashlib, http.server, json, os, pathlib, socketserver, subprocess, tempfile, threading
 
           version = os.environ["VERSION"]
@@ -525,7 +525,8 @@ jobs:
                       assert not install_dir.exists()
               finally:
                   httpd.shutdown()
-          PY
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 verification failed with exit code $LASTEXITCODE." }
       - uses: actions/upload-artifact@v4
         with:
           name: flare-windows-${{ matrix.arch }}

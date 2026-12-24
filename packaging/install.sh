@@ -233,6 +233,26 @@ done
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
 
+abspath() {
+    target="$1"
+    case "$target" in
+        /*) ;;
+        *) target="$(pwd -P)/${target}" ;;
+    esac
+    if [ -d "$target" ]; then
+        (cd "$target" && pwd -P)
+        return
+    fi
+    parent=$(dirname "$target")
+    base=$(basename "$target")
+    if [ -d "$parent" ]; then
+        parent_abs=$(cd "$parent" && pwd -P)
+        printf '%s/%s\n' "${parent_abs%/}" "$base"
+        return
+    fi
+    printf '%s\n' "${target%/}"
+}
+
 if [ -z "$INSTALL_DIR" ]; then
     data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     INSTALL_DIR="${data_home%/}/flare"
@@ -240,8 +260,16 @@ fi
 if [ -z "$BIN_DIR" ]; then
     BIN_DIR="${HOME%/}/.local/bin"
 fi
+INSTALL_DIR=$(abspath "$INSTALL_DIR")
+BIN_DIR=$(abspath "$BIN_DIR")
 
 if [ "$UNINSTALL" = "true" ]; then
+    if [ -d "$INSTALL_DIR" ]; then
+        install_meta="${INSTALL_DIR%/}/install.json"
+        if [ ! -f "$install_meta" ] || ! grep -Eq '"method"[[:space:]]*:[[:space:]]*"installer"' "$install_meta"; then
+            die "refusing to remove ${INSTALL_DIR}: missing installer install.json (method=installer)"
+        fi
+    fi
     bin_link="${BIN_DIR%/}/flare"
     if [ -L "$bin_link" ]; then
         target=$(readlink "$bin_link" || true)
@@ -416,5 +444,5 @@ esac
 
 if [ -x "${HOME%/}/.local/lib/flare-agent/flare" ]; then
     printf '\nNote: an Orbit agent is installed at %s.\n' "${HOME%/}/.local/lib/flare-agent/flare"
-    printf 'Update paired agents with `flare orbit update`, or refresh a local agent with `flare agent install`.\n'
+    printf 'Refresh a local agent with `flare agent install`.\n'
 fi

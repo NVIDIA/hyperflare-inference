@@ -117,7 +117,7 @@ pub struct UpdateArgs {
     pub force: bool,
 
     /// Internal detached background auto-update check spawned by installer-managed binaries.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, conflicts_with_all = ["version", "check", "force"])]
     pub background: bool,
 }
 

@@ -197,12 +197,6 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Failure
 }
 
 fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        if dst.exists() {
-            let _ = fs::remove_file(dst);
-        }
-    }
     fs::rename(src, dst)
 }
 
@@ -1001,17 +995,17 @@ fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), Failure> {
 
 #[cfg(any(unix, test))]
 fn parse_pax_path(raw: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let mut rest = text;
+    let mut rest = raw;
     while !rest.is_empty() {
-        let space = rest.find(' ')?;
-        let len: usize = rest[..space].parse().ok()?;
-        if len == 0 || len > rest.len() {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let len: usize = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
+        if len <= space + 1 || len > rest.len() {
             break;
         }
         let record = &rest[space + 1..len];
-        if let Some(value) = record.strip_prefix("path=") {
-            return Some(value.trim_end_matches('\n').to_owned());
+        if let Some(value) = record.strip_prefix(b"path=") {
+            let trimmed = value.strip_suffix(b"\n").unwrap_or(value);
+            return std::str::from_utf8(trimmed).ok().map(str::to_owned);
         }
         rest = &rest[len..];
     }
@@ -1091,8 +1085,6 @@ fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
 struct UpdateLock {
     #[allow(dead_code)]
     file: fs::File,
-    #[cfg(windows)]
-    path: PathBuf,
 }
 
 impl UpdateLock {
@@ -1129,20 +1121,13 @@ impl UpdateLock {
                 .share_mode(0)
                 .open(&path)
             {
-                Ok(file) => Ok(Some(Self { file, path })),
+                Ok(file) => Ok(Some(Self { file })),
                 Err(err) if err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33) => {
                     Ok(None)
                 }
                 Err(err) => Err(format!("failed locking {}: {err}", path.display()).into()),
             }
         }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for UpdateLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1318,6 +1303,7 @@ pub fn take_pending_swap_notice() -> Option<SwapNotice> {
 
 pub(crate) fn take_pending_swap_notice_for(exe: &Path, current_version: &str) -> Option<SwapNotice> {
     let (install_root, _meta) = discover_install(exe)?;
+    let _lock = UpdateLock::try_acquire(&install_root).ok().flatten()?;
     let mut state = read_update_state(&install_root);
     let notice = state.pending_swap_notice.take()?;
     if notice.to != current_version || notice.from == notice.to {
@@ -1361,7 +1347,7 @@ pub(crate) fn should_spawn_background_check(
 }
 
 /// Opportunistically spawn `flare update --background` without blocking the current command.
-pub fn maybe_spawn_background_update(config_auto: Option<bool>) {
+pub fn maybe_spawn_background_update(config_auto: Option<bool>, config_path: Option<&Path>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -1369,10 +1355,18 @@ pub fn maybe_spawn_background_update(config_auto: Option<bool>) {
         return;
     }
     let mut cmd = Command::new(&exe);
+    if let Some(path) = config_path {
+        cmd.arg("--config").arg(path);
+    }
     cmd.args(["update", "--background"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -1380,7 +1374,14 @@ pub fn maybe_spawn_background_update(config_auto: Option<bool>) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
-    let _ = cmd.spawn();
+    if let Ok(mut child) = cmd.spawn() {
+        #[cfg(unix)]
+        let _ = thread::spawn(move || {
+            let _ = child.wait();
+        });
+        #[cfg(not(unix))]
+        let _ = child;
+    }
 }
 
 /// Execute `flare update` (foreground or background) for the current executable.
@@ -1504,11 +1505,21 @@ where
                 latest: target_version,
             });
         }
-    } else if !options.force && current_version == target_version {
-        return Ok(UpdateOutcome::UpToDate {
-            current: current_version.to_owned(),
-            latest: target_version,
-        });
+    } else if !options.force {
+        let up_to_date = if options.version.is_none() {
+            match (parse_semver(current_version), parse_semver(&target_version)) {
+                (Some(cur_sv), Some(tgt_sv)) => tgt_sv <= cur_sv,
+                _ => current_version == target_version,
+            }
+        } else {
+            current_version == target_version
+        };
+        if up_to_date {
+            return Ok(UpdateOutcome::UpToDate {
+                current: current_version.to_owned(),
+                latest: target_version,
+            });
+        }
     }
 
     if options.check {
@@ -1598,7 +1609,7 @@ pub fn maybe_print_orbit_agent_note(home: &Path) {
         let agent_bin = home.join(".local/lib/flare-agent/flare");
         if agent_bin.is_file() {
             eprintln!(
-                "Note: an Orbit agent is installed at {}. Update paired agents with `flare orbit update`, or refresh a local agent with `flare agent install`.",
+                "Note: an Orbit agent is installed at {}. Refresh a local agent with `flare agent install`.",
                 agent_bin.display()
             );
         }
@@ -2028,6 +2039,48 @@ mod tests {
         cleanup_stale_backups_in(dir.path());
         assert!(keep.is_file());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn parse_pax_path_handles_multibyte_utf8_and_malformed_lengths() {
+        let value = "path=flare/café\n".as_bytes();
+        let mut total = value.len() + 2; // "NN "
+        while format!("{total} ").len() + value.len() != total {
+            total = format!("{total} ").len() + value.len();
+        }
+        let valid = [format!("{total} ").as_bytes(), value].concat();
+        assert_eq!(parse_pax_path(&valid).as_deref(), Some("flare/café"));
+        assert_eq!(parse_pax_path(b"2 path=a\n"), None);
+        assert_eq!(parse_pax_path(b"0 path=a\n"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_extracted_windows_replaces_files_and_sweeps_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("Flare");
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(install_root.join("licenses")).unwrap();
+        fs::create_dir_all(staged.join("licenses")).unwrap();
+        fs::write(install_root.join("flare.exe"), b"old-cli").unwrap();
+        fs::write(install_root.join("flare-app.exe"), b"old-app").unwrap();
+        fs::write(install_root.join("licenses/stale.txt"), b"stale").unwrap();
+        fs::write(staged.join("flare.exe"), b"new-cli").unwrap();
+        fs::write(staged.join("flare-app.exe"), b"new-app").unwrap();
+        fs::write(staged.join("licenses/PyTorch.txt"), b"bsd").unwrap();
+
+        apply_extracted_windows(&install_root, &staged, "0.7.11").unwrap();
+
+        assert_eq!(fs::read(install_root.join("flare.exe")).unwrap(), b"new-cli");
+        assert_eq!(
+            fs::read(install_root.join("flare-app.exe")).unwrap(),
+            b"new-app"
+        );
+        assert!(!install_root.join("licenses/stale.txt").exists());
+        assert_eq!(
+            fs::read(install_root.join("licenses/PyTorch.txt")).unwrap(),
+            b"bsd"
+        );
     }
 
     #[cfg(unix)]

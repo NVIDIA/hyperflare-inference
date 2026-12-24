@@ -83,8 +83,8 @@ fn allows_background_update(command: &cli::Command) -> bool {
             cli::CacheCommand::Download(dl) => !dl.hub.offline,
             _ => true,
         },
-        cli::Command::Plan(_)
-        | cli::Command::Inspect(_)
+        cli::Command::Plan(plan) => !plan.load.hub.offline,
+        cli::Command::Inspect(_)
         | cli::Command::Doctor(_)
         | cli::Command::Orbit(_)
         | cli::Command::Trust { .. }
@@ -164,12 +164,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .apply(&mut parsed, &matches, &home)
         .map_err(|error| error.to_string())?;
     self_update::cleanup_stale_backups();
+    let pending_swap_notice = if matches!(parsed.command, cli::Command::Run(_))
+        || (allows_non_run_swap_notice(&parsed.command) && std::io::stderr().is_terminal())
+    {
+        self_update::take_pending_swap_notice()
+    } else {
+        None
+    };
     if allows_background_update(&parsed.command) {
-        self_update::maybe_spawn_background_update(configuration.updates.auto);
+        self_update::maybe_spawn_background_update(
+            configuration.updates.auto,
+            parsed.config.as_deref(),
+        );
     }
     if allows_non_run_swap_notice(&parsed.command)
-        && std::io::stderr().is_terminal()
-        && let Some(notice) = self_update::take_pending_swap_notice()
+        && let Some(notice) = &pending_swap_notice
     {
         StartupProgress::stderr_rows()
             .ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
@@ -384,7 +393,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
-    if let Some(notice) = self_update::take_pending_swap_notice() {
+    if let Some(notice) = pending_swap_notice {
         progress.ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
     }
     #[cfg(unix)]

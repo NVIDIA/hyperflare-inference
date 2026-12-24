@@ -251,3 +251,55 @@ def test_install_sh_fails_closed_on_checksum_mismatch(tmp_path: pathlib.Path):
         assert "SHA-256 mismatch" in result.stderr
         assert not (bin_dir / "flare").exists()
         assert not (install_dir / "install.json").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="install.sh targets Linux")
+def test_install_sh_canonicalizes_relative_dirs_and_guards_uninstall(tmp_path: pathlib.Path):
+    releases = {"v0.8.0": (_build_release_tgz("0.8.0"), None)}
+    unowned = tmp_path / "unowned"
+    unowned.mkdir()
+    sentinel = unowned / "keep.txt"
+    sentinel.write_text("keep")
+
+    # Refuse to recursively delete a directory without installer install.json.
+    refused = subprocess.run(
+        [
+            "sh",
+            str(INSTALL_SH),
+            "--install-dir",
+            str(unowned),
+            "--uninstall",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert "missing installer install.json" in refused.stderr
+    assert sentinel.is_file()
+
+    # Relative --install-dir and --bin-dir must produce absolute symlinks and metadata.
+    with _ReleaseServer(releases, latest_tag="v0.8.0") as server:
+        subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--install-dir",
+                "./share/flare",
+                "--bin-dir",
+                "./bin",
+                "--release-base-url",
+                server.base_url,
+            ],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        bin_link = tmp_path / "bin/flare"
+        assert bin_link.is_symlink()
+        assert bin_link.readlink().is_absolute()
+        assert subprocess.check_output([str(bin_link), "--version"], text=True).strip() == "flare 0.8.0"
+        meta = json.loads((tmp_path / "share/flare/install.json").read_text())
+        assert pathlib.Path(meta["install_root"]).is_absolute()
+        assert pathlib.Path(meta["bin_link"]).is_absolute()
