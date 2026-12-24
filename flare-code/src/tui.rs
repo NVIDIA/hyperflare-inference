@@ -4235,17 +4235,18 @@ fn render_lane_thinking(
     if !thinking.expanded {
         return;
     }
-    let wrapped = wrap_plain_text(
+    let wrapped: Vec<&str> = composer_visual_row_slices(
         thinking.reasoning.trim(),
         nested_width.saturating_sub(4).max(12),
-    );
+    )
+    .collect();
     let start = wrapped.len().saturating_sub(MAX_FORK_SHELL_TAIL_LINES);
     for row in &wrapped[start..] {
         lines.push(Line::from(vec![
             Span::raw(nested_margin.clone()),
             Span::styled("  │ ", Style::default().fg(p.track)),
             Span::styled(
-                row.clone(),
+                (*row).to_owned(),
                 Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
             ),
         ]));

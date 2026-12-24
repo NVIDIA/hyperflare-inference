@@ -2687,11 +2687,13 @@ fn run_grep_with_cancel(
     if !rel_root.as_os_str().is_empty()
         && let Some(upper_dir) = canon_upper_for_resolve.as_deref()
         && let Err(err) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root)
-        && err.kind() == std::io::ErrorKind::NotFound
     {
-        return Err(format!(
-            "path {raw_path:?} does not exist inside the repository workspace"
-        ));
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Err(format!(
+                "path {raw_path:?} does not exist inside the repository workspace"
+            ));
+        }
+        return Err(format!("path {raw_path:?} cannot be searched: {err}"));
     }
 
     let mut accumulator = GrepAccumulator {
@@ -4016,6 +4018,53 @@ mod tests {
             "explicit grep on deleted overlay directory must error: {}",
             dir_res.content
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_explicit_path_on_overlay_symlink_escape_or_git_errors() {
+        let repo = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join(".git/config"), "needle git-secret\n").unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        let outside_dir = outside.path().join("ext_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        fs::write(&outside_file, "needle outside-secret\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_file, upper_dir.join("src/leak.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, upper_dir.join("src/ext_dir")).unwrap();
+        std::os::unix::fs::symlink("../../.git/config", upper_dir.join("src/gitcfg")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        for target in ["src/leak.txt", "src/ext_dir", "src/gitcfg"] {
+            let res = exec.grep("needle", Some(target), None, None, None).await;
+            assert!(
+                res.is_error && res.content.contains("cannot be searched"),
+                "explicit grep on {target} must error instead of reporting no matches: {}",
+                res.content
+            );
+        }
     }
 
     #[tokio::test]

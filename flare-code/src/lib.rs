@@ -1266,6 +1266,7 @@ impl AgentSession {
             )
             .await?;
             self.record = record;
+            self.persisted_revision = None;
             self.last_prompt_tokens = initial_tokens;
             self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         } else {

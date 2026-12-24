@@ -609,6 +609,7 @@ pub struct SessionStore {
     repo_dir: PathBuf,
 }
 
+#[cfg(test)]
 type BeforeManifestCommitHook<'a> = &'a dyn Fn(&Path) -> Result<(), StoreError>;
 
 impl SessionStore {
@@ -796,7 +797,7 @@ impl SessionStore {
         &self,
         record: &SessionRecord,
         delta: Option<(Option<&SessionRevision>, usize, usize)>,
-        before_manifest_commit: Option<BeforeManifestCommitHook<'_>>,
+        #[cfg(test)] before_manifest_commit: Option<BeforeManifestCommitHook<'_>>,
     ) -> Result<(PathBuf, SessionRevision), StoreError> {
         let manifest_path = self.record_path(&record.session_id)?;
         let lock_path = self.lock_path(&record.session_id)?;
@@ -839,45 +840,57 @@ impl SessionStore {
             ))
         });
 
-        let (old_generation_to_remove, new_generation_path, log_generation, log_bytes, appended_user_turns) =
-            if let Some((generation, base_bytes, base_user_turns, log_path, msg_base, cp_base)) =
-                try_append
-            {
-                let new_messages = &record.transcript_fallback[msg_base..];
-                let payload = encode_log_lines(new_messages, &record.checkpoints[cp_base..])?;
-                let appended = if payload.is_empty() {
-                    Ok(())
-                } else {
-                    self.append_log(&log_path, &payload)
-                };
-                match appended {
-                    Ok(()) => (
-                        None,
-                        None,
-                        generation,
-                        base_bytes + payload.len() as u64,
-                        Some(base_user_turns + user_turn_count(new_messages)),
-                    ),
-                    Err(_) => {
-                        let new_gen = generation.saturating_add(1);
-                        let (new_path, bytes) =
-                            self.write_generation_log(&record.session_id, new_gen, record)?;
-                        (Some(generation), Some(new_path), new_gen, bytes, None)
-                    }
-                }
+        let (
+            old_generation_to_remove,
+            new_generation_path,
+            append_rollback,
+            log_generation,
+            log_bytes,
+            appended_user_turns,
+        ) = if let Some((generation, base_bytes, base_user_turns, log_path, msg_base, cp_base)) =
+            try_append
+        {
+            let new_messages = &record.transcript_fallback[msg_base..];
+            let payload = encode_log_lines(new_messages, &record.checkpoints[cp_base..])?;
+            let appended = if payload.is_empty() {
+                Ok(())
             } else {
-                let prev_gen = current.as_ref().map(|m| m.log_generation);
-                let new_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
-                let (new_path, bytes) =
-                    self.write_generation_log(&record.session_id, new_gen, record)?;
-                (prev_gen, Some(new_path), new_gen, bytes, None)
+                self.append_log(&log_path, &payload)
             };
+            match appended {
+                Ok(()) => (
+                    None,
+                    None,
+                    (!payload.is_empty()).then_some((log_path, base_bytes)),
+                    generation,
+                    base_bytes + payload.len() as u64,
+                    Some(base_user_turns + user_turn_count(new_messages)),
+                ),
+                Err(_) => {
+                    let new_gen = generation.saturating_add(1);
+                    let (new_path, bytes) =
+                        self.write_generation_log(&record.session_id, new_gen, record)?;
+                    (Some(generation), Some(new_path), None, new_gen, bytes, None)
+                }
+            }
+        } else {
+            let prev_gen = current.as_ref().map(|m| m.log_generation);
+            let new_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
+            let (new_path, bytes) =
+                self.write_generation_log(&record.session_id, new_gen, record)?;
+            (prev_gen, Some(new_path), None, new_gen, bytes, None)
+        };
 
+        #[cfg(test)]
         if let Some(hook) = before_manifest_commit
             && let Err(err) = hook(&manifest_path)
         {
             if let Some(new_path) = new_generation_path {
                 let _ = fs::remove_file(new_path);
+            } else if let Some((log_path, base_bytes)) = append_rollback
+                && let Ok(file) = File::options().write(true).open(log_path)
+            {
+                let _ = file.set_len(base_bytes);
             }
             return Err(err);
         }
@@ -895,6 +908,10 @@ impl SessionStore {
         if let Err(err) = self.write_manifest(&manifest_path, &manifest) {
             if let Some(new_path) = new_generation_path {
                 let _ = fs::remove_file(new_path);
+            } else if let Some((log_path, base_bytes)) = append_rollback
+                && let Ok(file) = File::options().write(true).open(log_path)
+            {
+                let _ = file.set_len(base_bytes);
             }
             return Err(err);
         }
@@ -927,7 +944,12 @@ impl SessionStore {
         &self,
         record: &SessionRecord,
     ) -> Result<(PathBuf, SessionRevision), StoreError> {
-        self.save_locked(record, None, None)
+        self.save_locked(
+            record,
+            None,
+            #[cfg(test)]
+            None,
+        )
     }
 
     /// Appends only entries at or after `(message_base, checkpoint_base)` when the on-disk manifest
@@ -944,7 +966,12 @@ impl SessionStore {
         message_base: usize,
         checkpoint_base: usize,
     ) -> Result<(PathBuf, SessionRevision), StoreError> {
-        self.save_locked(record, Some((expected, message_base, checkpoint_base)), None)
+        self.save_locked(
+            record,
+            Some((expected, message_base, checkpoint_base)),
+            #[cfg(test)]
+            None,
+        )
     }
 
     /// Loads one persisted [`SessionRecord`] by `session_id`, validating every byte and entry count
