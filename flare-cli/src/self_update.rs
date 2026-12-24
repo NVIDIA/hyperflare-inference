@@ -479,10 +479,11 @@ fn validate_archive_relpath(raw: &str) -> Result<Option<PathBuf>, Failure> {
         }
         rel.push(segment);
     }
-    if matches!(
-        rel.to_str(),
-        Some("install.json" | "update-state.json" | ".update.lock")
-    ) {
+    if rel.to_str().is_some_and(|s| {
+        s.eq_ignore_ascii_case("install.json")
+            || s.eq_ignore_ascii_case("update-state.json")
+            || s.eq_ignore_ascii_case(".update.lock")
+    }) {
         return Err(format!("archive entry {raw:?} collides with installer metadata").into());
     }
     for comp in rel.components() {
@@ -1283,6 +1284,13 @@ fn apply_extracted_windows(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn cleanup_stale_backups_locked(install_root: &Path) {
+    if let Ok(Some(_lock)) = UpdateLock::try_acquire(install_root) {
+        cleanup_stale_backups_in(install_root);
+    }
+}
+
 /// Remove any stale `*.old.exe` backups left behind by an earlier Windows self-update.
 pub fn cleanup_stale_backups() {
     #[cfg(windows)]
@@ -1290,7 +1298,7 @@ pub fn cleanup_stale_backups() {
         if let Ok(exe) = std::env::current_exe()
             && let Some((root, _)) = discover_install(&exe)
         {
-            cleanup_stale_backups_in(&root);
+            cleanup_stale_backups_locked(&root);
         }
     }
 }
@@ -1448,6 +1456,7 @@ where
         }
     }
 
+    let previous_last_check = state.last_check_unix;
     let result = perform_update_locked(
         &install_root,
         &mut meta,
@@ -1460,6 +1469,9 @@ where
     );
 
     if options.background && result.is_err() {
+        // Restore prior check timestamp so AUTO_ERROR_BACKOFF_SECS governs retries
+        // instead of the longer AUTO_CHECK_COOLDOWN_SECS window.
+        state.last_check_unix = previous_last_check;
         state.last_error_unix = Some(now);
         let _ = write_json_atomic(&update_state_path(&install_root), &state);
     }
@@ -1861,6 +1873,11 @@ mod tests {
         let evil_zip = build_zip(&[("flare/../evil.exe", &cli, false)]);
         let evil_dest = dir.path().join("evil");
         assert!(extract_zip_to_dir(&evil_zip, &evil_dest, "x86_64").is_err());
+
+        // Case-insensitive installer metadata collision fails closed.
+        let meta_zip = build_zip(&[("flare/INSTALL.JSON", b"{}", false)]);
+        let meta_dest = dir.path().join("meta-collision");
+        assert!(extract_zip_to_dir(&meta_zip, &meta_dest, "x86_64").is_err());
     }
 
     #[test]
@@ -2036,6 +2053,67 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn background_post_tag_failure_uses_error_backoff_not_check_cooldown() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_old = install_root.join("versions/0.7.11");
+        fs::create_dir_all(&v_old).unwrap();
+        fs::write(v_old.join("flare"), fake_elf(std::env::consts::ARCH, b"old")).unwrap();
+        symlink("versions/0.7.11", install_root.join("current")).unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: DEFAULT_RELEASE_REPO.into(),
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "0.7.11".into(),
+        };
+        write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
+
+        let asset_name = asset_name_for_platform("linux", std::env::consts::ARCH).unwrap();
+        let tgz = build_tgz(&[("flare/flare", &fake_elf(std::env::consts::ARCH, b"new"))]);
+        let bad_sums = format!("{}  {asset_name}\n", "00".repeat(32));
+        let (base_url, server) = spawn_release_server("v0.8.0", asset_name, tgz, Some(bad_sums), 3);
+
+        let exe = install_root.join("current/flare");
+        let err = run_update_with_base(
+            &exe,
+            "0.7.11",
+            &base_url,
+            &UpdateOptions {
+                background: true,
+                ..Default::default()
+            },
+            None,
+            |_| Ok("0.8.0".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        server.join().unwrap();
+
+        assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+        let state = read_update_state(&install_root);
+        let err_ts = state.last_error_unix.expect("last_error_unix must be recorded");
+        assert_eq!(state.last_check_unix, None);
+        assert!(!should_spawn_background_check(
+            &exe,
+            "0.7.11",
+            None,
+            err_ts + AUTO_ERROR_BACKOFF_SECS - 1
+        ));
+        assert!(should_spawn_background_check(
+            &exe,
+            "0.7.11",
+            None,
+            err_ts + AUTO_ERROR_BACKOFF_SECS
+        ));
+    }
+
     #[test]
     fn cleanup_stale_backups_sweeps_only_old_exe_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -2043,7 +2121,15 @@ mod tests {
         let stale = dir.path().join("flare.0.7.11.42.abcd.old.exe");
         fs::write(&keep, b"live").unwrap();
         fs::write(&stale, b"old").unwrap();
-        cleanup_stale_backups_in(dir.path());
+
+        // While UpdateLock is held, concurrent startup cleanup must leave rollback backups alone.
+        let lock = UpdateLock::try_acquire(dir.path()).unwrap().unwrap();
+        cleanup_stale_backups_locked(dir.path());
+        assert!(keep.is_file());
+        assert!(stale.is_file());
+
+        drop(lock);
+        cleanup_stale_backups_locked(dir.path());
         assert!(keep.is_file());
         assert!(!stale.exists());
     }
