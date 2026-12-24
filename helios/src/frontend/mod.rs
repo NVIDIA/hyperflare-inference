@@ -1207,9 +1207,27 @@ const NON_FORMATTING_TEMPLATE_KEYS: &[&str] = &[
     "response_format",
 ];
 
+/// Options published chat templates read to decide whether reasoning before the last user message
+/// stays in the prompt. A template that offers no such choice ignores both.
+const RETAINED_REASONING_OPTIONS: [(&str, bool); 2] = [
+    ("preserve_thinking", true),
+    ("truncate_history_thinking", false),
+];
+
 impl Frontend {
     pub fn prompt_encoder(&self) -> PromptEncoder {
         self.prompt_encoder
+    }
+    /// Sets the chat-template options that keep reasoning in completed assistant turns.
+    ///
+    /// Native encoders have no such option and reject unknown ones, so only a Jinja chat template
+    /// receives them.
+    pub fn retain_reasoning_history(&self, options: &mut Map<String, Json>) {
+        if self.prompt_encoder == PromptEncoder::Jinja {
+            for (name, value) in RETAINED_REASONING_OPTIONS {
+                options.insert(name.into(), value.into());
+            }
+        }
     }
     pub fn with_template_encoding(mut self, encoding: TemplateEncoding) -> Self {
         self.template_encoding = encoding;

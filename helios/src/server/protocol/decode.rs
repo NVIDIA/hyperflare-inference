@@ -2714,6 +2714,35 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn native_encoders_render_continuations_without_chat_template_options() {
+        let conversation = [json!({"role":"user","content":"Hi"})];
+        for (encoder, frontend) in [
+            (
+                PromptEncoder::DeepseekV4,
+                native(PromptEncoder::DeepseekV4).0,
+            ),
+            (
+                PromptEncoder::DeepseekV41,
+                native(PromptEncoder::DeepseekV41).0,
+            ),
+            (PromptEncoder::TmlV0, tml_frontend(true)),
+        ] {
+            let mut options = serde_json::Map::new();
+            frontend.retain_reasoning_history(&mut options);
+            frontend
+                .render_chat(&conversation, &options)
+                .unwrap_or_else(|error| panic!("{encoder:?} rejects {options:?}: {error}"));
+
+            // A chat-template option reaching one of these encoders would fail every turn.
+            options.insert("preserve_thinking".into(), true.into());
+            assert!(
+                frontend.render_chat(&conversation, &options).is_err(),
+                "{encoder:?}"
+            );
+        }
+    }
+
+    #[test]
     fn responses_tool_result_is_error_matches_chat_and_messages_across_prompt_encoders() {
         let tml_frontend = tml_frontend(true);
         let jinja_template = concat!(

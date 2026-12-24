@@ -23,6 +23,7 @@ use crate::server::{
     router,
 };
 use axum::http::StatusCode;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -2199,6 +2200,262 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
     server_task.abort();
     let _ = server_task.await;
     worker_thread.join().unwrap();
+}
+
+/// `GRPC_TOOL_TEMPLATE` variant that renders reasoning before the last user message only while
+/// `keep` holds.
+fn reasoning_dropping_template(keep: &str) -> String {
+    let template = GRPC_TOOL_TEMPLATE
+        .replacen(
+            "{% for m in messages %}",
+            concat!(
+                "{% set ns = namespace(last_user=-1) %}{% for m in messages %}",
+                "{% if m.role == 'user' %}{% set ns.last_user = loop.index0 %}{% endif %}{% endfor %}",
+                "{% for m in messages %}"
+            ),
+            1,
+        )
+        .replacen(
+            "{% if m.reasoning_content %}",
+            &format!("{{% if m.reasoning_content and ({keep} or loop.index0 > ns.last_user) %}}"),
+            1,
+        );
+    assert!(template.contains("ns.last_user = loop.index0") && template.contains(keep));
+    template
+}
+
+#[tokio::test]
+async fn forks_that_add_a_user_message_keep_the_reasoning_a_template_drops_by_default() {
+    for (keep, has_option) in [
+        ("not (truncate_history_thinking | default(true))", true),
+        ("(preserve_thinking | default(false))", true),
+        ("false", false),
+    ] {
+        let mut fixture = grpc_tool_fixture();
+        let (frontend, eos) = chatml_frontend(&reasoning_dropping_template(keep));
+        fixture.frontend = frontend;
+        fixture.config.eos_token_ids = vec![eos];
+        let (addr, frontend, receiver, server_task) = spawn_grpc_http_server_from(
+            fixture,
+            None,
+            vec!["grpc-reasoning-history".into()],
+            true,
+            None,
+        )
+        .await;
+
+        let prompts: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+        let captured = prompts.clone();
+        let worker_frontend = frontend.clone();
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop_bg = worker_stop.clone();
+        let worker = std::thread::spawn(move || {
+            let mut replies = [
+                "<think>first plan</think><tool_call><function=scout><parameter=q>a</parameter></function></tool_call>",
+                "<think>second plan</think><tool_call><function=scout><parameter=q>b</parameter></function></tool_call>",
+                "<think>fork plan</think><tool_call><function=shell><parameter=q>ls</parameter></function></tool_call>",
+                "<think>wrap up</think>Done.",
+            ]
+            .into_iter();
+            while !worker_stop_bg.load(Ordering::Acquire) {
+                let mut group = match receiver.recv_timeout(Duration::from_millis(20)) {
+                    Ok(WorkerMessage::Text(group)) => group,
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let incoming = group.remove(0);
+                let prompt = incoming.prompt.tokens.clone();
+                let prompt_tokens = prompt.len();
+                captured.lock().unwrap().push(prompt);
+                let reply = if incoming.prompt.prefill_only {
+                    Vec::new()
+                } else {
+                    worker_frontend
+                        .encode(replies.next().unwrap(), false)
+                        .unwrap()
+                };
+                if let Some(admission) = incoming.admission.lock().unwrap().take() {
+                    let _ = admission.send(Ok(()));
+                }
+                if let Some(first_token) = incoming.first_token.take() {
+                    let _ = first_token.send(Ok(prompt_tokens as u64));
+                }
+                let generated_tokens = reply.len() as u32;
+                for token in reply {
+                    let _ = incoming.events.blocking_send(GenerationEvent::Token(token));
+                }
+                let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                    prompt_tokens,
+                    generated_tokens,
+                    reused_prompt_tokens: 0,
+                    reason: "stop",
+                    termination: crate::output::Termination::Eos,
+                    stop_sequence: None,
+                });
+            }
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client = ContinuationServiceClient::new(channel);
+        let tool = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            parameters_json:
+                json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]})
+                    .to_string(),
+            strict: false,
+        };
+        let tool_result = |id: &str, name: &str| ConversationMessage {
+            role: Role::Tool as i32,
+            parts: vec![MessagePart {
+                part: Some(message_part::Part::ToolResult(ToolResultPart {
+                    id: id.into(),
+                    name: name.into(),
+                    content: "active".into(),
+                    is_error: false,
+                    image_urls: Vec::new(),
+                })),
+            }],
+            phase: String::new(),
+        };
+        let run_turn = |parent: String, delta_messages: Vec<ConversationMessage>| {
+            let mut client = client.clone();
+            async move {
+                let start = SessionClientEvent {
+                    event: Some(session_client_event::Event::Start(StartTurn {
+                        parent_continuation_id: parent,
+                        delta_messages,
+                        max_output_tokens: Some(256),
+                        require_exact_prefix: true,
+                        ..Default::default()
+                    })),
+                };
+                let outbound =
+                    futures_util::stream::iter([start]).chain(futures_util::stream::pending());
+                let mut events = client.session(outbound).await.unwrap().into_inner();
+                let mut call_id = String::new();
+                while let Some(event) = events.message().await.unwrap() {
+                    match event.event.unwrap() {
+                        session_server_event::Event::ToolCallDelta(call) if call.completed => {
+                            call_id = call.id;
+                        }
+                        session_server_event::Event::Completed(done) => {
+                            return Ok((done.continuation.unwrap().continuation_id, call_id));
+                        }
+                        session_server_event::Event::Error(error) => {
+                            return Err(format!("{}: {}", error.code, error.message));
+                        }
+                        _ => {}
+                    }
+                }
+                Err("session ended before the turn completed".into())
+            }
+        };
+
+        let root = client
+            .clone()
+            .create_continuation(CreateContinuationRequest {
+                messages: vec![user_msg("Root")],
+                tools: vec![tool("scout"), tool("shell")],
+                prefill: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .continuation_id;
+        let (first, call) = run_turn(root, vec![user_msg("Fix the bug")]).await.unwrap();
+        let (second, call) = run_turn(first, vec![tool_result(&call, "scout")])
+            .await
+            .unwrap();
+
+        // A fork closes the pending call and opens its assignment with a user message.
+        let fork = run_turn(
+            second,
+            vec![tool_result(&call, "scout"), user_msg("Your assignment")],
+        )
+        .await;
+        if !has_option {
+            // A template that always drops earlier reasoning cannot extend the parent's tokens.
+            let error = fork.unwrap_err();
+            assert!(
+                error.starts_with("failed_precondition: exact continuation prefix violated"),
+                "{error}"
+            );
+            worker_stop.store(true, Ordering::Release);
+            server_task.abort();
+            let _ = server_task.await;
+            worker.join().unwrap();
+            continue;
+        }
+        let (fork, call) = fork.unwrap_or_else(|error| panic!("{keep}: fork rejected: {error}"));
+
+        // Tool output streamed through `Append` renders the same history as the turn after it.
+        let appended = client
+            .clone()
+            .append(futures_util::stream::iter([
+                AppendRequest {
+                    payload: Some(append_request::Payload::Header(AppendHeader {
+                        parent_continuation_id: fork,
+                        role: Role::Tool as i32,
+                        tool_call_id: call,
+                        tool_name: "shell".into(),
+                        ..Default::default()
+                    })),
+                },
+                AppendRequest {
+                    payload: Some(append_request::Payload::Chunk(AppendChunk {
+                        text: "calculator.py".into(),
+                        flush_prefill: false,
+                    })),
+                },
+            ]))
+            .await
+            .unwrap()
+            .into_inner()
+            .continuation
+            .unwrap()
+            .continuation_id;
+        run_turn(appended, Vec::new())
+            .await
+            .unwrap_or_else(|error| panic!("{keep}: turn after Append rejected: {error}"));
+
+        worker_stop.store(true, Ordering::Release);
+        server_task.abort();
+        let _ = server_task.await;
+        worker.join().unwrap();
+
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 6, "{keep}");
+        // The first user message replaces the assistant header that ends the root prompt.
+        for (index, pair) in prompts.windows(2).enumerate().skip(1) {
+            assert!(
+                pair[1].starts_with(&pair[0]),
+                "{keep}: prompt {} rewrote its parent",
+                index + 1
+            );
+        }
+        let last = frontend.decode(&prompts[5], false).unwrap();
+        for plan in ["first plan", "second plan", "fork plan"] {
+            assert!(last.contains(plan), "{keep}: {plan:?} missing from {last}");
+        }
+
+        // A render that names no option, as HTTP requests do, keeps the template's own default.
+        let history = [
+            json!({"role":"user","content":"Fix the bug"}),
+            json!({"role":"assistant","reasoning_content":"first plan","content":"Done."}),
+            json!({"role":"user","content":"Next"}),
+        ];
+        let default = frontend
+            .render_chat(&history, &serde_json::Map::new())
+            .unwrap();
+        let default = frontend.decode(&default.token_ids, false).unwrap();
+        assert!(!default.contains("first plan"), "{keep}: {default}");
+    }
 }
 
 #[tokio::test]

@@ -887,13 +887,9 @@ impl ContinuationService for ContinuationsGrpc {
             .resolve_core_parameters(&core_parameters)
             .map_err(|e| map_error_to_status(&e))?;
 
-        let mut template_options = serde_json::Map::new();
-        set_turn_reasoning_effort(
-            &self.state.frontend,
-            &mut template_options,
-            req.reasoning_effort.as_deref(),
-        )
-        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let template_options =
+            continuation_template_options(&self.state.frontend, req.reasoning_effort.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let (consumed_tokens, prefix, prompt_tokens, conditioning, prefix_boundary_tokens) =
             if req.prefill {
@@ -1122,9 +1118,8 @@ impl ContinuationService for ContinuationsGrpc {
         let template_options = if let Some(parent_rec) = parent.as_ref() {
             parent_rec.template_options.clone()
         } else {
-            let mut options = serde_json::Map::new();
-            request::insert_default_reasoning_effort(&self.state.frontend, &mut options);
-            options
+            continuation_template_options(&self.state.frontend, None)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?
         };
 
         let build_messages = |text: &str| {
@@ -1850,6 +1845,20 @@ pub(super) fn set_turn_reasoning_effort(
     frontend.check_reasoning_effort(template)
 }
 
+/// Template options for every prompt of a continuation lineage.
+///
+/// A child continuation extends the exact tokens its parent prefilled, so reasoning stays in the
+/// prompt after a later user message even where the chat template drops it by default.
+fn continuation_template_options(
+    frontend: &crate::frontend::Frontend,
+    reasoning_effort: Option<&str>,
+) -> crate::Result<serde_json::Map<String, Value>> {
+    let mut options = serde_json::Map::new();
+    frontend.retain_reasoning_history(&mut options);
+    set_turn_reasoning_effort(frontend, &mut options, reasoning_effort)?;
+    Ok(options)
+}
+
 async fn run_session_turn(
     state: Arc<HttpState>,
     start: StartTurn,
@@ -1987,16 +1996,15 @@ async fn run_session_turn(
         }
     }
 
-    let mut effort_template = serde_json::Map::new();
-    if let Err(err) = set_turn_reasoning_effort(
-        &state.frontend,
-        &mut effort_template,
-        start.reasoning_effort.as_deref(),
-    ) {
-        let _ = emit_turn_error(&tx, "invalid_argument", err.to_string(), true).await;
-        return;
-    }
-    for (key, value) in &effort_template {
+    let template_options =
+        match continuation_template_options(&state.frontend, start.reasoning_effort.as_deref()) {
+            Ok(options) => options,
+            Err(err) => {
+                let _ = emit_turn_error(&tx, "invalid_argument", err.to_string(), true).await;
+                return;
+            }
+        };
+    for (key, value) in &template_options {
         template.insert(key.clone(), value.clone());
     }
 
@@ -2463,7 +2471,7 @@ async fn run_session_turn(
                     tools: stored_tools,
                     core_parameters,
                     cache_salt,
-                    template_options: effort_template,
+                    template_options,
                     consumed_tokens: final_prompt_tokens as u64 + u64::from(generated_tokens),
                     model_id: model.config().model_id.clone(),
                     prefix: next_prefix,
