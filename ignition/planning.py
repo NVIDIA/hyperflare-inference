@@ -259,6 +259,11 @@ class Plan:
         return len(self.gpus)
 
     @property
+    def worker_sm_count(self) -> int:
+        """Persistent-worker SM count reserved by the recipe for this plan (0 when none)."""
+        return self.recipe.declared_worker_sm_count(self)
+
+    @property
     def parameter_context(self) -> ParameterContext:
         from ignition.preparation.core_snapshot import current_lcm_shards
 

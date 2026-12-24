@@ -1198,8 +1198,10 @@ class HostRendezvous(_RendezvousBase):
                 from .core_snapshot import _OPTIONS
 
                 active_options = _OPTIONS.get()
+                worker_sm_count = 0 if core_storage is None else getattr(core_storage, "worker_sm_count", 0)
                 assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": prepare,
-                              "exporting": core_storage is not None, "export_options": active_options}
+                              "exporting": core_storage is not None, "export_options": active_options,
+                              "worker_sm_count": worker_sm_count}
                 for control in controls:
                     send_assignment(control, assignment)
                 dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
@@ -1793,7 +1795,16 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 recorder = ModuleImages()
                 with recorder:
                     torch.cuda.set_device(0)
-                    storage = CoreStorage(rank=rank, world=world, device=0, local_ranks=1)
+                    peer_worker_sm_count = assignment.get("worker_sm_count", 0)
+                    if peer_worker_sm_count is None:
+                        peer_worker_sm_count = 0
+                    storage = CoreStorage(
+                        rank=rank,
+                        world=world,
+                        device=0,
+                        local_ranks=1,
+                        worker_sm_count=peer_worker_sm_count,
+                    )
                     with storage:
                         model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress,
                                         core_storage=storage)

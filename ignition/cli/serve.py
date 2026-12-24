@@ -1078,7 +1078,11 @@ def _export_hosts(args, *, destination=None, weight_source=None):
         recorder = ModuleImages()
         with recorder:
             torch.cuda.set_device(0)
-            storage = CoreStorage(world=plan.world_size, local_ranks=1)
+            storage = CoreStorage(
+                world=plan.world_size,
+                local_ranks=1,
+                worker_sm_count=getattr(plan, "worker_sm_count", 0),
+            )
             with storage:
                 prepared = model.recipe.prepare(
                     model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
@@ -1166,7 +1170,10 @@ def _prepare(args, *, destination=None, weight_source=None):
                 from ignition.preparation.core_storage import CoreStorage
 
                 torch.cuda.set_device(0)
-                storage = CoreStorage(world=plan.world_size)
+                storage = CoreStorage(
+                    world=plan.world_size,
+                    worker_sm_count=getattr(plan, "worker_sm_count", 0),
+                )
                 preparation_options["core_storage"] = storage
                 with storage:
                     prepared = prepare_recipe(
@@ -1320,7 +1327,10 @@ def debug_serve(args) -> int:
         from ignition.preparation.core_storage import CoreStorage
 
         torch.cuda.set_device(0)
-        storage = CoreStorage(world=plan.world_size)
+        storage = CoreStorage(
+            world=plan.world_size,
+            worker_sm_count=getattr(plan, "worker_sm_count", 0),
+        )
         preparation_options["core_storage"] = storage
     elif rendezvous is not None:
         preparation_options["ranks"] = rendezvous

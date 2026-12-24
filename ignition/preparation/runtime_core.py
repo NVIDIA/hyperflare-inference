@@ -471,6 +471,17 @@ def _publisher_metadata(publisher):
     return None if publisher is None else publisher.native_request
 
 
+def _warn_export(message: str, *, progress=None) -> None:
+    import warnings
+
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    console = getattr(progress, "console", None)
+    if console is not None:
+        console.print(f"Warning: {message}", style="yellow", highlight=False)
+    elif progress is not None:
+        progress(f"warning: {message}")
+
+
 def export_model(prepared, images, storage, path, *, options, progress=None, publisher=None, bundle_only=False,
                  sources=False):
     """Hand captured handles and preparation metadata to the native exporter."""
@@ -573,13 +584,27 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         and isinstance(model_contract.get("cache"), dict)
         and bool(model_contract["cache"].get("codec_layout"))
     )
-    if has_codec_layout:
-        from .kv_codec import (
-            GPU_CODEC_MODULE_NAME,
-            codec_sm_headroom_warning,
-            compile_gpu_codec_cubin,
-            query_codec_sm_partition_budget,
+    workers = getattr(prepared, "persistent_workers", ())
+    worker_sm_count = max((worker.worker_sm_count for worker in workers), default=0)
+    worker_names = frozenset(worker.name for worker in workers)
+    declared_worker_sm_count = getattr(storage, "worker_sm_count", 0)
+    if declared_worker_sm_count is None:
+        declared_worker_sm_count = 0
+    if declared_worker_sm_count > 0 and declared_worker_sm_count != worker_sm_count:
+        raise ValueError(
+            f"CoreStorage declared worker_sm_count={declared_worker_sm_count} for preparation, "
+            f"but exported persistent_workers require {worker_sm_count} SMs; "
+            "keep Recipe.worker_sm_count aligned with PersistentWorker.worker_sm_count"
         )
+    if declared_worker_sm_count == 0 and worker_sm_count > 0:
+        _warn_export(
+            f"exported persistent_workers require worker_sm_count={worker_sm_count}, "
+            "but CoreStorage prepared with worker_sm_count=0 so tuning and capture did not "
+            "reserve the persistent worker SM partition; declare Recipe.worker_sm_count on the recipe",
+            progress=progress,
+        )
+    if has_codec_layout:
+        from .kv_codec import GPU_CODEC_MODULE_NAME, compile_gpu_codec_cubin
 
         cubin_path = compile_gpu_codec_cubin(
             device=storage.device,
@@ -594,33 +619,33 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             cache_copy["codec_layout"] = layout_copy
             contract_copy["cache"] = cache_copy
             server = {**server, "model_contract": contract_copy}
-        workers = getattr(prepared, "persistent_workers", ())
-        worker_sm_count = max((worker.worker_sm_count for worker in workers), default=0)
-        worker_names = frozenset(worker.name for worker in workers)
-        codec_budget = query_codec_sm_partition_budget(
+    if has_codec_layout or worker_sm_count > 0:
+        from .kv_codec import codec_sm_headroom_warning, query_codec_sm_partition_budget
+
+        partition_budget = query_codec_sm_partition_budget(
             storage.device,
             worker_sm_count=worker_sm_count,
+            reserve_codec=has_codec_layout,
         )
-        if codec_budget is None:
+        if partition_budget is None:
+            if has_codec_layout and worker_sm_count > 0:
+                target_desc = "persistent worker and bundled GPU KV codec"
+            elif has_codec_layout:
+                target_desc = "bundled GPU KV codec"
+            else:
+                target_desc = "persistent worker"
             headroom_warning = (
                 f"could not query CUDA SM resource partition geometry for device {storage.device!r}; "
-                "bundled GPU KV codec min_compute_sms headroom was not verified"
+                f"{target_desc} min_compute_sms headroom was not verified"
             )
         else:
             headroom_warning = codec_sm_headroom_warning(
                 prepared.graphs,
-                codec_budget,
+                partition_budget,
                 worker_graphs=worker_names,
             )
         if headroom_warning is not None:
-            import warnings
-
-            warnings.warn(headroom_warning, RuntimeWarning, stacklevel=2)
-            console = getattr(progress, "console", None)
-            if console is not None:
-                console.print(f"Warning: {headroom_warning}", style="yellow", highlight=False)
-            elif progress is not None:
-                progress(f"warning: {headroom_warning}")
+            _warn_export(headroom_warning, progress=progress)
     execution_manifest = prepared.export_manifest()
     server = _populate_default_text_outputs(server, execution_manifest)
     request = dict(path=str(path), context=context, rank=storage.rank, granularity=storage.granularity,
