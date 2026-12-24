@@ -668,9 +668,11 @@ pub(crate) mod host_wait {
                 load() != old
             }
             WaitMode::Pause => {
-                // Every production caller gates on `has_hw_wait()`, so `Pause` is never entered
-                // on production wait paths. Yield cooperatively rather than busy-spinning so even
-                // an un-gated or test call on a hypervisor/legacy CPU cannot starve other threads.
+                // Callers gate on `has_hw_wait()`, so steady-state waits avoid this arm, but a
+                // caller that read `has_hw_wait() == true` before `WAITPKG_BREAKER` tripped can
+                // enter `Pause` transiently before observing `false` on its next check. Yield
+                // cooperatively rather than busy-spinning so transient post-trip, un-gated, or test
+                // calls on a hypervisor/legacy CPU cannot starve other threads.
                 std::thread::yield_now();
                 load() != old
             }
