@@ -242,10 +242,12 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `glob` base, and merged-view `.gitignore`/`.ignore`/exclude filtering across
   both layers, pruning `.git/` and build/boilerplate directories, scanning UTF-8
   text files up to `1 MiB` each—reporting explicit errors on unreadable, binary,
-  non-UTF-8, or oversized direct-file targets—supporting literal multi-term or explicit
-  `regex: true` line queries, merging nearby matches into numbered hunks, and
-  bounded at `max_hunks <= 10`, `context_lines <= 50`, `10 KiB` total / `3 KiB`
-  per-hunk rendered output including headers, and a `2 s` wall-clock deadline),
+  non-UTF-8, or oversized direct-file targets—supporting literal multi-term
+  (up to `64` unique terms) or explicit `regex: true` line queries (up to
+  `4 KiB`, schema-capped at `1024` characters), merging nearby matches into
+  numbered hunks, and bounded at `max_hunks <= 10`, `context_lines <= 50`,
+  `10 KiB` total / `3 KiB` per-hunk rendered output including headers, and a
+  `2 s` wall-clock deadline),
   `view_image` on vision-capable
   cores (loading PNG/JPEG/WebP/GIF files overlay-aware inside worker workspaces,
   rejecting `.git/`, gating out-of-repo paths through `/v1/systemone`, and

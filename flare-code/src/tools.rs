@@ -84,6 +84,8 @@ pub const SEARCH_CODE_MAX_TOTAL_BYTES: usize = 10 * 1024;
 pub const SEARCH_CODE_MAX_HUNK_BYTES: usize = 3 * 1024;
 
 const SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
+const SEARCH_MAX_QUERY_BYTES: usize = 4 * 1024;
+const SEARCH_MAX_LITERAL_TERMS: usize = 64;
 const SEARCH_MAX_LINE_DISPLAY_CHARS: usize = 240;
 const SEARCH_MAX_HEADER_QUERY_CHARS: usize = 128;
 const SEARCH_MAX_WALKER_THREADS: usize = 4;
@@ -1051,7 +1053,7 @@ impl ToolExecutor {
     ) -> ToolOutcome {
         let dispatch_at = Instant::now();
         let hard_deadline = dispatch_at + limits.deadline;
-        let cooperative_headroom = Duration::from_millis(10).min(limits.deadline / 10);
+        let cooperative_headroom = Duration::from_millis(50).min(limits.deadline / 5);
         let cooperative_deadline =
             dispatch_at + limits.deadline.saturating_sub(cooperative_headroom);
 
@@ -1112,10 +1114,14 @@ impl ToolExecutor {
             );
         }
         let caller_timed_out = Arc::new(AtomicBool::new(false));
+        let candidate_files = Arc::new(AtomicU64::new(0));
+        let top_hunks: Arc<Mutex<TopHunks>> = Arc::new(Mutex::new(TopHunks::new(clamped_hunks)));
         let query_for_timeout = query_owned.clone();
         let path_for_timeout = path_owned.clone();
         let cancel_for_timeout = cancel.clone();
         let task_timed_out = Arc::clone(&caller_timed_out);
+        let task_candidate_files = Arc::clone(&candidate_files);
+        let task_top_hunks = Arc::clone(&top_hunks);
 
         let mut task = tokio::task::spawn_blocking(move || {
             run_search_code(SearchCodeRequest {
@@ -1130,6 +1136,8 @@ impl ToolExecutor {
                 limits,
                 deadline_at: cooperative_deadline,
                 caller_timed_out: task_timed_out,
+                candidate_files: task_candidate_files,
+                top_hunks: task_top_hunks,
                 cancel,
             })
         });
@@ -1159,15 +1167,65 @@ impl ToolExecutor {
                         limits.max_total_bytes,
                     );
                 }
-                let display_query =
-                    clamp_chars(&query_for_timeout, SEARCH_MAX_HEADER_QUERY_CHARS);
-                format_no_matches_outcome(
-                    &query_for_timeout,
-                    &display_query,
-                    &path_for_timeout,
-                    true,
-                    limits,
-                )
+                if task.is_finished() {
+                    return match task.await {
+                        Ok(Ok(outcome)) => outcome,
+                        Ok(Err(msg)) => {
+                            search_code_err_outcome(&summary_label, msg, limits.max_total_bytes)
+                        }
+                        Err(join_err) => search_code_err_outcome(
+                            &summary_label,
+                            format!("search_code task failed: {join_err}"),
+                            limits.max_total_bytes,
+                        ),
+                    };
+                }
+                let mut hunks_opt = None;
+                for _ in 0..16 {
+                    match top_hunks.try_lock() {
+                        Ok(mut guard) => {
+                            hunks_opt = Some(
+                                std::mem::replace(&mut *guard, TopHunks::new(0)).into_sorted(),
+                            );
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                            let mut guard = poisoned.into_inner();
+                            hunks_opt = Some(
+                                std::mem::replace(&mut *guard, TopHunks::new(0)).into_sorted(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                let matched_files = candidate_files.load(Ordering::Acquire) as usize;
+                if let Some(hunks) = hunks_opt {
+                    let distinct_files = hunks
+                        .iter()
+                        .map(|h| h.path.as_str())
+                        .collect::<HashSet<_>>()
+                        .len();
+                    format_search_code_outcome(
+                        &query_for_timeout,
+                        &path_for_timeout,
+                        clamped_hunks,
+                        limits,
+                        matched_files.max(distinct_files),
+                        hunks,
+                        true,
+                    )
+                } else {
+                    let display_query =
+                        clamp_chars(&query_for_timeout, SEARCH_MAX_HEADER_QUERY_CHARS);
+                    format_deadline_reached_outcome(
+                        &query_for_timeout,
+                        &display_query,
+                        &path_for_timeout,
+                        matched_files,
+                        limits,
+                    )
+                }
             }
         }
     }
@@ -1612,7 +1670,7 @@ const MAX_OVERLAY_SYMLINK_HOPS: usize = 40;
 
 fn path_has_git_segment(rel: &Path) -> bool {
     rel.components()
-        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
+        .any(|c| matches!(c, Component::Normal(seg) if seg.eq_ignore_ascii_case(".git")))
 }
 
 /// Resolves a symlink target found at `current_rel/link_name` strictly inside `canonical_upper`.
@@ -2656,7 +2714,7 @@ fn build_grep_lower_walker(
     overrides: Option<ignore::overrides::Override>,
     overlay_ignore: Arc<OverlayIgnoreEvaluator>,
     cancel: GrepCancel,
-) -> impl Iterator<Item = PathBuf> {
+) -> impl Iterator<Item = (PathBuf, PathBuf)> {
     let filter_root = root.to_path_buf();
     let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
@@ -2707,6 +2765,7 @@ fn build_grep_lower_walker(
             }
         });
     let root = root.to_path_buf();
+    let ignore_base = ignore_base.to_path_buf();
     let rel_base = rel_base.to_path_buf();
     builder.build().filter_map(move |entry| {
         let entry = entry.ok()?;
@@ -2717,11 +2776,15 @@ fn build_grep_lower_walker(
         if rel.as_os_str().is_empty() {
             return None;
         }
-        let repo_rel = rel_base.join(rel);
-        if path_has_git_segment(&repo_rel) || !glob_allows_file(overrides.as_ref(), &repo_rel) {
+        let display_rel = rel_base.join(rel);
+        let walk_rel = ignore_base.join(rel);
+        if path_has_git_segment(&display_rel)
+            || path_has_git_segment(&walk_rel)
+            || !glob_allows_file(overrides.as_ref(), &display_rel)
+        {
             return None;
         }
-        Some(repo_rel)
+        Some((display_rel, walk_rel))
     })
 }
 
@@ -3456,7 +3519,7 @@ fn build_grep_upper_walker(
     overrides: Option<ignore::overrides::Override>,
     overlay_ignore: Arc<OverlayIgnoreEvaluator>,
     cancel: GrepCancel,
-) -> impl Iterator<Item = PathBuf> {
+) -> impl Iterator<Item = (PathBuf, PathBuf)> {
     let filter_root = upper_root.to_path_buf();
     let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
@@ -3504,6 +3567,7 @@ fn build_grep_upper_walker(
             }
         });
     let upper_root = upper_root.to_path_buf();
+    let ignore_base = ignore_base.to_path_buf();
     let rel_base = rel_base.to_path_buf();
     builder.build().filter_map(move |entry| {
         let entry = entry.ok()?;
@@ -3514,11 +3578,15 @@ fn build_grep_upper_walker(
         if rel.as_os_str().is_empty() {
             return None;
         }
-        let repo_rel = rel_base.join(rel);
-        if path_has_git_segment(&repo_rel) || !glob_allows_file(overrides.as_ref(), &repo_rel) {
+        let display_rel = rel_base.join(rel);
+        let walk_rel = ignore_base.join(rel);
+        if path_has_git_segment(&display_rel)
+            || path_has_git_segment(&walk_rel)
+            || !glob_allows_file(overrides.as_ref(), &display_rel)
+        {
             return None;
         }
-        Some(repo_rel)
+        Some((display_rel, walk_rel))
     })
 }
 
@@ -3669,12 +3737,16 @@ fn run_grep_with_cancel(
         .line_number(true)
         .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
         .build();
-    let search_one = |rel: &Path,
+    let search_one = |display_rel: &Path,
+                      walk_rel: &Path,
                       lower_is_canonical_no_symlinks: bool,
                       accumulator: &mut GrepAccumulator,
                       searcher: &mut grep_searcher::Searcher|
      -> Result<(), String> {
-        if accumulator.stop || path_has_git_segment(rel) {
+        if accumulator.stop
+            || path_has_git_segment(display_rel)
+            || path_has_git_segment(walk_rel)
+        {
             return Ok(());
         }
         if cancel.is_cancelled() {
@@ -3688,18 +3760,18 @@ fn run_grep_with_cancel(
             target.canon_upper_root.as_deref(),
             target.upper_for_resolve.as_deref(),
             target.root_is_opaque,
-            rel,
+            walk_rel,
             lower_is_canonical_no_symlinks,
         )?;
         if !canon_read.is_file() {
             return Ok(());
         }
         let file = fs::File::open(&canon_read)
-            .map_err(|err| format!("failed to read {}: {err}", grep_display_path(rel)))?;
+            .map_err(|err| format!("failed to read {}: {err}", grep_display_path(display_rel)))?;
         let sink = GrepSink {
             accumulator,
             cancel,
-            display_path: grep_display_path(rel),
+            display_path: grep_display_path(display_rel),
             counted_file: false,
         };
         match searcher.search_reader(&matcher, CancellableReader { inner: file, cancel }, sink) {
@@ -3713,13 +3785,22 @@ fn run_grep_with_cancel(
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted && cancel.is_cancelled() => {
                 Err("grep search cancelled".into())
             }
-            Err(err) => Err(format!("failed to read {}: {err}", grep_display_path(rel))),
+            Err(err) => Err(format!(
+                "failed to read {}: {err}",
+                grep_display_path(display_rel)
+            )),
         }
     };
 
     if target.single_file.is_some() {
         if glob_allows_file(overrides.as_ref(), &target.rel_root) {
-            search_one(&target.rel_root, false, &mut accumulator, &mut searcher)?;
+            search_one(
+                &target.rel_root,
+                &target.walk_rel,
+                false,
+                &mut accumulator,
+                &mut searcher,
+            )?;
         }
     } else {
         let lower_walk_dir = if !target.opaque_ancestor {
@@ -3776,11 +3857,11 @@ fn run_grep_with_cancel(
             if cancel.is_cancelled() {
                 return Err("grep search cancelled".into());
             }
-            let (next_rel, from_lower_only) = match (
+            let (next_entry, from_lower_only) = match (
                 lower_iter.as_mut().and_then(|it| it.peek()),
                 upper_iter.as_mut().and_then(|it| it.peek()),
             ) {
-                (Some(l), Some(u)) => match l.cmp(u) {
+                (Some(l), Some(u)) => match l.0.cmp(&u.0) {
                     std::cmp::Ordering::Less => (lower_iter.as_mut().unwrap().next(), true),
                     std::cmp::Ordering::Greater => (upper_iter.as_mut().unwrap().next(), false),
                     std::cmp::Ordering::Equal => {
@@ -3792,11 +3873,16 @@ fn run_grep_with_cancel(
                 (None, Some(_)) => (upper_iter.as_mut().unwrap().next(), false),
                 (None, None) => break,
             };
-            let Some(rel) = next_rel else {
+            let Some((display_rel, walk_rel)) = next_entry else {
                 break;
             };
-            if let Err(err) = search_one(&rel, from_lower_only, &mut accumulator, &mut searcher)
-                && cancel.is_cancelled()
+            if let Err(err) = search_one(
+                &display_rel,
+                &walk_rel,
+                from_lower_only,
+                &mut accumulator,
+                &mut searcher,
+            ) && cancel.is_cancelled()
             {
                 return Err(err);
             }
@@ -4441,6 +4527,8 @@ struct SearchCodeRequest {
     limits: SearchLimits,
     deadline_at: Instant,
     caller_timed_out: Arc<AtomicBool>,
+    candidate_files: Arc<AtomicU64>,
+    top_hunks: Arc<Mutex<TopHunks>>,
     cancel: GrepCancel,
 }
 
@@ -4603,6 +4691,11 @@ fn build_query_term(raw: &str, multi_term: bool) -> QueryTerm {
 }
 
 fn compile_search_query(query: &str, use_regex: bool) -> Result<CompiledSearchQuery, String> {
+    if query.len() > SEARCH_MAX_QUERY_BYTES {
+        return Err(format!(
+            "search_code query exceeds maximum length of {SEARCH_MAX_QUERY_BYTES} bytes"
+        ));
+    }
     let want_test = SEARCH_WANT_TEST_RE.is_match(query);
     let want_doc = SEARCH_WANT_DOC_RE.is_match(query);
 
@@ -4656,6 +4749,12 @@ fn compile_search_query(query: &str, use_regex: bool) -> Result<CompiledSearchQu
         .collect();
     if raw_terms.is_empty() {
         return Err("query must contain at least one non-whitespace term".into());
+    }
+    if raw_terms.len() > SEARCH_MAX_LITERAL_TERMS {
+        return Err(format!(
+            "search_code query contains {} unique terms, exceeding the maximum of {SEARCH_MAX_LITERAL_TERMS}; narrow the query",
+            raw_terms.len()
+        ));
     }
     raw_terms.sort_by(|a, b| {
         let a_multi = a.len() >= 2;
@@ -5216,7 +5315,25 @@ fn score_match_line_base(
     let mut same_line_hits = 0usize;
     let mut term_mask = 0u64;
 
+    let prefilter_lower = compiled.terms.len() > 2;
+    let line_is_ascii = line_text.is_ascii();
+    if prefilter_lower {
+        line_lower = Some(line_text.to_ascii_lowercase());
+    }
+
     for (idx, term) in compiled.terms.iter().enumerate() {
+        let mut known_lower_hit = false;
+        if prefilter_lower {
+            let lower = line_lower
+                .as_deref()
+                .expect("initialized for multi-term prefilter");
+            if !term.word_only || line_is_ascii {
+                if !lower.contains(&term.lower) {
+                    continue;
+                }
+                known_lower_hit = true;
+            }
+        }
         let exact = term
             .word_re
             .as_ref()
@@ -5228,8 +5345,11 @@ fn score_match_line_base(
                 term_mask |= 1u64 << idx;
             }
         } else if !term.word_only {
-            let lower = line_lower.get_or_insert_with(|| line_text.to_ascii_lowercase());
-            if lower.contains(&term.lower) {
+            let matched_lower = known_lower_hit || {
+                let lower = line_lower.get_or_insert_with(|| line_text.to_ascii_lowercase());
+                lower.contains(&term.lower)
+            };
+            if matched_lower {
                 score += term.weight;
                 same_line_hits += 1;
                 if idx < 64 {
@@ -5464,9 +5584,12 @@ fn build_hunk_from_region(
             .iter()
             .map(|(_, row)| row.to_ascii_lowercase())
             .collect();
+        let joined_is_ascii = joined_lower.is_ascii();
         for term in &compiled.terms {
             if term.word_only {
-                if term.word_re.as_ref().is_some_and(|re| re.is_match(&joined_lower)) {
+                if (!joined_is_ascii || joined_lower.contains(&term.lower))
+                    && term.word_re.as_ref().is_some_and(|re| re.is_match(&joined_lower))
+                {
                     final_score += 10.0;
                 }
             } else if joined_lower.contains(&term.lower) {
@@ -5598,15 +5721,16 @@ fn scan_file_for_hunks(
     }
 
     let is_rust_file = rel_slash.ends_with(".rs");
-    let cfg_test_ranges = if is_rust_file {
-        match find_cfg_test_mod_ranges(&lines, deadline_at, Some(caller_timed_out), cancel) {
-            Ok(ranges) => ranges,
-            Err(ScanAbort::TimedOut) => return FileScanResult::TimedOut,
-            Err(ScanAbort::Cancelled) => return FileScanResult::Cancelled,
-        }
-    } else {
-        Vec::new()
-    };
+    let cfg_test_ranges =
+        if is_rust_file && !compiled.want_test && text.contains("#[cfg(test)]") {
+            match find_cfg_test_mod_ranges(&lines, deadline_at, Some(caller_timed_out), cancel) {
+                Ok(ranges) => ranges,
+                Err(ScanAbort::TimedOut) => return FileScanResult::TimedOut,
+                Err(ScanAbort::Cancelled) => return FileScanResult::Cancelled,
+            }
+        } else {
+            Vec::new()
+        };
     let (is_test_file, is_doc_file) = classify_test_or_doc(rel_slash);
     let rel_lower = rel_slash.to_ascii_lowercase();
     let path_bonus = compiled
@@ -6009,10 +6133,10 @@ fn maybe_scan_candidate_file(
         },
     ) {
         FileScanResult::Matched(hunks) => {
-            ctx.candidate_files.fetch_add(1, Ordering::Relaxed);
             if !hunks.is_empty() {
                 ctx.top_hunks.lock().unwrap().extend(hunks);
             }
+            ctx.candidate_files.fetch_add(1, Ordering::Release);
             WalkState::Continue
         }
         FileScanResult::TimedOut => {
@@ -6031,6 +6155,46 @@ fn maybe_scan_candidate_file(
     }
 }
 
+fn format_deadline_reached_outcome(
+    query: &str,
+    display_query: &str,
+    raw_path: &str,
+    matched_files: usize,
+    limits: SearchLimits,
+) -> ToolOutcome {
+    let display_path = clamp_chars(raw_path, 256);
+    let mut content = if matched_files > 0 {
+        format!(
+            "Search deadline ({}ms) reached for query {:?} in {} ({matched_files} matching files found).",
+            limits.deadline.as_millis(),
+            display_query,
+            display_path
+        )
+    } else {
+        format!(
+            "Search deadline ({}ms) reached before finding matches for query {:?} in {}.",
+            limits.deadline.as_millis(),
+            display_query,
+            display_path
+        )
+    };
+    if content.len() > limits.max_total_bytes {
+        let cut = floor_char_boundary(&content, limits.max_total_bytes);
+        content.truncate(cut);
+    }
+    debug_assert!(content.len() <= limits.max_total_bytes);
+    ToolOutcome {
+        content,
+        image_urls: Vec::new(),
+        is_error: false,
+        summary: format!("{} (deadline reached)", clamp_chars(query, 48)),
+        diff: None,
+        spill_log_path: None,
+        elapsed_ms: 0,
+        inspected_paths: Vec::new(),
+    }
+}
+
 fn format_no_matches_outcome(
     query: &str,
     display_query: &str,
@@ -6038,32 +6202,17 @@ fn format_no_matches_outcome(
     did_timeout: bool,
     limits: SearchLimits,
 ) -> ToolOutcome {
+    if did_timeout {
+        return format_deadline_reached_outcome(query, display_query, raw_path, 0, limits);
+    }
     let display_path = clamp_chars(raw_path, 256);
-    let timeout_note = if did_timeout {
-        format!(
-            " (search deadline {}ms reached)",
-            limits.deadline.as_millis()
-        )
-    } else {
-        String::new()
-    };
     let mut content = format!(
-        "No matches found for query {:?} in {}.{timeout_note}",
+        "No matches found for query {:?} in {}.",
         display_query, display_path
     );
     if content.len() > limits.max_total_bytes {
-        if timeout_note.len() <= limits.max_total_bytes {
-            let prefix_budget = limits.max_total_bytes - timeout_note.len();
-            let prefix = format!(
-                "No matches found for query {:?} in {}.",
-                display_query, display_path
-            );
-            let cut = floor_char_boundary(&prefix, prefix_budget);
-            content = format!("{}{timeout_note}", &prefix[..cut]);
-        } else {
-            let cut = floor_char_boundary(&content, limits.max_total_bytes);
-            content.truncate(cut);
-        }
+        let cut = floor_char_boundary(&content, limits.max_total_bytes);
+        content.truncate(cut);
     }
     debug_assert!(content.len() <= limits.max_total_bytes);
     ToolOutcome {
@@ -6137,8 +6286,8 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
 
     let timed_out = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
-    let candidate_files = Arc::new(AtomicU64::new(0));
-    let top_hunks: Arc<Mutex<TopHunks>> = Arc::new(Mutex::new(TopHunks::new(req.max_hunks)));
+    let candidate_files = req.candidate_files;
+    let top_hunks = req.top_hunks;
 
     if let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out.as_ref()), &req.cancel)
     {
@@ -6163,10 +6312,10 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                 },
             ) {
                 FileScanResult::Matched(hunks) => {
-                    candidate_files.fetch_add(1, Ordering::Relaxed);
                     if !hunks.is_empty() {
                         top_hunks.lock().unwrap().extend(hunks);
                     }
+                    candidate_files.fetch_add(1, Ordering::Release);
                 }
                 FileScanResult::NoMatches => {}
                 FileScanResult::TimedOut => {
@@ -6259,15 +6408,18 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                     .follow_links(false)
                     .threads(threads)
                     .filter_entry(move |entry| {
-                        if filter_cancel.is_cancelled() {
+                        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                        if filter_cancelled.load(Ordering::Relaxed) || filter_cancel.is_cancelled()
+                        {
                             filter_cancelled.store(true, Ordering::Relaxed);
-                            return false;
+                            return !is_dir;
                         }
-                        if filter_caller_timed_out.load(Ordering::Relaxed)
+                        if filter_timed_out.load(Ordering::Relaxed)
+                            || filter_caller_timed_out.load(Ordering::Relaxed)
                             || Instant::now() >= deadline_at
                         {
                             filter_timed_out.store(true, Ordering::Relaxed);
-                            return false;
+                            return !is_dir;
                         }
                         let Ok(rel) = entry.path().strip_prefix(&filter_lower_dir) else {
                             return true;
@@ -6280,7 +6432,6 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                         if path_has_git_segment(&display_rel) || path_has_git_segment(&ignore_rel) {
                             return false;
                         }
-                        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
                         if is_dir {
                             let name = entry.file_name();
                             if is_always_ignored_dir_name(name) {
@@ -6310,11 +6461,11 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                             Ok(ignored) => !ignored,
                             Err(ScanAbort::TimedOut) => {
                                 filter_timed_out.store(true, Ordering::Relaxed);
-                                false
+                                !is_dir
                             }
                             Err(ScanAbort::Cancelled) => {
                                 filter_cancelled.store(true, Ordering::Relaxed);
-                                false
+                                !is_dir
                             }
                         }
                     });
@@ -6351,11 +6502,12 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                     let max_hunk_bytes = req.limits.max_hunk_bytes;
 
                     Box::new(move |entry_res| {
-                        if cancel.is_cancelled() {
+                        if cancelled.load(Ordering::Relaxed) || cancel.is_cancelled() {
                             cancelled.store(true, Ordering::Relaxed);
                             return WalkState::Quit;
                         }
-                        if caller_timed_out.load(Ordering::Relaxed)
+                        if timed_out.load(Ordering::Relaxed)
+                            || caller_timed_out.load(Ordering::Relaxed)
                             || Instant::now() >= deadline_at
                         {
                             timed_out.store(true, Ordering::Relaxed);
@@ -6451,15 +6603,19 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                         .follow_links(false)
                         .threads(1)
                         .filter_entry(move |entry| {
-                            if filter_cancel.is_cancelled() {
+                            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                            if filter_cancelled.load(Ordering::Relaxed)
+                                || filter_cancel.is_cancelled()
+                            {
                                 filter_cancelled.store(true, Ordering::Relaxed);
-                                return false;
+                                return !is_dir;
                             }
-                            if filter_caller_timed_out.load(Ordering::Relaxed)
+                            if filter_timed_out.load(Ordering::Relaxed)
+                                || filter_caller_timed_out.load(Ordering::Relaxed)
                                 || Instant::now() >= deadline_at
                             {
                                 filter_timed_out.store(true, Ordering::Relaxed);
-                                return false;
+                                return !is_dir;
                             }
                             let Ok(rel) = entry.path().strip_prefix(&filter_upper_dir) else {
                                 return true;
@@ -6474,7 +6630,6 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                             {
                                 return false;
                             }
-                            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
                             if is_dir {
                                 let name = entry.file_name();
                                 if is_always_ignored_dir_name(name) {
@@ -6504,11 +6659,11 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                                 Ok(ignored) => !ignored,
                                 Err(ScanAbort::TimedOut) => {
                                     filter_timed_out.store(true, Ordering::Relaxed);
-                                    false
+                                    !is_dir
                                 }
                                 Err(ScanAbort::Cancelled) => {
                                     filter_cancelled.store(true, Ordering::Relaxed);
-                                    false
+                                    !is_dir
                                 }
                             }
                         });
@@ -6529,11 +6684,12 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                         top_hunks: &top_hunks,
                     };
                     for entry_res in upper_builder.build() {
-                        if req.cancel.is_cancelled() {
+                        if cancelled.load(Ordering::Relaxed) || req.cancel.is_cancelled() {
                             cancelled.store(true, Ordering::Relaxed);
                             break;
                         }
-                        if caller_timed_out.load(Ordering::Relaxed)
+                        if timed_out.load(Ordering::Relaxed)
+                            || caller_timed_out.load(Ordering::Relaxed)
                             || Instant::now() >= deadline_at
                         {
                             timed_out.store(true, Ordering::Relaxed);
@@ -6586,26 +6742,35 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     }
 
     let did_timeout = timed_out.load(Ordering::Relaxed) || caller_timed_out.load(Ordering::Relaxed);
-    let matched_files = candidate_files.load(Ordering::Relaxed) as usize;
+    let matched_files = candidate_files.load(Ordering::Acquire) as usize;
     let hunks = std::mem::replace(&mut *top_hunks.lock().unwrap(), TopHunks::new(0)).into_sorted();
 
-    let display_query = clamp_chars(&req.query, SEARCH_MAX_HEADER_QUERY_CHARS);
+    Ok(format_search_code_outcome(
+        &req.query,
+        &req.raw_path,
+        req.max_hunks,
+        req.limits,
+        matched_files,
+        hunks,
+        did_timeout,
+    ))
+}
+
+fn format_search_code_outcome(
+    query: &str,
+    raw_path: &str,
+    max_hunks: usize,
+    limits: SearchLimits,
+    matched_files: usize,
+    hunks: Vec<SearchHunk>,
+    did_timeout: bool,
+) -> ToolOutcome {
+    let display_query = clamp_chars(query, SEARCH_MAX_HEADER_QUERY_CHARS);
     if matched_files == 0 {
-        return Ok(format_no_matches_outcome(
-            &req.query,
-            &display_query,
-            &req.raw_path,
-            did_timeout,
-            req.limits,
-        ));
+        return format_no_matches_outcome(query, &display_query, raw_path, did_timeout, limits);
     }
     if hunks.is_empty() {
-        return Ok(format_budget_omitted_outcome(
-            &req.query,
-            matched_files,
-            did_timeout,
-            req.limits,
-        ));
+        return format_budget_omitted_outcome(query, matched_files, did_timeout, limits);
     }
 
     let footer = if did_timeout {
@@ -6617,12 +6782,12 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
         "[search_code: query={:?}, files={matched_files}]\n",
         display_query
     );
-    if header_prefix.len() + footer.len() > req.limits.max_total_bytes {
+    if header_prefix.len() + footer.len() > limits.max_total_bytes {
         let compact = format!("[search_code: files={matched_files}]\n");
-        if compact.len() + footer.len() <= req.limits.max_total_bytes {
+        if compact.len() + footer.len() <= limits.max_total_bytes {
             header_prefix = compact;
         } else {
-            let max_hdr = req.limits.max_total_bytes.saturating_sub(footer.len());
+            let max_hdr = limits.max_total_bytes.saturating_sub(footer.len());
             let cut = floor_char_boundary(&header_prefix, max_hdr);
             header_prefix.truncate(cut);
         }
@@ -6635,7 +6800,7 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     let mut used_bytes = envelope_bytes;
 
     for hunk in &hunks {
-        if selected.len() >= req.max_hunks {
+        if selected.len() >= max_hunks {
             break;
         }
         let overlaps = selected.iter().any(|(path, s, e)| {
@@ -6644,11 +6809,11 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
         if overlaps {
             continue;
         }
-        let remaining = req.limits.max_total_bytes.saturating_sub(used_bytes);
+        let remaining = limits.max_total_bytes.saturating_sub(used_bytes);
         if remaining == 0 {
             break;
         }
-        let block_limit = remaining.min(req.limits.max_hunk_bytes);
+        let block_limit = remaining.min(limits.max_hunk_bytes);
         let full_len = hunk_header_len(
             hunk.path.len(),
             hunk.start_line,
@@ -6676,12 +6841,7 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     }
 
     if selected.is_empty() {
-        return Ok(format_budget_omitted_outcome(
-            &req.query,
-            matched_files,
-            did_timeout,
-            req.limits,
-        ));
+        return format_budget_omitted_outcome(query, matched_files, did_timeout, limits);
     }
 
     let mut rendered = String::with_capacity(used_bytes);
@@ -6691,23 +6851,23 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     }
     rendered.push_str(footer);
     debug_assert!(
-        rendered.len() <= req.limits.max_total_bytes || footer.len() > req.limits.max_total_bytes
+        rendered.len() <= limits.max_total_bytes || footer.len() > limits.max_total_bytes
     );
 
-    Ok(ToolOutcome {
+    ToolOutcome {
         content: rendered,
         image_urls: Vec::new(),
         is_error: false,
         summary: format!(
             "{} ({} hunks in {matched_files} files)",
-            clamp_chars(&req.query, 48),
+            clamp_chars(query, 48),
             selected.len()
         ),
         diff: None,
         spill_log_path: None,
         elapsed_ms: 0,
         inspected_paths: inspected,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -10554,15 +10714,39 @@ pub fn prod_after() {}
             trailing_ws.content
         );
 
-        // 2) Errors from oversized regex, glob, path, or JSON args stay <= 10 KiB on UTF-8 bounds.
-        let huge_bad_regex = "[".repeat(12_000);
+        // 2) Errors from oversized query, regex, glob, path, or JSON args stay <= 10 KiB on UTF-8 bounds.
+        let huge_query = "[".repeat(12_000);
+        let huge_q_err = exec
+            .search_code(&huge_query, None, None, Some(3), Some(0), true)
+            .await;
+        assert!(
+            huge_q_err.is_error
+                && huge_q_err.content.len() <= SEARCH_CODE_MAX_TOTAL_BYTES
+                && huge_q_err.content.contains("exceeds maximum length"),
+            "oversized query error must be bounded:\n{}",
+            huge_q_err.content
+        );
+        let bad_regex_within_cap = "[".repeat(3_500);
         let re_err = exec
-            .search_code(&huge_bad_regex, None, None, Some(3), Some(0), true)
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: bad_regex_within_cap,
+                    path: None,
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(0),
+                    regex: Some(true),
+                },
+                SearchLimits {
+                    deadline: SEARCH_CODE_DEADLINE,
+                    max_total_bytes: 512,
+                    max_hunk_bytes: 512,
+                },
+            )
             .await;
         assert!(re_err.is_error);
         assert!(
-            re_err.content.len() <= SEARCH_CODE_MAX_TOTAL_BYTES
-                && re_err.content.contains("invalid search_code regex"),
+            re_err.content.len() <= 512 && re_err.content.contains("invalid search_code regex"),
             "oversized regex error must be bounded (len={}):\n{}",
             re_err.content.len(),
             &re_err.content[..re_err.content.len().min(200)]
@@ -10752,5 +10936,336 @@ mod outer {
             "production definition must outrank nested #[cfg(test)] mod definition:\n{}",
             nested_res.content
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_and_search_code_via_lower_dir_symlink_respect_upper_deletions_and_replacements() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src/real")).unwrap();
+        fs::write(
+            repo.path().join("src/real/keep.rs"),
+            "pub fn lower_dir_symlink_probe() { /* lower keep */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/real/edited.rs"),
+            "pub fn lower_dir_symlink_probe() { /* stale lower edited */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/real/dir_replaced.rs"),
+            "pub fn lower_dir_symlink_probe() { /* stale lower dir replaced */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/real/sym_replaced.rs"),
+            "pub fn lower_dir_symlink_probe() { /* stale lower sym replaced */ }\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real", repo.path().join("src/alias")).unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src/real/dir_replaced.rs")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(
+            upper_dir.join("src/real/edited.rs"),
+            "pub fn lower_dir_symlink_probe() { /* upper edited */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper_dir.join("src/real/added.rs"),
+            "pub fn lower_dir_symlink_probe() { /* upper added */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper_dir.join("src/other_target.rs"),
+            "pub fn lower_dir_symlink_probe() { /* upper symlink target */ }\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../other_target.rs",
+            upper_dir.join("src/real/sym_replaced.rs"),
+        )
+        .unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir: upper_dir.clone(),
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let grep_res = exec
+            .grep("lower_dir_symlink_probe", Some("src/alias"), None, None, None)
+            .await;
+        assert!(!grep_res.is_error, "{}", grep_res.content);
+        assert!(
+            grep_res.content.contains("src/alias/keep.rs:1:")
+                && grep_res.content.contains("src/alias/edited.rs:1:")
+                && grep_res.content.contains("upper edited")
+                && grep_res.content.contains("src/alias/added.rs:1:")
+                && grep_res.content.contains("upper added")
+                && grep_res.content.contains("src/alias/sym_replaced.rs:1:")
+                && grep_res.content.contains("upper symlink target")
+                && !grep_res.content.contains("stale lower edited")
+                && !grep_res.content.contains("stale lower dir replaced")
+                && !grep_res.content.contains("stale lower sym replaced"),
+            "grep through lower dir symlink must resolve upper replacements without resurrecting lower files:\n{}",
+            grep_res.content
+        );
+
+        let sc_res = exec
+            .search_code(
+                "lower_dir_symlink_probe",
+                Some("src/alias"),
+                None,
+                Some(10),
+                Some(0),
+                false,
+            )
+            .await;
+        assert!(!sc_res.is_error, "{}", sc_res.content);
+        assert!(
+            sc_res.content.contains("src/alias/keep.rs")
+                && sc_res.content.contains("upper edited")
+                && sc_res.content.contains("upper added")
+                && sc_res.content.contains("upper symlink target")
+                && !sc_res.content.contains("stale lower edited")
+                && !sc_res.content.contains("stale lower dir replaced")
+                && !sc_res.content.contains("stale lower sym replaced"),
+            "search_code through lower dir symlink must resolve upper replacements without resurrecting lower files:\n{}",
+            sc_res.content
+        );
+
+        // When Linux overlayfs is available, also verify a real `S_IFCHR` leaf whiteout inside
+        // the target directory is never resurrected by `grep` or `search_code` via `src/alias`.
+        #[cfg(target_os = "linux")]
+        if crate::workspace::OverlayfsBackend::is_available_for(repo.path()).is_ok() {
+            use crate::workspace::WorkspaceBackend as _;
+            let backend = crate::workspace::OverlayfsBackend;
+            let ws = backend.create_branch(repo.path(), 1371).unwrap();
+            let mut ov_exec = ws.tool_executor(logs.path().to_path_buf());
+            let rm_out = ov_exec
+                .shell(
+                    "rm-lower-dir-sym-leaf",
+                    "rm src/real/dir_replaced.rs",
+                    None,
+                    Some(30),
+                    &AllowAllAuthorizer,
+                    ShellStreamHooks::default(),
+                )
+                .await;
+            assert!(!rm_out.is_error, "rm failed: {}", rm_out.content);
+
+            let grep_wo = ov_exec
+                .grep("lower_dir_symlink_probe", Some("src/alias"), None, None, None)
+                .await;
+            assert!(!grep_wo.is_error, "{}", grep_wo.content);
+            assert!(
+                grep_wo.content.contains("src/alias/keep.rs:1:")
+                    && !grep_wo.content.contains("stale lower dir replaced"),
+                "leaf whiteout under lower dir symlink must not be resurrected by grep:\n{}",
+                grep_wo.content
+            );
+
+            let sc_wo = ov_exec
+                .search_code(
+                    "lower_dir_symlink_probe",
+                    Some("src/alias"),
+                    None,
+                    Some(10),
+                    Some(0),
+                    false,
+                )
+                .await;
+            assert!(!sc_wo.is_error, "{}", sc_wo.content);
+            assert!(
+                sc_wo.content.contains("src/alias/keep.rs")
+                    && !sc_wo.content.contains("stale lower dir replaced"),
+                "leaf whiteout under lower dir symlink must not be resurrected by search_code:\n{}",
+                sc_wo.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_code_deadline_preserves_partial_hunks_and_avoids_false_no_matches() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src/a_fast")).unwrap();
+        fs::create_dir_all(repo.path().join("src/z_slow")).unwrap();
+        fs::write(
+            repo.path().join("src/a_fast/found.rs"),
+            "pub fn partial_deadline_probe() {}\n",
+        )
+        .unwrap();
+
+        // 1) Zero-match timeout emits an unambiguous deadline-reached message rather than
+        //    falsely claiming "No matches found".
+        let zero_timeout = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "partial_deadline_probe".into(),
+                    path: Some("src/a_fast/found.rs".into()),
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(0),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: Duration::ZERO,
+                    max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                    max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+                },
+            )
+            .await;
+        assert!(!zero_timeout.is_error, "{}", zero_timeout.content);
+        assert!(
+            zero_timeout.content.contains("Search deadline")
+                && !zero_timeout.content.contains("No matches found"),
+            "timed-out search with 0 matched files must not say 'No matches found':\n{}",
+            zero_timeout.content
+        );
+
+        // 2) Shared outcome formatting returns collected partial hunks with a deadline footer
+        //    whenever at least one file already matched before cutoff.
+        let partial_outcome = format_search_code_outcome(
+            "partial_deadline_probe",
+            "src",
+            3,
+            SearchLimits {
+                deadline: Duration::from_millis(50),
+                max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+            },
+            1,
+            vec![SearchHunk {
+                path: "src/a_fast/found.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                match_line: 1,
+                score: 40.0,
+                lines: vec![(1, "L1: pub fn partial_deadline_probe() {}\n".into())],
+            }],
+            true,
+        );
+        assert!(!partial_outcome.is_error);
+        assert!(
+            partial_outcome.content.contains("src/a_fast/found.rs")
+                && partial_outcome.content.contains("partial matches")
+                && !partial_outcome.content.contains("No matches found"),
+            "partial timeout outcome must preserve matched hunks:\n{}",
+            partial_outcome.content
+        );
+
+        // 3) End-to-end timeout during directory walk with a huge nested ignore file still
+        //    returns promptly and never falsely reports "No matches found".
+        let mut huge_ignore = String::with_capacity(2_400_000);
+        for i in 0..120_000 {
+            huge_ignore.push_str(&format!("ignored_entry_{i:06}.tmp\n"));
+        }
+        fs::write(repo.path().join("src/z_slow/.gitignore"), &huge_ignore).unwrap();
+        fs::write(
+            repo.path().join("src/z_slow/late.rs"),
+            "pub fn partial_deadline_probe() {}\n",
+        )
+        .unwrap();
+        let started = Instant::now();
+        let dir_timed = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "partial_deadline_probe".into(),
+                    path: Some("src".into()),
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(0),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: Duration::from_millis(25),
+                    max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                    max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+                },
+            )
+            .await;
+        assert!(!dir_timed.is_error, "{}", dir_timed.content);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "directory walk timeout should return promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !dir_timed.content.contains("No matches found"),
+            "timed-out directory walk must return partial matches or deadline notice, never 'No matches found':\n{}",
+            dir_timed.content
+        );
+    }
+
+    #[tokio::test]
+    async fn search_code_bounds_query_size_and_literal_terms_and_prefilters_multi_term_scoring() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(
+            repo.path().join("src/multi_terms.rs"),
+            "pub fn term_alpha_64() {\n    let x = term_beta_01 + a;\n}\n// comment mentioning term_beta_01\n",
+        )
+        .unwrap();
+
+        // 1) More than 64 unique literal terms returns an explicit bounded error.
+        let too_many_terms: String = (0..65)
+            .map(|i| format!("tok_{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let many_err = exec
+            .search_code(&too_many_terms, Some("src"), None, Some(3), Some(0), false)
+            .await;
+        assert!(
+            many_err.is_error && many_err.content.contains("exceeding the maximum of 64"),
+            "queries with >64 unique literal terms must fail explicitly:\n{}",
+            many_err.content
+        );
+
+        // 2) Up to 64 unique literal terms (including 7+ terms and a 1-char word_only token)
+        //    compile cleanly, match all terms, and rank definitions above comments via the
+        //    multi-term lowercased prefilter.
+        let mut sixty_four: Vec<String> = (0..61).map(|i| format!("filler_{i:02}")).collect();
+        sixty_four.push("term_alpha_64".into());
+        sixty_four.push("term_beta_01".into());
+        sixty_four.push("a".into());
+        assert_eq!(sixty_four.len(), 64);
+        let sixty_four_query = sixty_four.join(" ");
+        let ok_64 = exec
+            .search_code(
+                &sixty_four_query,
+                Some("src/multi_terms.rs"),
+                None,
+                Some(2),
+                Some(0),
+                false,
+            )
+            .await;
+        assert!(!ok_64.is_error, "{}", ok_64.content);
+        assert!(
+            ok_64.content.contains("pub fn term_alpha_64"),
+            "64-term literal query must match and prioritize the definition:\n{}",
+            ok_64.content
+        );
+
+        // Verify `path_has_git_segment` matches `.git` case-insensitively (aligned with safety.rs).
+        assert!(path_has_git_segment(Path::new(".git/config")));
+        assert!(path_has_git_segment(Path::new("sub/.GIT/info/exclude")));
+        assert!(path_has_git_segment(Path::new("sub/.Git/HEAD")));
+        assert!(!path_has_git_segment(Path::new("src/.gitignore")));
     }
 }

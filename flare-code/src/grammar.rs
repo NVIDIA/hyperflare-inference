@@ -157,6 +157,9 @@ fn static_read_schema() -> Value {
     ])
 }
 
+/// Hard character ceiling enforced by strict grammar on `search_code.query`.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 1024;
+
 fn static_search_code_schema() -> Value {
     object_schema(vec![
         (
@@ -164,6 +167,7 @@ fn static_search_code_schema() -> Value {
             json!({
                 "type": "string",
                 "minLength": 1,
+                "maxLength": MAX_SEARCH_QUERY_CHARS,
                 "description": "Symbol name, whitespace-separated literal search terms, or regular expression (when regex is true) to locate across repository source files."
             }),
         ),
@@ -171,7 +175,7 @@ fn static_search_code_schema() -> Value {
             "path",
             json!({
                 "type": "string",
-                "description": "Subdirectory or file relative to the repository root to scope the search (pass \".\" or \"\" for the entire repository; dot-prefixed hidden paths are skipped unless explicitly targeted via path)."
+                "description": "Subdirectory or file relative to the repository root to scope the search (pass \".\" or \"\" for the entire repository; dot-prefixed hidden paths are skipped unless explicitly targeted via path, and directory walks always skip .git, target, node_modules, .venv, and __pycache__)."
             }),
         ),
         (
@@ -680,6 +684,9 @@ mod tests {
                     "task"
                 };
                 assert_eq!(props[key]["maxLength"], json!(MAX_FORK_PROMPT_CHARS));
+            }
+            if a.name == "search_code" {
+                assert_eq!(props["query"]["maxLength"], json!(MAX_SEARCH_QUERY_CHARS));
             }
         }
 
