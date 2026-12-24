@@ -243,14 +243,57 @@ abspath() {
         (cd "$target" && pwd -P)
         return
     fi
-    parent=$(dirname "$target")
-    base=$(basename "$target")
-    if [ -d "$parent" ]; then
-        parent_abs=$(cd "$parent" && pwd -P)
-        printf '%s/%s\n' "${parent_abs%/}" "$base"
-        return
+    tail=""
+    skip=0
+    probe="$target"
+    while [ ! -d "$probe" ]; do
+        base=$(basename "$probe")
+        parent=$(dirname "$probe")
+        if [ "$parent" = "$probe" ]; then
+            break
+        fi
+        case "$base" in
+            .|"")
+                ;;
+            ..)
+                skip=$((skip + 1))
+                ;;
+            *)
+                if [ "$skip" -gt 0 ]; then
+                    skip=$((skip - 1))
+                elif [ -n "$tail" ]; then
+                    tail="${base}/${tail}"
+                else
+                    tail="$base"
+                fi
+                ;;
+        esac
+        probe="$parent"
+    done
+    while [ "$skip" -gt 0 ]; do
+        parent=$(dirname "$probe")
+        if [ "$parent" = "$probe" ]; then
+            break
+        fi
+        probe="$parent"
+        skip=$((skip - 1))
+    done
+    probe_abs=$(cd "$probe" && pwd -P)
+    if [ -n "$tail" ]; then
+        printf '%s/%s\n' "${probe_abs%/}" "$tail"
+    else
+        printf '%s\n' "$probe_abs"
     fi
-    printf '%s\n' "${target%/}"
+}
+
+acquire_update_lock() {
+    lock_path="${INSTALL_DIR%/}/.update.lock"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$lock_path"
+        if ! flock -n 9; then
+            die "another Flare update or install is in progress (lock held: ${lock_path})"
+        fi
+    fi
 }
 
 if [ -z "$INSTALL_DIR" ]; then
@@ -269,11 +312,18 @@ if [ "$UNINSTALL" = "true" ]; then
         if [ ! -f "$install_meta" ] || ! grep -Eq '"method"[[:space:]]*:[[:space:]]*"installer"' "$install_meta"; then
             die "refusing to remove ${INSTALL_DIR}: missing installer install.json (method=installer)"
         fi
+        acquire_update_lock
     fi
     bin_link="${BIN_DIR%/}/flare"
     if [ -L "$bin_link" ]; then
         target=$(readlink "$bin_link" || true)
+        norm_target=""
         case "$target" in
+            /*) norm_target=$(abspath "$target") ;;
+            "") ;;
+            *) norm_target=$(abspath "${BIN_DIR%/}/${target}") ;;
+        esac
+        case "$norm_target" in
             "${INSTALL_DIR%/}/"*)
                 rm -f "$bin_link"
                 printf 'Removed %s\n' "$bin_link"
@@ -349,6 +399,7 @@ if [ "$actual_sha" != "$expected_sha" ]; then
 fi
 
 mkdir -p "${INSTALL_DIR}/versions" "$BIN_DIR"
+acquire_update_lock
 
 previous_target=""
 if [ -L "${INSTALL_DIR}/current" ]; then

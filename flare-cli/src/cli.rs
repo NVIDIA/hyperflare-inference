@@ -4536,7 +4536,6 @@ mod cache_cli_tests {
             "0.8.0",
             "--check",
             "--force",
-            "--background",
         ])
         .unwrap()
         .command
@@ -4546,6 +4545,24 @@ mod cache_cli_tests {
         assert_eq!(args.version.as_deref(), Some("0.8.0"));
         assert!(args.check);
         assert!(args.force);
+        assert!(!args.background);
+
+        let Command::Update(args) = Cli::try_parse_from(["flare", "update", "--background"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version, None);
+        assert!(!args.check);
+        assert!(!args.force);
         assert!(args.background);
+
+        assert!(
+            Cli::try_parse_from(["flare", "update", "--background", "--version", "0.8.0"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["flare", "update", "--background", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "update", "--background", "--force"]).is_err());
     }
 }

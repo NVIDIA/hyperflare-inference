@@ -1582,7 +1582,7 @@ where
     apply_result?;
 
     meta.installed_version = target_version.clone();
-    write_json_atomic(&install_json_path(install_root), meta)?;
+    let install_json_res = write_json_atomic(&install_json_path(install_root), meta);
 
     if options.background && current_version != target_version {
         state.pending_swap_notice = Some(SwapNotice {
@@ -1594,7 +1594,14 @@ where
     }
     state.last_check_unix = Some(now);
     state.last_error_unix = None;
-    write_json_atomic(&update_state_path(install_root), state)?;
+    let state_json_res = write_json_atomic(&update_state_path(install_root), state);
+
+    // The new binaries are already committed on disk. In background mode do not
+    // return a post-swap metadata write failure that would record last_error_unix.
+    if !options.background {
+        install_json_res?;
+        state_json_res?;
+    }
 
     Ok(UpdateOutcome::Updated {
         from: current_version.to_owned(),

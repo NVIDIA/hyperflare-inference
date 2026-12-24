@@ -299,7 +299,66 @@ def test_install_sh_canonicalizes_relative_dirs_and_guards_uninstall(tmp_path: p
         bin_link = tmp_path / "bin/flare"
         assert bin_link.is_symlink()
         assert bin_link.readlink().is_absolute()
+        assert "/./" not in str(bin_link.readlink())
         assert subprocess.check_output([str(bin_link), "--version"], text=True).strip() == "flare 0.8.0"
         meta = json.loads((tmp_path / "share/flare/install.json").read_text())
         assert pathlib.Path(meta["install_root"]).is_absolute()
         assert pathlib.Path(meta["bin_link"]).is_absolute()
+        assert "/./" not in meta["install_root"]
+        assert "/./" not in meta["bin_link"]
+
+        # Uninstall via relative paths must remove both the symlink and install root.
+        subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--install-dir",
+                "./share/flare",
+                "--bin-dir",
+                "./bin",
+                "--uninstall",
+            ],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert not bin_link.exists()
+        assert not bin_link.is_symlink()
+        assert not (tmp_path / "share/flare").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="install.sh targets Linux")
+def test_install_sh_respects_update_lock(tmp_path: pathlib.Path):
+    import fcntl
+    import shutil
+
+    if shutil.which("flock") is None:
+        pytest.skip("flock command not available")
+
+    install_dir = tmp_path / "share/flare"
+    bin_dir = tmp_path / "bin"
+    install_dir.mkdir(parents=True)
+    (install_dir / "install.json").write_text(
+        json.dumps({"schema_version": 1, "method": "installer", "installed_version": "0.8.0"})
+    )
+    lock_path = install_dir / ".update.lock"
+    with lock_path.open("w") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--install-dir",
+                str(install_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--uninstall",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "in progress" in result.stderr
+        assert (install_dir / "install.json").is_file()

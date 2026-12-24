@@ -132,38 +132,65 @@ function Test-InstallerOwnedDir {
     }
 }
 
+function Try-AcquireUpdateLock {
+    param([string]$Directory)
+    $lockPath = Join-Path $Directory '.update.lock'
+    try {
+        return [System.IO.File]::Open(
+            $lockPath,
+            [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+    } catch [System.IO.IOException] {
+        throw "Another Flare update or install is in progress (lock held: $lockPath)."
+    }
+}
+
 if ($Uninstall) {
+    $updateLock = $null
     if (Test-Path -LiteralPath $InstallDir) {
         if (-not (Test-InstallerOwnedDir -Directory $InstallDir)) {
             throw "Refusing to remove ${InstallDir}: missing installer install.json (method=installer)."
         }
+        $updateLock = Try-AcquireUpdateLock -Directory $InstallDir
     }
-    if (-not [string]::IsNullOrEmpty($ShortcutPath) -and (Test-Path -LiteralPath $ShortcutPath)) {
-        $removeShortcut = $false
-        try {
-            $shell = New-Object -ComObject WScript.Shell
-            $shortcut = $shell.CreateShortcut($ShortcutPath)
-            $targetPath = [string]$shortcut.TargetPath
-            $dirPrefix = $InstallDir.TrimEnd('\') + '\'
-            if (-not [string]::IsNullOrWhiteSpace($targetPath) -and
-                [System.IO.Path]::GetFullPath($targetPath).StartsWith($dirPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-                $removeShortcut = $true
+    try {
+        if (-not [string]::IsNullOrEmpty($ShortcutPath) -and (Test-Path -LiteralPath $ShortcutPath)) {
+            $removeShortcut = $false
+            try {
+                $shell = New-Object -ComObject WScript.Shell
+                $shortcut = $shell.CreateShortcut($ShortcutPath)
+                $targetPath = [string]$shortcut.TargetPath
+                $dirPrefix = $InstallDir.TrimEnd('\') + '\'
+                if (-not [string]::IsNullOrWhiteSpace($targetPath) -and
+                    [System.IO.Path]::GetFullPath($targetPath).StartsWith($dirPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    $removeShortcut = $true
+                }
+            } catch {
             }
-        } catch {
+            if ($removeShortcut) {
+                Remove-Item -LiteralPath $ShortcutPath -Force
+                Write-Host "Removed $ShortcutPath"
+            } else {
+                Write-Host "Skipped $ShortcutPath (target is outside $InstallDir)"
+            }
         }
-        if ($removeShortcut) {
-            Remove-Item -LiteralPath $ShortcutPath -Force
-            Write-Host "Removed $ShortcutPath"
+        Remove-FromUserPath -Directory $InstallDir
+        if ($null -ne $updateLock) {
+            $updateLock.Dispose()
+            $updateLock = $null
+        }
+        if (Test-Path -LiteralPath $InstallDir) {
+            Remove-Item -LiteralPath $InstallDir -Recurse -Force
+            Write-Host "Removed $InstallDir"
         } else {
-            Write-Host "Skipped $ShortcutPath (target is outside $InstallDir)"
+            Write-Host "Nothing to remove at $InstallDir"
         }
-    }
-    Remove-FromUserPath -Directory $InstallDir
-    if (Test-Path -LiteralPath $InstallDir) {
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force
-        Write-Host "Removed $InstallDir"
-    } else {
-        Write-Host "Nothing to remove at $InstallDir"
+    } finally {
+        if ($null -ne $updateLock) {
+            $updateLock.Dispose()
+        }
     }
     Write-Host 'Configuration and caches under %LOCALAPPDATA%\Flare were preserved.'
     return
@@ -334,56 +361,70 @@ try {
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    $updateLock = Try-AcquireUpdateLock -Directory $InstallDir
 
-    # Best-effort sweep of prior backup executables.
-    Get-ChildItem -LiteralPath $InstallDir -Filter '*.old.exe' -File -ErrorAction SilentlyContinue | ForEach-Object {
-        try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
-    }
-
-    # Rename running executables aside before copying replacements.
-    $movedBackups = @()
-    foreach ($exeName in @('flare.exe', 'flare-app.exe')) {
-        $existingExe = Join-Path $InstallDir $exeName
-        if (Test-Path -LiteralPath $existingExe -PathType Leaf) {
-            $base = [System.IO.Path]::GetFileNameWithoutExtension($exeName)
-            $backup = Join-Path $InstallDir "$base.$PID.old.exe"
-            Move-Item -LiteralPath $existingExe -Destination $backup -Force
-            $movedBackups += $backup
+    try {
+        # Best-effort sweep of prior backup executables.
+        Get-ChildItem -LiteralPath $InstallDir -Filter '*.old.exe' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
         }
-    }
 
-    # Replace notice directories cleanly, then copy all staged files into $InstallDir.
-    foreach ($dirName in @('licenses', 'third_party')) {
-        $existingSub = Join-Path $InstallDir $dirName
-        if (Test-Path -LiteralPath $existingSub) {
-            Remove-Item -LiteralPath $existingSub -Recurse -Force
+        # Rename running executables aside before copying replacements.
+        $movedBackups = @()
+        foreach ($exeName in @('flare.exe', 'flare-app.exe')) {
+            $existingExe = Join-Path $InstallDir $exeName
+            if (Test-Path -LiteralPath $existingExe -PathType Leaf) {
+                $base = [System.IO.Path]::GetFileNameWithoutExtension($exeName)
+                $backup = Join-Path $InstallDir "$base.$PID.old.exe"
+                Move-Item -LiteralPath $existingExe -Destination $backup -Force
+                $movedBackups += [pscustomobject]@{ Original = $existingExe; Backup = $backup }
+            }
         }
-    }
-    Get-ChildItem -LiteralPath $stagedDir -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Recurse -Force
-    }
 
-    foreach ($backup in $movedBackups) {
-        try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {}
-    }
+        try {
+            # Replace notice directories cleanly, then copy all staged files into $InstallDir.
+            foreach ($dirName in @('licenses', 'third_party')) {
+                $existingSub = Join-Path $InstallDir $dirName
+                if (Test-Path -LiteralPath $existingSub) {
+                    Remove-Item -LiteralPath $existingSub -Recurse -Force
+                }
+            }
+            Get-ChildItem -LiteralPath $stagedDir -Force | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Recurse -Force
+            }
+        } catch {
+            foreach ($entry in $movedBackups) {
+                if (Test-Path -LiteralPath $entry.Backup -PathType Leaf) {
+                    try { Move-Item -LiteralPath $entry.Backup -Destination $entry.Original -Force } catch {}
+                }
+            }
+            throw
+        }
 
-    $installMeta = [ordered]@{
-        schema_version    = 1
-        method            = 'installer'
-        repo              = $DefaultRepo
-        install_root      = $InstallDir
-        auto_update       = (-not $NoAutoUpdate.IsPresent)
-        installed_version = $resolvedVersion
-    }
-    $installJsonTmp = Join-Path $InstallDir ".install.json.$PID.tmp"
-    $installJsonPath = Join-Path $InstallDir 'install.json'
-    Write-Utf8NoBom -Path $installJsonTmp -Content (($installMeta | ConvertTo-Json -Depth 4) + "`n")
-    Move-Item -LiteralPath $installJsonTmp -Destination $installJsonPath -Force
+        foreach ($entry in $movedBackups) {
+            try { Remove-Item -LiteralPath $entry.Backup -Force -ErrorAction Stop } catch {}
+        }
 
-    # Clear any stale background-swap notice after an explicit installer run.
-    $updateState = Join-Path $InstallDir 'update-state.json'
-    if (Test-Path -LiteralPath $updateState) {
-        Remove-Item -LiteralPath $updateState -Force -ErrorAction SilentlyContinue
+        $installMeta = [ordered]@{
+            schema_version    = 1
+            method            = 'installer'
+            repo              = $DefaultRepo
+            install_root      = $InstallDir
+            auto_update       = (-not $NoAutoUpdate.IsPresent)
+            installed_version = $resolvedVersion
+        }
+        $installJsonTmp = Join-Path $InstallDir ".install.json.$PID.tmp"
+        $installJsonPath = Join-Path $InstallDir 'install.json'
+        Write-Utf8NoBom -Path $installJsonTmp -Content (($installMeta | ConvertTo-Json -Depth 4) + "`n")
+        Move-Item -LiteralPath $installJsonTmp -Destination $installJsonPath -Force
+
+        # Clear any stale background-swap notice after an explicit installer run.
+        $updateState = Join-Path $InstallDir 'update-state.json'
+        if (Test-Path -LiteralPath $updateState) {
+            Remove-Item -LiteralPath $updateState -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        $updateLock.Dispose()
     }
 
     if (-not $NoPath) {

@@ -74,59 +74,89 @@ fn main() -> std::process::ExitCode {
 /// Large TP directory cores and active serving connections exceed the common Unix 1024 default.
 const STARTUP_OPEN_FILE_LIMIT: u64 = 65_536;
 
-fn allows_background_update(command: &cli::Command) -> bool {
+struct CommandUpdatePolicy {
+    background_update: bool,
+    non_run_swap_notice: bool,
+}
+
+fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
     match command {
-        cli::Command::Run(run) => !run.hub.offline && run.rank.is_none(),
-        cli::Command::Download(dl) => !dl.hub.offline,
-        cli::Command::Models(args) => match &args.command {
-            cli::CacheCommand::List(list) => !list.offline,
-            cli::CacheCommand::Download(dl) => !dl.hub.offline,
-            _ => true,
+        cli::Command::Run(run) => CommandUpdatePolicy {
+            background_update: !run.hub.offline && run.rank.is_none(),
+            // `Run` renders the `[    OK    ]` notice inside its own `StartupProgress::stderr()`.
+            non_run_swap_notice: false,
         },
-        cli::Command::Plan(plan) => !plan.load.hub.offline,
-        cli::Command::Inspect(_)
-        | cli::Command::Doctor(_)
-        | cli::Command::Orbit(_)
-        | cli::Command::Trust { .. }
-        | cli::Command::Parallax(_)
-        | cli::Command::Code { .. } => true,
+        cli::Command::Plan(plan) => CommandUpdatePolicy {
+            background_update: !plan.load.hub.offline,
+            non_run_swap_notice: !plan.json,
+        },
+        cli::Command::Inspect(inspect) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !inspect.json,
+        },
+        cli::Command::Doctor(doctor) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !doctor.json,
+        },
+        cli::Command::Parallax(parallax) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !parallax.json,
+        },
+        cli::Command::Models(args) => match &args.command {
+            cli::CacheCommand::List(list) => CommandUpdatePolicy {
+                background_update: !list.offline,
+                non_run_swap_notice: !list.json,
+            },
+            cli::CacheCommand::Download(dl) => CommandUpdatePolicy {
+                background_update: !dl.hub.offline,
+                non_run_swap_notice: true,
+            },
+            cli::CacheCommand::Search(s) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !s.json,
+            },
+            cli::CacheCommand::Inspect(i) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !i.json,
+            },
+            cli::CacheCommand::Downloads(d) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !d.json,
+            },
+            cli::CacheCommand::Gc(g) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !g.json,
+            },
+            cli::CacheCommand::Select(_) | cli::CacheCommand::Remove(_) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: true,
+            },
+        },
+        cli::Command::Download(dl) => CommandUpdatePolicy {
+            background_update: !dl.hub.offline,
+            non_run_swap_notice: true,
+        },
+        cli::Command::Orbit(_) | cli::Command::Trust { .. } => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: true,
+        },
+        cli::Command::Code { .. } => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: false,
+        },
         cli::Command::Update(_)
         | cli::Command::Agent(_)
         | cli::Command::HardwareRevision { .. }
         | cli::Command::HardwarePlan { .. }
-        | cli::Command::DeviceCapabilities { .. } => false,
-        #[cfg(unix)]
-        cli::Command::CheckpointTransport { .. } => false,
-    }
-}
-
-fn allows_non_run_swap_notice(command: &cli::Command) -> bool {
-    match command {
-        cli::Command::Plan(plan) => !plan.json,
-        cli::Command::Inspect(inspect) => !inspect.json,
-        cli::Command::Doctor(doctor) => !doctor.json,
-        cli::Command::Parallax(parallax) => !parallax.json,
-        cli::Command::Models(args) => match &args.command {
-            cli::CacheCommand::Search(s) => !s.json,
-            cli::CacheCommand::List(l) => !l.json,
-            cli::CacheCommand::Inspect(i) => !i.json,
-            cli::CacheCommand::Downloads(d) => !d.json,
-            cli::CacheCommand::Gc(g) => !g.json,
-            cli::CacheCommand::Download(_)
-            | cli::CacheCommand::Select(_)
-            | cli::CacheCommand::Remove(_) => true,
+        | cli::Command::DeviceCapabilities { .. } => CommandUpdatePolicy {
+            background_update: false,
+            non_run_swap_notice: false,
         },
-        cli::Command::Download(_) | cli::Command::Orbit(_) | cli::Command::Trust { .. } => true,
-        // `Run` renders the `[    OK    ]` notice inside its own `StartupProgress::stderr()`.
-        cli::Command::Run(_)
-        | cli::Command::Update(_)
-        | cli::Command::Agent(_)
-        | cli::Command::Code { .. }
-        | cli::Command::HardwareRevision { .. }
-        | cli::Command::HardwarePlan { .. }
-        | cli::Command::DeviceCapabilities { .. } => false,
         #[cfg(unix)]
-        cli::Command::CheckpointTransport { .. } => false,
+        cli::Command::CheckpointTransport { .. } => CommandUpdatePolicy {
+            background_update: false,
+            non_run_swap_notice: false,
+        },
     }
 }
 
@@ -164,20 +194,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .apply(&mut parsed, &matches, &home)
         .map_err(|error| error.to_string())?;
     self_update::cleanup_stale_backups();
+    let update_policy = command_update_policy(&parsed.command);
     let pending_swap_notice = if matches!(parsed.command, cli::Command::Run(_))
-        || (allows_non_run_swap_notice(&parsed.command) && std::io::stderr().is_terminal())
+        || (update_policy.non_run_swap_notice && std::io::stderr().is_terminal())
     {
         self_update::take_pending_swap_notice()
     } else {
         None
     };
-    if allows_background_update(&parsed.command) {
+    if update_policy.background_update {
         self_update::maybe_spawn_background_update(
             configuration.updates.auto,
             parsed.config.as_deref(),
         );
     }
-    if allows_non_run_swap_notice(&parsed.command)
+    if update_policy.non_run_swap_notice
         && let Some(notice) = &pending_swap_notice
     {
         StartupProgress::stderr_rows()
