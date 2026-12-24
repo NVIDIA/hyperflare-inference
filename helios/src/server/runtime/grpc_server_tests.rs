@@ -2226,9 +2226,10 @@ fn reasoning_dropping_template(keep: &str) -> String {
 
 #[tokio::test]
 async fn forks_that_add_a_user_message_keep_the_reasoning_a_template_drops_by_default() {
-    for keep in [
-        "not (truncate_history_thinking | default(true))",
-        "(preserve_thinking | default(false))",
+    for (keep, has_option) in [
+        ("not (truncate_history_thinking | default(true))", true),
+        ("(preserve_thinking | default(false))", true),
+        ("false", false),
     ] {
         let mut fixture = grpc_tool_fixture();
         let (frontend, eos) = chatml_frontend(&reasoning_dropping_template(keep));
@@ -2373,12 +2374,25 @@ async fn forks_that_add_a_user_message_keep_the_reasoning_a_template_drops_by_de
             .unwrap();
 
         // A fork closes the pending call and opens its assignment with a user message.
-        let (fork, call) = run_turn(
+        let fork = run_turn(
             second,
             vec![tool_result(&call, "scout"), user_msg("Your assignment")],
         )
-        .await
-        .unwrap_or_else(|error| panic!("{keep}: fork rejected: {error}"));
+        .await;
+        if !has_option {
+            // A template that always drops earlier reasoning cannot extend the parent's tokens.
+            let error = fork.unwrap_err();
+            assert!(
+                error.starts_with("failed_precondition: exact continuation prefix violated"),
+                "{error}"
+            );
+            worker_stop.store(true, Ordering::Release);
+            server_task.abort();
+            let _ = server_task.await;
+            worker.join().unwrap();
+            continue;
+        }
+        let (fork, call) = fork.unwrap_or_else(|error| panic!("{keep}: fork rejected: {error}"));
 
         // Tool output streamed through `Append` renders the same history as the turn after it.
         let appended = client
