@@ -2476,6 +2476,7 @@ fn build_grep_upper_walker(
     repo_root: &Path,
     upper_repo_root: &Path,
     upper_root: &Path,
+    ignore_base: &Path,
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
 ) -> impl Iterator<Item = PathBuf> {
@@ -2485,6 +2486,7 @@ fn build_grep_upper_walker(
     let filter_repo_root = repo_root.to_path_buf();
     let filter_upper_repo_root = upper_repo_root.to_path_buf();
     let filter_root = upper_root.to_path_buf();
+    let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
     let filter_overrides = overrides.clone();
     let dir_cache = std::sync::Mutex::new(std::collections::HashMap::new());
@@ -2507,7 +2509,8 @@ fn build_grep_upper_walker(
                 return true;
             }
             let repo_rel = filter_base.join(rel);
-            if path_has_git_segment(&repo_rel) {
+            let ignore_rel = filter_ignore_base.join(rel);
+            if path_has_git_segment(&repo_rel) || path_has_git_segment(&ignore_rel) {
                 return false;
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -2525,7 +2528,7 @@ fn build_grep_upper_walker(
                 &root_ignore,
                 &upper_root_ignore,
                 &mut cache,
-                &repo_rel,
+                &ignore_rel,
                 is_dir,
             )
         });
@@ -2688,19 +2691,14 @@ fn run_grep_with_cancel(
     let overrides = grep_overrides(&canon_root, globs)?;
 
     let lower_path = canon_root.join(&rel_root);
-    let canon_upper_opt = overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
-    let canon_upper_for_resolve = overlay.map(|ov| {
-        canon_upper_opt
-            .clone()
-            .unwrap_or_else(|| ov.upper_dir.clone())
-    });
-    let canon_upper_root = overlay
-        .filter(|ov| !ov.read_only)
-        .and(canon_upper_opt.as_ref());
+    let canon_upper_root = overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
+    let upper_for_resolve = canon_upper_root
+        .as_deref()
+        .or_else(|| overlay.map(|ov| ov.upper_dir.as_path()));
 
     let mut resolved_overlay: Option<ResolvedOverlayRead> = None;
     if !rel_root.as_os_str().is_empty()
-        && let Some(upper_dir) = canon_upper_for_resolve.as_deref()
+        && let Some(upper_dir) = upper_for_resolve
     {
         match resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root) {
             Ok(resolved_info) => {
@@ -2744,7 +2742,7 @@ fn run_grep_with_cancel(
         }
         // A path the overlay deleted resolves to nothing, and an unreadable file or directory is
         // skipped: one bad entry does not fail the search.
-        let (read_path, followed_symlink) = match canon_upper_for_resolve.as_deref() {
+        let (read_path, followed_symlink) = match upper_for_resolve {
             Some(upper_dir) => {
                 let Ok(info) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, rel)
                 else {
@@ -2763,7 +2761,7 @@ fn run_grep_with_cancel(
             let within_lower = canon
                 .strip_prefix(&canon_root)
                 .is_ok_and(|sub| !path_has_git_segment(sub));
-            let within_upper = canon_upper_root.is_some_and(|upper_root| {
+            let within_upper = canon_upper_root.as_deref().is_some_and(|upper_root| {
                 canon
                     .strip_prefix(upper_root)
                     .is_ok_and(|sub| !path_has_git_segment(sub))
@@ -2801,8 +2799,7 @@ fn run_grep_with_cancel(
         // keeping `rel_root` as the display prefix.
         let (walk_rel, opaque_ancestor) = match resolved_overlay.as_ref() {
             Some(info) if info.followed_symlink && info.path.is_dir() => {
-                let target_rel = canon_upper_for_resolve
-                    .as_deref()
+                let target_rel = upper_for_resolve
                     .and_then(|upper_dir| info.path.strip_prefix(upper_dir).ok())
                     .or_else(|| info.path.strip_prefix(&canon_root).ok());
                 match target_rel {
@@ -2836,8 +2833,15 @@ fn run_grep_with_cancel(
             .as_deref()
             .map(|dir| build_grep_lower_walker(dir, &rel_root, overrides.clone()).peekable());
         let mut upper_iter = upper_walk_dir.as_ref().map(|(upper_repo_root, upper)| {
-            build_grep_upper_walker(repo_root, upper_repo_root, upper, &rel_root, overrides)
-                .peekable()
+            build_grep_upper_walker(
+                repo_root,
+                upper_repo_root,
+                upper,
+                &walk_rel,
+                &rel_root,
+                overrides,
+            )
+            .peekable()
         });
         if lower_iter.is_none() && upper_iter.is_none() {
             return Err(format!(
@@ -4295,6 +4299,70 @@ mod tests {
                 && !res.content.contains("needle_shadowed"),
             "expected symlink target matches without shadowed lower directory, got: {}",
             res.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_overlay_dir_symlink_evaluates_ignore_rules_on_target_dir() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src/real")).unwrap();
+        fs::create_dir_all(repo.path().join("src/item")).unwrap();
+        fs::write(repo.path().join("src/real/.gitignore"), "gen.rs\n").unwrap();
+        fs::write(repo.path().join("src/real/keep.rs"), "fn needle_keep() {}\n").unwrap();
+        fs::write(repo.path().join("src/real/gen.rs"), "fn needle_ignored_lower() {}\n").unwrap();
+        fs::write(repo.path().join("src/item/.gitignore"), "*.rs\n").unwrap();
+        fs::write(repo.path().join("src/item/old.rs"), "fn needle_shadowed() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src/real")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(upper_dir.join("src/real/gen.rs"), "fn needle_ignored_upper() {}\n").unwrap();
+        fs::write(upper_dir.join("src/real/new.rs"), "fn needle_upper_keep() {}\n").unwrap();
+        std::os::unix::fs::symlink("real", upper_dir.join("src/alias")).unwrap();
+        std::os::unix::fs::symlink("real", upper_dir.join("src/item")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let alias_res = exec
+            .grep("needle_", Some("src/alias"), None, None, None)
+            .await;
+        assert!(!alias_res.is_error, "unexpected error: {}", alias_res.content);
+        assert!(
+            alias_res.content.contains("src/alias/keep.rs:1:fn needle_keep() {}")
+                && alias_res.content.contains("src/alias/new.rs:1:fn needle_upper_keep() {}")
+                && !alias_res.content.contains("gen.rs"),
+            "expected lower target-dir .gitignore to exclude upper gen.rs, got: {}",
+            alias_res.content
+        );
+
+        let item_res = exec
+            .grep("needle_", Some("src/item"), None, None, None)
+            .await;
+        assert!(!item_res.is_error, "unexpected error: {}", item_res.content);
+        assert!(
+            item_res.content.contains("src/item/keep.rs:1:fn needle_keep() {}")
+                && item_res.content.contains("src/item/new.rs:1:fn needle_upper_keep() {}")
+                && !item_res.content.contains("gen.rs")
+                && !item_res.content.contains("needle_shadowed"),
+            "expected shadowed dir .gitignore not to suppress target matches, got: {}",
+            item_res.content
         );
     }
 

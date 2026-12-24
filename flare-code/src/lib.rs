@@ -1906,15 +1906,6 @@ impl AgentSession {
         candidate.git_tree_oid = checkpoint.git_tree_oid.clone();
         candidate.updated_unix_ms = now_unix_ms();
 
-        if let Some(oid) = checkpoint.git_tree_oid.as_deref()
-            && let Err(err) = restore_git_tree_oid(&self.config.repo_root, oid)
-        {
-            if let Some(cont_id) = newly_created_cont {
-                let _ = self.client.delete_continuation(cont_id).await;
-            }
-            return Err(err.into());
-        }
-
         let (_, new_revision) = match self.store.save_session_with_revision(&candidate) {
             Ok(saved) => saved,
             Err(err) => {
@@ -1924,6 +1915,19 @@ impl AgentSession {
                 return Err(err.into());
             }
         };
+
+        if let Some(oid) = checkpoint.git_tree_oid.as_deref()
+            && let Err(err) = restore_git_tree_oid(&self.config.repo_root, oid)
+        {
+            match self.store.save_session_with_revision(&self.record) {
+                Ok((_, restored_rev)) => self.persisted_revision = Some(restored_rev),
+                Err(_) => self.persisted_revision = None,
+            }
+            if let Some(cont_id) = newly_created_cont {
+                let _ = self.client.delete_continuation(cont_id).await;
+            }
+            return Err(err.into());
+        }
 
         self.capabilities = next_caps;
         self.record = candidate;

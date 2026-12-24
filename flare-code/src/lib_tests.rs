@@ -9654,3 +9654,147 @@ async fn rewind_rejects_unreplayable_checkpoints_on_both_paths_and_clears_on_com
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn rewind_persists_before_worktree_restore_and_repersists_on_git_error() {
+    struct MockSvc;
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("cont-init", "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc).await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let file_path = repo.path().join("file.txt");
+    std::fs::write(&file_path, "before\n").unwrap();
+    let before_oid = capture_git_tree_oid(repo.path()).expect("git tree oid");
+    std::fs::write(&file_path, "after\n").unwrap();
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let fp = AgentSession::prefix_fingerprint(&session.config, &session.capabilities);
+    let make_msg = |text: &str| StoredMessage {
+        role: "user".into(),
+        text: text.into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    };
+    session.record.transcript_fallback = vec![make_msg("turn-1"), make_msg("turn-2")];
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-init".into(),
+        transcript_len: 1,
+        git_tree_oid: Some(before_oid),
+        summary: "turn-1".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: Some(fp),
+    }];
+    let (_, rev) = session
+        .store
+        .save_session_with_revision(&session.record)
+        .unwrap();
+    session.persisted_revision = Some(rev);
+
+    // Case 1: if persisting the rewound record fails, the worktree must remain untouched.
+    let manifest_path = session
+        .store
+        .repo_dir()
+        .join(format!("{}.json", session.record.session_id));
+    let backup = std::fs::read(&manifest_path).unwrap();
+    std::fs::remove_file(&manifest_path).unwrap();
+    std::fs::create_dir(&manifest_path).unwrap();
+    let save_err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(!save_err.to_string().is_empty());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "after\n");
+
+    // Restore manifest and verify Case 2: if worktree restore fails after saving the candidate,
+    // the pre-rewind record is re-persisted so memory and disk stay aligned.
+    std::fs::remove_dir(&manifest_path).unwrap();
+    std::fs::write(&manifest_path, backup).unwrap();
+    session.record.checkpoints[0].git_tree_oid = Some("0".repeat(40));
+    let git_err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(!git_err.to_string().is_empty());
+    let reloaded = session
+        .store
+        .load_session(&session.record.session_id)
+        .unwrap();
+    assert_eq!(reloaded.transcript_fallback.len(), 2);
+    assert_eq!(reloaded.checkpoints.len(), 1);
+    assert_eq!(session.record.transcript_fallback.len(), 2);
+    assert_eq!(session.record.checkpoints.len(), 1);
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "after\n");
+
+    server_task.abort();
+}

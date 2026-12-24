@@ -1180,7 +1180,11 @@ impl SessionStore {
                             ),
                         });
                     }
-                    let migrated_rev = self.migrate_record(session_id, &record).ok().flatten();
+                    let migrated_rev = match self.migrate_record(session_id, &record) {
+                        Ok(rev) => rev,
+                        Err(err) if is_read_only_store_error(&err) => None,
+                        Err(err) => return Err(err),
+                    };
                     return Ok((record, migrated_rev));
                 }
             }
