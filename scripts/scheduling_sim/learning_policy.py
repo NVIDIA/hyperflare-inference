@@ -47,6 +47,7 @@ class PolicyConfig:
     mean_estimator: str = "arithmetic"
     partial_blocks: bool = False
     retain_idle_credit: bool = _UNSET
+    confirm_decode: bool = False
 
     def __post_init__(self):
         if self.retain_idle_credit is _UNSET:
@@ -86,6 +87,8 @@ class PolicyConfig:
             raise ValueError("partial timing blocks must be a boolean")
         if type(self.retain_idle_credit) is not bool:
             raise ValueError("retain_idle_credit must be a boolean")
+        if type(self.confirm_decode) is not bool or (self.confirm_decode and self.policy != "retained-refresh"):
+            raise ValueError("decode confirmation requires retained-refresh")
         if self.policy == "retained-refresh" and (not self.funded or self.estimator != "cumulative"):
             raise ValueError("retained-refresh requires funding and the cumulative timing estimator")
         if self.policy == "retained-refresh" and (self.probe_harm_ms is not None or self.harm_alpha is not None):
@@ -120,6 +123,7 @@ class LearningScheduler:
         self._ema: dict[str, float] = {}
         self._observed_at: dict[str, float] = {}
         self._expires: dict[str, float] = {}
+        self._single_decode: set[str] = set()
         self._attempted: dict[str, float] = {}
         self._occupied_ms = 0.0
         self._observed_busy: dict[str, float] = {}
@@ -452,7 +456,7 @@ class LearningScheduler:
         elif self.config.policy == "retained-refresh":
             selected = incumbent
             stale = [action for action in measured if action.graph.name != incumbent.graph.name
-                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms]
+                     and now_ms >= self._expires[action.graph.name]]
             opportunity = bool(stale) and self.credit_ms >= self.config.credit_cap_ms
             if opportunity:
                 selected = min(stale, key=lambda action: (
@@ -807,9 +811,20 @@ class LearningScheduler:
         fresh = observation.end_ms < self._expires.get(name, float("-inf"))
         self._ema[name] = ((7 * self._ema[name] + total) / 8
                            if name in self._ema and (self.config.policy == "ema" or fresh) else total)
-        self._observed_at[name] = observation.end_ms
         lifetime = (self._expiry_rng.uniform(0.8, 1.2) * self.config.ttl_ms
                     if self.config.policy == "jitter" else self.config.ttl_ms)
+        if self.config.confirm_decode and spec.family == "decode":
+            if observation.end_ms >= self._observed_at.get(name, float("-inf")) + lifetime:
+                self._single_decode.add(name)
+            else:
+                self._single_decode.discard(name)
+                for peer in self._single_decode:
+                    other = self._graph_specs[peer]
+                    if (other.width == spec.width and other.decode_capacity > spec.decode_capacity
+                            and self._expires[peer] > observation.end_ms
+                            and self._ema[peer] * spec.decode_capacity > self._ema[name] * other.decode_capacity):
+                        self._expires[peer] = observation.end_ms
+        self._observed_at[name] = observation.end_ms
         self._expires[name] = observation.end_ms + lifetime
 
     def seed_observation(self, observation: TimingObservation):
