@@ -57,9 +57,29 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   parent continuation's exact token prefix and fails closed with
   `failed_precondition` on any divergence, while `TurnStarted` reports both
   `parent_prefix_tokens` and KV `reused_tokens`. Persistent session transcripts
-  live on the client (`flare-code/src/session_store.rs`), and Selene's
-  `--prefix-cache-disk` matches replayed prefixes by token hash across server
-  restarts.
+  live on the client (`flare-code/src/session_store.rs`), one session per
+  `<session_id>.json` manifest in a per-repository directory beside a
+  `<session_id>.transcript.jsonl` log holding its fallback transcript messages
+  and turn checkpoints, one JSON entry per line. A save whose transcript only
+  adds entries after the revision the log already holds appends those entries
+  and rewrites the manifest, which records the log's byte length; a save that
+  shortens or rewrites the transcript, or finds the log at another length,
+  replaces the log through a temporary file and rename. Loading folds the
+  complete lines and drops a final line an interrupted append left unterminated,
+  and a record written with its transcript inline in the `.json` file is
+  migrated to a manifest plus log when first read. Listing reads manifests only,
+  so it does not fold transcripts. Resuming a session, through `--resume` or the
+  session picker, paints the stored transcript and accepts input before the
+  session's server continuation is resolved: the interactive client loads the
+  record and leaves the continuation lookup or rebuild (which reuses the stored
+  continuation when the prefix and model match and the server holds it, and
+  otherwise prefills the fallback transcript) to a background task, reports it
+  as a `Resuming…` footer state, and sends a prompt submitted in the meantime
+  once the continuation resolves, or returns it to the composer if the resolve
+  fails. Until then the session refuses turns, forks, probes, rewinds, `/btw`,
+  and `/clear`, because all of them continue or replace a continuation the
+  server has not yet confirmed. Selene's `--prefix-cache-disk` matches replayed
+  prefixes by token hash across server restarts.
 - **Sleep drain:** `Worker::handle_sleep_inner` flushes pending outbound Selene
   publications and deferred stores before setting `draining_for_sleep` and
   unmapping VMM physical backing.
@@ -72,8 +92,23 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 
 - **Single-prefix pure-orchestrator trunk and direct full-context forks:**
   Session creation declares all tools once at token 0 (`scout`, `audit`,
-  `modify`, `read`, `edit`, `write`, `shell`, `finish`, plus `view_image` and
-  `finish.image_pins` when `GetCapabilities.supports_vision == true`). `flare-code` enables
+  `modify`, `read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image`
+  and `finish.image_pins` when `GetCapabilities.supports_vision == true`). The default
+  orchestrator system prompt names each specialist's callable tools from the same
+  capabilities, so a text-only core is never offered `view_image` or `image_pins`.
+  It also carries the working agreements the harness keeps with the user — an
+  exact reported failure before diagnosis, no substitute evidence for what was
+  requested, causal claims grounded in inspected source, runtime state, or logs,
+  and the reporting form for blocked work — and the prose rules for writing that
+  stands without the conversation, which the prompt applies to every sentence
+  written for the user: chat answers, status and blocked reports, generated
+  artifacts, documentation, comments, commit messages, and PR text. Those rules
+  cover writing addressed to the user; a specialist's brief or report back to
+  the parent agent is not user-facing and follows the shared-context rule
+  instead. Specialist forks inherit both with the shared prefix, so `modify`
+  writes artifacts, comments, commit messages, and PR text under the same rules
+  the orchestrator answers and reports under.
+  `flare-code` enables
   `ToolDefinition.strict = true` (and grammar-constrained compaction) only when
   `GetCapabilities` reports both `strict_tools == true` and
   `speculative_grammar_delivery == true` (in-graph speculative mask generation
@@ -91,7 +126,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
     argument is strict-grammar bounded at `maxLength: 600` characters so trunk
     delegation stays concise rather than duplicating inherited KV context):
     - `scout(question)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "shell",
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "shell",
       "finish"]`, `require_tool_call = true`) inside a kernel-enforced read-only
       bind mount over the repository source tree (with only `target/` writable
       via a discarded per-worker overlay so test builds still run without
@@ -102,14 +137,14 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       `pins`.
     - `audit(question)`: shares the same kernel-enforced read-only fork
       primitive as `scout` (`require_exact_prefix = true`, `allowed_tools =
-      ["read", "shell", "finish"]`, `require_tool_call = true`), paired with a
+      ["read", "grep", "shell", "finish"]`, `require_tool_call = true`), paired with a
       dedicated audit sub-mission prompt for targeted code review and invariant
       checking across named files, symbols, or stages, returning structured
       `file:line` findings and targeted `pins` without dumping whole files,
       editing, or prototyping. Multiple `audit` calls in one turn run
       concurrently off the same trunk continuation.
     - `modify(task)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "edit",
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "edit",
       "write", "shell", "finish"]`, `require_tool_call = true`) inside an
       isolated copy-on-write overlay. When a single worker succeeds
       (`success: true`), its accepted CoW overlay is applied to `repo_root`
@@ -129,6 +164,18 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       Multi-hunk Myers unified diffs inline up to 160 lines / 12 KiB into the
       tool result alongside the full changed-file summary (truncating larger
       greenfield diffs so trunk context stays compact).
+- **Worker file search:** `grep(pattern, path, glob, max_matches, offset)` searches
+  repository file contents in-process through ripgrep's own engines
+  (`grep-searcher` and `grep-regex`, single-threaded so results stay in path order)
+  and returns one `path:line:text` match per line, with the matched line clipped at
+  500 characters. Output stops at `max_matches` (default 50, maximum 500) or at
+  32 KiB, and a truncated result ends with a marker naming the limit that stopped
+  it; a search that finds nothing returns `no matches`, and `offset` pages past the
+  cap. The walk honors the repository's ignore files, skips hidden and binary files,
+  and follows the worker's overlay, so a `modify` worker also sees files it created
+  while a file deleted in its overlay is skipped. Like `read`, the search stays
+  inside the repository workspace: a path outside it or inside `.git/` is rejected,
+  and no safety screen runs.
 - **Repository guidance in message 0:** `flare-code/src/agents_md.rs` reads
   `AGENTS.md` from `repo_root` and up to eight ancestor directories, spending a
   shared 32 KiB budget from the repository root outward so only the least
@@ -279,19 +326,22 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   3+ concurrent tasks to stay simultaneously visible, with live `shell` output
   capped at `3` lines inside worker lanes so lane height stays steady across
   shell completions); 2 parallel tasks occupy twice the height of 1 task with
-  no duplicated fork badge or cross-task clipping. A worker's lane header, its
-  fork badge row, and the parent card of a folded single-worker fork show a
-  `Thinking…` spinner while that worker's model round is in its reasoning
-  phase, taken from the reasoning transitions the worker reports, so a worker
-  running a tool or awaiting a tool result shows none. When settled, each lane
-  collapses to its four newest compact tool rows plus any older failed row and
-  a single `… N earlier tool call(s)` marker. Recorded worker rows stay intact,
-  so the bounds apply to rendering only. The TUI streams nested live worker
-  tool cards (`Read`, inline colored `Edit` diffs, live `Run` PTY output) under
-  each task, and supports `/btw` (a read-only off-thread side question runnable
-  even while a turn is active, forking directly from the same live trunk
-  continuation as active workers and pinning it against ephemeral cleanup until
-  the side question finishes without mutating session history), atomic
+  no duplicated fork badge or cross-task clipping. A worker lane whose model
+  round is in its reasoning phase ends its action log with a purple italic
+  `Thinking…` spinner row, taken from the reasoning transitions the worker
+  reports, so a worker running a tool or awaiting a tool result shows none. The
+  row sits outside the lane's row budget and is never elided; while thinking is
+  expanded with Ctrl-T, the newest three wrapped rows of that worker's
+  reasoning follow it in the run-log scrollback style, and leaving the phase
+  drops both. When settled, each lane collapses to its four newest compact tool
+  rows plus any older failed row and a single `… N earlier tool call(s)` marker.
+  Recorded worker rows stay intact, so the bounds apply to rendering only. The
+  TUI streams nested live worker tool cards (`Read`, inline colored `Edit`
+  diffs, live `Run` PTY output) under each task, and supports `/btw` (a
+  read-only off-thread side question runnable even while a turn is active,
+  forking directly from the same live trunk continuation as active workers and
+  pinning it against ephemeral cleanup until the side question finishes without
+  mutating session history), atomic
   `/rewind` and `/fork` (using a private `GIT_INDEX_FILE`), `/clear`,
   `/status`, `/effort` (listing the reasoning-effort levels the connected server
   reports with the served level marked, or selecting another level for the rest

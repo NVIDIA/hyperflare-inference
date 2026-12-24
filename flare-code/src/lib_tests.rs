@@ -393,7 +393,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                                 400,
                             );
                         }
-                    } else if allowed == vec!["read", "shell", "finish"] {
+                    } else if allowed == vec!["read", "grep", "shell", "finish"] {
                         assert!(
                             start.tool_choice.as_ref().unwrap().require_tool_call,
                             "worker turns must set require_tool_call=true"
@@ -530,12 +530,12 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
 
     {
         let st = state.lock().unwrap();
-        // Exactly ONE root continuation created with all 8 tools and prefill=true (no W_ro/W_rw!).
+        // Exactly ONE root continuation created with all 9 tools and prefill=true (no W_ro/W_rw!).
         assert_eq!(st.created_tools.len(), 1);
         assert_eq!(
             st.created_tools[0].1,
             vec![
-                "scout", "audit", "modify", "read", "edit", "write", "shell", "finish"
+                "scout", "audit", "modify", "read", "grep", "edit", "write", "shell", "finish"
             ]
         );
         assert!(st.created_tools[0].2);
@@ -1901,13 +1901,13 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
         "not_found recovery must emit a visible warning"
     );
 
-    // Verify rebuilt CreateContinuation preserved all 8 tools plus the assistant ToolCall chain.
+    // Verify rebuilt CreateContinuation preserved all 9 tools plus the assistant ToolCall chain.
     {
         let st = state.lock().unwrap();
         assert_eq!(st.store.created_requests.len(), 2);
         let rebuilt_req = &st.store.created_requests[1];
         assert!(rebuilt_req.prefill);
-        assert_eq!(rebuilt_req.tools.len(), 8);
+        assert_eq!(rebuilt_req.tools.len(), 9);
         assert!(
             rebuilt_req.messages.iter().any(|m| {
                 m.parts
@@ -3703,7 +3703,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     // Delta 0: activation with scope; Delta 1: read with scope reminder; Delta 2: EROFS redirect;
     // Delta 3: immediate no-op shell nudge after EROFS.
     assert!(st.explore_one_deltas[0].1.contains("ACTIVE TRANSACTION SCOPE: Inspect lib.rs only"));
-    assert!(st.explore_one_deltas[1].1.contains("`read`, `shell`, `finish`"));
+    assert!(st.explore_one_deltas[1].1.contains("`read`, `grep`, `shell`, `finish`"));
     assert!(st.explore_one_deltas[1].1.contains("Inspect lib.rs only"));
     assert!(
         st.explore_one_deltas[2].0
@@ -3737,7 +3737,8 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     assert!(
         st.appended_texts
             .iter()
-            .any(|t| t.contains("`read`, `shell`, `finish`") && t.contains("Check directory layout")),
+            .any(|t| t.contains("`read`, `grep`, `shell`, `finish`")
+                && t.contains("Check directory layout")),
         "explore Append stream must include the read-only scope trailer: {:?}",
         st.appended_texts
     );
@@ -3762,20 +3763,187 @@ fn main_system_prompt_text_appends_repository_guidance_once_and_stays_byte_ident
     fs::write(repo.path().join("AGENTS.md"), "Run cargo test offline.\n").unwrap();
 
     let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
-    let first = AgentSession::main_system_prompt_text(&cfg);
-    let second = AgentSession::main_system_prompt_text(&cfg);
+    let capabilities = CapabilitiesResponse::default();
+    let default_text = default_main_system_prompt(capabilities.supports_vision);
+    let first = AgentSession::main_system_prompt_text(&cfg, &capabilities);
+    let second = AgentSession::main_system_prompt_text(&cfg, &capabilities);
     assert_eq!(
         first, second,
         "message 0 must be byte-identical across constructions so forks keep sharing the KV prefix"
     );
-    assert!(first.starts_with(DEFAULT_MAIN_SYSTEM_PROMPT));
+    assert!(first.starts_with(&default_text));
     assert!(first.contains("Run cargo test offline."));
 
     cfg.load_agents_md = false;
     assert_eq!(
-        AgentSession::main_system_prompt_text(&cfg),
-        DEFAULT_MAIN_SYSTEM_PROMPT
+        AgentSession::main_system_prompt_text(&cfg, &capabilities),
+        default_text
     );
+}
+
+#[test]
+fn default_main_system_prompt_names_image_tools_only_on_vision_cores() {
+    let text = default_main_system_prompt(false);
+    let vision = default_main_system_prompt(true);
+
+    assert!(
+        !text.contains("view_image") && !text.contains("image_pins"),
+        "a text-only core must not be offered image tools: {text}"
+    );
+    assert!(text.contains(
+        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `shell`, `finish`)"
+    ));
+    assert!(text.contains(
+        "invariant/defect audit (`read`, `grep`, `shell`, `finish`) over named files, symbols, or stages"
+    ));
+    assert!(text.contains(
+        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `edit`, `write`, `shell`, `finish`)"
+    ));
+
+    assert!(vision.contains(
+        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `view_image`, `shell`, `finish`)"
+    ));
+    assert!(vision.contains(
+        "invariant/defect audit (`read`, `grep`, `view_image`, `shell`, `finish`) over named files"
+    ));
+    assert!(vision.contains(
+        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)"
+    ));
+    assert!(
+        vision.contains("`modify` may finish with `image_pins`"),
+        "a vision core states where image pins come from: {vision}"
+    );
+
+    // The variants differ only by the three specialist tool lists and the image rule, so the
+    // routing and working-agreement text stays byte-identical across cores.
+    let image_rule = vision
+        .split("failed or cancelled calls roll back atomically.\n")
+        .nth(1)
+        .and_then(|tail| tail.split("\nWorking agreements with the user:").next())
+        .expect("the image rule follows the modify contract");
+    assert!(
+        image_rule.trim_end().starts_with("- Images:"),
+        "unexpected segment between the modify contract and the working agreements: {image_rule:?}"
+    );
+    let without_images = vision.replace(image_rule, "");
+    let text_with_vision_lists = text
+        .replace(
+            "(`read`, `grep`, `shell`, `finish`) for locating",
+            "(`read`, `grep`, `view_image`, `shell`, `finish`) for locating",
+        )
+        .replace(
+            "(`read`, `grep`, `shell`, `finish`) over named",
+            "(`read`, `grep`, `view_image`, `shell`, `finish`) over named",
+        )
+        .replace(
+            "(`read`, `grep`, `edit`, `write`, `shell`, `finish`)",
+            "(`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)",
+        );
+    assert_eq!(
+        without_images, text_with_vision_lists,
+        "the two variants must differ only by the specialist tool lists and the image rule"
+    );
+}
+
+#[test]
+fn default_main_system_prompt_states_user_working_agreements_and_prose_rules() {
+    let text = default_main_system_prompt(false);
+
+    let agreements = text
+        .split("Working agreements with the user:\n")
+        .nth(1)
+        .and_then(|tail| tail.split("\n\nUser-facing prose:\n").next())
+        .expect("the working agreements section heads the prose section");
+    assert!(
+        !text.contains("\nWorking agreements:\n"),
+        "the agreements name the relationship they govern: {text}"
+    );
+    for bullet in [
+        "- If a requested action fails, report the exact failure first, then diagnose within the stated scope.",
+        "- Never substitute a proxy run, reduced case, or nearby artifact for the evidence the request names",
+        "- Ground causal claims in the source, runtime state, or logs you inspected",
+        "- When a conclusion is challenged, re-check the evidence and separate what is observed, inferred, uncertain, and still worth testing.",
+        "- A failed or cancelled `modify` leaves the workspace unchanged",
+        "- Ask the user only when a decision changes the result",
+        "- Report what changed, where, and what was verified, including skipped or failed checks",
+        "- When blocked, state the requested action, the exact blocker, the evidence gathered, any state already changed, and the lowest-risk next option.",
+    ] {
+        assert!(
+            agreements.contains(bullet),
+            "the working agreements carry {bullet:?}: {agreements}"
+        );
+    }
+
+    let heading = "User-facing prose:";
+    assert!(
+        text.contains(&format!("\n\n{heading}\n")),
+        "the prose rules are scoped by their heading: {text}"
+    );
+
+    let prose = text
+        .split(&format!("\n\n{heading}\n"))
+        .nth(1)
+        .and_then(|tail| {
+            tail.split("\n\nCall `finish(success, summary, pins)`")
+                .next()
+        })
+        .expect("the prose rules precede the closing finish line");
+    for rule in [
+        "- Write every sentence so it stands without the conversation:",
+        "- Never use lifecycle labels (`new`, `old`, `current`, `phase 2`) or false definite references",
+        "- State evidence as conditions, measurement, result, and conclusion.",
+        "- Comments, commit messages, PR text, and artifacts written for the user state behavior, invariants, technical reason, compatibility impact, and validation — never the sequence of attempts.",
+    ] {
+        assert!(
+            prose.contains(rule),
+            "the prose rules carry {rule:?}: {prose}"
+        );
+    }
+
+    // The section ends by naming the writing it governs and excluding a specialist's report to the
+    // parent agent, so that report cannot be read as needing to stand without the parent's context.
+    let scope_rule = "- These rules govern every sentence written for the user: chat answers, status and blocked reports, generated artifacts, documentation, comments, commit messages, and PR text. A specialist's brief or report back to the parent agent is not user-facing, inherits the parent's context, and follows the shared-context rule instead.";
+    assert!(
+        prose.trim_end().ends_with(scope_rule),
+        "the prose rules close by excluding specialist reports to the parent: {prose}"
+    );
+}
+
+#[test]
+fn main_system_prompt_text_follows_the_core_capabilities() {
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(repo.path().join("AGENTS.md"), "Run cargo test offline.\n").unwrap();
+
+    let cfg = HarnessConfig::new(repo.path().to_path_buf());
+    let text_core = CapabilitiesResponse::default();
+    let vision_core = CapabilitiesResponse {
+        supports_vision: true,
+        ..Default::default()
+    };
+    let text = AgentSession::main_system_prompt_text(&cfg, &text_core);
+    let vision = AgentSession::main_system_prompt_text(&cfg, &vision_core);
+
+    assert!(
+        text.starts_with(&default_main_system_prompt(false)) && !text.contains("view_image"),
+        "a text-only core gets the text contract: {text}"
+    );
+    assert!(
+        vision.starts_with(&default_main_system_prompt(true)) && vision.contains("view_image"),
+        "a vision core gets the vision contract: {vision}"
+    );
+    assert!(text.contains("Run cargo test offline.") && vision.contains("Run cargo test offline."));
+
+    let mut custom = cfg.clone();
+    custom.system_prompt = Some("Stay in scope.\n".into());
+    custom.load_agents_md = false;
+    for capabilities in [&text_core, &vision_core] {
+        assert_eq!(
+            AgentSession::main_system_prompt_text(&custom, capabilities),
+            "Stay in scope.\n",
+            "a configured system prompt replaces the default for either core"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3881,7 +4049,7 @@ async fn repository_guidance_reaches_created_continuation_message_zero_until_dis
     let created = state.lock().unwrap().created_system_text.clone();
     assert_eq!(created.len(), 2);
     assert!(
-        created[0].starts_with(DEFAULT_MAIN_SYSTEM_PROMPT),
+        created[0].starts_with(&default_main_system_prompt(false)),
         "message 0 keeps the orchestrator contract ahead of the guidance"
     );
     assert!(created[0].contains("Run cargo test --offline --locked in flare-code/."));
@@ -3889,7 +4057,7 @@ async fn repository_guidance_reaches_created_continuation_message_zero_until_dis
         !created[1].contains("Run cargo test --offline --locked in flare-code/."),
         "load_agents_md=false must leave message 0 free of repository guidance"
     );
-    assert_eq!(created[1], DEFAULT_MAIN_SYSTEM_PROMPT);
+    assert_eq!(created[1], default_main_system_prompt(false));
 
     server_task.abort();
 }
@@ -6877,6 +7045,320 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
 }
 
 #[tokio::test]
+async fn deferred_resume_reads_the_stored_record_before_resolving_the_continuation() {
+    struct State {
+        store: BoundedMockStore,
+        get_continuation_calls: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("rebuilt");
+            Ok(Response::new(cont_info(&id, "", 120)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            st.get_continuation_calls += 1;
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.delete(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    store
+        .save_session(&SessionRecord {
+            session_id: "s-stored".into(),
+            continuation_id: "stored-continuation".into(),
+            git_tree_oid: None,
+            model_id: "mock-model".into(),
+            prefix_fingerprint: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 2000,
+            title: "Stored session".into(),
+            transcript_fallback: vec![StoredMessage {
+                role: "user".into(),
+                text: "Earlier question".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                image_urls: Vec::new(),
+            }],
+            checkpoints: Vec::new(),
+        })
+        .unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(16),
+        get_continuation_calls: 0,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.resume_session_id = Some("s-stored".into());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client_deferred(cfg, client)
+        .await
+        .unwrap();
+
+    // The stored record is current and on screen; nothing about its continuation has reached the
+    // server yet.
+    assert_eq!(session.session_id(), "s-stored");
+    assert_eq!(session.session_record().title, "Stored session");
+    assert_eq!(session.session_record().transcript_fallback.len(), 1);
+    assert_eq!(
+        session.session_record().continuation_id,
+        "stored-continuation"
+    );
+    assert!(session.continuation_pending());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.get_continuation_calls, 0,
+            "connecting with a deferred resume must not look the continuation up"
+        );
+        assert!(st.store.created_requests.is_empty());
+    }
+
+    // No turn can run on the unresolved continuation.
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let err = session
+        .run_turn(
+            "Carry on",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .expect_err("a turn must not run before the continuation is resolved");
+    assert!(
+        matches!(&err, HarnessError::Session { code, .. } if code == "CONTINUATION_PENDING"),
+        "unexpected error: {err}"
+    );
+
+    // Resolving the continuation rebuilds it from the stored transcript and makes the session
+    // usable.
+    session.attach_continuation().await.unwrap();
+    assert!(!session.continuation_pending());
+    assert_ne!(session.continuation_id(), "stored-continuation");
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+
+    // A second resolve is a no-op.
+    session.attach_continuation().await.unwrap();
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn attach_continuation_stays_pending_when_the_rebuild_fails_and_resolves_on_retry() {
+    struct State {
+        store: BoundedMockStore,
+        fail_create: bool,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            if st.fail_create {
+                return Err(Status::unavailable("prefill failed"));
+            }
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("rebuilt");
+            Ok(Response::new(cont_info(&id, "", 120)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    store
+        .save_session(&SessionRecord {
+            session_id: "s-stored".into(),
+            continuation_id: "stored-continuation".into(),
+            git_tree_oid: None,
+            model_id: "mock-model".into(),
+            prefix_fingerprint: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 2000,
+            title: "Stored session".into(),
+            transcript_fallback: vec![StoredMessage {
+                role: "user".into(),
+                text: "Earlier question".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                image_urls: Vec::new(),
+            }],
+            checkpoints: Vec::new(),
+        })
+        .unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(16),
+        fail_create: true,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.resume_session_id = Some("s-stored".into());
+
+    let mut session = AgentSession::connect_with_client_deferred(cfg, client)
+        .await
+        .unwrap();
+    assert!(session.continuation_pending());
+
+    // A failed rebuild leaves the stored continuation in place and the session unresolved, so a
+    // later attempt retries instead of running against a continuation the server never confirmed.
+    session.attach_continuation().await.unwrap_err();
+    assert!(session.continuation_pending());
+    assert_eq!(
+        session.session_record().continuation_id,
+        "stored-continuation"
+    );
+    assert!(state.lock().unwrap().store.created_requests.is_empty());
+
+    state.lock().unwrap().fail_create = false;
+    session.attach_continuation().await.unwrap();
+    assert!(!session.continuation_pending());
+    assert_ne!(
+        session.session_record().continuation_id,
+        "stored-continuation"
+    );
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn second_loop_break_truncates_prior_recovery_and_preserves_kept_reasoning() {
     #[derive(Default)]
     struct State {
@@ -8527,6 +9009,7 @@ fn worker_thinking_guard_emits_one_record_per_transition_and_clears_on_drop() {
                 worker_index: 2,
             },
             active: false,
+            reasoning_flushed_at: None,
         };
         // Repeated reasoning deltas inside one thinking phase emit nothing further.
         thinking.set(true);
@@ -8566,6 +9049,91 @@ fn worker_thinking_guard_emits_one_record_per_transition_and_clears_on_drop() {
             },
         ],
         "one record per reasoning-phase transition plus the clear a drop emits"
+    );
+}
+
+#[test]
+fn worker_reasoning_snapshots_are_throttled_and_carry_a_bounded_tail() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut thinking = WorkerThinkingGuard {
+        target: WorkerThinkingTarget {
+            event_tx: &event_tx,
+            fork_id: "fork-7",
+            worker_index: 1,
+        },
+        active: false,
+        reasoning_flushed_at: None,
+    };
+    let drain = |rx: &mut mpsc::UnboundedReceiver<AgentEvent>| {
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    };
+
+    // The first observation of a phase emits at once; observations inside the flush interval are
+    // folded into that record instead of emitting one record per reasoning delta.
+    thinking.set(true);
+    thinking.observe_reasoning("first thought\n");
+    thinking.observe_reasoning("first thought\nsecond thought\n");
+    assert_eq!(
+        drain(&mut event_rx),
+        vec![
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                active: true,
+            },
+            AgentEvent::WorkerReasoning {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                tail: "first thought\n".into(),
+            },
+        ],
+        "one snapshot per flush interval, carrying the reasoning text seen so far"
+    );
+
+    // A snapshot taken after the interval carries only the newest WORKER_REASONING_TAIL_CHARS
+    // characters of the reasoning text.
+    thinking.reasoning_flushed_at = Some(Instant::now() - WORKER_REASONING_FLUSH_INTERVAL);
+    let reasoning = format!("{}newest text", "a".repeat(WORKER_REASONING_TAIL_CHARS));
+    thinking.observe_reasoning(&reasoning);
+    let events = drain(&mut event_rx);
+    let [AgentEvent::WorkerReasoning { tail, .. }] = events.as_slice() else {
+        panic!("expected one reasoning snapshot for the current phase: {events:?}");
+    };
+    assert_eq!(tail.chars().count(), WORKER_REASONING_TAIL_CHARS);
+    assert!(
+        tail.ends_with("newest text") && tail.starts_with('a'),
+        "the snapshot is the tail of the reasoning text: {tail}"
+    );
+
+    // A new phase starts with an immediate snapshot rather than waiting for the interval.
+    thinking.set(false);
+    thinking.set(true);
+    thinking.observe_reasoning("second phase\n");
+    let events = drain(&mut event_rx);
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                active: false,
+            },
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                active: true,
+            },
+            AgentEvent::WorkerReasoning {
+                fork_id: "fork-7".into(),
+                worker_index: 1,
+                tail: "second phase\n".into(),
+            },
+        ],
+        "entering a reasoning phase resets the flush interval"
     );
 }
 
@@ -8833,6 +9401,37 @@ async fn worker_thinking_events_track_each_reasoning_phase_transition() {
             (true, 0, false),
         ],
         "each worker round reports one reasoning start and one clear: {thinking:?}"
+    );
+    let reasoning: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::WorkerReasoning {
+                fork_id,
+                worker_index,
+                tail,
+            } if fork_id == &scout_fork && *worker_index == 0 => Some(tail.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasoning.len() >= 2,
+        "each worker round reports its reasoning text: {reasoning:?}"
+    );
+    assert!(
+        reasoning[0].contains("Checking lib.rs first."),
+        "the first snapshot carries the round's reasoning: {reasoning:?}"
+    );
+    assert!(
+        reasoning
+            .iter()
+            .any(|tail| tail.contains("The parser is clean.")),
+        "the second round's snapshot carries its own reasoning: {reasoning:?}"
+    );
+    assert!(
+        reasoning
+            .iter()
+            .all(|tail| tail.chars().count() <= WORKER_REASONING_TAIL_CHARS),
+        "every snapshot is bounded to the reasoning tail: {reasoning:?}"
     );
 
     let position = |pred: &dyn Fn(&AgentEvent) -> bool| {

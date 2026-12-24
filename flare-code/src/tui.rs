@@ -45,7 +45,7 @@ use crate::{
     orchestrator::DEFAULT_COMPACTION_THRESHOLD,
     proto::CapabilitiesResponse,
     safety::{SafetyAction, SafetyVerdict},
-    session_store::{SessionRecord, StoredMessage, now_unix_ms},
+    session_store::{SessionRecord, SessionSummary, StoredMessage, now_unix_ms},
     theme::{
         BUILTIN_THEMES, FLARE_DARK, Palette, TuiPreferences, default_tui_config_path, theme_index,
     },
@@ -267,6 +267,9 @@ pub struct ToolWorkerLane {
     pub running: bool,
     /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
     pub thinking: bool,
+    /// Newest reasoning tail of the worker's reasoning phase, from the fork's `WorkerReasoning`
+    /// events.
+    pub reasoning: String,
     pub succeeded: bool,
     pub summary: String,
     pub tools: Vec<ToolActivityItem>,
@@ -295,6 +298,9 @@ pub struct ForkWorkerCard {
     pub label: String,
     /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
     pub thinking: bool,
+    /// Newest reasoning tail of the worker's reasoning phase, from the fork's `WorkerReasoning`
+    /// events.
+    pub reasoning: String,
     pub tools: Vec<ToolActivityItem>,
 }
 
@@ -523,6 +529,34 @@ impl Composer {
         (row, col)
     }
 
+    /// Visual row and column of the cursor when the composer renders at `width` text columns.
+    /// Every logical line breaks every `width` characters, and a cursor that ends a full visual
+    /// row sits at column 0 of the following row.
+    pub fn visual_cursor(&self, width: usize) -> (usize, usize) {
+        let width = width.max(1);
+        let prefix = &self.text[..self.cursor];
+        let mut lines = prefix.split('\n');
+        let tail = lines.next_back().unwrap_or("");
+        let row = lines
+            .map(|line| line.chars().count().div_ceil(width).max(1))
+            .sum::<usize>();
+        let col_chars = tail.chars().count();
+        (row + col_chars / width, col_chars % width)
+    }
+
+    /// Visual rows the composer occupies at `width` text columns, including the blank row the
+    /// cursor takes when it sits just past a full visual row.
+    pub fn display_rows(&self, width: usize) -> usize {
+        let width = width.max(1);
+        let text_rows: usize = self
+            .text
+            .split('\n')
+            .map(|line| line.chars().count().div_ceil(width).max(1))
+            .sum();
+        let (cursor_row, _) = self.visual_cursor(width);
+        text_rows.max(cursor_row + 1)
+    }
+
     fn set_cursor_row_col(&mut self, target_row: usize, target_col: usize) {
         let mut offset = 0usize;
         for (idx, line) in self.text.split('\n').enumerate() {
@@ -546,7 +580,7 @@ pub struct PendingApproval {
 /// Interactive session picker state opened by `/sessions` or bare `/resume`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionPickerState {
-    pub sessions: Vec<SessionRecord>,
+    pub sessions: Vec<SessionSummary>,
     pub loading: bool,
     pub filter: String,
     pub selected: usize,
@@ -623,6 +657,15 @@ pub enum ActivePanel {
 
 const CONFIG_ITEM_COUNT: usize = 7;
 
+/// A resumed session whose stored transcript is displayed while the server resolves the
+/// continuation the session continues from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumingSession {
+    pub session_id: String,
+    /// Fallback transcript messages the resumed record carries.
+    pub message_count: usize,
+}
+
 /// Complete renderable TUI state (pure value state separated from terminal I/O for direct testing).
 pub struct TuiState {
     pub model_id: String,
@@ -664,6 +707,11 @@ pub struct TuiState {
     /// the main thread); a further `Esc` escalates to a full turn abort.
     pub worker_terminated_active_fork: bool,
     pub working: bool,
+    /// Resumed session whose stored transcript is on screen while the server resolves the
+    /// continuation the session continues from.
+    pub resuming: Option<ResumingSession>,
+    /// Prompt submitted while `resuming` was set, sent once the continuation resolves.
+    pub queued_prompt: Option<String>,
     pub active_btws: usize,
     pub turn_started_at: Option<Instant>,
     pub spinner_tick: usize,
@@ -732,6 +780,8 @@ impl TuiState {
             steer_interrupted_steer_id: None,
             worker_terminated_active_fork: false,
             working: false,
+            resuming: None,
+            queued_prompt: None,
             active_btws: 0,
             turn_started_at: None,
             spinner_tick: 0,
@@ -984,6 +1034,7 @@ impl TuiState {
                                     worker_index: worker_idx as u32,
                                     running: true,
                                     thinking: false,
+                                    reasoning: String::new(),
                                     succeeded: false,
                                     summary: String::new(),
                                     tools: Vec::new(),
@@ -1001,6 +1052,7 @@ impl TuiState {
                         worker_index: idx as u32,
                         label,
                         thinking: false,
+                        reasoning: String::new(),
                         tools: Vec::new(),
                     })
                     .collect();
@@ -1022,6 +1074,13 @@ impl TuiState {
                 active,
             } => {
                 self.set_worker_thinking(&fork_id, worker_index, active);
+            }
+            AgentEvent::WorkerReasoning {
+                fork_id,
+                worker_index,
+                tail,
+            } => {
+                self.set_worker_reasoning(&fork_id, worker_index, tail);
             }
             AgentEvent::WorkerTurnCompleted {
                 fork_id,
@@ -1135,6 +1194,7 @@ impl TuiState {
                     {
                         worker.running = false;
                         worker.thinking = false;
+                        worker.reasoning.clear();
                         worker.succeeded = succeeded > 0;
                         worker.summary = summary.clone();
                         matched_attached = true;
@@ -1150,6 +1210,7 @@ impl TuiState {
                     fork.running = false;
                     for worker in &mut fork.workers {
                         worker.thinking = false;
+                        worker.reasoning.clear();
                     }
                     fork.succeeded = succeeded;
                     fork.total = total;
@@ -1286,9 +1347,13 @@ impl TuiState {
         }));
     }
 
-    /// Sets the thinking indicator of one worker, on the card that currently owns it: an attached
+    /// The reasoning phase of one worker, on the card that currently owns it: an attached
     /// `ToolWorkerLane` of a parent tool card or a worker lane of a standalone fork card.
-    fn set_worker_thinking(&mut self, fork_id: &str, worker_index: u32, thinking: bool) {
+    fn worker_thinking_mut(
+        &mut self,
+        fork_id: &str,
+        worker_index: u32,
+    ) -> Option<(&mut bool, &mut String)> {
         for item in self.transcript.iter_mut().rev() {
             match item {
                 TranscriptItem::Tool(tool) => {
@@ -1296,20 +1361,41 @@ impl TuiState {
                         && worker.fork_id == fork_id
                         && worker.worker_index == worker_index
                     {
-                        worker.thinking = thinking;
-                        return;
+                        return Some((&mut worker.thinking, &mut worker.reasoning));
                     }
                 }
                 TranscriptItem::Fork(fork) if fork.fork_id == fork_id => {
-                    if let Some(worker) =
-                        fork.workers.iter_mut().find(|w| w.worker_index == worker_index)
-                    {
-                        worker.thinking = thinking;
-                    }
-                    return;
+                    return fork
+                        .workers
+                        .iter_mut()
+                        .position(|w| w.worker_index == worker_index)
+                        .map(|pos| {
+                            let worker = &mut fork.workers[pos];
+                            (&mut worker.thinking, &mut worker.reasoning)
+                        });
                 }
                 _ => {}
             }
+        }
+        None
+    }
+
+    /// Sets the thinking indicator of one worker. Leaving the reasoning phase drops the reasoning
+    /// tail the lane shows while its model thinks.
+    fn set_worker_thinking(&mut self, fork_id: &str, worker_index: u32, thinking: bool) {
+        if let Some((active, reasoning)) = self.worker_thinking_mut(fork_id, worker_index) {
+            *active = thinking;
+            if !thinking {
+                reasoning.clear();
+            }
+        }
+    }
+
+    /// Replaces the reasoning tail of one worker with the newest text the worker reported.
+    fn set_worker_reasoning(&mut self, fork_id: &str, worker_index: u32, tail: String) {
+        if let Some((_, reasoning)) = self.worker_thinking_mut(fork_id, worker_index) {
+            reasoning.clear();
+            reasoning.push_str(&tail);
         }
     }
 
@@ -1352,6 +1438,7 @@ impl TuiState {
                     worker_index,
                     label,
                     thinking: false,
+                    reasoning: String::new(),
                     tools: Vec::new(),
                 });
                 return fork.workers.last_mut().map(|w| &mut w.tools);
@@ -1509,8 +1596,10 @@ impl TuiState {
         let approval_height = if self.pending_approval.is_some() { 4 } else { 0 };
         let pending_steers = self.pending_steers();
         let steer_height = pending_steers.len().min(3) as u16;
-        let composer_lines = (self.composer.text().split('\n').count() as u16)
-            .clamp(1, MAX_COMPOSER_HEIGHT);
+        let composer_lines = self
+            .composer
+            .display_rows(composer_text_width(area.width))
+            .clamp(1, MAX_COMPOSER_HEIGHT as usize) as u16;
         let composer_block_height = composer_lines + 2; // top hairline + lines + bottom hairline
 
         // Keep the scrollback commit window anchored to the baseline live area (without transient
@@ -1730,7 +1819,6 @@ impl TuiState {
                             worker_header: Some(WorkerHeader {
                                 running: worker.running,
                                 succeeded: worker.succeeded,
-                                thinking: worker.running && worker.thinking,
                                 summary: worker.summary.as_str(),
                             }),
                             diff_rows: MAX_CARD_DIFF_ROWS,
@@ -1747,6 +1835,10 @@ impl TuiState {
                         inner_width,
                         &worker.tools,
                         worker.running,
+                        (worker.running && worker.thinking).then_some(LaneThinking {
+                            reasoning: worker.reasoning.as_str(),
+                            expanded: self.thinking_expanded,
+                        }),
                         Some(lane_rows),
                         spinner,
                         p,
@@ -1774,8 +1866,6 @@ impl TuiState {
                             worker_header: folded.map(|f| WorkerHeader {
                                 running: f.running,
                                 succeeded: f.succeeded > 0,
-                                thinking: f.running
-                                    && f.workers.iter().any(|w| w.thinking),
                                 summary: f.summary.as_str(),
                             }),
                             diff_rows: MAX_CARD_DIFF_ROWS,
@@ -1807,6 +1897,7 @@ impl TuiState {
                     fork,
                     spinner,
                     folded,
+                    self.thinking_expanded,
                     Some(lane_rows),
                     p,
                 );
@@ -2003,11 +2094,7 @@ impl TuiState {
                 } else {
                     rec.title.trim()
                 };
-                let turns = rec
-                    .transcript_fallback
-                    .iter()
-                    .filter(|m| m.role == "user")
-                    .count();
+                let turns = rec.user_turns;
                 let age = format_relative_age(now_ms, rec.updated_unix_ms);
                 let short_id: String = rec.session_id.chars().take(16).collect();
                 let meta = format!("  {turns}t · {age} · {short_id}");
@@ -2497,13 +2584,14 @@ impl TuiState {
 
     fn render_composer(&self, frame: &mut Frame, area: Rect, has_pending_steers: bool) {
         let p = self.palette;
-        let pad = if area.width >= 96 { 2usize } else { 1usize };
+        let pad = composer_pad(area.width);
+        let text_width = composer_text_width(area.width);
         let margin = " ".repeat(pad);
         let hairline = "─".repeat(area.width as usize);
         let border_color = if has_pending_steers { p.gold } else { p.track };
 
-        let raw_lines: Vec<&str> = self.composer.text().split('\n').collect();
-        let (cursor_row, cursor_col) = self.composer.cursor_row_col();
+        let rows = composer_visual_rows(self.composer.text(), text_width);
+        let (cursor_row, cursor_col) = self.composer.visual_cursor(text_width);
         let visible_rows = area.height.saturating_sub(2).max(1) as usize;
         let first_visible = if cursor_row >= visible_rows {
             cursor_row + 1 - visible_rows
@@ -2522,6 +2610,9 @@ impl TuiState {
             let esc_hint = self.esc_action_hint();
             let placeholder = if self.working {
                 format!("Steer active turn… (Enter steer · /btw · {esc_hint})")
+            } else if self.resuming.is_some() {
+                "Resuming session… type now; a submitted prompt is sent when the continuation is ready"
+                    .to_owned()
             } else {
                 "Ask Flare Code to inspect, edit, or run… (/ for commands)".to_owned()
             };
@@ -2536,14 +2627,13 @@ impl TuiState {
                 Span::styled(placeholder, Style::default().fg(p.muted)),
             ]));
         } else {
-            for (offset, line) in raw_lines
-                .iter()
-                .skip(first_visible)
-                .take(visible_rows)
-                .enumerate()
-            {
-                let is_first = first_visible + offset == 0;
-                let prefix = if is_first { "› " } else { "  " };
+            // The row a cursor occupies just past a full visual row carries no text of its own,
+            // but rendering it keeps the caret inside the block.
+            let displayed = rows.len().max(cursor_row + 1);
+            let end = (first_visible + visible_rows).min(displayed);
+            for index in first_visible..end {
+                let prefix = if index == 0 { "› " } else { "  " };
+                let content = rows.get(index).cloned().unwrap_or_default();
                 lines.push(Line::from(vec![
                     Span::raw(margin.clone()),
                     Span::styled(
@@ -2552,7 +2642,7 @@ impl TuiState {
                             .fg(prompt_color)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled((*line).to_owned(), Style::default().fg(p.text)),
+                    Span::styled(content, Style::default().fg(p.text)),
                 ]));
             }
         }
@@ -2603,6 +2693,18 @@ impl TuiState {
             } else if area.width >= 96 {
                 right_spans.push(Span::styled(
                     format!(" · {esc_hint}"),
+                    Style::default().fg(p.muted),
+                ));
+            }
+        } else if let Some(resuming) = &self.resuming {
+            let spinner = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
+            right_spans.push(Span::styled(
+                format!("{spinner} Resuming…"),
+                Style::default().fg(p.cyan).add_modifier(Modifier::BOLD),
+            ));
+            if area.width >= 106 {
+                right_spans.push(Span::styled(
+                    format!(" · {} message(s)", resuming.message_count),
                     Style::default().fg(p.muted),
                 ));
             }
@@ -3101,14 +3203,20 @@ fn render_thinking_block(
 }
 
 /// The worker a parent tool card heads on its own header row: whether the worker's fork still
-/// runs, whether that fork succeeded, whether the worker's model is in its reasoning phase, and the
-/// fork's summary.
+/// runs, whether that fork succeeded, and the fork's summary.
 #[derive(Clone, Copy)]
 struct WorkerHeader<'a> {
     running: bool,
     succeeded: bool,
-    thinking: bool,
     summary: &'a str,
+}
+
+/// The reasoning phase of one worker lane: the newest reasoning tail the worker reported, and
+/// whether the transcript shows thinking bodies expanded.
+#[derive(Clone, Copy)]
+struct LaneThinking<'a> {
+    reasoning: &'a str,
+    expanded: bool,
 }
 
 /// What a tool card is drawn with: the geometry every card shares, whether it is a compact row, the
@@ -3153,6 +3261,7 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         "audit" => "Audit",
         "modify" => "Modify",
         "read" => "Read",
+        "grep" => "Grep",
         "view_image" => "View",
         "edit" => "Edit",
         "write" => "Write",
@@ -3167,35 +3276,31 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         }
     });
 
-    // While this card still shows a spinner of its own, the row reports the attached worker's
-    // reasoning phase and, once its fork finished, the outcome the fork reported.
+    // While this card still shows a spinner of its own, the row reports the outcome the worker's
+    // fork finished with.
     let mut fork_tail: Vec<Span<'static>> = Vec::new();
     if let Some(worker) = worker_header
         && matches!(tool.state, ToolCardState::Running)
+        && !worker.running
     {
-        if worker.thinking {
-            fork_tail.push(thinking_indicator(spinner, p));
-        }
-        if !worker.running {
-            let (text, color) = if worker.succeeded {
-                (
-                    format!(
-                        " ✓ {}",
-                        clamp_display(worker.summary, width.saturating_sub(28).max(16))
-                    ),
-                    p.green,
-                )
-            } else {
-                (
-                    format!(
-                        " ✗ {}",
-                        clamp_display(worker.summary, width.saturating_sub(28).max(16))
-                    ),
-                    p.red,
-                )
-            };
-            fork_tail.push(Span::styled(text, Style::default().fg(color)));
-        }
+        let (text, color) = if worker.succeeded {
+            (
+                format!(
+                    " ✓ {}",
+                    clamp_display(worker.summary, width.saturating_sub(28).max(16))
+                ),
+                p.green,
+            )
+        } else {
+            (
+                format!(
+                    " ✗ {}",
+                    clamp_display(worker.summary, width.saturating_sub(28).max(16))
+                ),
+                p.red,
+            )
+        };
+        fork_tail.push(Span::styled(text, Style::default().fg(color)));
     }
     let tail_width: usize = fork_tail.iter().map(|span| span.content.chars().count()).sum();
 
@@ -3541,6 +3646,36 @@ fn parse_inline_markdown(line: &str, p: Palette) -> Vec<Span<'static>> {
     spans
 }
 
+/// Left gutter of the composer, which widens with the terminal.
+fn composer_pad(area_width: u16) -> usize {
+    if area_width >= 96 { 2 } else { 1 }
+}
+
+/// Text columns a composer row has left after its gutter and its two-column prompt prefix.
+fn composer_text_width(area_width: u16) -> usize {
+    (area_width as usize)
+        .saturating_sub(composer_pad(area_width) + 2)
+        .max(1)
+}
+
+/// Visual rows `text` occupies at `width` text columns: each logical line breaks every `width`
+/// characters and an empty logical line keeps one empty row.
+fn composer_visual_rows(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            rows.push(String::new());
+            continue;
+        }
+        for chunk in chars.chunks(width) {
+            rows.push(chunk.iter().collect());
+        }
+    }
+    rows
+}
+
 fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out = Vec::new();
@@ -3606,6 +3741,11 @@ fn preview_tool_target(name: &str, args_json: &str) -> String {
             .to_owned(),
         "read" | "view_image" | "edit" | "write" => val
             .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "grep" => val
+            .get("pattern")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
@@ -3747,16 +3887,6 @@ fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&Fork
     (fork.workers.len() == 1 && tool.name == parent_tool).then_some(fork)
 }
 
-/// The purple italic `{spinner} Thinking…` indicator a fork badge, worker lane header, or
-/// worker-backed tool card shows while that worker's model round is in its reasoning phase. It
-/// carries the leading separator column so a row appends it without extra spacing logic.
-fn thinking_indicator(spinner: &str, p: Palette) -> Span<'static> {
-    Span::styled(
-        format!(" {spinner} Thinking…"),
-        Style::default().fg(p.purple).add_modifier(Modifier::ITALIC),
-    )
-}
-
 /// Status text and color for a fork: a spinner and worker count while it runs, otherwise a `✓` or
 /// `✗` with the fork's summary. Includes a leading uncolored separator space after the badge pill.
 fn fork_status(fork: &ForkActivityItem, width: usize, spinner: &str, p: Palette) -> (String, Color) {
@@ -3786,6 +3916,7 @@ fn render_fork_block(
     fork: &ForkActivityItem,
     spinner: &str,
     folded: bool,
+    thinking_expanded: bool,
     lane_body_rows: Option<usize>,
     p: Palette,
 ) {
@@ -3806,7 +3937,7 @@ fn render_fork_block(
             format!(" {} ", fork.kind.label().to_ascii_uppercase())
         };
         let (status, status_color) = fork_status(fork, width, spinner, p);
-        let mut badge_row = vec![
+        lines.push(Line::from(vec![
             Span::raw(margin.to_owned()),
             Span::styled(
                 badge_label,
@@ -3816,11 +3947,7 @@ fn render_fork_block(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(status, Style::default().fg(status_color)),
-        ];
-        if fork.running && fork.workers.iter().any(|worker| worker.thinking) {
-            badge_row.push(thinking_indicator(spinner, p));
-        }
-        lines.push(Line::from(badge_row));
+        ]));
     }
 
     let nested_width = width.saturating_sub(4).max(16);
@@ -3832,30 +3959,18 @@ fn render_fork_block(
             } else {
                 ""
             };
-            let thinking =
-                (fork.running && worker.thinking).then(|| thinking_indicator(spinner, p));
-            let thinking_width = thinking
-                .as_ref()
-                .map_or(0, |span| span.content.chars().count());
-            let mut lane_header = vec![
+            lines.push(Line::from(vec![
                 Span::raw(margin.to_owned()),
                 Span::styled("  ├─ ", Style::default().fg(p.track)),
                 Span::styled(
-                    clamp_display(
-                        &worker.label,
-                        nested_width.saturating_sub(12 + thinking_width).max(12),
-                    ),
+                    clamp_display(&worker.label, nested_width.saturating_sub(12).max(12)),
                     Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     winner_tag.to_owned(),
                     Style::default().fg(p.green).add_modifier(Modifier::BOLD),
                 ),
-            ];
-            if let Some(thinking) = thinking {
-                lane_header.push(thinking);
-            }
-            lines.push(Line::from(lane_header));
+            ]));
         }
         render_worker_lane_window(
             lines,
@@ -3863,6 +3978,10 @@ fn render_fork_block(
             width,
             &worker.tools,
             fork.running,
+            (fork.running && worker.thinking).then_some(LaneThinking {
+                reasoning: worker.reasoning.as_str(),
+                expanded: thinking_expanded,
+            }),
             lane_body_rows,
             spinner,
             p,
@@ -3880,7 +3999,8 @@ fn render_fork_block(
 
 /// Renders one worker's independent bounded scroll area: tool rows (with older diffs collapsed and
 /// running shell output capped to `MAX_FORK_SHELL_TAIL_LINES`), clamped strictly to `lane_body_rows`
-/// when set so sibling workers never steal each other's rows or stack double elision markers.
+/// when set so sibling workers never steal each other's rows or stack double elision markers, then
+/// the `thinking` rows of a model round that is in its reasoning phase.
 #[allow(clippy::too_many_arguments)]
 fn render_worker_lane_window(
     lines: &mut Vec<Line<'static>>,
@@ -3888,6 +4008,7 @@ fn render_worker_lane_window(
     width: usize,
     tools: &[ToolActivityItem],
     running: bool,
+    thinking: Option<LaneThinking<'_>>,
     lane_body_rows: Option<usize>,
     spinner: &str,
     p: Palette,
@@ -3954,19 +4075,64 @@ fn render_worker_lane_window(
         } else {
             lines.extend(body);
         }
-        return;
+    } else {
+        if elided > 0 {
+            lines.push(Line::from(vec![
+                Span::raw(margin.to_owned()),
+                Span::styled(
+                    format!("  │ … {elided} earlier tool call(s)"),
+                    Style::default().fg(p.muted),
+                ),
+            ]));
+        }
+        lines.extend(body);
     }
 
-    if elided > 0 {
+    if let Some(thinking) = thinking {
+        render_lane_thinking(lines, margin, width, thinking, spinner, p);
+    }
+}
+
+/// Appends the rows a worker lane shows while its model is in its reasoning phase: a purple italic
+/// `{spinner} Thinking…` row at the end of the lane's action log and, when thinking is expanded,
+/// the newest `MAX_FORK_SHELL_TAIL_LINES` wrapped rows of the worker's reasoning tail in the
+/// run-log scrollback style. Outside the lane's `lane_body_rows` clamp, so the indicator is never
+/// elided and the tool rows keep their own row budget.
+fn render_lane_thinking(
+    lines: &mut Vec<Line<'static>>,
+    margin: &str,
+    width: usize,
+    thinking: LaneThinking<'_>,
+    spinner: &str,
+    p: Palette,
+) {
+    let nested_margin = format!("{margin}  │ ");
+    let nested_width = width.saturating_sub(4).max(16);
+    lines.push(Line::from(vec![
+        Span::raw(nested_margin.clone()),
+        Span::styled(
+            format!("{spinner} Thinking…"),
+            Style::default().fg(p.purple).add_modifier(Modifier::ITALIC),
+        ),
+    ]));
+    if !thinking.expanded {
+        return;
+    }
+    let wrapped = wrap_plain_text(
+        thinking.reasoning.trim(),
+        nested_width.saturating_sub(4).max(12),
+    );
+    let start = wrapped.len().saturating_sub(MAX_FORK_SHELL_TAIL_LINES);
+    for row in &wrapped[start..] {
         lines.push(Line::from(vec![
-            Span::raw(margin.to_owned()),
+            Span::raw(nested_margin.clone()),
+            Span::styled("  │ ", Style::default().fg(p.track)),
             Span::styled(
-                format!("  │ … {elided} earlier tool call(s)"),
-                Style::default().fg(p.muted),
+                row.clone(),
+                Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
             ),
         ]));
     }
-    lines.extend(body);
 }
 
 /// Renders one worker lane of a fork card, returning how many tool rows the lane elided together
@@ -4193,6 +4359,8 @@ enum WorkerCommand {
     Rewind(Option<usize>),
     Fork(Option<String>),
     Clear,
+    /// Resolves the server continuation of the session the TUI already displays.
+    AttachContinuation,
     Resume(Option<String>),
     ListSessions,
     DiscoverServers,
@@ -4268,8 +4436,13 @@ enum UiUpdate {
         session_id: String,
         continuation_id: String,
     },
-    Resumed(Result<SessionRecord, String>),
-    Sessions(Result<Vec<SessionRecord>, String>),
+    /// Switching to a stored session failed before its record became current.
+    ResumeFailed(String),
+    /// A stored session is on screen while its server continuation resolves.
+    ResumeStarted(SessionRecord),
+    /// Outcome of resolving a resumed session's continuation, carrying its continuation ID.
+    ContinuationReady(Result<String, String>),
+    Sessions(Result<Vec<SessionSummary>, String>),
     Servers(Vec<DiscoveredServer>),
     ServerSwitched(Result<(String, String, CapabilitiesResponse, String, String), String>),
     Metrics(MetricsSnapshot),
@@ -4488,7 +4661,10 @@ pub async fn run_tui(
     // Pre-seed the baseline transcript window before frame 1 so `take_commit` never eagerly
     // flushes rows that still fit inside the live region on startup.
     state.transcript_window_rows = live_rows.saturating_sub(4).max(3) as usize;
-    if !session.session_record().transcript_fallback.is_empty() {
+    if session.continuation_pending() {
+        let record = session.session_record();
+        begin_session_resume(&mut state, record, resume_pending_note(record));
+    } else if !session.session_record().transcript_fallback.is_empty() {
         let record = session.session_record();
         state.load_transcript_fallback(&record.transcript_fallback);
         state.push_system_note(
@@ -4562,6 +4738,17 @@ pub async fn run_tui(
                     cancel,
                     steer,
                 } => {
+                    // A resolve that failed leaves the session unresolved. Retrying it here lets a
+                    // later prompt recover without restarting the TUI, and its failure reaches the
+                    // user as that turn's error.
+                    if session.continuation_pending()
+                        && let Err(err) = session.attach_continuation().await
+                    {
+                        let _ = worker_ui_tx
+                            .send(UiUpdate::Capabilities(session.capabilities().clone()));
+                        let _ = worker_ui_tx.send(UiUpdate::TurnFinished(Err(err.to_string())));
+                        continue;
+                    }
                     let tx_ev = worker_ui_tx.clone();
                     let res = session
                         .run_turn_steerable(
@@ -4605,6 +4792,16 @@ pub async fn run_tui(
                         let _ = worker_ui_tx.send(UiUpdate::TurnFinished(Err(err.to_string())));
                     }
                 },
+                WorkerCommand::AttachContinuation => {
+                    let res = session
+                        .attach_continuation()
+                        .await
+                        .map(|_| session.continuation_id().to_owned())
+                        .map_err(|e| e.to_string());
+                    let _ =
+                        worker_ui_tx.send(UiUpdate::Capabilities(session.capabilities().clone()));
+                    let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(res));
+                }
                 WorkerCommand::Resume(target) => {
                     let chosen = match target {
                         Some(id) => Ok(id),
@@ -4615,7 +4812,7 @@ pub async fn run_tui(
                                 list.into_iter()
                                     .find(|s| {
                                         s.session_id != session.session_id()
-                                            && !s.transcript_fallback.is_empty()
+                                            && s.message_count > 0
                                     })
                                     .map(|s| s.session_id)
                                     .ok_or_else(|| {
@@ -4623,12 +4820,31 @@ pub async fn run_tui(
                                     })
                             }),
                     };
-                    let res = match chosen {
-                        Ok(id) => session.resume(&id).await.map_err(|e| e.to_string()),
-                        Err(msg) => Err(msg),
-                    };
-                    let _ = worker_ui_tx.send(UiUpdate::Capabilities(session.capabilities().clone()));
-                    let _ = worker_ui_tx.send(UiUpdate::Resumed(res));
+                    match chosen {
+                        Ok(id) => match session.resume_local(&id).await {
+                            Ok(record) => {
+                                // The stored transcript reaches the screen before the server
+                                // continuation is resolved, so the wait is visible work.
+                                let _ = worker_ui_tx
+                                    .send(UiUpdate::Capabilities(session.capabilities().clone()));
+                                let _ = worker_ui_tx.send(UiUpdate::ResumeStarted(record));
+                                let res = session
+                                    .attach_continuation()
+                                    .await
+                                    .map(|_| session.continuation_id().to_owned())
+                                    .map_err(|e| e.to_string());
+                                let _ = worker_ui_tx
+                                    .send(UiUpdate::Capabilities(session.capabilities().clone()));
+                                let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(res));
+                            }
+                            Err(err) => {
+                                let _ = worker_ui_tx.send(UiUpdate::ResumeFailed(err.to_string()));
+                            }
+                        },
+                        Err(msg) => {
+                            let _ = worker_ui_tx.send(UiUpdate::ResumeFailed(msg));
+                        }
+                    }
                 }
                 WorkerCommand::ListSessions => {
                     let res = session.list_sessions().map_err(|e| e.to_string());
@@ -4677,8 +4893,18 @@ pub async fn run_tui(
     let mut active_cancel: Option<watch::Sender<bool>> = None;
     let mut btw = BtwControl::new(btw_tx);
 
+    // A resumed session reaches the screen before its server continuation does, so the attach runs
+    // as the worker's first command and every later command is queued behind it.
+    if state.resuming.is_some() {
+        let _ = cmd_tx.send(WorkerCommand::AttachContinuation);
+    }
+
     if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
-        start_turn(&mut state, &cmd_tx, &mut active_cancel, prompt);
+        if state.resuming.is_some() {
+            queue_prompt(&mut state, prompt);
+        } else {
+            start_turn(&mut state, &cmd_tx, &mut active_cancel, prompt);
+        }
     }
 
     let mut should_quit = false;
@@ -4779,29 +5005,19 @@ pub async fn run_tui(
                     state.reset_commit_cursor();
                     state.push_system_note("Started fresh session continuation.".into(), false);
                 }
-                UiUpdate::Resumed(Ok(record)) => {
-                    state.session_id = record.session_id.clone();
-                    state.continuation_id = record.continuation_id.clone();
-                    state.transcript.clear();
-                    // Committed rows are already in the terminal's scrollback, so the resumed
-                    // transcript prints below them as fresh rows.
-                    state.reset_commit_cursor();
-                    state.load_transcript_fallback(&record.transcript_fallback);
-                    state.push_system_note(
-                        format!("Resumed session {} ({}).", record.session_id, record.title),
-                        false,
-                    );
-                }
-                UiUpdate::Resumed(Err(err)) => {
+                UiUpdate::ResumeFailed(err) => {
                     state.push_system_note(format!("Resume failed: {err}"), true);
+                }
+                UiUpdate::ResumeStarted(record) => {
+                    begin_session_resume(&mut state, &record, resume_pending_note(&record));
+                }
+                UiUpdate::ContinuationReady(result) => {
+                    finish_session_resume(&mut state, &cmd_tx, &mut active_cancel, result);
                 }
                 UiUpdate::Sessions(Ok(list)) => {
                     let visible: Vec<_> = list
                         .into_iter()
-                        .filter(|rec| {
-                            rec.session_id == state.session_id
-                                || !rec.transcript_fallback.is_empty()
-                        })
+                        .filter(|rec| rec.session_id == state.session_id || rec.message_count > 0)
                         .collect();
                     if let Some(ActivePanel::SessionPicker(picker)) = &mut state.active_panel {
                         // Pre-select the newest non-current session if one exists so pressing
@@ -4961,6 +5177,76 @@ fn start_btw(state: &mut TuiState, btw: &mut BtwControl, question: String) {
     btw.spawn(question);
 }
 
+/// System note announcing that a resumed session's transcript is on screen while its server
+/// continuation is still being resolved.
+fn resume_pending_note(record: &SessionRecord) -> String {
+    format!(
+        "Resumed session {} ({}) — showing the stored transcript while the server resolves the continuation.",
+        record.session_id, record.title
+    )
+}
+
+/// Paints a resumed session's stored transcript and marks its continuation as unresolved, so the
+/// composer accepts input and a submitted prompt waits for the continuation.
+fn begin_session_resume(state: &mut TuiState, record: &SessionRecord, note: String) {
+    state.session_id = record.session_id.clone();
+    state.continuation_id = record.continuation_id.clone();
+    state.transcript.clear();
+    // Committed rows are already in the terminal's scrollback, so the resumed transcript prints
+    // below them as fresh rows.
+    state.reset_commit_cursor();
+    state.load_transcript_fallback(&record.transcript_fallback);
+    state.resuming = Some(ResumingSession {
+        session_id: record.session_id.clone(),
+        message_count: record.transcript_fallback.len(),
+    });
+    state.push_system_note(note, false);
+}
+
+/// Applies the outcome of resolving a resumed session's continuation. A prompt submitted while the
+/// continuation was unresolved is sent on success and returned to the composer on failure, so it is
+/// never dropped.
+fn finish_session_resume(
+    state: &mut TuiState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    active_cancel: &mut Option<watch::Sender<bool>>,
+    result: Result<String, String>,
+) {
+    state.resuming = None;
+    match result {
+        Ok(continuation_id) => {
+            state.continuation_id = continuation_id;
+            if let Some(prompt) = state.queued_prompt.take() {
+                start_turn(state, cmd_tx, active_cancel, prompt);
+            }
+        }
+        Err(err) => {
+            state.push_system_note(format!("Resume failed: {err}"), true);
+            if let Some(prompt) = state.queued_prompt.take() {
+                if state.composer.is_empty() {
+                    state.composer.set_text(prompt);
+                }
+                state.push_system_note(
+                    "The queued prompt was not sent; it is back in the composer.".into(),
+                    false,
+                );
+            }
+        }
+    }
+}
+
+/// Holds a prompt typed before a resumed session's continuation was resolved.
+fn queue_prompt(state: &mut TuiState, prompt: String) {
+    state.push_system_note(
+        format!(
+            "Queued {} — it is sent when the resumed session's continuation is ready.",
+            clamp_display(&prompt, 72)
+        ),
+        false,
+    );
+    state.queued_prompt = Some(prompt);
+}
+
 fn handle_key_event(
     state: &mut TuiState,
     key: KeyEvent,
@@ -5081,6 +5367,15 @@ fn handle_key_event(
             }
         } else if state.active_btws > 0 {
             btw.cancel_all();
+        } else if let Some(prompt) = state.queued_prompt.take() {
+            // The continuation keeps resolving in the background; only the queued send is dropped.
+            if state.composer.is_empty() {
+                state.composer.set_text(prompt);
+            }
+            state.push_system_note(
+                "Cancelled the queued prompt; it is back in the composer.".into(),
+                false,
+            );
         } else if state.composer.text().starts_with('/') {
             state.composer.clear();
         }
@@ -5140,6 +5435,23 @@ fn handle_key_event(
             } else {
                 raw
             };
+            // A prompt typed while a resumed session's continuation is unresolved is held until it
+            // resolves; a second one waits in the composer rather than displacing the first.
+            if !submitted.starts_with('/') && state.resuming.is_some() {
+                if state.queued_prompt.is_some() {
+                    state.push_system_note(
+                        "A prompt is already queued for the resumed session; Enter again after it is sent."
+                            .into(),
+                        true,
+                    );
+                    return;
+                }
+                state.composer.push_history(submitted.clone());
+                state.composer.clear();
+                state.slash_selection = 0;
+                queue_prompt(state, submitted);
+                return;
+            }
             state.composer.push_history(submitted.clone());
             state.composer.clear();
             state.slash_selection = 0;
@@ -5211,6 +5523,15 @@ fn execute_slash_command(
         .strip_prefix(head)
         .map(str::trim)
         .unwrap_or("");
+    if state.resuming.is_some()
+        && matches!(head, "/btw" | "/rewind" | "/fork" | "/resume" | "/clear")
+    {
+        let note = format!(
+            "{head} needs the session's server continuation, which is still being resolved."
+        );
+        state.push_system_note(note, true);
+        return;
+    }
     match head {
         "/quit" | "/exit" => *should_quit = true,
         "/btw" => {
@@ -5918,6 +6239,150 @@ mod tests {
     }
 
     #[test]
+    fn composer_wraps_its_text_at_the_row_width() {
+        // The 80-column gutter is one column wide and the prompt prefix is two, so a row holds 77
+        // text columns; the 100-column gutter takes two.
+        assert_eq!(composer_text_width(80), 77);
+        assert_eq!(composer_text_width(100), 96);
+
+        let mut c = Composer::default();
+        c.insert_str(&"x".repeat(77));
+        assert_eq!(
+            c.visual_cursor(77),
+            (1, 0),
+            "a cursor ending a full row waits at the start of the next row"
+        );
+        assert_eq!(
+            c.display_rows(77),
+            2,
+            "the row the cursor waits on counts toward the block height"
+        );
+
+        c.insert_char('y');
+        assert_eq!(c.visual_cursor(77), (1, 1));
+        assert_eq!(c.display_rows(77), 2);
+
+        c.insert_char('\n');
+        c.insert_char('z');
+        assert_eq!(
+            c.visual_cursor(77),
+            (2, 1),
+            "a hard newline starts a new visual row after the wrapped one"
+        );
+    }
+
+    #[test]
+    fn composer_grows_to_fit_wrapped_input_instead_of_clipping() {
+        let mut state = sample_state();
+        let wrapped = format!("{}overflow-marker", "a".repeat(77));
+        state.composer.set_text(wrapped);
+        let pad = composer_pad(80);
+        assert_eq!(pad, 1);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        let rows: Vec<&str> = screen.lines().collect();
+        let marker_row = rows
+            .iter()
+            .position(|row| row.contains("overflow-marker"))
+            .expect("the wrapped remainder renders instead of clipping at the right edge");
+        assert!(
+            rows[marker_row].starts_with(&" ".repeat(pad + 2)),
+            "a continuation row keeps the gutter and the two-column prompt prefix: {:?}",
+            rows[marker_row]
+        );
+        assert!(
+            rows[marker_row - 1].starts_with(&format!("{}› ", " ".repeat(pad))),
+            "the wrapped remainder follows the prompt row: {:?}",
+            rows[marker_row - 1]
+        );
+        assert!(
+            rows[marker_row - 2].starts_with('─') && rows[marker_row + 1].starts_with('─'),
+            "the block grew to one hairline, two text rows, and one hairline: {:?}",
+            &rows[marker_row - 2..=marker_row + 1]
+        );
+
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(
+            cursor.y as usize, marker_row,
+            "the caret follows the wrapped row, not the logical line"
+        );
+        assert_eq!(
+            cursor.x as usize,
+            pad + 2 + "overflow-marker".len(),
+            "the caret sits after the wrapped text on that row"
+        );
+
+        // A cursor that ends a full row waits on a blank continuation row inside the block.
+        state.composer.set_text("a".repeat(77));
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        let rows: Vec<&str> = screen.lines().collect();
+        let prompt_row = rows
+            .iter()
+            .rposition(|row| row.starts_with(&format!("{}› ", " ".repeat(pad))))
+            .expect("the prompt row renders");
+        let bottom_hairline = rows
+            .iter()
+            .rposition(|row| row.starts_with('─'))
+            .expect("the composer keeps its bottom hairline");
+        assert_eq!(
+            bottom_hairline,
+            prompt_row + 2,
+            "the block holds the prompt row and the cursor's continuation row: {screen}"
+        );
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(cursor.y as usize, prompt_row + 1);
+        assert_eq!(cursor.x as usize, pad + 2);
+    }
+
+    #[test]
+    fn composer_height_caps_and_scrolls_to_keep_the_cursor_visible() {
+        let mut state = sample_state();
+        let lines: Vec<String> = (0..10).map(|i| format!("input-row-{i}")).collect();
+        state.composer.set_text(lines.join("\n"));
+        let text_width = composer_text_width(80);
+        assert_eq!(state.composer.display_rows(text_width), 10);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        let rows: Vec<&str> = screen.lines().collect();
+        let last_row = rows
+            .iter()
+            .position(|row| row.contains("input-row-9"))
+            .expect("the newest row stays visible");
+        assert!(
+            rows.iter().any(|row| row.contains("input-row-4")),
+            "the block shows MAX_COMPOSER_HEIGHT rows ending at the caret: {screen}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("input-row-3")),
+            "rows above the capped block scroll out of view: {screen}"
+        );
+        let top_hairline = rows[..last_row]
+            .iter()
+            .rposition(|row| row.starts_with('─'))
+            .expect("the capped block keeps its top hairline above the scrolled rows");
+        assert_eq!(
+            last_row - top_hairline,
+            MAX_COMPOSER_HEIGHT as usize,
+            "the capped block holds one hairline plus MAX_COMPOSER_HEIGHT text rows"
+        );
+        assert!(
+            rows[last_row + 1].starts_with('─'),
+            "the capped block keeps its bottom hairline directly under the caret row: {:?}",
+            rows[last_row + 1]
+        );
+        assert_eq!(
+            terminal.get_cursor_position().unwrap().y as usize,
+            last_row,
+            "the caret stays on the newest row inside the capped block"
+        );
+    }
+
+    #[test]
     fn settled_rows_commit_to_scrollback_once_and_running_cards_stay_live() {
         let mut state = sample_state();
         state.push_user_message("Ship the change.".into());
@@ -6600,11 +7065,35 @@ mod tests {
     }
 
     fn fork_card_rows_at(fork: &ForkActivityItem, width: usize) -> Vec<String> {
+        fork_card_rows_at_width(fork, width, false)
+    }
+
+    /// Renders a fork card with thinking bodies expanded or collapsed at `width`.
+    fn fork_card_rows_at_width(
+        fork: &ForkActivityItem,
+        width: usize,
+        thinking_expanded: bool,
+    ) -> Vec<String> {
         let mut lines = Vec::new();
-        render_fork_block(&mut lines, "  ", width, fork, "⠋", false, None, FLARE_DARK);
+        render_fork_block(
+            &mut lines,
+            "  ",
+            width,
+            fork,
+            "⠋",
+            false,
+            thinking_expanded,
+            None,
+            FLARE_DARK,
+        );
         lines
             .iter()
-            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
             .collect()
     }
 
@@ -6674,6 +7163,7 @@ mod tests {
             worker_index,
             label: format!("task {}: refactor parse_config", worker_index + 1),
             thinking: false,
+            reasoning: String::new(),
             tools,
         }
     }
@@ -6943,8 +7433,17 @@ mod tests {
             .find(|row| row.contains("Modify"))
             .expect("the parent tool card heads the fork");
         assert!(
-            header.contains("⠋ Thinking…"),
-            "the folded card reports the worker's reasoning phase: {header}"
+            !header.contains("Thinking…"),
+            "the parent card header carries no reasoning indicator: {header}"
+        );
+        let indicator = thinking
+            .lines()
+            .find(|row| row.contains("Thinking…"))
+            .expect("the lane action log reports the worker's reasoning phase");
+        assert_eq!(
+            indicator.trim_end(),
+            "    │ ⠋ Thinking…",
+            "the indicator is the newest row of the worker's action log"
         );
 
         state.apply_agent_event(AgentEvent::WorkerThinking {
@@ -7028,24 +7527,29 @@ mod tests {
         });
 
         let screen = render_screen(&mut state, 120, 40);
-        let thinking_rows: Vec<&str> = screen
-            .lines()
+        let rows: Vec<&str> = screen.lines().collect();
+        let thinking_rows: Vec<&str> = rows
+            .iter()
+            .copied()
             .filter(|row| row.contains("Thinking…"))
             .collect();
         assert_eq!(
             thinking_rows.len(),
             1,
-            "only the reasoning worker's card shows the indicator: {screen}"
+            "only the reasoning worker's lane shows the indicator: {screen}"
         );
+        let indicator = rows
+            .iter()
+            .position(|row| row.contains("Thinking…"))
+            .expect("the reasoning worker's lane carries the indicator");
+        let card = rows[..indicator]
+            .iter()
+            .rev()
+            .find(|row| row.contains("Scout"))
+            .expect("the indicator follows the card of the worker that reasons");
         assert!(
-            thinking_rows[0].contains("Inspect the planner"),
-            "the indicator sits on the reasoning worker's own card: {}",
-            thinking_rows[0]
-        );
-        assert!(
-            !thinking_rows[0].contains("Inspect the parser"),
-            "the sibling worker's card stays unmarked: {}",
-            thinking_rows[0]
+            card.contains("Inspect the planner"),
+            "the indicator sits in the reasoning worker's own lane: {card}"
         );
 
         // Fork completion clears the indicator even if no turn-completed event arrived.
@@ -7111,27 +7615,48 @@ mod tests {
             rows[0]
         );
         assert!(
-            rows[0].contains("⠋ Thinking…"),
-            "the badge row reports that a worker is reasoning: {}",
+            !rows[0].contains("Thinking…"),
+            "the badge row carries no reasoning indicator: {}",
             rows[0]
         );
         let lane_headers: Vec<&String> = rows.iter().filter(|row| row.contains("├─")).collect();
         assert_eq!(lane_headers.len(), 2, "every lane keeps its header");
         assert!(
-            !lane_headers[0].contains("Thinking…"),
-            "a lane whose model is not reasoning shows no indicator: {}",
-            lane_headers[0]
+            !lane_headers.iter().any(|row| row.contains("Thinking…")),
+            "no lane header carries a reasoning indicator: {lane_headers:?}"
         );
+        // Each lane owns the rows below its header, so the indicator is attributed per lane.
+        let lane_rows = |lane_index: usize| -> Vec<String> {
+            let mut starts: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.contains("├─"))
+                .map(|(index, _)| index)
+                .collect();
+            starts.push(rows.len());
+            rows[starts[lane_index] + 1..starts[lane_index + 1]].to_vec()
+        };
+        let sibling_lane = lane_rows(0);
         assert!(
-            lane_headers[1].contains("⠋ Thinking…"),
-            "the reasoning lane shows its indicator: {}",
-            lane_headers[1]
+            !sibling_lane.iter().any(|row| row.contains("Thinking…")),
+            "a lane whose model is not reasoning shows no indicator: {sibling_lane:?}"
+        );
+        let reasoning_lane = lane_rows(1);
+        assert_eq!(
+            reasoning_lane
+                .last()
+                .map(|row| row.trim_end())
+                .unwrap_or_default(),
+            "    │ ⠋ Thinking…",
+            "the reasoning lane ends its action log with the indicator: {reasoning_lane:?}"
         );
 
         // The indicator matches the main thread's thinking row: purple and italic, and the status
         // span after the colored badge pill keeps an uncolored leading separator cell.
         let mut lines = Vec::new();
-        render_fork_block(&mut lines, "  ", 100, &fork, "⠋", false, None, FLARE_DARK);
+        render_fork_block(
+            &mut lines, "  ", 100, &fork, "⠋", false, false, None, FLARE_DARK,
+        );
         assert_eq!(lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
         assert_eq!(lines[0].spans[2].style.bg, None);
         assert!(
@@ -7170,6 +7695,7 @@ mod tests {
                 &fork,
                 "⠋",
                 false,
+                false,
                 None,
                 FLARE_DARK,
             );
@@ -7197,6 +7723,68 @@ mod tests {
         assert!(
             !rows.iter().any(|row| row.contains("Thinking…")),
             "a running fork whose workers are not reasoning shows no indicator: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn worker_lane_shows_the_reasoning_tail_only_while_thinking_is_expanded() {
+        let mut fork = fork_of(
+            ForkKind::Audit,
+            vec![lane(0, vec![fork_tool_row("c0", 0, false)])],
+            true,
+        );
+        fork.workers[0].thinking = true;
+        fork.workers[0].reasoning = "Checking the parser first.\nThe validator rejects an empty prefix.\nThreshold is 12 ms.\nDone reasoning.".into();
+
+        let collapsed = fork_card_rows_at_width(&fork, 100, false);
+        assert_eq!(
+            collapsed
+                .last()
+                .map(|row| row.trim_end())
+                .unwrap_or_default(),
+            "    │ ⠋ Thinking…",
+            "a collapsed reasoning phase shows the indicator alone: {collapsed:?}"
+        );
+        assert!(
+            !collapsed
+                .iter()
+                .any(|row| row.contains("Checking the parser")),
+            "a collapsed lane keeps no reasoning scrollback: {collapsed:?}"
+        );
+
+        let expanded = fork_card_rows_at_width(&fork, 100, true);
+        let indicator = expanded
+            .iter()
+            .position(|row| row.contains("Thinking…"))
+            .expect("the indicator heads the reasoning rows");
+        let scrollback: Vec<&String> = expanded[indicator + 1..]
+            .iter()
+            .take_while(|row| row.contains("  │   │ "))
+            .collect();
+        assert_eq!(
+            scrollback.len(),
+            MAX_FORK_SHELL_TAIL_LINES,
+            "an expanded lane shows the newest reasoning rows: {expanded:?}"
+        );
+        assert!(
+            scrollback
+                .last()
+                .is_some_and(|row| row.contains("Done reasoning.")),
+            "the newest reasoning row closes the scrollback: {scrollback:?}"
+        );
+        assert!(
+            !expanded
+                .iter()
+                .any(|row| row.contains("Checking the parser first.")),
+            "the scrollback is bounded to the newest lines: {expanded:?}"
+        );
+
+        // Dropping out of the reasoning phase drops the scrollback with the indicator.
+        fork.workers[0].thinking = false;
+        let settled = fork_card_rows_at_width(&fork, 100, true);
+        assert!(
+            !settled.iter().any(|row| row.contains("Done reasoning.")),
+            "a settled lane keeps no reasoning rows: {settled:?}"
         );
     }
 
@@ -7539,6 +8127,235 @@ mod tests {
         );
     }
 
+    fn stored_session_record(session_id: &str, messages: Vec<StoredMessage>) -> SessionRecord {
+        SessionRecord {
+            session_id: session_id.into(),
+            continuation_id: format!("cont-{session_id}"),
+            git_tree_oid: None,
+            model_id: "deepseek-ai/DeepSeek-V4.1-Flash".into(),
+            prefix_fingerprint: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 2000,
+            title: "Past work".into(),
+            transcript_fallback: messages,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    fn stored_user_message(text: &str) -> StoredMessage {
+        StoredMessage {
+            role: "user".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_paints_its_transcript_and_queues_a_prompt_before_the_continuation_resolves()
+     {
+        let mut state = sample_state();
+        let record = stored_session_record(
+            "s-past",
+            vec![
+                stored_user_message("Earlier prompt"),
+                StoredMessage {
+                    role: "assistant".into(),
+                    text: "Earlier answer".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    is_error: false,
+                    image_urls: Vec::new(),
+                },
+            ],
+        );
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+        assert_eq!(state.session_id, "s-past");
+        assert_eq!(state.continuation_id, "cont-s-past");
+        assert_eq!(
+            state.resuming,
+            Some(ResumingSession {
+                session_id: "s-past".into(),
+                message_count: 2,
+            })
+        );
+        assert!(!state.working, "a deferred resume starts no turn");
+
+        let screen = render_screen(&mut state, 120, 30);
+        assert!(
+            screen.contains("Earlier prompt"),
+            "the stored transcript renders before the continuation resolves: {screen}"
+        );
+        assert!(
+            screen.contains("Resuming…"),
+            "the footer reports the unresolved continuation: {screen}"
+        );
+        assert!(
+            !screen.contains("Working…"),
+            "the footer keeps the turn indicator off while resuming: {screen}"
+        );
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+
+        state.composer.set_text("Carry on".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a prompt submitted before the continuation resolves is queued, not sent"
+        );
+        assert_eq!(state.queued_prompt.as_deref(), Some("Carry on"));
+        assert!(
+            state.composer.is_empty(),
+            "the queued prompt leaves the composer"
+        );
+        assert!(!state.working);
+        let queued_screen = render_screen(&mut state, 120, 30);
+        assert!(
+            queued_screen.contains("Queued Carry on"),
+            "the transcript reports the queued prompt: {queued_screen}"
+        );
+
+        finish_session_resume(
+            &mut state,
+            &cmd_tx,
+            &mut active_cancel,
+            Ok("cont-ready".into()),
+        );
+        assert_eq!(state.resuming, None);
+        assert_eq!(state.continuation_id, "cont-ready");
+        assert!(state.queued_prompt.is_none());
+        let Ok(WorkerCommand::RunTurn { prompt, .. }) = cmd_rx.try_recv() else {
+            panic!("the queued prompt must be sent once the continuation resolves");
+        };
+        assert_eq!(prompt, "Carry on");
+        assert!(state.working, "sending the queued prompt starts its turn");
+    }
+
+    #[test]
+    fn a_failed_resolve_returns_the_queued_prompt_to_the_composer() {
+        let mut state = sample_state();
+        let record = stored_session_record("s-past", vec![stored_user_message("Earlier prompt")]);
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+        state.queued_prompt = Some("Carry on".into());
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut active_cancel = None;
+        finish_session_resume(
+            &mut state,
+            &cmd_tx,
+            &mut active_cancel,
+            Err("server unreachable".into()),
+        );
+
+        assert_eq!(state.resuming, None);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text(), "Carry on");
+        assert!(!state.working);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a failed resolve must not send the queued prompt"
+        );
+        let screen = render_screen(&mut state, 120, 30);
+        assert!(
+            screen.contains("Resume failed: server unreachable"),
+            "the failure is reported: {screen}"
+        );
+        assert!(
+            !screen.contains("Resuming…"),
+            "the indicator clears: {screen}"
+        );
+    }
+
+    #[test]
+    fn esc_cancels_the_queued_prompt_while_the_continuation_keeps_resolving() {
+        let mut state = sample_state();
+        let record = stored_session_record("s-past", vec![stored_user_message("Earlier prompt")]);
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+        state.queued_prompt = Some("Carry on".into());
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text(), "Carry on");
+        assert!(
+            state.resuming.is_some(),
+            "Esc drops the queued send without cancelling the continuation lookup"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(!should_quit);
+    }
+
+    #[test]
+    fn slash_commands_that_need_a_continuation_are_refused_while_resuming() {
+        let mut state = sample_state();
+        let record = stored_session_record("s-past", vec![stored_user_message("Earlier prompt")]);
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, mut btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+        for command in [
+            "/btw Where is parse_config?",
+            "/fork branch",
+            "/resume other",
+            "/clear",
+        ] {
+            state.composer.set_text(command.into());
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &cmd_tx,
+                &mut btw,
+                &mut active_cancel,
+                &mut should_quit,
+            );
+        }
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "commands that need the continuation are not dispatched while it resolves"
+        );
+        assert!(
+            btw_rx.try_recv().is_err(),
+            "/btw must not fork from the unresolved continuation"
+        );
+        let screen = render_screen(&mut state, 120, 40);
+        assert!(
+            screen.contains("needs the session's server continuation"),
+            "each refusal is reported: {screen}"
+        );
+    }
+
     #[test]
     fn parallel_scout_and_modify_render_identically_with_independent_scroll_areas_and_scaled_height()
     {
@@ -7850,26 +8667,14 @@ mod tests {
 
         // Populate sessions and verify rendering + live substring filtering + Enter resume.
         let now = now_unix_ms();
-        let make_rec = |id: &str, title: &str, mins_ago: u64| SessionRecord {
+        let make_rec = |id: &str, title: &str, mins_ago: u64| SessionSummary {
             session_id: id.into(),
-            continuation_id: format!("cont-{id}"),
-            git_tree_oid: None,
+            title: title.into(),
             model_id: "deepseek-v4".into(),
-            prefix_fingerprint: None,
             created_unix_ms: now.saturating_sub(mins_ago * 60_000),
             updated_unix_ms: now.saturating_sub(mins_ago * 60_000),
-            title: title.into(),
-            transcript_fallback: vec![StoredMessage {
-                role: "user".into(),
-                text: title.into(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                tool_name: None,
-                is_error: false,
-                image_urls: Vec::new(),
-            }],
-            checkpoints: Vec::new(),
+            message_count: 1,
+            user_turns: 1,
         };
         if let Some(ActivePanel::SessionPicker(picker)) = &mut state.active_panel {
             picker.loading = false;

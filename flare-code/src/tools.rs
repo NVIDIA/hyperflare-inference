@@ -7,7 +7,7 @@
 //! streaming, and disk-backed verbatim code pin hydration.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     ffi::OsString,
     fs::{self, File},
     future::Future,
@@ -52,6 +52,15 @@ pub const SHELL_SPILL_TAIL_BYTES: usize = 8 * 1024;
 pub const SHELL_FLUSH_CHUNK_BYTES: usize = 4 * 1024;
 /// Flush interval for incremental `Append` chunks during `shell` execution.
 pub const SHELL_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Default maximum match lines returned by one `grep` call.
+pub const DEFAULT_GREP_MAX_MATCHES: usize = 50;
+/// Largest `max_matches` a `grep` call may request.
+pub const MAX_GREP_MAX_MATCHES: usize = 500;
+/// Maximum formatted bytes one `grep` call returns (`32 KiB`).
+pub const GREP_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+/// Maximum characters of a matched line `grep` returns before clipping it.
+pub const GREP_MAX_LINE_CHARS: usize = 500;
 
 /// Context lines added above and below each conflict-marker span during auto-pinning.
 pub const CONFLICT_PIN_CONTEXT_LINES: usize = 5;
@@ -409,6 +418,19 @@ struct ReadArgs {
 }
 
 #[derive(Deserialize)]
+struct GrepArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    glob: Option<Vec<String>>,
+    #[serde(default)]
+    max_matches: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct ViewImageArgs {
     path: String,
 }
@@ -557,7 +579,8 @@ impl ToolExecutor {
         self.file_cache.clear();
     }
 
-    /// Dispatches only read-only worker tools (`read`, `view_image`, and `shell`) for `scout` workers.
+    /// Dispatches only read-only worker tools (`read`, `grep`, `view_image`, and `shell`) for
+    /// `scout` workers.
     pub async fn execute_readonly_json(
         &mut self,
         call_id: &str,
@@ -567,13 +590,15 @@ impl ToolExecutor {
         shell_hooks: ShellStreamHooks,
     ) -> ToolOutcome {
         match name {
-            "read" | "view_image" | "shell" => {
+            "read" | "grep" | "view_image" | "shell" => {
                 self.execute_json(call_id, name, arguments_json, authorizer, shell_hooks)
                     .await
             }
             other => err_outcome(
                 other,
-                format!("tool {other:?} is not permitted in scout workers (allowed: read, view_image, shell)"),
+                format!(
+                    "tool {other:?} is not permitted in scout workers (allowed: read, grep, view_image, shell)"
+                ),
             ),
         }
     }
@@ -593,7 +618,8 @@ impl ToolExecutor {
         }
     }
 
-    /// Dispatches a JSON worker tool call by name (`read`, `view_image`, `edit`, `write`, `shell`).
+    /// Dispatches a JSON worker tool call by name (`read`, `grep`, `view_image`, `edit`, `write`,
+    /// `shell`).
     pub async fn execute_json(
         &mut self,
         call_id: &str,
@@ -607,6 +633,19 @@ impl ToolExecutor {
             "read" => match serde_json::from_str::<ReadArgs>(arguments_json) {
                 Ok(args) => self.read(&args.path, args.start_line, args.end_line, authorizer).await,
                 Err(err) => err_outcome("read", format!("invalid read arguments: {err}")),
+            },
+            "grep" => match serde_json::from_str::<GrepArgs>(arguments_json) {
+                Ok(args) => {
+                    self.grep(
+                        &args.pattern,
+                        args.path.as_deref(),
+                        args.glob.as_deref(),
+                        args.max_matches,
+                        args.offset,
+                    )
+                    .await
+                }
+                Err(err) => err_outcome("grep", format!("invalid grep arguments: {err}")),
             },
             "view_image" => match serde_json::from_str::<ViewImageArgs>(arguments_json) {
                 Ok(args) => self.view_image(&args.path, authorizer).await,
@@ -825,6 +864,55 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+        }
+    }
+
+    /// Searches repository file contents for lines matching `pattern` and returns
+    /// `path:line:text` matches in path order, capped at `max_matches` lines and
+    /// [`GREP_MAX_OUTPUT_BYTES`] of formatted output.
+    ///
+    /// The search never leaves the workspace, so it runs no safety screen: an out-of-workspace
+    /// `path` is rejected. Files are the ones `read` would see, so the walk honors ignore files,
+    /// skips hidden and binary files, and reflects the worker's overlay (deleted files are
+    /// skipped, files created in the overlay are searched).
+    pub async fn grep(
+        &mut self,
+        pattern: &str,
+        path: Option<&str>,
+        globs: Option<&[String]>,
+        max_matches: Option<i64>,
+        offset: Option<i64>,
+    ) -> ToolOutcome {
+        let label = format!("Grep {}", clip_chars(pattern, 40));
+        let repo_root = self.repo_root.clone();
+        let overlay = self.overlay.clone();
+        let pattern = pattern.to_owned();
+        let path = path.map(str::to_owned);
+        let globs = globs.map(<[String]>::to_vec);
+        let blocking = tokio::task::spawn_blocking(move || {
+            run_grep(
+                &repo_root,
+                overlay.as_ref(),
+                &pattern,
+                path.as_deref(),
+                globs.as_deref(),
+                max_matches,
+                offset,
+            )
+        });
+        match blocking.await {
+            Ok(Ok((content, summary))) => ToolOutcome {
+                content,
+                image_urls: Vec::new(),
+                is_error: false,
+                summary,
+                diff: None,
+                spill_log_path: None,
+                elapsed_ms: 0,
+                inspected_paths: Vec::new(),
+            },
+            Ok(Err(err)) => err_outcome(&label, err),
+            Err(join) => err_outcome(&label, format!("grep search task failed: {join}")),
         }
     }
 
@@ -2100,6 +2188,399 @@ pub fn strip_ansi(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Resolves a lower-layer repository path to the file an overlay-aware read must open.
+fn grep_read_path(
+    repo_root: &Path,
+    overlay: Option<&OverlayMountSpec>,
+    resolved: &Path,
+) -> Result<PathBuf, std::io::Error> {
+    let Some(ov) = overlay else {
+        return Ok(resolved.to_path_buf());
+    };
+    let Ok(rel) = resolved.strip_prefix(repo_root) else {
+        return Ok(resolved.to_path_buf());
+    };
+    resolve_overlay_read_path(repo_root, &ov.upper_dir, rel)
+}
+
+/// Returns at most `max_chars` leading characters of `text`, marking a clip with `…`.
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Match text of one `grep` result line: the matched line with its terminator and trailing
+/// whitespace removed, clipped at [`GREP_MAX_LINE_CHARS`].
+fn grep_line_text(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let line = raw.trim_end_matches(['\n', '\r']).trim_end();
+    clip_chars(line, GREP_MAX_LINE_CHARS)
+}
+
+/// Repository-relative display path of a `grep` match, using `/` separators.
+fn grep_display_path(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Root ignore files of the repository, applied to candidate paths that the ignore-aware walk of
+/// the lower layer cannot see (files that exist only in an `overlayfs` upper directory).
+fn repo_root_ignore(repo_root: &Path) -> ignore::gitignore::Gitignore {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(repo_root);
+    for name in [".gitignore", ".ignore"] {
+        let path = repo_root.join(name);
+        if path.is_file() {
+            let _ = builder.add(path);
+        }
+    }
+    let exclude = repo_root.join(".git").join("info").join("exclude");
+    if exclude.is_file() {
+        let _ = builder.add(exclude);
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+}
+
+/// Builds the `glob` parameter's include/exclude filter rooted at `root`, or `None` when the
+/// call specified no globs.
+fn grep_overrides(
+    root: &Path,
+    globs: Option<&[String]>,
+) -> Result<Option<ignore::overrides::Override>, String> {
+    let Some(globs) = globs.filter(|globs| !globs.is_empty()) else {
+        return Ok(None);
+    };
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    for glob in globs {
+        builder
+            .add(glob)
+            .map_err(|err| format!("invalid glob {glob:?}: {err}"))?;
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|err| format!("invalid glob set: {err}"))
+}
+
+/// Collects the repository-relative paths of the files under `root` that the ignore files,
+/// hidden-file rules, and `glob` filters leave visible.
+fn collect_grep_candidates(
+    root: &Path,
+    rel_base: &Path,
+    globs: Option<&[String]>,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(true)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .follow_links(false)
+        .threads(1);
+    if let Some(overrides) = grep_overrides(root, globs)? {
+        builder.overrides(overrides);
+    }
+    for entry in builder.build().flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        out.insert(rel_base.join(rel));
+    }
+    Ok(())
+}
+
+/// Collects the repository-relative paths of the files that exist in an `overlayfs` upper
+/// directory. The upper layer carries no ignore files, so the repository's root ignore files are
+/// applied to each entry's repository-relative path; that keeps build output written in the upper
+/// layer (such as `target/`) out of the candidate set and prunes it from the walk.
+fn collect_grep_upper_candidates(
+    repo_root: &Path,
+    upper_root: &Path,
+    rel_base: &Path,
+    globs: Option<&[String]>,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let ignore = repo_root_ignore(repo_root);
+    let filter_root = upper_root.to_path_buf();
+    let filter_base = rel_base.to_path_buf();
+    let mut builder = ignore::WalkBuilder::new(upper_root);
+    builder
+        .hidden(true)
+        .parents(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .follow_links(false)
+        .threads(1)
+        .filter_entry(move |entry| {
+            let Ok(rel) = entry.path().strip_prefix(&filter_root) else {
+                return true;
+            };
+            if rel.as_os_str().is_empty() {
+                return true;
+            }
+            let repo_rel = filter_base.join(rel);
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            !matches!(
+                ignore.matched_path_or_any_parents(&repo_rel, is_dir),
+                ignore::Match::Ignore(_)
+            )
+        });
+    if let Some(overrides) = grep_overrides(upper_root, globs)? {
+        builder.overrides(overrides);
+    }
+    for entry in builder.build().flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(upper_root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        out.insert(rel_base.join(rel));
+    }
+    Ok(())
+}
+
+/// Why a `grep` search stopped before it ran out of matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrepTruncation {
+    /// The search reached `max_matches` and at least one further match exists.
+    Matches,
+    /// The formatted output reached [`GREP_MAX_OUTPUT_BYTES`].
+    Bytes,
+}
+
+/// Match state shared by every file one `grep` call searches.
+#[derive(Debug)]
+struct GrepAccumulator {
+    offset_remaining: usize,
+    max_matches: usize,
+    emitted: usize,
+    skipped: usize,
+    files: usize,
+    bytes: usize,
+    truncated: Option<GrepTruncation>,
+    stop: bool,
+    lines: Vec<String>,
+}
+
+/// `grep_searcher` sink appending one file's matches to the shared accumulator.
+struct GrepSink<'a> {
+    accumulator: &'a mut GrepAccumulator,
+    display_path: String,
+    counted_file: bool,
+}
+
+impl grep_searcher::Sink for GrepSink<'_> {
+    type Error = std::io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+        mat: &grep_searcher::SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        if self.accumulator.stop {
+            return Ok(false);
+        }
+        // A match past the cap is what proves the search holds more than it returned, so the walk
+        // stops here rather than after reading the whole tree.
+        if self.accumulator.emitted >= self.accumulator.max_matches {
+            self.accumulator.truncated = Some(GrepTruncation::Matches);
+            self.accumulator.stop = true;
+            return Ok(false);
+        }
+        if self.accumulator.offset_remaining > 0 {
+            self.accumulator.offset_remaining -= 1;
+            self.accumulator.skipped += 1;
+            return Ok(true);
+        }
+        let line_number = mat.line_number().unwrap_or(0);
+        let line = format!(
+            "{}:{}:{}",
+            self.display_path,
+            line_number,
+            grep_line_text(mat.bytes())
+        );
+        if self.accumulator.bytes + line.len() + 1 > GREP_MAX_OUTPUT_BYTES {
+            self.accumulator.truncated = Some(GrepTruncation::Bytes);
+            self.accumulator.stop = true;
+            return Ok(false);
+        }
+        self.accumulator.bytes += line.len() + 1;
+        self.accumulator.lines.push(line);
+        self.accumulator.emitted += 1;
+        if !self.counted_file {
+            self.counted_file = true;
+            self.accumulator.files += 1;
+        }
+        Ok(true)
+    }
+}
+
+/// Runs one `grep` search and returns the formatted result body and the tool card summary.
+fn run_grep(
+    repo_root: &Path,
+    overlay: Option<&OverlayMountSpec>,
+    pattern: &str,
+    path: Option<&str>,
+    globs: Option<&[String]>,
+    max_matches: Option<i64>,
+    offset: Option<i64>,
+) -> Result<(String, String), String> {
+    if pattern.is_empty() {
+        return Err("pattern must not be empty".into());
+    }
+    let max_matches = match max_matches {
+        Some(value) if value < 1 => return Err(format!("max_matches must be >= 1, got {value}")),
+        Some(value) => (value as usize).min(MAX_GREP_MAX_MATCHES),
+        None => DEFAULT_GREP_MAX_MATCHES,
+    };
+    let offset = match offset {
+        Some(value) if value < 0 => return Err(format!("offset must be >= 0, got {value}")),
+        Some(value) => value as usize,
+        None => 0,
+    };
+    let matcher = grep_regex::RegexMatcherBuilder::new()
+        .build(pattern)
+        .map_err(|err| format!("invalid regular expression: {err}"))?;
+
+    let raw_path = path.map(str::trim).filter(|p| !p.is_empty()).unwrap_or(".");
+    let target = Path::new(raw_path);
+    let (canon_root, resolved) = resolve_target_path(repo_root, target)
+        .map_err(|err| format!("failed to resolve {raw_path}: {err}"))?;
+    if !is_within_repo(repo_root, target).unwrap_or(false) {
+        return Err(format!(
+            "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
+        ));
+    }
+    let rel_root = resolved
+        .strip_prefix(&canon_root)
+        .map_err(|_| format!("path {raw_path:?} is outside the repository workspace"))?
+        .to_path_buf();
+
+    let lower_path = canon_root.join(&rel_root);
+    let upper_path = overlay.map(|ov| ov.upper_dir.join(&rel_root));
+    let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+    if lower_path.is_file() || upper_path.as_ref().is_some_and(|p| p.is_file()) {
+        candidates.insert(rel_root.clone());
+    } else {
+        let mut walked = false;
+        if lower_path.is_dir() {
+            collect_grep_candidates(&lower_path, &rel_root, globs, &mut candidates)?;
+            walked = true;
+        }
+        // A read-only overlay holds only its discarded build overlay, so no source file can exist
+        // there that the lower layer does not also hold.
+        if let Some(ov) = overlay
+            && !ov.read_only
+            && let Some(upper) = upper_path.as_ref()
+            && upper.is_dir()
+        {
+            collect_grep_upper_candidates(repo_root, upper, &rel_root, globs, &mut candidates)?;
+            walked = true;
+        }
+        if !walked {
+            return Err(format!(
+                "path {raw_path:?} does not exist inside the repository workspace"
+            ));
+        }
+    }
+
+    let mut accumulator = GrepAccumulator {
+        offset_remaining: offset,
+        max_matches,
+        emitted: 0,
+        skipped: 0,
+        files: 0,
+        bytes: 0,
+        truncated: None,
+        stop: false,
+        lines: Vec::new(),
+    };
+    let mut searcher = grep_searcher::SearcherBuilder::new()
+        .line_number(true)
+        .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
+        .build();
+    for rel in &candidates {
+        if accumulator.stop {
+            break;
+        }
+        // A path the overlay deleted resolves to nothing, and an unreadable file or directory is
+        // skipped: one bad entry does not fail the search.
+        let Ok(read_path) = grep_read_path(repo_root, overlay, &canon_root.join(rel)) else {
+            continue;
+        };
+        if !read_path.is_file() {
+            continue;
+        }
+        let sink = GrepSink {
+            accumulator: &mut accumulator,
+            display_path: grep_display_path(rel),
+            counted_file: false,
+        };
+        let _ = searcher.search_path(&matcher, &read_path, sink);
+    }
+
+    let clipped_pattern = clip_chars(pattern, 40);
+    if accumulator.lines.is_empty() {
+        let content = if accumulator.skipped > 0 {
+            format!(
+                "no matches at offset {offset}: the search found {} match(es) before it",
+                accumulator.skipped
+            )
+        } else {
+            "no matches".to_owned()
+        };
+        let summary = if accumulator.skipped > 0 {
+            format!("{clipped_pattern} (no matches at offset {offset})")
+        } else {
+            format!("{clipped_pattern} (no matches)")
+        };
+        return Ok((content, summary));
+    }
+
+    let mut content = accumulator.lines.join("\n");
+    match accumulator.truncated {
+        Some(GrepTruncation::Matches) => content.push_str(&format!(
+            "\n… stopped at {max_matches} matches; narrow path/glob, raise max_matches, or set offset"
+        )),
+        Some(GrepTruncation::Bytes) => content.push_str(&format!(
+            "\n… stopped at {GREP_MAX_OUTPUT_BYTES} bytes of output; narrow path/glob or set offset"
+        )),
+        None => {}
+    }
+    let summary = if accumulator.truncated.is_some() {
+        format!(
+            "{clipped_pattern} ({}+ matches in {} file(s))",
+            accumulator.emitted, accumulator.files
+        )
+    } else {
+        format!(
+            "{clipped_pattern} ({} matches in {} file(s))",
+            accumulator.emitted, accumulator.files
+        )
+    };
+    Ok((content, summary))
+}
+
 fn format_display_path(repo_root: &Path, abs: &Path) -> String {
     if let Ok(rel) = abs.strip_prefix(repo_root) {
         let s = rel.to_string_lossy().replace('\\', "/");
@@ -2665,6 +3146,317 @@ mod tests {
         let bin = exec.read("blob.bin", None, None, &AllowAllAuthorizer).await;
         assert!(bin.is_error);
         assert!(bin.content.contains("binary file"));
+    }
+
+    #[tokio::test]
+    async fn grep_searches_ignore_aware_files_in_path_order() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("target")).unwrap();
+        fs::write(repo.path().join(".gitignore"), "target\n").unwrap();
+        fs::write(
+            repo.path().join("src/beta.rs"),
+            "fn beta() {}\nfn needle() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/alpha.rs"),
+            "// needle\nfn alpha() {}\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("target/ignored.rs"), "needle\n").unwrap();
+        fs::write(repo.path().join(".hidden.rs"), "needle\n").unwrap();
+        fs::write(repo.path().join("src/bin.dat"), b"\x00needle").unwrap();
+        // A nested ignore file applies to its own directory, as it does for `rg`.
+        fs::create_dir_all(repo.path().join("src/gen")).unwrap();
+        fs::write(repo.path().join("src/gen/.gitignore"), "generated.rs\n").unwrap();
+        fs::write(repo.path().join("src/gen/generated.rs"), "needle\n").unwrap();
+
+        let found = exec.grep("needle", None, None, None, None).await;
+        assert!(!found.is_error, "{}", found.content);
+        assert_eq!(
+            found.content,
+            "src/alpha.rs:1:// needle\nsrc/beta.rs:2:fn needle() {}"
+        );
+        assert_eq!(found.summary, "needle (2 matches in 2 file(s))");
+
+        // A `path` argument narrows the search to that file or directory.
+        let narrowed = exec
+            .grep("needle", Some("src/beta.rs"), None, None, None)
+            .await;
+        assert!(!narrowed.is_error, "{}", narrowed.content);
+        assert_eq!(narrowed.content, "src/beta.rs:2:fn needle() {}");
+
+        let no_match = exec.grep("absent_symbol", None, None, None, None).await;
+        assert!(!no_match.is_error, "{}", no_match.content);
+        assert_eq!(no_match.content, "no matches");
+        assert_eq!(no_match.summary, "absent_symbol (no matches)");
+
+        // The regex is a Rust regular expression, not a literal: alternations and classes match.
+        let regex = exec.grep("fn (alpha|beta)", None, None, None, None).await;
+        assert!(!regex.is_error, "{}", regex.content);
+        assert!(regex.content.contains("src/alpha.rs:2:fn alpha() {}"));
+        assert!(regex.content.contains("src/beta.rs:1:fn beta() {}"));
+    }
+
+    #[tokio::test]
+    async fn grep_caps_pages_clips_lines_and_reports_which_limit_stopped_it() {
+        let (repo, _logs, mut exec) = make_executor();
+        let lines: String = (1..=6).map(|i| format!("needle line {i}\n")).collect();
+        fs::write(repo.path().join("hits.txt"), &lines).unwrap();
+
+        let capped = exec.grep("needle", None, None, Some(2), None).await;
+        assert!(!capped.is_error, "{}", capped.content);
+        assert!(
+            capped
+                .content
+                .starts_with("hits.txt:1:needle line 1\nhits.txt:2:needle line 2\n")
+        );
+        assert!(capped.content.ends_with(
+            "… stopped at 2 matches; narrow path/glob, raise max_matches, or set offset"
+        ));
+        assert_eq!(capped.summary, "needle (2+ matches in 1 file(s))");
+
+        // The last page ends without a truncation marker: no further match exists past it.
+        let last_page = exec.grep("needle", None, None, Some(2), Some(4)).await;
+        assert!(!last_page.is_error, "{}", last_page.content);
+        assert!(
+            last_page
+                .content
+                .starts_with("hits.txt:5:needle line 5\nhits.txt:6:needle line 6")
+        );
+        assert!(!last_page.content.contains("stopped at"));
+        assert_eq!(last_page.summary, "needle (2 matches in 1 file(s))");
+
+        let past_end = exec.grep("needle", None, None, Some(2), Some(9)).await;
+        assert!(!past_end.is_error, "{}", past_end.content);
+        assert_eq!(
+            past_end.content,
+            "no matches at offset 9: the search found 6 match(es) before it"
+        );
+
+        // A matched line wider than GREP_MAX_LINE_CHARS is clipped rather than returned whole.
+        let wide = format!("needle {}\n", "x".repeat(900));
+        fs::write(repo.path().join("wide.txt"), &wide).unwrap();
+        let clipped = exec
+            .grep("needle", Some("wide.txt"), None, None, None)
+            .await;
+        assert!(!clipped.is_error, "{}", clipped.content);
+        let match_line = clipped.content.lines().next().unwrap();
+        assert!(match_line.ends_with('…'), "{match_line}");
+        assert_eq!(
+            match_line.chars().count(),
+            "wide.txt:1:".chars().count() + GREP_MAX_LINE_CHARS
+        );
+
+        // Enough matching lines to exceed GREP_MAX_OUTPUT_BYTES stop on the byte budget.
+        let bulk: String = (1..=200)
+            .map(|i| format!("needle-{i} {}\n", "y".repeat(400)))
+            .collect();
+        fs::write(repo.path().join("bulk.txt"), &bulk).unwrap();
+        let budgeted = exec
+            .grep("needle-", Some("bulk.txt"), None, Some(500), None)
+            .await;
+        assert!(!budgeted.is_error, "{}", budgeted.content);
+        assert!(
+            budgeted.content.ends_with(&format!(
+                "… stopped at {GREP_MAX_OUTPUT_BYTES} bytes of output; narrow path/glob or set offset"
+            )),
+            "{}",
+            budgeted.content
+        );
+        assert!(budgeted.content.len() <= GREP_MAX_OUTPUT_BYTES + 128);
+    }
+
+    #[tokio::test]
+    async fn grep_glob_filters_include_and_exclude_paths() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/keep.rs"), "needle\n").unwrap();
+        fs::write(repo.path().join("src/skip.rs"), "needle\n").unwrap();
+        fs::write(repo.path().join("notes.md"), "needle\n").unwrap();
+
+        let included = exec
+            .grep("needle", None, Some(&["*.rs".to_owned()]), None, None)
+            .await;
+        assert!(!included.is_error, "{}", included.content);
+        assert!(!included.content.contains("notes.md"));
+        assert!(included.content.contains("src/keep.rs:1:needle"));
+
+        let excluded = exec
+            .grep(
+                "needle",
+                None,
+                Some(&["*.rs".to_owned(), "!src/skip.rs".to_owned()]),
+                None,
+                None,
+            )
+            .await;
+        assert!(!excluded.is_error, "{}", excluded.content);
+        assert_eq!(excluded.content, "src/keep.rs:1:needle");
+
+        let bad_glob = exec
+            .grep("needle", None, Some(&["[".to_owned()]), None, None)
+            .await;
+        assert!(bad_glob.is_error);
+        assert!(
+            bad_glob.content.contains("invalid glob"),
+            "{}",
+            bad_glob.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_rejects_outside_paths_and_invalid_arguments() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::write(repo.path().join("src.rs"), "needle\n").unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join(".git/config"), "needle\n").unwrap();
+
+        let escaped = exec
+            .grep("needle", Some("../outside"), None, None, None)
+            .await;
+        assert!(escaped.is_error);
+        assert!(
+            escaped.content.contains("outside the repository workspace"),
+            "{}",
+            escaped.content
+        );
+
+        let git = exec
+            .grep("needle", Some(".git/config"), None, None, None)
+            .await;
+        assert!(git.is_error);
+        assert!(git.content.contains(".git/"), "{}", git.content);
+
+        let missing = exec
+            .grep("needle", Some("no-such-dir"), None, None, None)
+            .await;
+        assert!(missing.is_error);
+        assert!(
+            missing.content.contains("does not exist"),
+            "{}",
+            missing.content
+        );
+
+        let bad_regex = exec.grep("needle(", None, None, None, None).await;
+        assert!(bad_regex.is_error);
+        assert!(
+            bad_regex.content.contains("invalid regular expression"),
+            "{}",
+            bad_regex.content
+        );
+
+        let empty_pattern = exec.grep("", None, None, None, None).await;
+        assert!(empty_pattern.is_error);
+        assert!(empty_pattern.content.contains("pattern must not be empty"));
+
+        let bad_offset = exec.grep("needle", None, None, None, Some(-1)).await;
+        assert!(bad_offset.is_error);
+        assert!(bad_offset.content.contains("offset must be >= 0"));
+
+        let bad_max = exec.grep("needle", None, None, Some(0), None).await;
+        assert!(bad_max.is_error);
+        assert!(bad_max.content.contains("max_matches must be >= 1"));
+    }
+
+    #[tokio::test]
+    async fn grep_json_dispatch_accepts_null_optionals_without_a_safety_screen() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::write(repo.path().join("a.rs"), "needle\n").unwrap();
+
+        // The schema's nulls for the optional parameters deserialize, and a read-only worker may
+        // call `grep` with an authorizer that denies everything: the search is never screened.
+        let read_only = exec
+            .execute_readonly_json(
+                "call-grep",
+                "grep",
+                r#"{"pattern":"needle","path":null,"glob":null,"max_matches":null,"offset":null}"#,
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!read_only.is_error, "{}", read_only.content);
+        assert_eq!(read_only.content, "a.rs:1:needle");
+
+        // `path` may be omitted entirely, which searches the repository root.
+        let omitted_path = exec
+            .execute_json(
+                "call-root",
+                "grep",
+                r#"{"pattern":"needle"}"#,
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!omitted_path.is_error, "{}", omitted_path.content);
+        assert_eq!(omitted_path.content, "a.rs:1:needle");
+
+        // Write tools stay unreachable in read-only workers.
+        let denied = exec
+            .execute_readonly_json(
+                "call-edit",
+                "edit",
+                "{}",
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(denied.is_error);
+        assert!(denied.content.contains("not permitted in scout workers"));
+    }
+
+    #[tokio::test]
+    async fn grep_sees_overlay_created_and_modified_files_and_prunes_ignored_ones() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join(".gitignore"), "target\n").unwrap();
+        fs::write(repo.path().join("src/keep.rs"), "fn keep() {}\n").unwrap();
+        fs::write(
+            repo.path().join("src/gone.rs"),
+            "needle in the deleted file\n",
+        )
+        .unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(upper_dir.join("target")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        // A file the worker created, one it rewrote, and ignored build output in the upper layer.
+        fs::write(upper_dir.join("src/added.rs"), "needle created\n").unwrap();
+        fs::write(upper_dir.join("src/keep.rs"), "needle rewritten\n").unwrap();
+        fs::write(upper_dir.join("target/build.rs"), "needle build output\n").unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let found = exec.grep("needle", None, None, None, None).await;
+        assert!(!found.is_error, "{}", found.content);
+        assert_eq!(
+            found.content,
+            "src/added.rs:1:needle created\nsrc/gone.rs:1:needle in the deleted file\nsrc/keep.rs:1:needle rewritten"
+        );
+        assert!(
+            !found.content.contains("needle build output"),
+            "ignored build output in the upper layer must not be searched: {}",
+            found.content
+        );
     }
 
     #[tokio::test]
