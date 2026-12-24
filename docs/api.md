@@ -592,6 +592,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   is not valid JSON as a string, while rejecting unknown `type` attributes,
   valid JSON values mismatching their declared `type`, duplicate keys, and
   invalid JSON in a whole argument document (including XTML `<|open|>json`).
+  In an XTML response channel, any genuine control-token sequence other than
+  `<|close|>response<|sep|>` (and a dropped stray `<|close|>think<|sep|>`)
+  fails output parsing without emitting control bytes, natural EOS rejects
+  trailing incomplete control sequences, and output limits or user stops
+  discard partial trailing control prefixes; literal marker text without
+  control tokens stays ordinary content.
 - **Delimiters & termination.** Single-token reasoning delimiters (`<think>`,
   `</think>`, `</mm:think>`, `<channel|>`, contract tokens) toggle only on that
   token ID (never ordinary text pieces, including under grammars); multi-token
@@ -605,7 +611,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   report `tool_calls`/`tool_use`, string stops report Messages `stop_sequence`,
   and other stops/EOS report `stop`/`end_turn`/`completed`. Stops/EOS on the
   final allowed token win over output limit; `ignore_eos` or page exhaustion
-  reports the limit reason.
+  reports the limit reason. When a string stop matches inside a protocol
+  control token, the clipped control prefix is omitted instead of emitted as
+  ordinary text.
 - **`tool_choice`, parallelism, and result ordering.** Supports `"auto"`
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
