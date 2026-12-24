@@ -1685,6 +1685,7 @@ def test_restricted_assignment_unpickler_blocks_disallowed_globals_and_allows_pr
             stored_bytes=1024,
             device_bytes=1024,
             scale_compressed_device_bytes={"fp4": 512},
+            online_quantized_device_bytes={"all": 512},
             ranks={2: RankCosts(state_row_bytes=64, page_bytes=128)},
             overlay=CheckpointOverlay(manifest="overlay.json", schema="v1", required_files=("meta.json",)),
         )
