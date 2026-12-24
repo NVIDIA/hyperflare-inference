@@ -327,6 +327,10 @@ def test_prepare_many_stream_releases_warmed_forwards_and_capture_materializes_o
     class Pool:
         workers = 2
 
+        @staticmethod
+        def plan_single_rank_batches(device, missing_items, **kwargs):
+            return [(list(missing_items), None, None)]
+
         def __init__(self, *args, **kwargs):
             pass
 

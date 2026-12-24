@@ -102,25 +102,42 @@ def bind_compile_gpus(gpus=None):
         _COMPILE_GPUS.reset(token)
 
 
+def _normalize_compile_gpus(compile_gpus):
+    """Materialize a one-shot iterable once while preserving `None`, strings, bytes, and `()`."""
+    if compile_gpus is None or isinstance(compile_gpus, (str, bytes, bytearray)):
+        return compile_gpus
+    try:
+        return tuple(compile_gpus)
+    except TypeError:
+        return compile_gpus
+
+
 def _resolve_effective_compile_gpus(compile_gpus) -> tuple[bool, object]:
     """Resolve `(use_helpers, selection)` while distinguishing `None` (inherit) from `()` (disable)."""
     if compile_gpus is not None:
-        if isinstance(compile_gpus, (str, bytes, bytearray)):
-            return True, compile_gpus
-        try:
-            items = tuple(compile_gpus)
-        except TypeError:
-            return True, compile_gpus
-        if items:
-            return True, items
-        return False, ()
+        normalized = _normalize_compile_gpus(compile_gpus)
+        if isinstance(normalized, (str, bytes, bytearray)):
+            return True, normalized
+        if isinstance(normalized, tuple):
+            if normalized:
+                return True, normalized
+            return False, ()
+        return True, normalized
     bound = _COMPILE_GPUS.get()
     if bound:
         return True, bound
     return False, None
 
 
-def _worker_memory_budget(*, shared: bool, total_bytes: int, headroom_bytes: int) -> tuple[int, int, int, int]:
+def _staged_worker_bytes(*, shared: bool, total_bytes: int, device_bytes: int) -> int:
+    if shared and host_memory.is_small_integrated_memory(total_bytes):
+        return _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
+    return host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+
+
+def _worker_memory_budget(
+    *, shared: bool, total_bytes: int, headroom_bytes: int, staged: bool = False,
+) -> tuple[int, int, int, int]:
     """Return `(device_bytes, worker_bytes, min_worker_bytes, headroom)` for one device topology."""
     if shared and host_memory.is_small_integrated_memory(total_bytes):
         return (
@@ -130,7 +147,8 @@ def _worker_memory_budget(*, shared: bool, total_bytes: int, headroom_bytes: int
             max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes),
         )
     device_bytes = _default_worker_device_bytes(shared=shared)
-    worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+    staged_bytes = host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+    worker_bytes = staged_bytes if staged else host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
     min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
     base_headroom = (
         _TIGHT_INTEGRATED_HEADROOM_BYTES
@@ -977,6 +995,7 @@ class CompilerResources:
     min_worker_bytes: int | None = None
     per_gpu_capacities: tuple[int, ...] | None = None
     allow_inner_compile_threads: bool = False
+    staged_worker_bytes: int | None = None
 
     def __post_init__(self):
         if self.min_worker_bytes is None:
@@ -989,14 +1008,23 @@ class CompilerResources:
             )
         elif self.min_worker_bytes <= 0:
             raise ValueError("min_worker_bytes must be positive")
+        if self.staged_worker_bytes is not None and self.staged_worker_bytes <= 0:
+            raise ValueError("staged_worker_bytes must be positive")
+
+    def for_staged(self) -> "CompilerResources":
+        """Return a view sized for single-stage template compilation."""
+        if self.staged_worker_bytes is None or self.staged_worker_bytes >= self.worker_bytes:
+            return self
+        return replace(self, worker_bytes=self.staged_worker_bytes)
 
 
-def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, limit):
+def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, limit, staged=False):
     shared = torch.cuda.get_device_properties(device).is_integrated
     free, total = device_memory_info(device)
     device_bytes, worker_bytes, min_worker_bytes, headroom = _worker_memory_budget(
-        shared=shared, total_bytes=total, headroom_bytes=headroom_bytes,
+        shared=shared, total_bytes=total, headroom_bytes=headroom_bytes, staged=staged,
     )
+    staged_bytes = _staged_worker_bytes(shared=shared, total_bytes=total, device_bytes=device_bytes)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
     if shared:
@@ -1014,6 +1042,7 @@ def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, 
     return CompilerResources(
         capacity, available, limit, worker_bytes, headroom, min_worker_bytes,
         allow_inner_compile_threads=allow_inner,
+        staged_worker_bytes=staged_bytes,
     )
 
 
@@ -1026,6 +1055,7 @@ def _sample_multi_gpu_resources(
     limit: int,
     rank: int,
     world_size: int,
+    staged: bool = False,
 ) -> tuple[CompilerResources, _GpuHardwareProfile, tuple[_ResolvedCompileGpu, ...], tuple[_ProbedCompileGpu, ...]]:
     target_hw, resolved_all, my_probed = _validate_and_probe_compile_gpus(
         device, effective_gpus, rank=rank, world_size=world_size, need_memory=True,
@@ -1034,8 +1064,9 @@ def _sample_multi_gpu_resources(
     target_ordinal = _resolve_cuda_device_ordinal(device)
     total_ref = min(item.total_bytes for item in my_probed) if my_probed else device_memory_info(device)[1]
     device_bytes, worker_bytes, min_worker_bytes, headroom = _worker_memory_budget(
-        shared=shared, total_bytes=total_ref, headroom_bytes=headroom_bytes,
+        shared=shared, total_bytes=total_ref, headroom_bytes=headroom_bytes, staged=staged,
     )
+    staged_bytes = _staged_worker_bytes(shared=shared, total_bytes=total_ref, device_bytes=device_bytes)
     available = host_memory.available_bytes()
     allow_inner = _supports_inner_compile_threads(shared=shared, total_bytes=total_ref)
     if not my_probed:
@@ -1044,6 +1075,7 @@ def _sample_multi_gpu_resources(
                 0, available, limit, worker_bytes, headroom, min_worker_bytes,
                 per_gpu_capacities=(),
                 allow_inner_compile_threads=allow_inner,
+                staged_worker_bytes=staged_bytes,
             ),
             target_hw,
             resolved_all,
@@ -1097,6 +1129,7 @@ def _sample_multi_gpu_resources(
         min_worker_bytes,
         per_gpu_capacities=per_gpu_caps,
         allow_inner_compile_threads=allow_inner,
+        staged_worker_bytes=staged_bytes,
     )
     return resources, target_hw, resolved_all, my_probed
 
@@ -1110,6 +1143,7 @@ def compiler_resources(
     compile_gpus=None,
     rank=0,
     world_size=1,
+    staged=False,
 ):
     """Sample a rank's device capacity and its host's compiler memory budget."""
     if type(headroom_bytes) is not int or headroom_bytes < 0:
@@ -1121,7 +1155,7 @@ def compiler_resources(
     use_helpers, effective_gpus = _resolve_effective_compile_gpus(compile_gpus)
     if not use_helpers:
         return _sample_single_device_resources(
-            device, headroom_bytes=headroom_bytes, compile_workers=compile_workers, limit=limit,
+            device, headroom_bytes=headroom_bytes, compile_workers=compile_workers, limit=limit, staged=staged,
         )
     resources, _, _, _ = _sample_multi_gpu_resources(
         torch.device(device),
@@ -1131,6 +1165,7 @@ def compiler_resources(
         limit=limit,
         rank=rank,
         world_size=world_size,
+        staged=staged,
     )
     return resources
 
@@ -1535,6 +1570,12 @@ class _MultiGPUCompilePool:
             raise first_error
 
 
+class _SingleRankBatch(tuple):
+    """Three-tuple (units, workers, per_gpu_capacities) carrying optional inner compile_threads."""
+
+    compile_threads: int | None = None
+
+
 class CompilePool:
     def __init__(
         self,
@@ -1550,6 +1591,7 @@ class CompilePool:
         rank=0,
         world_size=1,
         per_gpu_capacities=None,
+        staged=False,
     ):
         """Use admitted workers, or size one rank's pool from its host and device resources."""
         if compile_threads is not None and (type(compile_threads) is not int or compile_threads < 1):
@@ -1571,6 +1613,7 @@ class CompilePool:
                     headroom_bytes=headroom_bytes,
                     options=options,
                     compile_workers=compile_workers,
+                    staged=staged,
                     **({"compile_gpus": ()} if effective_gpus == () else {}),
                 )
                 workers, compile_threads = _admit_local_pool_budget(
@@ -1596,6 +1639,7 @@ class CompilePool:
                 limit=limit,
                 rank=rank,
                 world_size=world_size,
+                staged=staged,
             )
             workers, compile_threads = _admit_local_pool_budget(
                 resources, options=options, jobs=jobs, compile_threads=compile_threads,
@@ -1676,6 +1720,54 @@ class CompilePool:
         self._expected_hardware = target_hw.worker_fingerprint()
         self.workers = workers
         self.options = dict(options, compile_threads=_effective_compile_threads(compile_threads, options))
+
+
+    @classmethod
+    def plan_single_rank_batches(
+        cls,
+        device,
+        missing_items,
+        *,
+        headroom_bytes=0,
+        options=None,
+        compile_workers=None,
+        compile_gpus=None,
+    ):
+        """Size single-rank compilation batches, giving stage templates their smaller worker budget."""
+        if not missing_items:
+            return []
+        stage_units = [unit for unit in missing_items if unit.kind == "stage"]
+        forward_units = [unit for unit in missing_items if unit.kind != "stage"]
+        normalized_gpus = _normalize_compile_gpus(compile_gpus)
+        extra_kwargs = {} if normalized_gpus is None else {"compile_gpus": normalized_gpus}
+        resolved_options = _compile_options(options)
+        resources = compiler_resources(
+            device, headroom_bytes=headroom_bytes, options=resolved_options,
+            compile_workers=compile_workers, staged=not forward_units, **extra_kwargs,
+        )
+        per_gpu_capacities = resources.per_gpu_capacities
+
+        def _make_batch(units, batch_res):
+            workers, threads = _admit_local_pool_budget(
+                batch_res, options=resolved_options, jobs=len(units), compile_threads=None,
+            )
+            batch = _SingleRankBatch((units, workers, per_gpu_capacities))
+            batch.compile_threads = threads
+            return batch
+
+        if not forward_units:
+            return [_make_batch(stage_units, resources)]
+        if not stage_units:
+            return [_make_batch(forward_units, resources)]
+        combined_workers = allocate_workers([resources], [len(missing_items)], ["local"])[0]
+        staged_resources = resources.for_staged()
+        stage_workers = allocate_workers([staged_resources], [len(stage_units)], ["local"])[0]
+        if stage_workers > combined_workers:
+            return [
+                _make_batch(stage_units, staged_resources),
+                _make_batch(forward_units, resources),
+            ]
+        return [_make_batch(missing_items, resources)]
 
     @staticmethod
     def compile_payload(forward, *, example_args=None, isolate_outputs=False):
