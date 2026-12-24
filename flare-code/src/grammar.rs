@@ -455,14 +455,14 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
         },
         ToolDefinition {
             name: "grep".into(),
-            description: "Search file contents under `path` for lines matching a Rust regular expression, returning `path:line:text` matches in path order. Respects ignore files and skips hidden and binary files. Use `path` and `glob` to narrow, `offset` to page past `max_matches`, and `read` to see a matched line in context.".into(),
+            description: "Search file contents under `path` for lines matching a Rust regular expression, returning exhaustive `path:line:text` matches in path order. Respects ignore files and skips hidden and binary files. Prefer `grep` for exhaustive call-site inventories, regex pattern sweeps, paging past `max_matches` via `offset`, or files larger than 1 MiB; follow with `read` when full context is needed.".into(),
             parameters_json: serde_json::to_string(&static_grep_schema())
                 .expect("serialize grep schema"),
             strict,
         },
         ToolDefinition {
             name: "search_code".into(),
-            description: "Search repository text files up to 1 MiB each (respecting ignore files and overlay visibility) and return top-K ranked, merged numbered code hunks with path:line anchors in one bounded read-only call (prefer this over chaining shell rg/grep followed by multiple read calls).".into(),
+            description: "Search repository text files up to 1 MiB each (respecting ignore files and overlay visibility) and return top-K ranked, merged numbered code hunks with path:line anchors in one bounded read-only call (10 KiB total / 3 KiB per hunk / 2 s deadline). Prefer `search_code` to locate symbol definitions and surrounding context in one call; use `grep` for exhaustive path-ordered line matches, regex pagination (`offset`), or files over 1 MiB.".into(),
             parameters_json: serde_json::to_string(&static_search_code_schema())
                 .expect("serialize search_code schema"),
             strict,

@@ -180,18 +180,28 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       Multi-hunk Myers unified diffs inline up to 160 lines / 12 KiB into the
       tool result alongside the full changed-file summary (truncating larger
       greenfield diffs so trunk context stays compact).
-- **Worker file search:** `grep(pattern, path, glob, max_matches, offset)` searches
-  repository file contents in-process through ripgrep's own engines
-  (`grep-searcher` and `grep-regex`, single-threaded so results stay in path order)
-  and returns one `path:line:text` match per line, with the matched line clipped at
-  500 characters. Output stops at `max_matches` (default 50, maximum 500) or at
-  32 KiB, and a truncated result ends with a marker naming the limit that stopped
-  it; a search that finds nothing returns `no matches`, and `offset` pages past the
-  cap. The walk honors the repository's ignore files, skips hidden and binary files,
-  and follows the worker's overlay, so a `modify` worker also sees files it created
-  while a file deleted in its overlay is skipped. Like `read`, the search stays
-  inside the repository workspace: a path outside it or inside `.git/` is rejected,
-  and no safety screen runs.
+- **Worker file search:** Workers have two complementary read-only search
+  tools sharing the same workspace target resolution, repository-relative
+  `glob` matcher, and merged-view overlay ignore rules:
+  - `grep(pattern, path, glob, max_matches, offset)` searches repository file
+    contents in-process through ripgrep's own engines (`grep-searcher` and
+    `grep-regex`, single-threaded so results stay in path order) and returns
+    one `path:line:text` match per line, with the matched line clipped at 500
+    characters. Output stops at `max_matches` (default 50, maximum 500) or at
+    32 KiB, and a truncated result ends with a marker naming the limit that
+    stopped it; a search that finds nothing returns `no matches`, and `offset`
+    pages past the cap. Use `grep` for exhaustive path-ordered regex sweeps,
+    paginated inventories, or text files larger than 1 MiB.
+  - `search_code(query, path, glob, max_hunks, context_lines, regex)` scans
+    UTF-8 text files up to 1 MiB each and returns top-K symbol-ranked, merged
+    numbered code hunks under hard byte and wall-clock caps (`10 KiB` total /
+    `3 KiB` per hunk / `2 s` deadline). Use `search_code` to locate symbol
+    definitions and surrounding context in one call.
+  Both tools honor the repository's ignore files, skip hidden and binary files,
+  and follow the worker's overlay, so a `modify` worker also sees files it
+  created while a file deleted in its overlay is skipped. Like `read`, both
+  stay inside the repository workspace: a path outside it or inside `.git/` is
+  rejected, and no safety screen runs.
 - **Repository guidance in message 0:** `flare-code/src/agents_md.rs` reads
   `AGENTS.md` from `repo_root` and up to eight ancestor directories, spending a
   shared 32 KiB budget from the repository root outward so only the least

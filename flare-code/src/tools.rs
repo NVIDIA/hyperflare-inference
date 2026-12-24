@@ -2564,25 +2564,14 @@ fn build_grep_lower_walker(
     ignore_base: &Path,
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
-    overlay_ignore: Option<(&Path, &Path)>,
+    overlay_ignore: Option<Arc<OverlayIgnoreEvaluator>>,
 ) -> impl Iterator<Item = PathBuf> {
     let filter_root = root.to_path_buf();
     let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
     let filter_overrides = overrides.clone();
     let mut builder = ignore::WalkBuilder::new(root);
-    let overlay_ctx = overlay_ignore.map(|(repo_root, upper_repo_root)| {
-        let (global_ignore, _) = ignore::gitignore::Gitignore::global();
-        let root_ignore = effective_root_ignore(repo_root, upper_repo_root);
-        (
-            repo_root.to_path_buf(),
-            upper_repo_root.to_path_buf(),
-            global_ignore,
-            root_ignore,
-            std::sync::Mutex::new(std::collections::HashMap::new()),
-        )
-    });
-    let use_physical_ignore = overlay_ctx.is_none();
+    let use_physical_ignore = overlay_ignore.is_none();
     builder
         .hidden(true)
         .parents(use_physical_ignore)
@@ -2612,19 +2601,8 @@ fn build_grep_lower_walker(
             {
                 return false;
             }
-            if let Some((repo_root, upper_repo_root, global_ignore, root_ignore, dir_cache)) =
-                overlay_ctx.as_ref()
-            {
-                let mut cache = dir_cache.lock().unwrap();
-                return !is_ignored_in_overlay_repo(
-                    repo_root,
-                    upper_repo_root,
-                    global_ignore,
-                    root_ignore,
-                    &mut cache,
-                    &ignore_rel,
-                    is_dir,
-                );
+            if let Some(eval) = overlay_ignore.as_deref() {
+                return !eval.is_ignored(&ignore_rel, is_dir);
             }
             true
         });
@@ -2660,16 +2638,15 @@ fn add_ignore_file_lines(builder: &mut ignore::gitignore::GitignoreBuilder, path
     }
 }
 
-/// Loads the visible `.gitignore` and `.ignore` rules for `dir`, consulting the overlay upper
-/// directory first so upper replacements, whiteouts, and opaque ancestors take precedence over
-/// lower ignore files.
+/// Loads the visible `.gitignore` and `.ignore` rules for `lower_dir` / `upper_dir`, consulting
+/// the overlay upper directory first so upper replacements, whiteouts, and opaque directories
+/// (`opaque_dir`) take precedence over lower ignore files.
 fn effective_dir_ignore_rules(
     lower_dir: &Path,
     upper_dir: &Path,
-    opaque_ancestor: bool,
+    opaque_dir: bool,
 ) -> ignore::gitignore::Gitignore {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(lower_dir);
-    let opaque_upper = opaque_ancestor || is_overlay_opaque_directory(upper_dir);
     for name in [".gitignore", ".ignore"] {
         let upper_file = upper_dir.join(name);
         match fs::symlink_metadata(&upper_file) {
@@ -2679,7 +2656,7 @@ fn effective_dir_ignore_rules(
                 }
             }
             Err(_) => {
-                if !opaque_upper {
+                if !opaque_dir {
                     let lower_file = lower_dir.join(name);
                     if lower_file.is_file() {
                         add_ignore_file_lines(&mut builder, &lower_file);
@@ -2695,13 +2672,16 @@ fn effective_dir_ignore_rules(
 
 /// Loads the visible root ignore rules (`.git/info/exclude`, plus effective `.gitignore` and
 /// `.ignore`) for an overlay-mounted repository.
-fn effective_root_ignore(repo_root: &Path, upper_repo_root: &Path) -> ignore::gitignore::Gitignore {
+fn effective_root_ignore(
+    repo_root: &Path,
+    upper_repo_root: &Path,
+    root_is_opaque: bool,
+) -> ignore::gitignore::Gitignore {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(repo_root);
     let exclude = repo_root.join(".git").join("info").join("exclude");
     if exclude.is_file() {
         add_ignore_file_lines(&mut builder, &exclude);
     }
-    let opaque_upper = is_overlay_opaque_directory(upper_repo_root);
     for name in [".gitignore", ".ignore"] {
         let upper_file = upper_repo_root.join(name);
         match fs::symlink_metadata(&upper_file) {
@@ -2711,7 +2691,7 @@ fn effective_root_ignore(repo_root: &Path, upper_repo_root: &Path) -> ignore::gi
                 }
             }
             Err(_) => {
-                if !opaque_upper {
+                if !root_is_opaque {
                     let lower_file = repo_root.join(name);
                     if lower_file.is_file() {
                         add_ignore_file_lines(&mut builder, &lower_file);
@@ -2725,58 +2705,12 @@ fn effective_root_ignore(repo_root: &Path, upper_repo_root: &Path) -> ignore::gi
         .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
-/// Evaluates whether `repo_rel` is ignored by the global gitignore (`core.excludesFile`), the
-/// visible root ignore files, or the visible nested `.gitignore`/`.ignore` files in ancestor
-/// directories of the merged overlay view.
-#[allow(clippy::too_many_arguments)]
-fn is_ignored_in_overlay_repo(
-    repo_root: &Path,
-    upper_repo_root: &Path,
-    global_ignore: &ignore::gitignore::Gitignore,
-    root_ignore: &ignore::gitignore::Gitignore,
-    dir_cache: &mut std::collections::HashMap<PathBuf, ignore::gitignore::Gitignore>,
-    repo_rel: &Path,
-    is_dir: bool,
-) -> bool {
-    let mut ignored = matches!(
-        global_ignore.matched_path_or_any_parents(repo_rel, is_dir),
-        ignore::Match::Ignore(_)
-    );
-    match root_ignore.matched_path_or_any_parents(repo_rel, is_dir) {
-        ignore::Match::Ignore(_) => ignored = true,
-        ignore::Match::Whitelist(_) => ignored = false,
-        ignore::Match::None => {}
-    }
-    let mut cur_rel = PathBuf::new();
-    let mut opaque = is_overlay_opaque_directory(upper_repo_root);
-    let mut components = repo_rel.components().peekable();
-    while let Some(comp) = components.next() {
-        if components.peek().is_none() {
-            break;
-        }
-        cur_rel.push(comp);
-        if !opaque {
-            opaque = is_overlay_opaque_directory(&upper_repo_root.join(&cur_rel));
-        }
-        if !dir_cache.contains_key(&cur_rel) {
-            let rules = effective_dir_ignore_rules(
-                &repo_root.join(&cur_rel),
-                &upper_repo_root.join(&cur_rel),
-                opaque,
-            );
-            dir_cache.insert(cur_rel.clone(), rules);
-        }
-        let Some(dir_ignore) = dir_cache.get(&cur_rel) else {
-            unreachable!();
-        };
-        let sub_rel = repo_rel.strip_prefix(&cur_rel).unwrap_or(repo_rel);
-        match dir_ignore.matched_path_or_any_parents(sub_rel, is_dir) {
-            ignore::Match::Ignore(_) => ignored = true,
-            ignore::Match::Whitelist(_) => ignored = false,
-            ignore::Match::None => {}
-        }
-    }
-    ignored
+/// Cached per-directory ignore rules plus effective overlay opacity (propagated from root and
+/// ancestors) so repeated lookups for cached ancestor directories perform zero `lgetxattr`
+/// syscalls and zero path/`CString` allocations.
+struct CachedDirIgnore {
+    rules: ignore::gitignore::Gitignore,
+    opaque: bool,
 }
 
 /// Shared merged-overlay ignore evaluator reused across lower and upper workspace walks so both
@@ -2785,35 +2719,97 @@ fn is_ignored_in_overlay_repo(
 struct OverlayIgnoreEvaluator {
     repo_root: PathBuf,
     upper_repo_root: PathBuf,
+    root_is_opaque: bool,
     global_ignore: ignore::gitignore::Gitignore,
     root_ignore: ignore::gitignore::Gitignore,
-    dir_cache: Mutex<HashMap<PathBuf, ignore::gitignore::Gitignore>>,
+    dir_cache: Mutex<HashMap<PathBuf, CachedDirIgnore>>,
 }
 
 impl OverlayIgnoreEvaluator {
-    fn new(repo_root: &Path, upper_repo_root: &Path) -> Self {
+    fn new(repo_root: &Path, upper_repo_root: &Path, root_is_opaque: bool) -> Self {
         let (global_ignore, _) = ignore::gitignore::Gitignore::global();
-        let root_ignore = effective_root_ignore(repo_root, upper_repo_root);
+        let root_ignore = effective_root_ignore(repo_root, upper_repo_root, root_is_opaque);
         Self {
             repo_root: repo_root.to_path_buf(),
             upper_repo_root: upper_repo_root.to_path_buf(),
+            root_is_opaque,
             global_ignore,
             root_ignore,
             dir_cache: Mutex::new(HashMap::new()),
         }
     }
 
+    #[cfg(test)]
+    fn with_ignores(
+        repo_root: &Path,
+        upper_repo_root: &Path,
+        root_is_opaque: bool,
+        global_ignore: ignore::gitignore::Gitignore,
+        root_ignore: ignore::gitignore::Gitignore,
+    ) -> Self {
+        Self {
+            repo_root: repo_root.to_path_buf(),
+            upper_repo_root: upper_repo_root.to_path_buf(),
+            root_is_opaque,
+            global_ignore,
+            root_ignore,
+            dir_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Evaluates whether `repo_rel` is ignored by the global gitignore (`core.excludesFile`),
+    /// visible root ignore files, or visible nested `.gitignore`/`.ignore` files in ancestor
+    /// directories of the merged overlay view.
     fn is_ignored(&self, repo_rel: &Path, is_dir: bool) -> bool {
-        let mut cache = self.dir_cache.lock().unwrap();
-        is_ignored_in_overlay_repo(
-            &self.repo_root,
-            &self.upper_repo_root,
-            &self.global_ignore,
-            &self.root_ignore,
-            &mut cache,
-            repo_rel,
-            is_dir,
-        )
+        let mut ignored = matches!(
+            self.global_ignore
+                .matched_path_or_any_parents(repo_rel, is_dir),
+            ignore::Match::Ignore(_)
+        );
+        match self
+            .root_ignore
+            .matched_path_or_any_parents(repo_rel, is_dir)
+        {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
+        }
+        let mut cur_rel = PathBuf::new();
+        let mut opaque = self.root_is_opaque;
+        let mut cache_guard: Option<
+            std::sync::MutexGuard<'_, HashMap<PathBuf, CachedDirIgnore>>,
+        > = None;
+        let mut components = repo_rel.components().peekable();
+        while let Some(comp) = components.next() {
+            if components.peek().is_none() {
+                break;
+            }
+            cur_rel.push(comp);
+            let cache = cache_guard.get_or_insert_with(|| self.dir_cache.lock().unwrap());
+            let cached = if let Some(entry) = cache.get(&cur_rel) {
+                entry
+            } else {
+                let upper_dir = self.upper_repo_root.join(&cur_rel);
+                let dir_opaque = opaque || is_overlay_opaque_directory(&upper_dir);
+                let rules = effective_dir_ignore_rules(
+                    &self.repo_root.join(&cur_rel),
+                    &upper_dir,
+                    dir_opaque,
+                );
+                cache.entry(cur_rel.clone()).or_insert(CachedDirIgnore {
+                    rules,
+                    opaque: dir_opaque,
+                })
+            };
+            opaque = cached.opaque;
+            let sub_rel = repo_rel.strip_prefix(&cur_rel).unwrap_or(repo_rel);
+            match cached.rules.matched_path_or_any_parents(sub_rel, is_dir) {
+                ignore::Match::Ignore(_) => ignored = true,
+                ignore::Match::Whitelist(_) => ignored = false,
+                ignore::Match::None => {}
+            }
+        }
+        ignored
     }
 
     /// Returns `true` when an upper-layer whiteout, opaque directory, or non-directory completely
@@ -3110,22 +3106,16 @@ fn resolve_candidate_file_for_search(
 /// Evaluates the visible merged ignore files across both layers and prunes `.git/` independent
 /// of glob rules.
 fn build_grep_upper_walker(
-    repo_root: &Path,
-    upper_repo_root: &Path,
     upper_root: &Path,
     ignore_base: &Path,
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
+    overlay_ignore: Arc<OverlayIgnoreEvaluator>,
 ) -> impl Iterator<Item = PathBuf> {
-    let (global_ignore, _) = ignore::gitignore::Gitignore::global();
-    let root_ignore = effective_root_ignore(repo_root, upper_repo_root);
-    let filter_repo_root = repo_root.to_path_buf();
-    let filter_upper_repo_root = upper_repo_root.to_path_buf();
     let filter_root = upper_root.to_path_buf();
     let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
     let filter_overrides = overrides.clone();
-    let dir_cache = std::sync::Mutex::new(std::collections::HashMap::new());
     let mut builder = ignore::WalkBuilder::new(upper_root);
     builder
         .hidden(true)
@@ -3156,16 +3146,7 @@ fn build_grep_upper_walker(
             {
                 return false;
             }
-            let mut cache = dir_cache.lock().unwrap();
-            !is_ignored_in_overlay_repo(
-                &filter_repo_root,
-                &filter_upper_repo_root,
-                &global_ignore,
-                &root_ignore,
-                &mut cache,
-                &ignore_rel,
-                is_dir,
-            )
+            !overlay_ignore.is_ignored(&ignore_rel, is_dir)
         });
     let upper_root = upper_root.to_path_buf();
     let rel_base = rel_base.to_path_buf();
@@ -3395,31 +3376,38 @@ fn run_grep_with_cancel(
         let writable_upper_root = target.upper_for_resolve.as_deref();
         let upper_walk_dir = writable_upper_root.and_then(|upper_repo_root| {
             let candidate = upper_repo_root.join(&target.walk_rel);
-            candidate.is_dir().then_some((upper_repo_root, candidate))
+            candidate.is_dir().then_some(candidate)
         });
-        let overlay_ignore = writable_upper_root
-            .map(|upper_repo_root| (target.canon_root.as_path(), upper_repo_root));
+        let overlay_ignore = writable_upper_root.map(|upper_repo_root| {
+            Arc::new(OverlayIgnoreEvaluator::new(
+                &target.canon_root,
+                upper_repo_root,
+                target.root_is_opaque,
+            ))
+        });
         let mut lower_iter = lower_walk_dir.as_deref().map(|dir| {
             build_grep_lower_walker(
                 dir,
                 &target.walk_rel,
                 &target.rel_root,
                 overrides.clone(),
-                overlay_ignore,
+                overlay_ignore.clone(),
             )
             .peekable()
         });
-        let mut upper_iter = upper_walk_dir.as_ref().map(|(upper_repo_root, upper)| {
-            build_grep_upper_walker(
-                &target.canon_root,
-                upper_repo_root,
-                upper,
-                &target.walk_rel,
-                &target.rel_root,
-                overrides,
-            )
-            .peekable()
-        });
+        let mut upper_iter = upper_walk_dir
+            .as_deref()
+            .zip(overlay_ignore.as_ref())
+            .map(|(upper, eval)| {
+                build_grep_upper_walker(
+                    upper,
+                    &target.walk_rel,
+                    &target.rel_root,
+                    overrides,
+                    Arc::clone(eval),
+                )
+                .peekable()
+            });
         if lower_iter.is_none() && upper_iter.is_none() {
             return Err(format!(
                 "path {raw_path:?} does not exist inside the repository workspace"
@@ -4553,26 +4541,43 @@ fn advance_rust_braces(slice: &str, state: &mut RustBraceLexState) -> bool {
     false
 }
 
-/// Updates nested `/* ... */` block-comment depth across `slice` (used between attributes before
-/// entering an inline `#[cfg(test)] mod { ... }` body).
-fn advance_block_comment_depth(slice: &str, depth: &mut usize) {
-    let bytes = slice.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if *depth == 0 && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
+/// Strips any open or leading nested `/* ... */` block comments (and surrounding leading
+/// whitespace) from `slice`, updating `depth`. Returns the remaining suffix of `slice` (never
+/// trimming trailing whitespace, so `raw_line.len() - rem.len()` gives the exact byte offset in
+/// `raw_line`). Returns `""` if a block comment remains open at the end of `slice`.
+fn strip_leading_block_comments<'a>(mut slice: &'a str, depth: &mut usize) -> &'a str {
+    loop {
+        if *depth > 0 {
+            let bytes = slice.as_bytes();
+            let mut i = 0usize;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *depth -= 1;
+                    i += 2;
+                    if *depth == 0 {
+                        slice = &slice[i..];
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if *depth > 0 {
+                return "";
+            }
         }
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *depth += 1;
-            i += 2;
-            continue;
+        slice = slice.trim_start();
+        if let Some(after_open) = slice.strip_prefix("/*") {
+            *depth = 1;
+            slice = after_open;
+        } else {
+            return slice;
         }
-        if *depth > 0 && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            *depth -= 1;
-            i += 2;
-            continue;
-        }
-        i += 1;
     }
 }
 
@@ -4607,24 +4612,15 @@ fn find_cfg_test_mod_ranges(
         }
 
         if let Some(start_line) = pending_cfg_test {
-            if pending_block_comment_depth > 0 {
-                advance_block_comment_depth(raw_line, &mut pending_block_comment_depth);
-                continue;
-            }
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.starts_with("/*") {
-                advance_block_comment_depth(trimmed, &mut pending_block_comment_depth);
+            let rest = strip_leading_block_comments(raw_line, &mut pending_block_comment_depth);
+            if pending_block_comment_depth > 0 || rest.is_empty() || rest.starts_with("//") {
                 continue;
             }
             if awaiting_mod_brace {
-                if let Some(brace_pos) = raw_line.find('{')
-                    && trimmed.starts_with('{')
-                {
+                if rest.starts_with('{') {
                     pending_cfg_test = None;
                     awaiting_mod_brace = false;
+                    let brace_pos = raw_line.len() - rest.len();
                     let mut lex = RustBraceLexState {
                         brace_depth: 0,
                         block_comment_depth: 0,
@@ -4641,17 +4637,16 @@ fn find_cfg_test_mod_ranges(
                 pending_cfg_test = None;
                 awaiting_mod_brace = false;
                 // Fall through so a fresh `#[cfg(test)]` on this line is still recognized.
-            } else if trimmed.starts_with("#[") {
+            } else if rest.starts_with("#[") {
                 // Stay in pending state in O(1) without rescanning subsequent attributes.
                 continue;
-            } else if SEARCH_CFG_TEST_MOD_RE.is_match(trimmed) {
-                let before_comment = trimmed.split("//").next().unwrap_or(trimmed).trim_end();
-                if let Some(brace_in_trimmed) = before_comment.find('{')
-                    && !before_comment[..brace_in_trimmed].contains(';')
+            } else if SEARCH_CFG_TEST_MOD_RE.is_match(rest) {
+                let before_comment = rest.split("//").next().unwrap_or(rest).trim_end();
+                if let Some(brace_in_rest) = before_comment.find('{')
+                    && !before_comment[..brace_in_rest].contains(';')
                 {
                     pending_cfg_test = None;
-                    let leading_ws = raw_line.len() - raw_line.trim_start().len();
-                    let brace_pos = leading_ws + brace_in_trimmed;
+                    let brace_pos = (raw_line.len() - rest.len()) + brace_in_rest;
                     let mut lex = RustBraceLexState {
                         brace_depth: 0,
                         block_comment_depth: 0,
@@ -4683,31 +4678,21 @@ fn find_cfg_test_mod_ranges(
         let Some(rest) = raw_line.strip_prefix("#[cfg(test)]") else {
             continue;
         };
-        let rest_trimmed = rest.trim();
-        if rest_trimmed.is_empty()
-            || rest_trimmed.starts_with("//")
-            || rest_trimmed.starts_with("#[")
+        pending_block_comment_depth = 0;
+        let after = strip_leading_block_comments(rest, &mut pending_block_comment_depth);
+        if pending_block_comment_depth > 0
+            || after.is_empty()
+            || after.starts_with("//")
+            || after.starts_with("#[")
         {
             pending_cfg_test = Some(line_no);
             awaiting_mod_brace = false;
-            pending_block_comment_depth = 0;
-        } else if rest_trimmed.starts_with("/*") {
-            pending_cfg_test = Some(line_no);
-            awaiting_mod_brace = false;
-            pending_block_comment_depth = 0;
-            advance_block_comment_depth(rest_trimmed, &mut pending_block_comment_depth);
-        } else if SEARCH_CFG_TEST_MOD_RE.is_match(rest_trimmed) {
-            let before_comment = rest_trimmed
-                .split("//")
-                .next()
-                .unwrap_or(rest_trimmed)
-                .trim_end();
-            if let Some(brace_in_rest) = before_comment.find('{')
-                && !before_comment[..brace_in_rest].contains(';')
+        } else if SEARCH_CFG_TEST_MOD_RE.is_match(after) {
+            let before_comment = after.split("//").next().unwrap_or(after).trim_end();
+            if let Some(brace_in_after) = before_comment.find('{')
+                && !before_comment[..brace_in_after].contains(';')
             {
-                let rest_offset = raw_line.len() - rest.len();
-                let trimmed_ws = rest.len() - rest.trim_start().len();
-                let brace_pos = rest_offset + trimmed_ws + brace_in_rest;
+                let brace_pos = (raw_line.len() - after.len()) + brace_in_after;
                 let mut lex = RustBraceLexState {
                     brace_depth: 0,
                     block_comment_depth: 0,
@@ -4722,7 +4707,6 @@ fn find_cfg_test_mod_ranges(
             } else if !before_comment.contains(';') {
                 pending_cfg_test = Some(line_no);
                 awaiting_mod_brace = true;
-                pending_block_comment_depth = 0;
             }
         }
     }
@@ -4888,20 +4872,31 @@ fn format_hunk_line(line_no: usize, raw_line: &str) -> String {
     format!("L{line_no}: {clamped}\n")
 }
 
-/// Lazily expands outward from `region.primary_line` within `[allowed_min_line, allowed_max_line]`,
-/// formatting rows only as they are admitted to `max_hunk_bytes` (including the rendered hunk
+/// Per-scan bounds and cancellation state passed through `scan_file_for_hunks` and
+/// `build_hunk_from_region`.
+#[derive(Clone, Copy)]
+struct SearchScanConfig<'a> {
+    context_lines: usize,
+    max_hunk_bytes: usize,
+    max_regions_to_emit: usize,
+    deadline_at: Instant,
+    cancel: &'a GrepCancel,
+}
+
+/// Lazily expands outward from `region.primary_line` within `[allowed_lines.0, allowed_lines.1]`,
+/// formatting rows only as they are admitted to `scan.max_hunk_bytes` (including the rendered hunk
 /// header). Temporary formatting work is strictly proportional to the emitted byte budget.
-#[allow(clippy::too_many_arguments)]
 fn build_hunk_from_region(
     rel_slash: &str,
     lines: &[&str],
     region: &CandidateRegion,
-    allowed_min_line: usize,
-    allowed_max_line: usize,
-    context_lines: usize,
-    max_hunk_bytes: usize,
+    allowed_lines: (usize, usize),
+    scan: SearchScanConfig<'_>,
     compiled: &CompiledSearchQuery,
 ) -> Option<SearchHunk> {
+    let (allowed_min_line, allowed_max_line) = allowed_lines;
+    let context_lines = scan.context_lines;
+    let max_hunk_bytes = scan.max_hunk_bytes;
     let total_lines = lines.len();
     if total_lines == 0
         || region.primary_line < allowed_min_line
@@ -5080,17 +5075,16 @@ fn read_file_bounded_with_budget(
     Ok(buf)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_file_for_hunks(
     rel_slash: &str,
     disk_path: &Path,
     compiled: &CompiledSearchQuery,
-    context_lines: usize,
-    max_hunk_bytes: usize,
-    max_regions_to_emit: usize,
-    deadline_at: Instant,
-    cancel: &GrepCancel,
+    scan: SearchScanConfig<'_>,
 ) -> FileScanResult {
+    let context_lines = scan.context_lines;
+    let max_regions_to_emit = scan.max_regions_to_emit;
+    let deadline_at = scan.deadline_at;
+    let cancel = scan.cancel;
     let bytes = match read_file_bounded_with_budget(disk_path, deadline_at, cancel) {
         Ok(b) => b,
         Err(early) => return early,
@@ -5337,10 +5331,8 @@ fn scan_file_for_hunks(
             rel_slash,
             &lines,
             region,
-            allowed_min_line,
-            allowed_max_line,
-            context_lines,
-            max_hunk_bytes,
+            (allowed_min_line, allowed_max_line),
+            scan,
             compiled,
         ) {
             emitted_spans.push((hunk.start_line, hunk.end_line));
@@ -5541,11 +5533,13 @@ fn maybe_scan_candidate_file(
         &rel_slash,
         &disk_path,
         ctx.compiled,
-        ctx.context_lines,
-        ctx.max_hunk_bytes,
-        2,
-        ctx.deadline_at,
-        ctx.cancel,
+        SearchScanConfig {
+            context_lines: ctx.context_lines,
+            max_hunk_bytes: ctx.max_hunk_bytes,
+            max_regions_to_emit: 2,
+            deadline_at: ctx.deadline_at,
+            cancel: ctx.cancel,
+        },
     ) {
         FileScanResult::Matched(hunks) => {
             ctx.candidate_files.fetch_add(1, Ordering::Relaxed);
@@ -5614,6 +5608,44 @@ fn format_no_matches_outcome(
     }
 }
 
+fn format_budget_omitted_outcome(
+    query: &str,
+    matched_files: usize,
+    did_timeout: bool,
+    limits: SearchLimits,
+) -> ToolOutcome {
+    let timeout_note = if did_timeout {
+        format!(
+            " (search deadline {}ms reached)",
+            limits.deadline.as_millis()
+        )
+    } else {
+        String::new()
+    };
+    let mut content = format!(
+        "[search_code: matched {matched_files} files, but no hunk fit within {} bytes]{timeout_note}",
+        limits.max_total_bytes
+    );
+    if content.len() > limits.max_total_bytes {
+        let cut = floor_char_boundary(&content, limits.max_total_bytes);
+        content.truncate(cut);
+    }
+    debug_assert!(content.len() <= limits.max_total_bytes);
+    ToolOutcome {
+        content,
+        image_urls: Vec::new(),
+        is_error: false,
+        summary: format!(
+            "{} (0 hunks shown; {matched_files} files matched)",
+            clamp_chars(query, 48)
+        ),
+        diff: None,
+        spill_log_path: None,
+        elapsed_ms: 0,
+        inspected_paths: Vec::new(),
+    }
+}
+
 fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     let deadline_at = Instant::now() + req.limits.deadline;
     if req.cancel.is_cancelled() {
@@ -5644,11 +5676,13 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                 &rel_slash,
                 file_path,
                 &compiled,
-                req.context_lines,
-                req.limits.max_hunk_bytes,
-                req.max_hunks,
-                deadline_at,
-                &req.cancel,
+                SearchScanConfig {
+                    context_lines: req.context_lines,
+                    max_hunk_bytes: req.limits.max_hunk_bytes,
+                    max_regions_to_emit: req.max_hunks,
+                    deadline_at,
+                    cancel: &req.cancel,
+                },
             ) {
                 FileScanResult::Matched(hunks) => {
                     candidate_files.fetch_add(1, Ordering::Relaxed);
@@ -5684,7 +5718,11 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
         });
         let overlay_eval = if upper_has_changes {
             target.upper_for_resolve.as_deref().map(|upper| {
-                Arc::new(OverlayIgnoreEvaluator::new(&target.canon_root, upper))
+                Arc::new(OverlayIgnoreEvaluator::new(
+                    &target.canon_root,
+                    upper,
+                    target.root_is_opaque,
+                ))
             })
         } else {
             None
@@ -5860,7 +5898,7 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                                 upper_for_resolve.as_deref().map(PathBuf::as_path),
                                 root_is_opaque,
                                 &walk_file_rel,
-                                false,
+                                true,
                             )
                             .ok()
                             .filter(|p| p.is_file())
@@ -6064,9 +6102,14 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
             break;
         }
         let block_limit = remaining.min(req.limits.max_hunk_bytes);
-        let full_block = format_hunk_block(hunk, None);
-        let block = if full_block.len() <= block_limit {
-            full_block
+        let full_len = hunk_header_len(
+            hunk.path.len(),
+            hunk.start_line,
+            hunk.end_line,
+            hunk.match_line,
+        ) + hunk.lines.iter().map(|(_, row)| row.len()).sum::<usize>();
+        let block = if full_len <= block_limit {
+            format_hunk_block(hunk, None)
         } else if selected.is_empty() {
             format_hunk_block(hunk, Some(block_limit))
         } else {
@@ -6086,10 +6129,9 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     }
 
     if selected.is_empty() {
-        return Ok(format_no_matches_outcome(
+        return Ok(format_budget_omitted_outcome(
             &req.query,
-            &display_query,
-            &req.raw_path,
+            matched_files,
             did_timeout,
             req.limits,
         ));
@@ -6668,26 +6710,40 @@ mod tests {
         global_builder.add_line(None, "*.log").unwrap();
         let global_ignore = global_builder.build().unwrap();
         let root_ignore = ignore::gitignore::Gitignore::empty();
-        let mut cache = std::collections::HashMap::new();
+        let eval = OverlayIgnoreEvaluator::with_ignores(
+            repo.path(),
+            upper.path(),
+            false,
+            global_ignore,
+            root_ignore,
+        );
 
-        assert!(is_ignored_in_overlay_repo(
+        assert!(eval.is_ignored(Path::new("src/debug.log"), false));
+        assert!(!eval.is_ignored(Path::new("src/keep.rs"), false));
+        // Ancestor `src` is cached once with its effective opacity, avoiding repeated xattr checks.
+        let cache = eval.dir_cache.lock().unwrap();
+        let cached_src = cache.get(Path::new("src")).expect("src should be cached");
+        assert!(!cached_src.opaque);
+        drop(cache);
+
+        // When root is opaque, descendant cache entries inherit `opaque: true` and hide lower
+        // `.gitignore` files without re-reading lower rules.
+        fs::create_dir_all(repo.path().join("pkg/sub")).unwrap();
+        fs::write(repo.path().join("pkg/.gitignore"), "*.gen\n").unwrap();
+        let opaque_eval = OverlayIgnoreEvaluator::with_ignores(
             repo.path(),
             upper.path(),
-            &global_ignore,
-            &root_ignore,
-            &mut cache,
-            Path::new("src/debug.log"),
-            false,
-        ));
-        assert!(!is_ignored_in_overlay_repo(
-            repo.path(),
-            upper.path(),
-            &global_ignore,
-            &root_ignore,
-            &mut cache,
-            Path::new("src/keep.rs"),
-            false,
-        ));
+            true,
+            ignore::gitignore::Gitignore::empty(),
+            ignore::gitignore::Gitignore::empty(),
+        );
+        assert!(
+            !opaque_eval.is_ignored(Path::new("pkg/sub/out.gen"), false),
+            "opaque root must hide lower pkg/.gitignore"
+        );
+        let opaque_cache = opaque_eval.dir_cache.lock().unwrap();
+        assert!(opaque_cache.get(Path::new("pkg")).unwrap().opaque);
+        assert!(opaque_cache.get(Path::new("pkg/sub")).unwrap().opaque);
     }
 
     #[tokio::test]
@@ -9383,6 +9439,40 @@ mod tests {
             "no-match output exceeded 256B budget: {} bytes",
             no_match_budgeted.content.len()
         );
+
+        // Synthetic tiny total budget where matches exist (`hunks` non-empty) but no hunk header
+        // fits inside the remaining envelope emits a budget-omitted notice rather than reporting
+        // "No matches found".
+        let tiny_total_cap = 48;
+        let budget_omitted = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "budget_probe".into(),
+                    path: Some("src/tiny_c.rs".into()),
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(1),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: SEARCH_CODE_DEADLINE,
+                    max_total_bytes: tiny_total_cap,
+                    max_hunk_bytes: 300,
+                },
+            )
+            .await;
+        assert!(!budget_omitted.is_error);
+        assert!(
+            budget_omitted.content.len() <= tiny_total_cap,
+            "budget-omitted output exceeded {tiny_total_cap}B: {}",
+            budget_omitted.content.len()
+        );
+        assert!(
+            !budget_omitted.content.contains("No matches found")
+                && budget_omitted.content.contains("matched 1 files"),
+            "tiny-budget match omission must not report 'No matches found':\n{}",
+            budget_omitted.content
+        );
     }
 
     #[tokio::test]
@@ -9466,6 +9556,30 @@ mod tests {
         );
         assert_eq!(ranges, vec![(1, 4_006)]);
         assert!(!line_in_cfg_test_ranges(&ranges, 4_007));
+
+        // Inline and multi-line block comments between `#[cfg(test)]` and `mod` on the same line
+        // still identify the inline test module without bleeding into trailing production code.
+        let comment_mod = "\
+#[cfg(test)] /* inline note */ mod one {
+    fn t1() {}
+}
+pub fn prod_between() {}
+#[cfg(test)] /* multi
+line /* nested */ end */ mod two {
+    fn t2() {}
+}
+pub fn prod_after() {}
+";
+        let comment_lines: Vec<&str> = comment_mod.lines().collect();
+        let comment_ranges = find_cfg_test_mod_ranges(
+            &comment_lines,
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(comment_ranges, vec![(1, 3), (5, 8)]);
+        assert!(!line_in_cfg_test_ranges(&comment_ranges, 4));
+        assert!(!line_in_cfg_test_ranges(&comment_ranges, 9));
 
         // 5) Cancellation channel stops `search_code` promptly with an explicit error.
         let (tx, rx) = tokio::sync::watch::channel(true);
