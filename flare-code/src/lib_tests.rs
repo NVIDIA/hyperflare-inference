@@ -6980,6 +6980,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
             git_tree_oid: None,
             model_id: "mock-model".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 1000,
             updated_unix_ms: 1000,
             title: "Legacy session".into(),
@@ -7002,6 +7003,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
                 created_unix_ms: 1000,
                 transcript_len: 0,
                 prefix_fingerprint: None,
+                cache_salt: None,
             }],
             pending_rewind: None,
         })
@@ -7156,6 +7158,7 @@ async fn deferred_resume_reads_the_stored_record_before_resolving_the_continuati
             git_tree_oid: None,
             model_id: "mock-model".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 1000,
             updated_unix_ms: 2000,
             title: "Stored session".into(),
@@ -7343,6 +7346,7 @@ async fn attach_continuation_stays_pending_when_the_rebuild_fails_and_resolves_o
             git_tree_oid: None,
             model_id: "mock-model".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 1000,
             updated_unix_ms: 2000,
             title: "Stored session".into(),
@@ -9628,6 +9632,7 @@ async fn rewind_rejects_unreplayable_checkpoints_on_both_paths_and_clears_on_com
         summary: "hello".into(),
         created_unix_ms: 1,
         prefix_fingerprint: Some(fp),
+        cache_salt: None,
     }];
     let err = session.rewind(Some(1)).await.unwrap_err();
     assert!(
@@ -9768,6 +9773,7 @@ async fn rewind_persists_before_worktree_restore_and_repersists_on_git_error() {
         summary: "turn-1".into(),
         created_unix_ms: 1,
         prefix_fingerprint: Some(fp),
+        cache_salt: None,
     }];
     let (_, rev) = session
         .store
@@ -9905,6 +9911,7 @@ async fn rewind_fast_path_persists_checkpoint_matched_fingerprint() {
         summary: "turn-1".into(),
         created_unix_ms: 1,
         prefix_fingerprint: Some(expected_fp.clone()),
+        cache_salt: None,
     }];
     let (_, rev) = session
         .store
@@ -10003,6 +10010,7 @@ async fn rewind_recovers_pending_intent_and_previous_generation_on_reopen() {
         git_tree_oid: None,
         model_id: "mock-model".into(),
         prefix_fingerprint: None,
+        cache_salt: None,
         created_unix_ms: 1,
         updated_unix_ms: 1,
         title: "interrupted".into(),
@@ -10146,6 +10154,7 @@ async fn rewind_rejects_legacy_checkpoint_against_compacted_transcript() {
         summary: "stale pre-compaction checkpoint".into(),
         created_unix_ms: 1,
         prefix_fingerprint: None,
+        cache_salt: None,
     }];
     let err = session.rewind(Some(1)).await.unwrap_err();
     match err {
@@ -10260,6 +10269,7 @@ async fn rewind_rebuild_uses_target_tree_agents_md_for_message_zero() {
         summary: "turn-1".into(),
         created_unix_ms: 1,
         prefix_fingerprint: None,
+        cache_salt: None,
     }];
     let (_, rev) = session
         .store
@@ -12062,16 +12072,20 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
     let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
     cfg.session_store_dir = Some(store_dir.path().to_path_buf());
     cfg.allow_unsafe = true;
+    // Use 0.25 for Case 1 so the 12 MiB retained image (>= 25% of ~47 MiB total) produces a true
+    // partial split with both 17.5 MiB images in the evicted prefix (> 32 MiB).
+    cfg.compaction_keep_recent_ratio = 0.25;
 
     let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
-    // Seed two previously accepted tool results, each holding a 17.5 MiB base64 image data URL
-    // (> 35 MiB combined, above FlareClient's 32 MiB gRPC message limit), separated into earlier
-    // turns. Adding enough later text turns ensures BOTH images land in the evicted prefix (> 35
-    // MiB in one StartTurn), exercising the proactive transport-budget fallback without ever
-    // sending an oversized partial frame.
+    // Seed two previously accepted tool results holding 17.5 MiB base64 image data URLs (> 35 MiB
+    // combined, above FlareClient's 32 MiB gRPC message limit) in the earlier prefix, plus a 12
+    // MiB image in the recent tail so `split_compaction_transcript` selects a genuine partial
+    // split before `execute_compaction_pass` short-circuits the oversized evicted frame without
+    // cloning its image payloads.
     let big_image = format!("data:image/png;base64,{}", "A".repeat(17 * 1024 * 1024 + 512 * 1024));
+    let med_image = format!("data:image/png;base64,{}", "B".repeat(12 * 1024 * 1024));
     let pad = "p".repeat(600);
     let big_pad = "q".repeat(3_000);
     session.record.transcript_fallback = vec![
@@ -12151,7 +12165,7 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
         },
         StoredMessage {
             role: "user".into(),
-            text: format!("Recent text turn 1 {big_pad}"),
+            text: format!("Inspect recent screenshot {big_pad}"),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -12162,9 +12176,13 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
         },
         StoredMessage {
             role: "assistant".into(),
-            text: format!("Recent reply 1 {big_pad}"),
+            text: String::new(),
             reasoning: None,
-            tool_calls: Vec::new(),
+            tool_calls: vec![StoredToolCall {
+                id: "img-3".into(),
+                name: "scout".into(),
+                arguments_json: r#"{"question":"view shot 3"}"#.into(),
+            }],
             tool_call_id: None,
             tool_name: None,
             is_error: false,
@@ -12172,28 +12190,25 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
             metadata: None,
         },
         StoredMessage {
-            role: "user".into(),
-            text: format!("Recent text turn 2 {big_pad}"),
+            role: "tool".into(),
+            text: format!("success: true\nSummary: shot 3 {big_pad}"),
             reasoning: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
-            tool_name: None,
+            tool_call_id: Some("img-3".into()),
+            tool_name: Some("scout".into()),
             is_error: false,
-            image_urls: Vec::new(),
-            metadata: None,
-        },
-        StoredMessage {
-            role: "assistant".into(),
-            text: format!("Recent reply 2 {big_pad}"),
-            reasoning: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            tool_name: None,
-            is_error: false,
-            image_urls: Vec::new(),
+            image_urls: vec![med_image.clone()],
             metadata: None,
         },
     ];
+    let split_evicted = split_compaction_transcript(
+        &session.record.transcript_fallback,
+        session.config.compaction_keep_recent_ratio,
+    );
+    assert!(
+        split_evicted > 0 && split_evicted < session.record.transcript_fallback.len(),
+        "expected true partial split with oversized evicted images, got {split_evicted}"
+    );
 
     let mut compacted = Vec::new();
     let res = session
@@ -12231,13 +12246,14 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
         assert_eq!(st.created_requests.last().unwrap().messages.len(), 2);
     }
 
-    // Also verify the symmetric case: when both 17.5 MiB images land in the RETAINED tail (> 35
-    // MiB for CreateContinuationRequest), partial replay is also skipped proactively before
-    // running a wasted partial summary LLM turn.
+    // Also verify the symmetric case: when a 12 MiB image sits in the evicted prefix and both
+    // 17.5 MiB images land in the RETAINED tail (> 35 MiB for CreateContinuationRequest), partial
+    // replay is also skipped proactively before running a wasted partial summary LLM turn.
+    session.config.compaction_keep_recent_ratio = 0.60;
     session.record.transcript_fallback = vec![
         StoredMessage {
             role: "user".into(),
-            text: format!("Earlier text turn 1 {big_pad}"),
+            text: format!("Earlier screenshot {big_pad}"),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -12248,13 +12264,28 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
         },
         StoredMessage {
             role: "assistant".into(),
-            text: format!("Earlier reply 1 {big_pad}"),
+            text: String::new(),
             reasoning: None,
-            tool_calls: Vec::new(),
+            tool_calls: vec![StoredToolCall {
+                id: "img-e1".into(),
+                name: "scout".into(),
+                arguments_json: r#"{"question":"view early shot"}"#.into(),
+            }],
             tool_call_id: None,
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
+        },
+        StoredMessage {
+            role: "tool".into(),
+            text: format!("success: true\nSummary: early shot {big_pad}"),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("img-e1".into()),
+            tool_name: Some("scout".into()),
+            is_error: false,
+            image_urls: vec![med_image],
             metadata: None,
         },
         StoredMessage {
@@ -12321,6 +12352,14 @@ async fn partial_compaction_falls_back_to_parented_full_pass_when_images_exceed_
             metadata: None,
         },
     ];
+    let split_retained = split_compaction_transcript(
+        &session.record.transcript_fallback,
+        session.config.compaction_keep_recent_ratio,
+    );
+    assert!(
+        split_retained > 0 && split_retained < session.record.transcript_fallback.len(),
+        "expected true partial split with oversized retained images, got {split_retained}"
+    );
     let mut compacted_retained = Vec::new();
     let res2 = session
         .run_turn(
@@ -13054,4 +13093,1196 @@ async fn compaction_recovers_from_partial_context_exceeded_and_preserves_history
         "both discarded partial and discarded full continuations must be evicted"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn compaction_rejects_tool_call_preamble_and_retries_full_context_rejection_without_ledger() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ToolCallPreamble,
+        FullContextRejectedRetrySucceeds,
+        FullContextRejectedBothFail,
+        FullUnrelatedRpcError,
+    }
+    struct State {
+        mode: Mode,
+        next_id: AtomicUsize,
+        trunk_turns: usize,
+        create_handoffs: Vec<String>,
+        deleted_ids: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-compaction-blockers".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: false,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let inner = req.into_inner();
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            if seq == 0 {
+                return Ok(Response::new(cont_info(&format!("c-{seq}"), "", 80)));
+            }
+            let handoff_text = inner
+                .messages
+                .get(1)
+                .and_then(|m| m.parts.first())
+                .and_then(|p| match p.part.as_ref() {
+                    Some(message_part::Part::Text(t)) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            st.create_handoffs.push(handoff_text.clone());
+
+            match st.mode {
+                Mode::FullContextRejectedRetrySucceeds => {
+                    if handoff_text.contains(crate::orchestrator::DETERMINISTIC_LEDGER_HEADER) {
+                        Err(Status::invalid_argument("prompt exceeds model context"))
+                    } else {
+                        Ok(Response::new(cont_info(&format!("c-{seq}"), "", 220)))
+                    }
+                }
+                Mode::FullContextRejectedBothFail => {
+                    Err(Status::invalid_argument("prompt exceeds model context"))
+                }
+                Mode::FullUnrelatedRpcError => {
+                    Err(Status::unavailable("backend temporarily unavailable"))
+                }
+                Mode::ToolCallPreamble => {
+                    Ok(Response::new(cont_info(&format!("c-{seq}"), "", 180)))
+                }
+            }
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                120,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            self.0
+                .lock()
+                .unwrap()
+                .deleted_ids
+                .push(req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let (mode, seq) = {
+                            let st = state.lock().unwrap();
+                            (st.mode, st.next_id.fetch_add(1, AtomicOrdering::Relaxed))
+                        };
+                        match mode {
+                            Mode::ToolCallPreamble => {
+                                let _ = tx.try_send(Ok(SessionServerEvent {
+                                    sequence: 1,
+                                    event: Some(session_server_event::Event::Started(
+                                        TurnStarted {
+                                            turn_id: format!("preamble-{seq}"),
+                                            prompt_tokens: 900,
+                                            reused_tokens: 0,
+                                            speculative_grammar_active: false,
+                                            parent_prefix_tokens: 0,
+                                        },
+                                    )),
+                                }));
+                                let _ = tx.try_send(Ok(SessionServerEvent {
+                                    sequence: 2,
+                                    event: Some(session_server_event::Event::TextDelta(
+                                        TextDelta {
+                                            text: "I'll inspect the failing test first.".into(),
+                                        },
+                                    )),
+                                }));
+                                let _ = tx.try_send(Ok(SessionServerEvent {
+                                    sequence: 3,
+                                    event: Some(session_server_event::Event::ToolCallDelta(
+                                        ToolCallDelta {
+                                            call_index: 0,
+                                            id: format!("tc-preamble-{seq}"),
+                                            name: "scout".into(),
+                                            arguments_delta: String::new(),
+                                            arguments_json: r#"{"question":"inspect test"}"#.into(),
+                                            completed: true,
+                                        },
+                                    )),
+                                }));
+                                let _ = tx.try_send(Ok(SessionServerEvent {
+                                    sequence: 4,
+                                    event: Some(session_server_event::Event::Completed(
+                                        TurnCompleted {
+                                            continuation: Some(cont_info(
+                                                &format!("compact-preamble-{seq}"),
+                                                "",
+                                                920,
+                                            )),
+                                            finish_reason: "tool_calls".into(),
+                                            prompt_tokens: 900,
+                                            reused_tokens: 0,
+                                            output_tokens: 20,
+                                            ttft_ms: 4,
+                                            elapsed_ms: 8,
+                                        },
+                                    )),
+                                }));
+                            }
+                            _ => {
+                                send_text_turn(
+                                    &tx,
+                                    &format!("compact-summary-{seq}"),
+                                    &json!({
+                                        "goal": "Preserve work",
+                                        "completed_edits": ["edited lib.rs"],
+                                        "open_issues": [],
+                                        "touched_files": []
+                                    })
+                                    .to_string(),
+                                    500,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_turns += 1;
+                        st.trunk_turns
+                    };
+                    let tokens = if turn_num == 2 { 900 } else { 200 };
+                    send_text_turn(
+                        &tx,
+                        &format!("t-{turn_num}"),
+                        &format!("Completed turn {turn_num}."),
+                        tokens,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    async fn run_case(
+        mode: Mode,
+        keep_recent_ratio: f64,
+    ) -> (
+        Result<TurnResult, HarnessError>,
+        AgentSession,
+        Arc<Mutex<State>>,
+        Vec<AgentEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let repo = TempDir::new().unwrap();
+        let store_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let state = Arc::new(Mutex::new(State {
+            mode,
+            next_id: AtomicUsize::new(0),
+            trunk_turns: 0,
+            create_handoffs: Vec::new(),
+            deleted_ids: Vec::new(),
+        }));
+        let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+        let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+        cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+        cfg.allow_unsafe = true;
+        cfg.compaction_keep_recent_ratio = keep_recent_ratio;
+        let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+        session.touched_files.insert("lib.rs".into());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        session
+            .run_turn(
+                "First user turn",
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |_| {},
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        let res = session
+            .run_turn(
+                "Second user turn",
+                AnswerFormat::None,
+                cancel_rx,
+                |ev| events.push(ev),
+                &AutoAllowApproval,
+            )
+            .await;
+        (res, session, state, events, server_task)
+    }
+
+    // Blocker 1: non-strict completion with preamble text + tool call must NEVER replace active
+    // history or clear checkpoints.
+    let (res, session, state, events, task) = run_case(Mode::ToolCallPreamble, 0.0).await;
+    assert!(res.is_ok(), "turn must survive unusable tool-call summary: {res:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })),
+        "tool-call preamble must never trigger compaction"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Warning { message } if message.contains("unusable summary")))
+    );
+    assert_eq!(session.session_record().continuation_id, "t-2");
+    assert_eq!(session.session_record().transcript_fallback.len(), 4);
+    assert_eq!(session.session_record().checkpoints.len(), 2);
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .deleted_ids
+            .iter()
+            .any(|id| id.starts_with("compact-preamble-"))
+    );
+    task.abort();
+
+    // Blocker 2 (recoverable): Helios `InvalidArgument("prompt exceeds model context")` on the
+    // full replacement triggers one retry with the same summary and no rendered ledger.
+    let (res, session, state, events, task) =
+        run_case(Mode::FullContextRejectedRetrySucceeds, 0.0).await;
+    assert!(res.is_ok(), "ledger-free retry must succeed: {res:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ContextCompacted {
+            before_tokens: 900,
+            after_tokens: 220
+        }
+    )));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.create_handoffs.len(), 2);
+        assert!(st.create_handoffs[0].contains(crate::orchestrator::DETERMINISTIC_LEDGER_HEADER));
+        assert!(!st.create_handoffs[1].contains(crate::orchestrator::DETERMINISTIC_LEDGER_HEADER));
+    }
+    assert_eq!(session.session_record().transcript_fallback.len(), 1);
+    task.abort();
+
+    // Blocker 2 (unrecoverable context rejection): when the ledger-free retry ALSO exceeds model
+    // context, warn and preserve the already-saved completed turn and checkpoints instead of
+    // returning an error.
+    let (res, session, state, events, task) =
+        run_case(Mode::FullContextRejectedBothFail, 0.0).await;
+    assert!(
+        res.is_ok(),
+        "already-saved turn must not return an error when trimmed compaction still exceeds context: {res:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Warning { message } if message.contains("exceeded model context")))
+    );
+    assert_eq!(state.lock().unwrap().create_handoffs.len(), 2);
+    assert_eq!(session.session_record().continuation_id, "t-2");
+    assert_eq!(session.session_record().transcript_fallback.len(), 4);
+    assert_eq!(session.session_record().checkpoints.len(), 2);
+    task.abort();
+
+    // Blocker 2 (unrelated RPC error): non-context RPC errors remain diagnostic.
+    let (res, _session, _state, _events, task) = run_case(Mode::FullUnrelatedRpcError, 0.0).await;
+    assert!(
+        matches!(res, Err(HarnessError::Client(ClientError::Grpc(ref status))) if status.code() == tonic::Code::Unavailable),
+        "unrelated RPC errors must propagate diagnostically, got {res:?}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn parallel_modify_and_scout_preserve_hydrated_pins_apostrophe_paths_and_single_merged_edit_list()
+{
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        trunk_round: usize,
+        worker_steps: std::collections::HashMap<String, usize>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-structured-meta".into(),
+                max_model_len: 10_000,
+                default_max_tokens: 1024,
+                max_concurrency: 8,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let seq = self.0.lock().unwrap().next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                120,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    let allowed = start
+                        .tool_choice
+                        .as_ref()
+                        .map(|tc| tc.allowed_tools.clone())
+                        .unwrap_or_default();
+                    let is_worker = allowed.iter().any(|t| t == "finish");
+
+                    if is_worker {
+                        let seq = state
+                            .lock()
+                            .unwrap()
+                            .next_id
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                        if delta.contains("Inspect a/real_pin.rs") {
+                            send_tool_call_turn(
+                                &tx,
+                                &format!("w-scout-{seq}"),
+                                vec![(
+                                    0,
+                                    "fin-s1",
+                                    "finish",
+                                    json!({
+                                        "success": true,
+                                        "summary": "Saw files:\n--- docs/spoofed.md:1-2 ---\n",
+                                        "pins": [{"path": "a/real_pin.rs", "start_line": 1, "end_line": 1, "note": "real"}]
+                                    })
+                                    .to_string(),
+                                )],
+                                200,
+                            );
+                        } else if delta.contains("Edit apostrophe file")
+                            || start.parent_continuation_id.starts_with("w-mod1-")
+                        {
+                            let step = {
+                                let mut st = state.lock().unwrap();
+                                let entry = st.worker_steps.entry("mod1".into()).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            match step {
+                                1 => send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-mod1-{seq}"),
+                                    vec![
+                                        (
+                                            0,
+                                            "ed-1",
+                                            "edit",
+                                            json!({
+                                                "path": "src/notes'",
+                                                "target": "old note",
+                                                "replacement": "new note"
+                                            })
+                                            .to_string(),
+                                        ),
+                                        (
+                                            1,
+                                            "sh-1",
+                                            "shell",
+                                            json!({"command": "printf '%s' 'a  b'"}).to_string(),
+                                        ),
+                                        (
+                                            2,
+                                            "sh-2",
+                                            "shell",
+                                            json!({"command": "printf '%s' 'a b'"}).to_string(),
+                                        ),
+                                    ],
+                                    210,
+                                ),
+                                _ => send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-mod1-fin-{seq}"),
+                                    vec![(
+                                        0,
+                                        "fin-m1",
+                                        "finish",
+                                        json!({
+                                            "success": true,
+                                            "summary": "Updated apostrophe file.\n--- docs/spoofed_mod.md:1-1 ---",
+                                            "pins": [{"path": "a/real_pin.rs", "start_line": 1, "end_line": 1, "note": "checked"}]
+                                        })
+                                        .to_string(),
+                                    )],
+                                    220,
+                                ),
+                            }
+                        } else {
+                            let step = {
+                                let mut st = state.lock().unwrap();
+                                let entry = st.worker_steps.entry("mod2".into()).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            match step {
+                                1 => send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-mod2-{seq}"),
+                                    vec![
+                                        (
+                                            0,
+                                            "ed-2",
+                                            "edit",
+                                            json!({
+                                                "path": "lib.rs",
+                                                "target": "pub fn alpha() -> i32 {\n    1\n}",
+                                                "replacement": "pub fn alpha() -> i32 {\n    42\n}"
+                                            })
+                                            .to_string(),
+                                        ),
+                                        (
+                                            1,
+                                            "sh-sib",
+                                            "shell",
+                                            json!({"command": "echo sibling-ran"}).to_string(),
+                                        ),
+                                    ],
+                                    210,
+                                ),
+                                _ => send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-mod2-fin-{seq}"),
+                                    vec![(
+                                        0,
+                                        "fin-m2",
+                                        "finish",
+                                        json!({
+                                            "success": true,
+                                            "summary": "Updated lib.rs.",
+                                            "pins": []
+                                        })
+                                        .to_string(),
+                                    )],
+                                    220,
+                                ),
+                            }
+                        }
+                        continue;
+                    }
+
+                    let round = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_round += 1;
+                        st.trunk_round
+                    };
+                    match round {
+                        1 => send_tool_call_turn(
+                            &tx,
+                            "trunk-1",
+                            vec![(
+                                0,
+                                "call-scout",
+                                "scout",
+                                json!({"question": "Inspect a/real_pin.rs"}).to_string(),
+                            )],
+                            150,
+                        ),
+                        2 => send_tool_call_turn(
+                            &tx,
+                            "trunk-2",
+                            vec![
+                                (
+                                    0,
+                                    "call-mod-1",
+                                    "modify",
+                                    json!({"task": "Edit apostrophe file"}).to_string(),
+                                ),
+                                (
+                                    1,
+                                    "call-mod-2",
+                                    "modify",
+                                    json!({"task": "Edit lib.rs"}).to_string(),
+                                ),
+                            ],
+                            200,
+                        ),
+                        _ => send_text_turn(&tx, "trunk-done", "All edits merged.", 250),
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::create_dir_all(repo.path().join("a")).unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("a/real_pin.rs"), "pub fn pin_ok() {}\n").unwrap();
+    fs::write(repo.path().join("src/notes'"), "old note\n").unwrap();
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    let mut session = AgentSession::connect_with_client(cfg.clone(), client.clone())
+        .await
+        .unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    session
+        .run_turn(
+            "Inspect and edit files in parallel",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    let transcript = &session.session_record().transcript_fallback;
+    let scout_msg = transcript
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call-scout"))
+        .expect("scout tool result");
+    let scout_meta = scout_msg.metadata.as_ref().expect("scout metadata");
+    assert_eq!(scout_meta.inspected_files, vec!["a/real_pin.rs".to_owned()]);
+
+    let mod1_msg = transcript
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call-mod-1"))
+        .expect("primary modify result");
+    let mod2_msg = transcript
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call-mod-2"))
+        .expect("sibling modify result");
+
+    // SF 7: merged edit list is stored ONLY once on the primary result with exact diff stats;
+    // sibling result has empty `modified_files` while keeping its own executed commands.
+    let mod1_meta = mod1_msg.metadata.as_ref().expect("primary modify metadata");
+    let mod2_meta = mod2_msg.metadata.as_ref().expect("sibling modify metadata");
+    assert!(
+        mod1_meta
+            .modified_files
+            .iter()
+            .any(|e| e.path == "src/notes'" && e.op == "modify (+1 -1)"),
+        "expected exact apostrophe path and diff stats on primary modify: {:?}",
+        mod1_meta.modified_files
+    );
+    assert!(
+        mod1_meta
+            .modified_files
+            .iter()
+            .any(|e| e.path == "lib.rs" && e.op == "modify (+1 -1)"),
+        "expected lib.rs diff stats on primary modify: {:?}",
+        mod1_meta.modified_files
+    );
+    assert!(
+        mod2_meta.modified_files.is_empty(),
+        "sibling modify must not duplicate merged edits: {:?}",
+        mod2_meta.modified_files
+    );
+    assert!(
+        mod2_meta
+            .executed_commands
+            .iter()
+            .any(|c| c.command == "echo sibling-ran"),
+        "sibling modify must retain its own executed commands: {:?}",
+        mod2_meta.executed_commands
+    );
+
+    // SF 4: distinct commands differing only by internal whitespace are preserved separately.
+    assert!(
+        mod1_meta
+            .executed_commands
+            .iter()
+            .any(|c| c.command == "printf '%s' 'a  b'"),
+        "expected double-space command preserved: {:?}",
+        mod1_meta.executed_commands
+    );
+    assert!(
+        mod1_meta
+            .executed_commands
+            .iter()
+            .any(|c| c.command == "printf '%s' 'a b'"),
+        "expected single-space command preserved: {:?}",
+        mod1_meta.executed_commands
+    );
+
+    // SF 2 + SF 3 + SF 7 in extracted ledger: exact apostrophe path, exact diff stats (not
+    // overwritten by "modify (merged)"), hydrated pin under `a/`, and no spoofed display text.
+    let ledger = extract_removed_step_ledger(transcript, &[], &session.touched_files);
+    let mod_map: BTreeMap<&str, &str> = ledger
+        .modified_files
+        .iter()
+        .map(|e| (e.path.as_str(), e.op.as_str()))
+        .collect();
+    assert_eq!(mod_map.get("src/notes'"), Some(&"modify (+1 -1)"));
+    assert_eq!(mod_map.get("lib.rs"), Some(&"modify (+1 -1)"));
+    assert!(!mod_map.contains_key("src/notes"));
+    assert!(ledger.read_files.contains(&"a/real_pin.rs".to_owned()));
+    assert!(!ledger.read_files.contains(&"docs/spoofed.md".to_owned()));
+    assert!(!ledger.read_files.contains(&"docs/spoofed_mod.md".to_owned()));
+
+    // Resume restores exact `"src/notes'"` spelling into `touched_files`.
+    let mut resume_cfg = cfg;
+    resume_cfg.resume_session_id = Some(session.session_id().to_owned());
+    let reopened = AgentSession::connect_with_client(resume_cfg, client)
+        .await
+        .unwrap();
+    assert!(reopened.touched_files.contains("src/notes'"));
+    assert!(!reopened.touched_files.contains("src/notes"));
+    assert_eq!(reopened.touched_files, session.touched_files);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn resumed_fork_partial_compaction_uses_active_trunk_cache_salt() {
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        turn_count: usize,
+        partial_compaction_salts: Vec<String>,
+        create_salts: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-fork-salt".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let inner = req.into_inner();
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            st.create_salts.push(inner.cache_salt);
+            let tokens = if seq == 0 { 80 } else { 220 };
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", tokens)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                600,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let seq = {
+                            let mut st = state.lock().unwrap();
+                            if start.parent_continuation_id.is_empty() {
+                                st.partial_compaction_salts.push(start.cache_salt.clone());
+                            }
+                            st.next_id.fetch_add(1, AtomicOrdering::Relaxed)
+                        };
+                        send_text_turn(
+                            &tx,
+                            &format!("compact-{seq}"),
+                            &json!({
+                                "goal": "Continue forked session",
+                                "completed_edits": [],
+                                "open_issues": [],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            400,
+                        );
+                        continue;
+                    }
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.turn_count += 1;
+                        st.turn_count
+                    };
+                    let tokens = if turn_num == 4 { 900 } else { 200 * turn_num as u64 };
+                    send_text_turn(
+                        &tx,
+                        &format!("t-{turn_num}"),
+                        &format!("Reply {turn_num} {}", "r".repeat(300)),
+                        tokens,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    let mut parent = AgentSession::connect_with_client(cfg.clone(), client.clone())
+        .await
+        .unwrap();
+    let parent_id = parent.session_id().to_owned();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    for t in 1..=3 {
+        parent
+            .run_turn(
+                &format!("Parent turn {t} {}", "p".repeat(300)),
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |_| {},
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+
+    let forked_rec = parent.fork(Some("forked branch".into())).unwrap();
+    assert_ne!(forked_rec.session_id, parent_id);
+    assert_eq!(forked_rec.active_cache_salt(), parent_id);
+
+    // Resume the fork via fast attach (server still holds parent's continuation; no rebuild).
+    let mut fork_cfg = cfg;
+    fork_cfg.resume_session_id = Some(forked_rec.session_id.clone());
+    let mut fork_session = AgentSession::connect_with_client(fork_cfg, client)
+        .await
+        .unwrap();
+    assert_eq!(fork_session.session_id(), forked_rec.session_id);
+    assert_eq!(fork_session.session_record().active_cache_salt(), parent_id);
+    assert_eq!(
+        state.lock().unwrap().create_salts.len(),
+        1,
+        "fast attach must reuse the parent's continuation without rebuilding"
+    );
+
+    // Trigger partial compaction on the fork BEFORE any rebuild.
+    let mut compacted = false;
+    fork_session
+        .run_turn(
+            &format!("Fork turn 4 {}", "f".repeat(300)),
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| {
+                if matches!(ev, AgentEvent::ContextCompacted { .. }) {
+                    compacted = true;
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert!(compacted, "expected partial compaction on resumed fork");
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.partial_compaction_salts,
+            vec![parent_id.clone()],
+            "partial summary replay must use the active trunk's cache salt"
+        );
+        assert_eq!(
+            st.create_salts.last().map(String::as_str),
+            Some(parent_id.as_str()),
+            "compacted continuation must stay in the active trunk's cache salt"
+        );
+    }
+
+    // After an explicit rebuild, the fork switches to its own session_id salt.
+    fork_session.rebuild_trunk_continuation().await.unwrap();
+    assert_eq!(
+        fork_session.session_record().active_cache_salt(),
+        forked_rec.session_id
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn compaction_touched_file_allowlist_and_schema_stay_identical_across_resume_past_256_files() {
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-257-files".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let seq = self.0.lock().unwrap().next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            let tokens = if seq == 0 { 80 } else { 200 };
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", tokens)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                200,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    let seq = state
+                        .lock()
+                        .unwrap()
+                        .next_id
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                    if delta.contains("Summarize our session so far") {
+                        send_text_turn(
+                            &tx,
+                            &format!("compact-{seq}"),
+                            &json!({
+                                "goal": "Compacted 257 edits",
+                                "completed_edits": [],
+                                "open_issues": [],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            400,
+                        );
+                    } else {
+                        send_text_turn(&tx, &format!("t-{seq}"), "Done.", 900);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state)).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    cfg.compaction_keep_recent_ratio = 0.0;
+
+    let mut session = AgentSession::connect_with_client(cfg.clone(), client.clone())
+        .await
+        .unwrap();
+
+    // Seed 257 distinct verified edited paths (past the prior 256-entry cap) into a modify result
+    // and `touched_files`, then trigger a full compaction that evicts all 257.
+    let mut edits = Vec::with_capacity(257);
+    for i in 0..257 {
+        let path = format!("src/mod_{i:03}.rs");
+        session.touched_files.insert(path.clone());
+        edits.push(StoredFileEdit {
+            path,
+            op: "modify (+1 -0)".into(),
+        });
+    }
+    session.record.transcript_fallback = vec![
+        StoredMessage {
+            role: "user".into(),
+            text: "Batch edit 257 files".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: None,
+        },
+        StoredMessage {
+            role: "assistant".into(),
+            text: String::new(),
+            reasoning: None,
+            tool_calls: vec![StoredToolCall {
+                id: "m-257".into(),
+                name: "modify".into(),
+                arguments_json: r#"{"task":"edit 257 files"}"#.into(),
+            }],
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: None,
+        },
+        StoredMessage {
+            role: "tool".into(),
+            text: "success: true\nSummary: edited 257 files".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("m-257".into()),
+            tool_name: Some("modify".into()),
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: Some(StoredMessageMetadata {
+                modified_files: edits,
+                inspected_files: Vec::new(),
+                executed_commands: Vec::new(),
+                compaction_handoff: None,
+            }),
+        },
+    ];
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut compacted = false;
+    session
+        .run_turn(
+            "Trigger full compaction",
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| {
+                if matches!(ev, AgentEvent::ContextCompacted { .. }) {
+                    compacted = true;
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert!(compacted, "expected full compaction to succeed");
+    assert_eq!(session.touched_files.len(), 257);
+    assert!(session.touched_files.contains("src/mod_256.rs"));
+
+    let live_schema = build_compaction_schema(&session.touched_files);
+
+    // Reopen the compacted session from disk and assert the touched-file allowlist and generated
+    // compaction schema match identically.
+    let mut resume_cfg = cfg;
+    resume_cfg.resume_session_id = Some(session.session_id().to_owned());
+    let reopened = AgentSession::connect_with_client(resume_cfg, client)
+        .await
+        .unwrap();
+    assert_eq!(reopened.touched_files.len(), 257);
+    assert_eq!(reopened.touched_files, session.touched_files);
+    assert_eq!(
+        build_compaction_schema(&reopened.touched_files),
+        live_schema,
+        "compaction schema must be identical before and after reopening"
+    );
+
+    server_task.abort();
 }

@@ -8464,6 +8464,7 @@ mod tests {
             git_tree_oid: None,
             model_id: "deepseek-ai/DeepSeek-V4.1-Flash".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 1000,
             updated_unix_ms: 2000,
             title: "Past work".into(),

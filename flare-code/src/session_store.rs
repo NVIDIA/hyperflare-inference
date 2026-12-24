@@ -65,6 +65,10 @@ pub struct TurnCheckpoint {
     /// rebuild on `/rewind` instead of reusing a continuation from another catalog schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_fingerprint: Option<String>,
+    /// Cache salt associated with `continuation_id` on the server. Preserved when a session forks
+    /// and reuses its parent's continuation; absent on older checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
 }
 
 /// Persisted assistant tool call inside [`StoredMessage`] for clean session rebuilds.
@@ -112,6 +116,9 @@ pub struct StoredMessageMetadata {
     /// Verified file edits promoted to the repository by a successful `modify` tool result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modified_files: Vec<StoredFileEdit>,
+    /// Verified repository paths hydrated from disk as text or image pins on this tool result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inspected_files: Vec<String>,
     /// Bounded command executions observed by the harness inside a `scout`, `audit`, or `modify`
     /// worker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -125,6 +132,7 @@ pub struct StoredMessageMetadata {
 impl StoredMessageMetadata {
     pub fn is_empty(&self) -> bool {
         self.modified_files.is_empty()
+            && self.inspected_files.is_empty()
             && self.executed_commands.is_empty()
             && self.compaction_handoff.is_none()
     }
@@ -185,6 +193,11 @@ pub struct SessionRecord {
     /// stay in sync across client upgrades and capability changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_fingerprint: Option<String>,
+    /// Cache salt associated with the live server `continuation_id`. Preserved across `fork()`
+    /// while a forked session reuses its parent's continuation, and updated to `session_id`
+    /// whenever a continuation is created fresh or rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
     pub created_unix_ms: u64,
     pub updated_unix_ms: u64,
     pub title: String,
@@ -197,6 +210,15 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    /// Returns the server `cache_salt` namespace owning `self.continuation_id`, falling back to
+    /// `self.session_id` when unset (older records or fresh un-forked sessions).
+    pub fn active_cache_salt(&self) -> &str {
+        self.cache_salt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.session_id)
+    }
+
     /// Listing metadata for this record, without the fallback transcript.
     pub fn summary(&self) -> SessionSummary {
         SessionSummary {
@@ -254,6 +276,8 @@ struct SessionManifest {
     model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_salt: Option<String>,
     created_unix_ms: u64,
     updated_unix_ms: u64,
     title: String,
@@ -296,6 +320,7 @@ impl SessionManifest {
             git_tree_oid: record.git_tree_oid.clone(),
             model_id: record.model_id.clone(),
             prefix_fingerprint: record.prefix_fingerprint.clone(),
+            cache_salt: record.cache_salt.clone(),
             created_unix_ms: record.created_unix_ms,
             updated_unix_ms: record.updated_unix_ms,
             title: record.title.clone(),
@@ -349,6 +374,7 @@ impl SessionManifest {
             git_tree_oid: self.git_tree_oid,
             model_id: self.model_id,
             prefix_fingerprint: self.prefix_fingerprint,
+            cache_salt: self.cache_salt,
             created_unix_ms: self.created_unix_ms,
             updated_unix_ms: self.updated_unix_ms,
             title: self.title,
@@ -1767,6 +1793,7 @@ mod tests {
             git_tree_oid: Some("a".repeat(40)),
             model_id: "model-a".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 1000,
             updated_unix_ms: 1000,
             title: "First task".into(),
@@ -1789,6 +1816,7 @@ mod tests {
                 created_unix_ms: 1000,
                 transcript_len: 0,
                 prefix_fingerprint: None,
+                cache_salt: None,
             }],
             pending_rewind: None,
         };
@@ -1798,6 +1826,7 @@ mod tests {
             git_tree_oid: None,
             model_id: "model-a".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: 2000,
             updated_unix_ms: 2500,
             title: "Second task".into(),
@@ -1844,6 +1873,7 @@ mod tests {
             git_tree_oid: None,
             model_id: "model-a".into(),
             prefix_fingerprint: None,
+            cache_salt: None,
             created_unix_ms: updated_unix_ms,
             updated_unix_ms,
             title: title.into(),
@@ -1897,6 +1927,7 @@ mod tests {
             created_unix_ms: 2000,
             transcript_len: 3,
             prefix_fingerprint: None,
+            cache_salt: None,
         });
         record.updated_unix_ms = 2000;
         store
@@ -2198,6 +2229,7 @@ mod tests {
             created_unix_ms: 2000,
             transcript_len: 0,
             prefix_fingerprint: None,
+            cache_salt: None,
         });
         let manifest_path = store.record_path("legacy").unwrap();
         // A session written with its transcript inline in `{session_id}.json`, and no log.
@@ -2679,6 +2711,7 @@ mod tests {
                         path: "docs/a, b.md".into(),
                         op: "modify (+2 -0)".into(),
                     }],
+                    inspected_files: vec!["a/pin.rs".into()],
                     executed_commands: vec![StoredCommandRecord {
                         command: "cargo test".into(),
                         status: "FAILED (exit 101)".into(),
@@ -2697,6 +2730,7 @@ mod tests {
                 image_urls: Vec::new(),
                 metadata: Some(StoredMessageMetadata {
                     modified_files: Vec::new(),
+                    inspected_files: Vec::new(),
                     executed_commands: Vec::new(),
                     compaction_handoff: Some(StoredCompactionLedger {
                         modified_files: vec![StoredFileEdit {
