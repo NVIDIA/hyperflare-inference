@@ -212,6 +212,24 @@ pub(crate) fn download_and_extract_binary_for_base(
     expected_os: &str,
     expected_arch: &str,
 ) -> Result<Vec<u8>, Failure> {
+    download_and_extract_binary_with_limits(
+        api_base,
+        asset,
+        expected_os,
+        expected_arch,
+        MAX_ARCHIVE_BYTES,
+        MAX_BINARY_BYTES,
+    )
+}
+
+fn download_and_extract_binary_with_limits(
+    api_base: &str,
+    asset: &ReleaseAsset,
+    expected_os: &str,
+    expected_arch: &str,
+    max_archive_bytes: u64,
+    max_binary_bytes: u64,
+) -> Result<Vec<u8>, Failure> {
     if api_base == DEFAULT_GITHUB_API_BASE {
         let required_prefix = format!(
             "https://github.com/{}/releases/download/",
@@ -226,10 +244,10 @@ pub(crate) fn download_and_extract_binary_for_base(
         }
     }
     if let Some(size) = asset.size
-        && size > MAX_ARCHIVE_BYTES
+        && size > max_archive_bytes
     {
         return Err(format!(
-            "release asset {} size ({size} bytes) exceeds {MAX_ARCHIVE_BYTES}-byte limit",
+            "release asset {} size ({size} bytes) exceeds {max_archive_bytes}-byte limit",
             asset.name
         )
         .into());
@@ -245,13 +263,13 @@ pub(crate) fn download_and_extract_binary_for_base(
     let mut reader = response
         .body_mut()
         .as_reader()
-        .take(MAX_ARCHIVE_BYTES + 1);
+        .take(max_archive_bytes.saturating_add(1));
     reader
         .read_to_end(&mut archive)
         .map_err(|e| format!("failed reading {}: {e}", asset.name))?;
-    if archive.len() as u64 > MAX_ARCHIVE_BYTES {
+    if archive.len() as u64 > max_archive_bytes {
         return Err(format!(
-            "release asset {} exceeds {MAX_ARCHIVE_BYTES}-byte limit",
+            "release asset {} exceeds {max_archive_bytes}-byte limit",
             asset.name
         )
         .into());
@@ -259,12 +277,12 @@ pub(crate) fn download_and_extract_binary_for_base(
     if let Some(expected_digest) = asset.digest.as_deref() {
         verify_asset_digest(&asset.name, &archive, expected_digest)?;
     }
-    extract_flare_binary_from_tgz(&archive, expected_os, expected_arch)
+    extract_flare_binary_from_tgz_with_limit(&archive, expected_os, expected_arch, max_binary_bytes)
 }
 
 fn verify_asset_digest(name: &str, bytes: &[u8], digest: &str) -> Result<(), Failure> {
     let Some(expected_hex) = digest.strip_prefix("sha256:") else {
-        return Ok(());
+        return Err(format!("unsupported release asset digest {digest:?} on {name}").into());
     };
     let expected = unhex32(expected_hex)
         .map_err(|e| format!("invalid sha256 digest on release asset {name}: {e}"))?;
@@ -281,10 +299,20 @@ fn verify_asset_digest(name: &str, bytes: &[u8], digest: &str) -> Result<(), Fai
 }
 
 /// Extract `flare/flare` from a gzip-compressed POSIX tar archive and verify its ELF architecture.
+#[cfg(test)]
 pub fn extract_flare_binary_from_tgz(
     archive: &[u8],
     expected_os: &str,
     expected_arch: &str,
+) -> Result<Vec<u8>, Failure> {
+    extract_flare_binary_from_tgz_with_limit(archive, expected_os, expected_arch, MAX_BINARY_BYTES)
+}
+
+fn extract_flare_binary_from_tgz_with_limit(
+    archive: &[u8],
+    expected_os: &str,
+    expected_arch: &str,
+    max_binary_bytes: u64,
 ) -> Result<Vec<u8>, Failure> {
     let mut decoder = GzDecoder::new(archive);
     let mut header = [0u8; 512];
@@ -333,7 +361,7 @@ pub fn extract_flare_binary_from_tgz(
         let normalized = entry_path.trim_start_matches("./");
         let is_regular = typeflag == 0 || typeflag == b'0';
         if is_regular && normalized == "flare/flare" {
-            if size == 0 || size > MAX_BINARY_BYTES {
+            if size == 0 || size > max_binary_bytes {
                 return Err(format!(
                     "extracted flare/flare size ({size} bytes) is out of bounds"
                 )
@@ -389,13 +417,16 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, Failure> {
         let mut value = 0u64;
         for &b in &field[1..] {
             value = value
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or("tar binary size overflow")?
                 | u64::from(b);
         }
         return Ok(value);
     }
-    let text = c_str_field(field).trim();
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end])
+        .map_err(|e| format!("invalid non-UTF-8 tar octal field: {e}"))?
+        .trim();
     if text.is_empty() {
         return Ok(0);
     }
@@ -509,6 +540,8 @@ pub(crate) mod tests {
 
     #[test]
     fn repo_and_tag_validation() {
+        assert_eq!(MAX_ARCHIVE_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_BINARY_BYTES, 512 * 1024 * 1024);
         assert_eq!(
             validate_repo("NVIDIA/hyperflare-inference").unwrap(),
             ("NVIDIA", "hyperflare-inference")
@@ -518,9 +551,22 @@ pub(crate) mod tests {
         assert!(validate_repo("../evil").is_err());
         assert_eq!(normalize_tag("0.2.0").unwrap(), "v0.2.0");
         assert_eq!(normalize_tag("v0.2.0").unwrap(), "v0.2.0");
+        assert!(normalize_tag("").is_err());
+        assert!(normalize_tag("v0..2").is_err());
+        assert!(normalize_tag("v0.2.0/x").is_err());
         assert!(normalize_tag("v0.2.0/../x").is_err());
         assert_eq!(strip_version_prefix("v1.2.3"), "1.2.3");
         assert_eq!(strip_version_prefix("1.2.3"), "1.2.3");
+        assert_eq!(strip_version_prefix("vnext"), "vnext");
+        assert_eq!(
+            asset_name_for_platform("linux", "x86_64").unwrap(),
+            "flare-linux-amd64.tgz"
+        );
+        assert_eq!(
+            asset_name_for_platform("linux", "aarch64").unwrap(),
+            "flare-linux-arm64.tgz"
+        );
+        assert!(user_agent().starts_with("flare/"));
     }
 
     #[test]
@@ -663,5 +709,398 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn official_origin_download_url_prefix_refused() {
+        for url in [
+            "https://evil.example/NVIDIA/hyperflare-inference/releases/download/v0.4.2/flare-linux-amd64.tgz",
+            "http://github.com/NVIDIA/hyperflare-inference/releases/download/v0.4.2/flare-linux-amd64.tgz",
+            "https://github.com/other-org/hyperflare-inference/releases/download/v0.4.2/flare-linux-amd64.tgz",
+        ] {
+            let asset = ReleaseAsset {
+                name: "flare-linux-amd64.tgz".into(),
+                download_url: url.into(),
+                digest: None,
+                size: Some(64),
+            };
+            let err = download_and_extract_binary_for_base(
+                DEFAULT_GITHUB_API_BASE,
+                &asset,
+                "linux",
+                "x86_64",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("unexpected download URL"),
+                "url={url}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_and_binary_size_caps_enforced() {
+        // Pre-check rejects declared asset size exceeding MAX_ARCHIVE_BYTES without network I/O.
+        let huge_declared = ReleaseAsset {
+            name: "flare-linux-amd64.tgz".into(),
+            download_url: "http://127.0.0.1:1/unused.tgz".into(),
+            digest: None,
+            size: Some(MAX_ARCHIVE_BYTES + 1),
+        };
+        let err = download_and_extract_binary_for_base(
+            "http://127.0.0.1:1",
+            &huge_declared,
+            "linux",
+            "x86_64",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exceeds"), "got: {err}");
+
+        // Streaming read cap rejects archives exceeding max_archive_bytes even when size is None,
+        // and accepts an archive at the exact boundary.
+        let elf = fake_elf("x86_64", b"bounded-payload");
+        let tgz = build_tgz(&[("flare/flare", &elf)]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tgz_clone = tgz.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    tgz_clone.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&tgz_clone).unwrap();
+            }
+        });
+
+        let asset = ReleaseAsset {
+            name: "flare-linux-amd64.tgz".into(),
+            download_url: format!("http://{addr}/flare-linux-amd64.tgz"),
+            digest: None,
+            size: None,
+        };
+        let over_archive = download_and_extract_binary_with_limits(
+            &format!("http://{addr}"),
+            &asset,
+            "linux",
+            "x86_64",
+            (tgz.len() as u64) - 1,
+            MAX_BINARY_BYTES,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(over_archive.contains("exceeds"), "got: {over_archive}");
+
+        // Exact declared and streamed archive size boundary succeeds, while binary cap below
+        // elf.len() rejects.
+        let mut exact_asset = asset.clone();
+        exact_asset.size = Some(tgz.len() as u64);
+        let over_binary = download_and_extract_binary_with_limits(
+            &format!("http://{addr}"),
+            &exact_asset,
+            "linux",
+            "x86_64",
+            tgz.len() as u64,
+            (elf.len() as u64) - 1,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(over_binary.contains("out of bounds"), "got: {over_binary}");
+
+        let ok = download_and_extract_binary_with_limits(
+            &format!("http://{addr}"),
+            &exact_asset,
+            "linux",
+            "x86_64",
+            tgz.len() as u64,
+            elf.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(ok, elf);
+        server.join().unwrap();
+
+        // Empty flare/flare is rejected as out of bounds.
+        let empty_tgz = build_tgz(&[("flare/flare", b"")]);
+        let empty_err = extract_flare_binary_from_tgz(&empty_tgz, "linux", "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(empty_err.contains("out of bounds"), "got: {empty_err}");
+    }
+
+    #[test]
+    fn verify_asset_digest_fails_closed_on_unsupported_or_malformed_digests() {
+        let payload = b"archive-bytes";
+        for bad in ["", "sha256", "sha512:abcd", "SHA256:0000", "md5:1234"] {
+            let err = verify_asset_digest("flare-linux-amd64.tgz", payload, bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unsupported release asset digest"),
+                "digest={bad:?}, got: {err}"
+            );
+        }
+        for malformed in ["sha256:not-hex", "sha256:deadbeef"] {
+            let err = verify_asset_digest("flare-linux-amd64.tgz", payload, malformed)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid sha256 digest"),
+                "digest={malformed:?}, got: {err}"
+            );
+        }
+        let good = format!("sha256:{}", hex(&sha256(payload)));
+        verify_asset_digest("flare-linux-amd64.tgz", payload, &good).unwrap();
+    }
+
+    #[test]
+    fn parse_tar_octal_handles_base256_overflow_and_invalid_utf8() {
+        // Valid base-256 values including u64::MAX.
+        let small = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        assert_eq!(parse_tar_octal(&small).unwrap(), 256);
+        let max_u64 = [0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(parse_tar_octal(&max_u64).unwrap(), u64::MAX);
+
+        // Values >= 2^64 must return an overflow error instead of wrapping mod 2^64.
+        let overflow_64 = [0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let err64 = parse_tar_octal(&overflow_64).unwrap_err().to_string();
+        assert!(err64.contains("overflow"), "got: {err64}");
+        let overflow_80 = [0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let err80 = parse_tar_octal(&overflow_80).unwrap_err().to_string();
+        assert!(err80.contains("overflow"), "got: {err80}");
+
+        // Negative base-256 (0xff) and non-UTF-8 bytes must fail rather than decoding as 0.
+        let negative_base256 = [0xff; 12];
+        assert!(parse_tar_octal(&negative_base256).is_err());
+        let bad_utf8 = [0xfe, 0x00, 0x00];
+        assert!(parse_tar_octal(&bad_utf8).is_err());
+
+        // Invalid octal digits fail; empty/zero-padded octal decodes as 0.
+        assert!(parse_tar_octal(b"00089\0").is_err());
+        assert_eq!(parse_tar_octal(b"\0\0\0").unwrap(), 0);
+        assert_eq!(parse_tar_octal(b"0000100\0").unwrap(), 64);
+    }
+
+    #[test]
+    fn validate_elf_binary_rejects_invalid_os_magic_class_endian_and_arch() {
+        let x64 = fake_elf("x86_64", b"ok");
+        let arm64 = fake_elf("aarch64", b"ok");
+        validate_elf_binary(&x64, "linux", "x86_64").unwrap();
+        validate_elf_binary(&x64[..20], "linux", "x86_64").unwrap();
+        validate_elf_binary(&arm64, "linux", "aarch64").unwrap();
+
+        assert!(
+            validate_elf_binary(&x64, "macos", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported agent OS")
+        );
+        assert!(
+            validate_elf_binary(b"\x7fELF", "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("not an ELF")
+        );
+        assert!(
+            validate_elf_binary(&[0u8; 64], "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("not an ELF")
+        );
+
+        let mut elf32 = x64.clone();
+        elf32[4] = 1; // ELFCLASS32
+        assert!(
+            validate_elf_binary(&elf32, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("64-bit little-endian")
+        );
+
+        let mut elf_be = x64.clone();
+        elf_be[5] = 2; // ELFDATA2MSB
+        assert!(
+            validate_elf_binary(&elf_be, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("64-bit little-endian")
+        );
+
+        assert!(
+            validate_elf_binary(&x64, "linux", "riscv64")
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported Linux architecture")
+        );
+    }
+
+    #[test]
+    fn extract_tar_rejects_corrupt_checksum_missing_symlink_and_oversized_longname() {
+        let elf = fake_elf("x86_64", b"tar-edge");
+
+        // Missing flare/flare.
+        let missing = build_tgz(&[("flare/README.md", b"hello")]);
+        assert!(
+            extract_flare_binary_from_tgz(&missing, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("does not contain regular file flare/flare")
+        );
+
+        // Normalized ./flare/flare succeeds.
+        let dot_slash = build_tgz(&[("./flare/flare", &elf)]);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&dot_slash, "linux", "x86_64").unwrap(),
+            elf
+        );
+
+        // Corrupt checksum fails.
+        let mut bad_header = [0u8; 512];
+        bad_header[..11].copy_from_slice(b"flare/flare");
+        bad_header[148..156].copy_from_slice(b"000000\0 ");
+        let mut tar = bad_header.to_vec();
+        tar.resize(tar.len() + 1024, 0);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let corrupt_tgz = enc.finish().unwrap();
+        assert!(
+            extract_flare_binary_from_tgz(&corrupt_tgz, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("checksum")
+        );
+
+        // Symlink named flare/flare is ignored, not extracted as a regular file.
+        let mut link_header = [0u8; 512];
+        link_header[..11].copy_from_slice(b"flare/flare");
+        link_header[124..135].copy_from_slice(b"00000000000");
+        link_header[148..156].fill(b' ');
+        link_header[156] = b'2'; // symlink
+        let csum: u32 = link_header.iter().map(|&b| u32::from(b)).sum();
+        link_header[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+        let mut link_tar = link_header.to_vec();
+        link_tar.resize(link_tar.len() + 1024, 0);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&link_tar).unwrap();
+        let link_tgz = enc.finish().unwrap();
+        assert!(
+            extract_flare_binary_from_tgz(&link_tgz, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("does not contain regular file flare/flare")
+        );
+
+        // GNU longname exceeding 64 KiB fails, while exact 64 KiB and valid GNU longname
+        // naming flare/flare succeed.
+        let mut long_header = [0u8; 512];
+        long_header[..10].copy_from_slice(b"././@LongL");
+        let big_size = format!("{:011o}", 64 * 1024 + 1);
+        long_header[124..135].copy_from_slice(big_size.as_bytes());
+        long_header[148..156].fill(b' ');
+        long_header[156] = b'L';
+        let csum: u32 = long_header.iter().map(|&b| u32::from(b)).sum();
+        long_header[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+        let mut long_tar = long_header.to_vec();
+        long_tar.resize(long_tar.len() + 1024, 0);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&long_tar).unwrap();
+        let long_tgz = enc.finish().unwrap();
+        assert!(
+            extract_flare_binary_from_tgz(&long_tgz, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds 64 KiB")
+        );
+
+        let build_longname_tgz = |long_payload: &[u8], file_bytes: &[u8]| -> Vec<u8> {
+            let mut tar = Vec::new();
+            let mut lh = [0u8; 512];
+            lh[..10].copy_from_slice(b"././@LongL");
+            let lsize = format!("{:011o}", long_payload.len());
+            lh[124..135].copy_from_slice(lsize.as_bytes());
+            lh[148..156].fill(b' ');
+            lh[156] = b'L';
+            let lsum: u32 = lh.iter().map(|&b| u32::from(b)).sum();
+            lh[148..156].copy_from_slice(format!("{lsum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&lh);
+            tar.extend_from_slice(long_payload);
+            let rem = long_payload.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+
+            let mut fh = [0u8; 512];
+            fh[..9].copy_from_slice(b"truncated");
+            let fsize = format!("{:011o}", file_bytes.len());
+            fh[124..135].copy_from_slice(fsize.as_bytes());
+            fh[148..156].fill(b' ');
+            fh[156] = b'0';
+            let fsum: u32 = fh.iter().map(|&b| u32::from(b)).sum();
+            fh[148..156].copy_from_slice(format!("{fsum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&fh);
+            tar.extend_from_slice(file_bytes);
+            let frem = file_bytes.len() % 512;
+            if frem != 0 {
+                tar.resize(tar.len() + (512 - frem), 0);
+            }
+            tar.resize(tar.len() + 1024, 0);
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap()
+        };
+        let valid_long = build_longname_tgz(b"flare/flare\0", &elf);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&valid_long, "linux", "x86_64").unwrap(),
+            elf
+        );
+        let mut max_long_payload = vec![0u8; 64 * 1024];
+        max_long_payload[..12].copy_from_slice(b"flare/flare\0");
+        let max_long = build_longname_tgz(&max_long_payload, &elf);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&max_long, "linux", "x86_64").unwrap(),
+            elf
+        );
+
+        // Truncated tar header block (< 512 bytes) fails cleanly.
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[b'a'; 100]).unwrap();
+        let trunc_tgz = enc.finish().unwrap();
+        assert!(
+            extract_flare_binary_from_tgz(&trunc_tgz, "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("truncated tar header")
+        );
+
+        // Both unsigned and signed tar checksums succeed on headers containing high-bit bytes.
+        for use_signed in [false, true] {
+            let mut hdr = [0u8; 512];
+            hdr[..11].copy_from_slice(b"flare/flare");
+            hdr[20] = 0x80; // high-bit byte after NUL terminator splits unsigned vs signed sum
+            let fsize = format!("{:011o}", elf.len());
+            hdr[124..135].copy_from_slice(fsize.as_bytes());
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0';
+            let sum: u64 = if use_signed {
+                hdr.iter().map(|&b| i64::from(b as i8)).sum::<i64>() as u64
+            } else {
+                hdr.iter().map(|&b| u64::from(b)).sum()
+            };
+            hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            verify_tar_checksum(&hdr).unwrap();
+        }
+
+        // Version output parser and platform mapping edge cases.
+        assert_eq!(parse_flare_version_output("flare 0.4.2\n").unwrap(), "0.4.2");
+        assert!(parse_flare_version_output("").is_err());
+        assert!(parse_flare_version_output("flare ").is_err());
+        assert!(parse_flare_version_output("other 0.4.2").is_err());
+        assert!(asset_name_for_platform("windows", "x86_64").is_err());
+        assert!(asset_name_for_platform("linux", "riscv64").is_err());
     }
 }

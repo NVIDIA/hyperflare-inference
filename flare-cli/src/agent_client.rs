@@ -122,6 +122,7 @@ impl Client {
             cli_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(std::env::consts::ARCH.to_owned()),
+            instance_id: None,
         };
         let hello = exchange_hello(&mut session, &mine)?;
         if hello.kind != "node" {

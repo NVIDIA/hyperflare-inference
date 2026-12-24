@@ -102,6 +102,10 @@ pub struct Hello {
     /// The sender's CPU architecture (`std::env::consts::ARCH`, e.g. `"x86_64"`, `"aarch64"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// Per-process random identifier generated once at agent startup so controllers can verify
+    /// that an agent restarted into a new process across self-update (including `--force`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 impl Hello {
@@ -1069,6 +1073,8 @@ pub struct Agent {
     preparation_checkout: Option<PathBuf>,
     /// The executable running this agent, also used for serving unless RUN overrides it.
     pub(crate) executable: PathBuf,
+    /// Per-process random identifier advertised in `HELLO.instance_id`.
+    instance_id: String,
     pins: Pins,
     /// Groups started by this agent, oldest first; finished ones are retained up to a limit.
     groups: Mutex<Vec<Arc<Group>>>,
@@ -1129,6 +1135,8 @@ pub struct Agent {
     download_requests: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(crate) cli_version_override: Option<Arc<Mutex<String>>>,
+    #[cfg(test)]
+    pub(crate) instance_id_override: Option<Arc<Mutex<String>>>,
     #[cfg(test)]
     pub(crate) arch_override: Option<String>,
     #[cfg(test)]
@@ -1446,6 +1454,7 @@ impl Agent {
             roce: Selection::default(),
             preparation_checkout: None,
             executable: std::env::current_exe()?,
+            instance_id: hex(&super::random(8)?),
             pins: Pins::default(),
             groups: Mutex::new(Vec::new()),
             exclusive_ops: Arc::new(Mutex::new(ExclusiveOps::default())),
@@ -1475,6 +1484,8 @@ impl Agent {
             download_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             cli_version_override: None,
+            #[cfg(test)]
+            instance_id_override: None,
             #[cfg(test)]
             arch_override: None,
             #[cfg(test)]
@@ -2426,6 +2437,14 @@ impl Agent {
         std::env::consts::ARCH.to_owned()
     }
 
+    pub(crate) fn instance_id(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref id) = self.instance_id_override {
+            return id.lock().unwrap().clone();
+        }
+        self.instance_id.clone()
+    }
+
     pub fn hello(&self) -> Result<Hello, Failure> {
         Ok(Hello {
             version: PROTOCOL_VERSION,
@@ -2444,6 +2463,7 @@ impl Agent {
             cli_version: Some(self.cli_version()),
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(self.arch()),
+            instance_id: Some(self.instance_id()),
         })
     }
 
@@ -2884,7 +2904,12 @@ fn session(
                 } else {
                     match self_update(agent, &request) {
                         Ok((reply, guard)) => {
-                            session.ok(&reply)?;
+                            if let Err(error) = session.ok(&reply) {
+                                eprintln!(
+                                    "flare agent updated executable {}, but failed to reply to controller: {error}; restarting anyway",
+                                    agent.executable.display()
+                                );
+                            }
                             finish_self_update_restart(agent, &mut session, guard);
                             return Ok(());
                         }
@@ -5663,9 +5688,6 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
         "gpus_error": gpus_error,
         "cores": agent.cores(),
         "supports_spec_digest": true,
-        "cli_version": agent.cli_version(),
-        "os": std::env::consts::OS,
-        "arch": agent.arch(),
     });
     if let Ok(host) = gpu::host_memory() {
         reply["host_memory_total"] = host.total.into();
@@ -6402,6 +6424,28 @@ fn prepare_start(agent: &Agent, session: &mut Session, request: &Value) -> Resul
 // ---- self-update -------------------------------------------------------------------------------
 
 const UPDATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPDATE_PROBE_OUTPUT_CAP: usize = 16 * 1024;
+
+fn spawn_bounded_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = UPDATE_PROBE_OUTPUT_CAP.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(captured);
+    });
+    rx
+}
 
 fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
     let mut child = Command::new(binary)
@@ -6411,6 +6455,8 @@ fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to execute downloaded binary {}: {e}", binary.display()))?;
+    let stdout_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
     let deadline = Instant::now() + UPDATE_PROBE_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -6428,14 +6474,15 @@ fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
+    let drain_grace = Duration::from_millis(500);
+    let stdout_bytes = stdout_rx
+        .and_then(|rx| rx.recv_timeout(drain_grace).ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .and_then(|rx| rx.recv_timeout(drain_grace).ok())
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !status.success() {
         return Err(format!(
             "downloaded binary {} --version exited with {status}{}",
@@ -6544,10 +6591,10 @@ fn self_update(
 }
 
 fn finish_self_update_restart(agent: &Agent, session: &mut Session, guard: ExclusiveOpGuard) {
-    *agent.mdns.lock().unwrap() = None;
     let _ = session
         .shutdown_handle()
         .map(|stream| stream.shutdown(std::net::Shutdown::Write));
+    *agent.mdns.lock().unwrap() = None;
     #[cfg(test)]
     if let Some(hook) = &agent.update_restart_hook {
         hook(&agent.executable);
@@ -7037,6 +7084,7 @@ pub mod tests {
             cli_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(std::env::consts::ARCH.to_owned()),
+            instance_id: None,
         }
     }
 
@@ -14146,9 +14194,22 @@ exit 0
         assert!(node_hello.self_update);
         assert_eq!(node_hello.os.as_deref(), Some(std::env::consts::OS));
         assert_eq!(node_hello.arch.as_deref(), Some("x86_64"));
+        let inst_id = node_hello
+            .instance_id
+            .as_deref()
+            .expect("agent HELLO must advertise per-process instance_id");
+        assert_eq!(inst_id.len(), 16);
+        assert!(inst_id.bytes().all(|b| b.is_ascii_hexdigit()));
         session
             .request(frame::PAIR, &json!({"controllers": record(&controller)}))
             .unwrap();
+
+        // STATUS omits unused cli_version/os/arch fields (read from HELLO instead).
+        let status_reply: Value =
+            serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
+        assert!(status_reply.get("cli_version").is_none());
+        assert!(status_reply.get("os").is_none());
+        assert!(status_reply.get("arch").is_none());
 
         // Unauthorized controller is rejected.
         let intruder = Key::from_seed(&[89; 32]).unwrap();
@@ -14194,5 +14255,131 @@ exit 0
 
         stop_http.store(true, Ordering::Relaxed);
         http_handle.join().unwrap();
+    }
+
+    #[test]
+    fn self_update_exclusive_admission_version_mismatch_and_large_probe_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let exe_path = temp.path().join("installed/flare");
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        fs::write(&exe_path, b"old-agent-binary").unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. probe_binary_version drains >64 KiB stdout/stderr concurrently without deadlocking.
+        let noisy_fail = temp.path().join("noisy-fail");
+        fs::write(
+            &noisy_fail,
+            b"#!/bin/sh\nyes 'stdout-padding-line' | head -c 131072\nyes 'stderr-diagnostic' | head -c 131072 >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let err = probe_binary_version(&noisy_fail).unwrap_err().to_string();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "noisy failing probe must drain without hitting timeout: {err}"
+        );
+        assert!(!err.contains("timed out"), "got: {err}");
+        assert!(err.contains("stderr-diagnostic"), "got: {err}");
+
+        let noisy_ok = temp.path().join("noisy-ok");
+        fs::write(
+            &noisy_ok,
+            b"#!/bin/sh\nyes 'unexpected-usage-dump' | head -c 131072\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy_ok, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let err = probe_binary_version(&noisy_ok).unwrap_err().to_string();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "noisy zero-exit probe must drain without hitting timeout: {err}"
+        );
+        assert!(err.contains("unexpected `flare --version` output"), "got: {err}");
+
+        // 2. ExclusiveKind::Update mutual exclusion against Prepare, FabricCheck, concurrent
+        // Update, and running groups.
+        let mut agent = Agent::with_fakes(
+            dir,
+            temp.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(Vec::new())),
+        )
+        .unwrap();
+        agent.executable = exe_path.clone();
+        agent.update_version_prober = Some(Arc::new(|_| Ok("0.1.0".to_owned())));
+        let agent = Arc::new(agent);
+
+        let prep_guard = agent.acquire_exclusive(ExclusiveKind::Prepare).unwrap();
+        let err = agent
+            .acquire_exclusive(ExclusiveKind::Update)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preparation or fabric check"), "got: {err}");
+        drop(prep_guard);
+
+        let check_guard = agent.acquire_exclusive(ExclusiveKind::FabricCheck).unwrap();
+        let err = agent
+            .acquire_exclusive(ExclusiveKind::Update)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preparation or fabric check"), "got: {err}");
+        drop(check_guard);
+
+        let upd_guard = agent.acquire_exclusive(ExclusiveKind::Update).unwrap();
+        for blocked in [
+            ExclusiveKind::Update,
+            ExclusiveKind::Prepare,
+            ExclusiveKind::FabricCheck,
+        ] {
+            let err = agent.acquire_exclusive(blocked).err().unwrap().to_string();
+            assert!(err.contains("already in progress"), "got: {err}");
+        }
+        drop(upd_guard);
+
+        // Running serving group rejects Update without mutating installed executable.
+        let running = agent.spawn_test_group(
+            "g-live-upd",
+            "serving-llm",
+            0,
+            vec!["GPU-0".into()],
+            None,
+            None,
+        );
+        let err = agent
+            .acquire_exclusive(ExclusiveKind::Update)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("while serving groups are running"), "got: {err}");
+        let _ = stop(&agent, &json!({"group": "g-live-upd"}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running.running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running.running());
+
+        // 3. Version-mismatch rollback leaves installed executable untouched and cleans temp file.
+        let elf = crate::orbit::update::tests::fake_elf("x86_64", b"wrong-version-elf");
+        let err = write_and_verify_update_binary(&agent, &elf, "0.2.0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reported version \"0.1.0\", expected \"0.2.0\""),
+            "got: {err}"
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), b"old-agent-binary");
+        let leftover_temps: Vec<_> = fs::read_dir(exe_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".flare.update."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "temp file must be removed on version-mismatch rollback: {leftover_temps:?}"
+        );
     }
 }

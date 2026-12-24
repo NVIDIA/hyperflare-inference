@@ -432,6 +432,7 @@ mod tests {
                         cli_version: None,
                         os: None,
                         arch: None,
+                        instance_id: None,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
