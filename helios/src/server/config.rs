@@ -983,10 +983,14 @@ pub(crate) fn validate_loaded_image_processor(
             .into());
         }
     }
-    if let Some(frontend) = frontend
-        && let Some(resolved) = processor.bind_glm_frontend(frontend)?
-        && let Some(tokens) = image_tokens
-    {
+    let glm_markers = if let Some(frontend) = frontend {
+        processor.resolve_glm_markers_uncached(frontend)?
+    } else {
+        None
+    };
+    if let Some(resolved) = glm_markers {
+        let tokens = image_tokens
+            .ok_or("GLM image processor requires declared frontend.image_tokens")?;
         if resolved.image_id != tokens.feature_token {
             return Err(format!(
                 "GLM image placeholder token ID ({}) differs from declared frontend.image_tokens.feature_token ({})",
@@ -1062,6 +1066,9 @@ pub(crate) fn validate_loaded_image_processor(
             "prepared frontend video settings require declared frontend.image_tokens.video_feature_token"
                 .into(),
         );
+    }
+    if let Some(resolved) = glm_markers {
+        processor.set_glm_markers(resolved);
     }
     Ok(())
 }
@@ -2782,6 +2789,24 @@ mod tests {
             .with_video_settings(Some(video_settings))
             .unwrap();
 
+        // Rejecting before any successful bind leaves `proc` completely unmutated.
+        let mut missing_tokens_model = model.clone();
+        missing_tokens_model.contract.frontend.image_tokens = None;
+        let err = validate_loaded_image_processor(&missing_tokens_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("frontend.image_tokens"), "{err}");
+        assert!(proc.cached_glm_markers().is_none());
+
+        // Cross-paired Qwen layout with Glm video processor fails closed without mutating `proc`.
+        let mut cross_layout_model = model.clone();
+        cross_layout_model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        let err = validate_loaded_image_processor(&cross_layout_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support prepared frontend video inputs"), "{err}");
+        assert!(proc.cached_glm_markers().is_none());
+
         validate_loaded_image_processor(&model, &mut proc, Some(&frontend)).unwrap();
         let caps = CoreCapabilities::from_contract(
             &model.contract,
@@ -2791,7 +2816,13 @@ mod tests {
         assert!(caps.accepts(Modality::Image));
         assert!(caps.accepts(Modality::Video));
 
-        // Mismatched video_feature_token fails closed against tokenizer.
+        // Startup validation caches resolved GLM markers on `proc` so request preparation reuses them.
+        let cached = proc.cached_glm_markers().expect("markers bound on success");
+        assert_eq!(cached.image_id, image_id);
+        assert_eq!(cached.video_id, Some(video_id));
+        assert!(cached.timestamp_delimiters().is_ok());
+
+        // Mismatched video_feature_token fails closed against tokenizer without altering cached markers.
         let mut bad_token_model = model.clone();
         bad_token_model
             .contract
@@ -2804,15 +2835,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("GLM video placeholder token ID"), "{err}");
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
 
-        // Startup validation caches resolved GLM markers on `proc` so request preparation reuses them.
-        validate_loaded_image_processor(&model, &mut proc, Some(&frontend)).unwrap();
-        let cached = proc.resolve_glm_markers(&frontend).unwrap();
-        assert_eq!(cached.image_id, image_id);
-        assert_eq!(cached.video_id, Some(video_id));
-        assert!(cached.timestamp_delimiters().is_ok());
-
-        // Missing <|begin_of_image|> / <|end_of_image|> fails closed for TimestampedBracketed.
+        // Missing <|begin_of_image|> / <|end_of_image|> fails closed for TimestampedBracketed
+        // and preserves the previously cached markers without partial mutation.
         let no_delims = make_frontend(&["<|image|>", "<|video|>"]);
         let mut model2 = model.clone();
         model2.contract.frontend.image_tokens = Some(ImageTokenLayout {
@@ -2824,6 +2850,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("<|begin_of_image|>"), "{err}");
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
 
         // Equal image and video tokens fail closed even when frontend is None.
         let mut equal_token_model = model.clone();
@@ -2877,9 +2904,10 @@ mod tests {
                 err.contains("does not support prepared frontend video inputs"),
                 "{err}"
             );
+            assert_eq!(proc.cached_glm_markers(), Some(cached));
         }
 
-        // Missing video_feature_token rejects GLM video settings.
+        // Missing video_feature_token rejects GLM video settings without mutating cached markers.
         let mut image_only_model = model.clone();
         image_only_model
             .contract
@@ -2889,5 +2917,6 @@ mod tests {
             .unwrap()
             .video_feature_token = None;
         assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
     }
 }

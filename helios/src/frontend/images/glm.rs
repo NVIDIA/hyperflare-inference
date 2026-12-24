@@ -30,17 +30,21 @@ pub(crate) struct ResolvedMarkers {
 }
 
 impl ResolvedMarkers {
-    pub(crate) fn is_disallowed_without_media(&self, token_id: u32) -> bool {
-        token_id == self.image_id
-            || self.video_id == Some(token_id)
-            || self.begin_image_id == Some(token_id)
-            || self.end_image_id == Some(token_id)
+    pub(crate) fn is_video_marker(&self, token_id: u32) -> bool {
+        self.video_id == Some(token_id)
             || self.begin_video_id == Some(token_id)
             || self.end_video_id == Some(token_id)
     }
 
+    pub(crate) fn is_disallowed_without_media(&self, token_id: u32) -> bool {
+        token_id == self.image_id
+            || self.begin_image_id == Some(token_id)
+            || self.end_image_id == Some(token_id)
+            || self.is_video_marker(token_id)
+    }
+
     /// Validate and return `(begin_image_id, end_image_id)` required for `TimestampedBracketed`
-    /// GLM video framing, ensuring both encode as single tokens distinct from image/video placeholders.
+    /// GLM video framing, ensuring both encode as single tokens distinct from image/video markers.
     pub(crate) fn timestamp_delimiters(&self) -> Result<(u32, u32)> {
         let (Some(begin), Some(end)) = (self.begin_image_id, self.end_image_id) else {
             return Err(
@@ -51,8 +55,8 @@ impl ResolvedMarkers {
         if begin == end
             || begin == self.image_id
             || end == self.image_id
-            || self.video_id == Some(begin)
-            || self.video_id == Some(end)
+            || self.is_video_marker(begin)
+            || self.is_video_marker(end)
         {
             return Err(
                 "GLM video frame delimiters must be distinct from image and video placeholder tokens"
@@ -77,10 +81,13 @@ impl Markers {
         resolve_markers(frontend)
     }
 
-    pub(super) fn bind_frontend(&mut self, frontend: &Frontend) -> Result<ResolvedMarkers> {
-        let resolved = resolve_markers(frontend)?;
+    pub(super) fn set(&mut self, resolved: ResolvedMarkers) {
         self.resolved = Some(resolved);
-        Ok(resolved)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached(&self) -> Option<ResolvedMarkers> {
+        self.resolved
     }
 }
 
@@ -231,7 +238,8 @@ pub(super) fn geometry(limits: ImageLimits, width: usize, height: usize) -> Resu
 ///
 /// `min_pixels` and `max_pixels` are total spatiotemporal pixel budgets across all
 /// `aligned_frames = chunk_count * temporal_patch_size` frames (`tokens * temporal_patch_size * 28^2`,
-/// i.e. `1568` pixels per token for `temporal_patch_size == 2`).
+/// i.e. `1568` pixels per token for `temporal_patch_size == 2`). Using `aligned_frames` matches
+/// `Glm5NextVideoProcessor.sample_frames`, which duplicates a trailing odd frame before resizing.
 pub(super) fn video_geometry(
     limits: ImageLimits,
     width: usize,

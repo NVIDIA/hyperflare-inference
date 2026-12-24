@@ -63,9 +63,11 @@ pub(crate) fn prepare_input(
     let processor = processor.ok_or("image processing is unavailable")?;
     let video_enabled = processor.video_config().is_some();
     let has_video_inputs = images.iter().any(ImageDescription::is_video);
-    let has_video_placeholders = video_token
-        .is_some_and(|vt| rendered.token_ids.contains(&vt));
-    if (has_video_inputs || has_video_placeholders) && !video_enabled {
+    let has_video_markers = rendered
+        .token_ids
+        .iter()
+        .any(|&id| markers.is_video_marker(id));
+    if (has_video_inputs || has_video_markers) && !video_enabled {
         return Err("GLM video inputs require prepared frontend video settings".into());
     }
     if has_video_inputs && video_token.is_none() {
@@ -203,12 +205,10 @@ pub(crate) fn prepare_input(
                     let seconds = ms as f64 / 1000.0;
                     let label = format!("{seconds:.1} seconds");
                     let label_ids = frontend.encode(&label, false)?;
-                    if label_ids.iter().any(|id| {
-                        *id == image_token
-                            || video_token == Some(*id)
-                            || *id == begin_image_token
-                            || *id == end_image_token
-                    }) {
+                    if label_ids
+                        .iter()
+                        .any(|&id| markers.is_disallowed_without_media(id))
+                    {
                         return Err(
                             "GLM video timestamp label must encode as ordinary text tokens".into(),
                         );

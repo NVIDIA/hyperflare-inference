@@ -134,13 +134,17 @@ def generate(
 
     # 2. Full video preprocessing cases: resized uint8, normalized tubelet pixel_values, 2D vision positions.
     video_cases = []
-    for seed, (name, width, height, num_frames, min_tokens, max_tokens) in enumerate(
+    for seed, (name, width, height, num_frames, min_tokens, max_tokens, sample_fps) in enumerate(
         [
-            ("small_upscale_1chunk", 32, 32, 2, 16, 240000),
-            ("multi_chunk_clamp", 100, 100, 20, 16, 240000),
-            ("non_aligned_pad_2chunks", 120, 80, 4, 16, 240000),
-            ("odd_trailing_frame", 120, 80, 3, 16, 240000),
-            ("downscale_budget", 400, 300, 4, 16, 200),
+            ("small_upscale_1chunk", 32, 32, 2, 16, 240000, None),
+            ("multi_chunk_clamp", 100, 100, 20, 16, 240000, None),
+            ("non_aligned_pad_2chunks", 120, 80, 4, 16, 240000, None),
+            ("odd_trailing_frame", 120, 80, 3, 16, 240000, None),
+            # Small low-fps odd-frame clip below min_pixels before tail duplication (3*80*80 < 25088 < 4*80*80):
+            # Glm5NextVideoProcessor.sample_frames duplicates the final frame (3 -> 4 frames = 2 chunks),
+            # matching Helios aligned_frames = chunk_count * temporal_patch_size.
+            ("small_odd_sampled_1fps", 80, 80, 3, 16, 240000, 1.0),
+            ("downscale_budget", 400, 300, 4, 16, 200, None),
         ]
     ):
         frames_hwc = [frame_pattern(width, height, idx, seed) for idx in range(num_frames)]
@@ -154,9 +158,22 @@ def generate(
                 "max_image_tokens": max_tokens,
             }
         )
-        out = vp(videos=[video_tchw], do_sample_frames=False, return_tensors="pt")
+        if sample_fps is not None:
+            meta = VideoMetadata(
+                total_num_frames=num_frames,
+                fps=sample_fps,
+                width=width,
+                height=height,
+                duration=num_frames / sample_fps,
+            )
+            out = vp(videos=[video_tchw], video_metadata=[meta], do_sample_frames=True, return_tensors="pt")
+            sampled_indices = vp.sample_frames(meta)
+            resized_input = video_tchw[sampled_indices]
+        else:
+            out = vp(videos=[video_tchw], do_sample_frames=False, return_tensors="pt")
+            resized_input = video_tchw
         resized = vp.resize(
-            video_tchw.unsqueeze(0),
+            resized_input.unsqueeze(0),
             resample=vp.resample,
             factor=28,
             temporal_factor=2,

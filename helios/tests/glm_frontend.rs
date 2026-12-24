@@ -598,6 +598,30 @@ fn glm_video_prompt_expansion_timestamps_mrope_and_chunk_splitting() {
         .is_err()
     );
 
+    // Stray <|begin_of_video|> / <|end_of_video|> on an image-only prompt without video settings
+    // fails closed even when rejected_tokens does not filter them.
+    let stray_video_envelope = RenderedPrompt {
+        text: "a<|begin_of_image|><|image|><|end_of_image|><|begin_of_video|>x<|end_of_video|>".into(),
+        token_ids: frontend
+            .encode("a<|begin_of_image|><|image|><|end_of_image|><|begin_of_video|>x<|end_of_video|>", false)
+            .unwrap(),
+        message_boundaries: vec![],
+        image_sources: vec![],
+        image_checkpoint_hints: vec![],
+        ordinary: vec![],
+    };
+    let img_only_cfg = synthetic_glm_config(3, img_id, None);
+    assert!(
+        model::prepare_image_inputs(
+            &img_only_cfg,
+            &frontend,
+            Some(&no_video_proc),
+            &stray_video_envelope,
+            vec![img_input.clone()],
+        )
+        .is_err()
+    );
+
     // Modality mismatch (<|image|> given video, <|video|> given image) fails closed.
     assert!(
         model::prepare_image_inputs(
@@ -1029,8 +1053,15 @@ fn canonical_transformers_glm54_video_preprocessing_prompt_expansion_and_3d_mrop
             );
 
             // When content fits without scaling (multi_chunk_clamp / non_aligned_pad_2chunks /
-            // odd_trailing_frame), pre-resized decoded path must match Transformers bit-for-bit too.
-            if name == "multi_chunk_clamp" || name == "non_aligned_pad_2chunks" || name == "odd_trailing_frame" {
+            // odd_trailing_frame / small_odd_sampled_1fps), pre-resized decoded path must match
+            // Transformers bit-for-bit too.
+            if matches!(
+                name,
+                "multi_chunk_clamp"
+                    | "non_aligned_pad_2chunks"
+                    | "odd_trailing_frame"
+                    | "small_odd_sampled_1fps"
+            ) {
                 let decoded = proc.process_video_chunk(&chunk_refs, chunk_geo, None).unwrap();
                 assert_eq!(decoded.pixel_values, processed.pixel_values, "{name} decoded parity");
             }

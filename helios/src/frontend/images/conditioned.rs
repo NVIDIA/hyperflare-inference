@@ -638,6 +638,9 @@ impl ImageProcessor {
             return Err("video clip contains zero frames".into());
         }
         let chunk_count = probe.chunk_timestamps_ms.len();
+        if chunk_count != frame_count.div_ceil(cfg.chunk_frames) {
+            return Err("video timestamp count does not match sampled frame count".into());
+        }
         let geometry = self.video_clip_geometry(probe.width, probe.height, chunk_count)?;
         let (target_width, target_height) =
             self.video_frame_target_size(probe.width, probe.height, geometry, chunk_count)?;
@@ -1818,5 +1821,83 @@ mod tests {
             assert_eq!(store.stats().hits, 0);
             assert_eq!(decoder.decode_calls.load(Ordering::Relaxed), 2);
         }
+    }
+
+    #[test]
+    fn describe_video_mp4_rejects_timestamp_and_frame_count_mismatch() {
+        use crate::frontend::images::video::{
+            ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings,
+            VideoSeekPlan, VideoTrackProbe,
+        };
+
+        struct MismatchedProbeDecoder;
+        impl VideoDecoder for MismatchedProbeDecoder {
+            fn probe_mp4(
+                &self,
+                _mp4_bytes: &[u8],
+                _cfg: &VideoConfig,
+                _limits: ImageLimits,
+                _timestamp_mode: ChunkTimestampMode,
+            ) -> Result<VideoTrackProbe> {
+                Ok(VideoTrackProbe {
+                    width: 112,
+                    height: 112,
+                    seek_plan: VideoSeekPlan {
+                        sample_count: 2,
+                        keep_indices: vec![0, 1],
+                        closed_gop_keyframes: vec![0],
+                    },
+                    // 2 frames at chunk_frames = 2 yields 1 chunk, not 3.
+                    chunk_timestamps_ms: vec![0, 1000, 2000],
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _: &[u8],
+                _: &VideoConfig,
+                _: ImageLimits,
+                _: &VideoSeekPlan,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                unreachable!("admission must reject mismatched probe before decoding")
+            }
+        }
+
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels: 16 * 2 * 28 * 28,
+            max_pixels: 240_000 * 2 * 28 * 28,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let proc = ImageProcessor::load(
+            ImageSettings::Glm {},
+            ImageLimits {
+                max_patches_per_image: 32_768,
+                max_total_patches: 65_536,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap()
+        .with_video_decoder(Arc::new(MismatchedProbeDecoder));
+
+        let err = proc
+            .describe_video_mp4(Arc::from(&b"mismatched-mp4"[..]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timestamp count"), "{err}");
     }
 }

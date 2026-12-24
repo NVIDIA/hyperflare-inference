@@ -981,13 +981,27 @@ impl ImageProcessor {
             .resolve(frontend)
     }
 
-    pub(crate) fn bind_glm_frontend(
-        &mut self,
+    pub(crate) fn resolve_glm_markers_uncached(
+        &self,
         frontend: &Frontend,
     ) -> Result<Option<glm::ResolvedMarkers>> {
-        match &mut self.profile {
-            Profile::Glm(markers) => Ok(Some(markers.bind_frontend(frontend)?)),
+        match &self.profile {
+            Profile::Glm(_) => Ok(Some(glm::resolve_markers(frontend)?)),
             _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn set_glm_markers(&mut self, resolved: glm::ResolvedMarkers) {
+        if let Profile::Glm(markers) = &mut self.profile {
+            markers.set(resolved);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_glm_markers(&self) -> Option<glm::ResolvedMarkers> {
+        match &self.profile {
+            Profile::Glm(markers) => markers.cached(),
+            _ => None,
         }
     }
 
