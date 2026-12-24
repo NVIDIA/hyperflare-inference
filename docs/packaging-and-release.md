@@ -132,14 +132,45 @@ docker run --rm --name flare \
 
 ## Debian package
 
-`flare-inference` installs `/usr/bin/flare` (serving, host-agent, and Orbit
-commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
+`flare-inference` installs `/usr/bin/flare` (serving, host-agent, Orbit, and
+`flare code` commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
 Spark). The package name avoids colliding with Ubuntu's `flare` game package;
 the installed command is `flare`.
+
+GitHub Releases do not include Debian packages. Build one, then install it.
+
+Build from a clean committed checkout (uncommitted changes cannot be recorded
+in `/usr/share/doc/flare-inference/build-info`) with Docker Buildx:
+
+```sh
+./scripts/build_deb.sh --maintainer 'Release Maintainer <maintainer@example.org>'
+```
+
+If Docker is not installed, Ubuntu provides it in the `docker.io` and
+`docker-buildx` packages. The user running the script needs access to the Docker
+daemon; otherwise the build stops with `permission denied while trying to connect
+to the docker API`. Membership in the `docker` group grants that access and is
+equivalent to root access on the host.
+
+Without `--version`, the package version is `0.0.0~git<timestamp>.<commit>-1`,
+which `apt` treats as older than any release version. Pass `--version` to upgrade
+an installed release package. The option sets only the package version;
+`flare --version` reports the version in `flare-cli/Cargo.toml`.
+
+The builder compiles locked Cargo dependencies in Ubuntu 24.04 (Rust 1.94.1)
+and writes the root-owned `.deb` with license notices under `dist/debian/`
+(`--output`, `--version` optional). Running compilation and `dpkg-shlibdeps`
+inside Ubuntu 24.04 prevents host NVIDIA OFED from raising minimum library
+versions; ARM64 adds `ibverbs-providers`. Set `DOCKER_HOST=ssh://HOST` to build
+natively on a remote target architecture while writing the `.deb` locally.
+
+Install the package, replacing `VERSION` and `ARCH` with the values in its file
+name:
 
 ```sh
 sudo apt install ./dist/debian/flare-inference_VERSION_ARCH.deb
 ```
+
 Installation and upgrades do not create or restart services and do not update
 `~/.local/lib/flare-agent/flare`. Paired agents that advertise `HELLO.self_update`
 can be upgraded directly from official GitHub Releases via `flare orbit update`
@@ -151,17 +182,3 @@ the binary and restart the systemd user service while preserving identities and
 caches; restart saved groups explicitly and confirm `command -v flare` resolves
 to `/usr/bin/flare`
 ([agent setup and pairing](orbit.md#agent-setup-and-pairing)).
-
-Build from a clean committed checkout (uncommitted changes cannot be recorded
-in `/usr/share/doc/flare-inference/build-info`) with Docker Buildx:
-
-```sh
-./scripts/build_deb.sh --maintainer 'Release Maintainer <maintainer@example.org>'
-```
-
-The builder compiles locked Cargo dependencies in Ubuntu 24.04 (Rust 1.94.1)
-and writes the root-owned `.deb` with license notices under `dist/debian/`
-(`--output`, `--version` optional). Running compilation and `dpkg-shlibdeps`
-inside Ubuntu 24.04 prevents host NVIDIA OFED from raising minimum library
-versions; ARM64 adds `ibverbs-providers`. Set `DOCKER_HOST=ssh://HOST` to build
-natively on a remote target architecture while writing the `.deb` locally.
