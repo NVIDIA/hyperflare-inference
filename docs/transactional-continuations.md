@@ -377,10 +377,14 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   repetition recovery, and `85%` schema-constrained partial tail-preserving
   context compaction (retaining a recent atomic tool-group-aligned suffix
   verbatim, summarizing only the evicted prefix with a bounded reasoning-token
-  cap and ephemeral GPU-only prefix-cache teardown, and appending a bounded
-  deterministic removed-step ledger of verified file edits, inspected files,
-  commands, and evicted requests, with automatic full-history fallback when
-  partial retention cannot reclaim headroom below the threshold). Because
+  cap and ephemeral GPU-only prefix-cache teardown, appending a bounded
+  deterministic removed-step ledger built from persisted harness metadata for
+  verified file edits, worker shell commands, inspected files, and evicted
+  requests, falling back to parented full-history compaction when partial
+  replay exceeds the gRPC message limit, fails context admission, or cannot
+  reclaim headroom below the threshold, and preserving existing history with a
+  warning if summarization fails validation or full compaction cannot reclaim
+  headroom). Because
   committed rows belong to the terminal, `Ctrl-T` re-renders only rows that
   have not been committed yet. A `shell` card follows its live output tail
   while it runs and, when the harness spills output past its head budget,

@@ -75,6 +75,61 @@ pub struct StoredToolCall {
     pub arguments_json: String,
 }
 
+/// Harness-verified file modification attached to a persisted tool result or compaction handoff.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredFileEdit {
+    pub path: String,
+    pub op: String,
+}
+
+/// Harness-recorded command execution attached to a persisted worker tool result or compaction
+/// handoff.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCommandRecord {
+    pub command: String,
+    pub status: String,
+}
+
+/// Harness-verified ledger snapshot attached to a persisted compaction handoff message so
+/// multi-round compaction carries forward structured facts without trusting display text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCompactionLedger {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_files: Vec<StoredFileEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<StoredCommandRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_requests: Vec<String>,
+}
+
+/// Harness-owned structured metadata persisted alongside a [`StoredMessage`] for compaction
+/// attribution and multi-round ledger carry-forward. Never sent to the model; unmarked legacy
+/// messages deserialize with `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMessageMetadata {
+    /// Verified file edits promoted to the repository by a successful `modify` tool result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_files: Vec<StoredFileEdit>,
+    /// Bounded command executions observed by the harness inside a `scout`, `audit`, or `modify`
+    /// worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_commands: Vec<StoredCommandRecord>,
+    /// Present only on harness-generated compaction handoff messages, carrying the structured
+    /// removed-step ledger from that compaction round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_handoff: Option<StoredCompactionLedger>,
+}
+
+impl StoredMessageMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.modified_files.is_empty()
+            && self.executed_commands.is_empty()
+            && self.compaction_handoff.is_none()
+    }
+}
+
 /// Fallback transcript entry persisted for recovery when an ephemeral continuation expires.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
@@ -92,6 +147,20 @@ pub struct StoredMessage {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<StoredMessageMetadata>,
+}
+
+impl StoredMessage {
+    /// Returns `true` when this message is a harness-generated compaction handoff carrying
+    /// structured compaction metadata.
+    pub fn is_compaction_handoff(&self) -> bool {
+        self.role == "user"
+            && self
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.compaction_handoff.is_some())
+    }
 }
 
 /// Recoverable intent recorded when a rewind publishes a shortened session before finishing the
@@ -1710,6 +1779,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             }],
             checkpoints: vec![TurnCheckpoint {
                 turn_index: 0,
@@ -1763,6 +1833,7 @@ mod tests {
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
         }
     }
 
@@ -2363,6 +2434,7 @@ mod tests {
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
         };
         let extra_bytes = encode_log_lines(&[extra], &[]).unwrap();
         let mut file = File::options().append(true).open(&log_path).unwrap();
@@ -2583,5 +2655,76 @@ mod tests {
             classify_layout(p, br#"[]"#),
             Err(StoreError::CorruptSession { .. })
         ));
+    }
+
+    #[test]
+    fn stored_message_metadata_round_trips_and_legacy_lines_default_to_none() {
+        let base = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = store_in(&base, &repo);
+
+        let mut rec = record_with("sess-meta", "Metadata round trip", 1000);
+        rec.transcript_fallback = vec![
+            StoredMessage {
+                role: "tool".into(),
+                text: "success: true\nSummary: done".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call-1".into()),
+                tool_name: Some("modify".into()),
+                is_error: false,
+                image_urls: Vec::new(),
+                metadata: Some(StoredMessageMetadata {
+                    modified_files: vec![StoredFileEdit {
+                        path: "docs/a, b.md".into(),
+                        op: "modify (+2 -0)".into(),
+                    }],
+                    executed_commands: vec![StoredCommandRecord {
+                        command: "cargo test".into(),
+                        status: "FAILED (exit 101)".into(),
+                    }],
+                    compaction_handoff: None,
+                }),
+            },
+            StoredMessage {
+                role: "user".into(),
+                text: "Compacted session context:\nGoal: keep going\n".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                image_urls: Vec::new(),
+                metadata: Some(StoredMessageMetadata {
+                    modified_files: Vec::new(),
+                    executed_commands: Vec::new(),
+                    compaction_handoff: Some(StoredCompactionLedger {
+                        modified_files: vec![StoredFileEdit {
+                            path: "src/lib.rs".into(),
+                            op: "modify (+1 -0)".into(),
+                        }],
+                        read_files: vec!["src/main.rs".into()],
+                        commands: vec![StoredCommandRecord {
+                            command: "cargo test".into(),
+                            status: "FAILED (exit 101)".into(),
+                        }],
+                        user_requests: vec!["Fix parser".into()],
+                    }),
+                }),
+            },
+        ];
+
+        store.save_session(&rec).unwrap();
+        let loaded = store.load_session("sess-meta").unwrap();
+        assert_eq!(loaded.transcript_fallback, rec.transcript_fallback);
+        assert!(loaded.transcript_fallback[1].is_compaction_handoff());
+        assert!(!loaded.transcript_fallback[0].is_compaction_handoff());
+
+        // Legacy StoredMessage JSON lacking `metadata` deserializes cleanly with `metadata: None`.
+        let legacy: StoredMessage =
+            serde_json::from_str(r#"{"role":"user","text":"Compacted session context:\nfake"}"#)
+                .unwrap();
+        assert!(legacy.metadata.is_none());
+        assert!(!legacy.is_compaction_handoff());
     }
 }

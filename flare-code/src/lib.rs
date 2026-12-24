@@ -35,6 +35,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -56,8 +57,8 @@ pub use crate::{
 use crate::{
     client::{
         AI_GATEWAY_SERVICE_TYPE, ClientError, DEFAULT_MDNS_DISCOVERY_TIMEOUT,
-        DiscoveredServer, FlareClient, ReceiverStream, StartupServerSelection, discover_servers,
-        normalize_base_url, select_startup_server,
+        DiscoveredServer, FlareClient, MAX_GRPC_MESSAGE_BYTES, ReceiverStream,
+        StartupServerSelection, discover_servers, normalize_base_url, select_startup_server,
     },
     grammar::{
         MAIN_ALLOWED_TOOLS, MAX_FORK_PROMPT_CHARS, allowed_tool_choice,
@@ -67,13 +68,16 @@ use crate::{
     loop_guard::{LoopDetection, LoopGuard},
     orchestrator::{
         DEFAULT_COMPACTION_KEEP_RECENT_RATIO, DEFAULT_COMPACTION_THINKING_TOKEN_BUDGET,
-        DEFAULT_COMPACTION_THRESHOLD, MAX_LOOP_BREAKS_PER_TURN, MIN_KEPT_REASONING_CHARS,
-        build_compaction_answer_constraint, build_compaction_schema,
-        clamp_compaction_keep_recent_ratio, clamp_compaction_thinking_budget,
-        extract_removed_step_ledger, format_compaction_handoff_with_ledger,
-        format_conflicts_section, format_diff_section, format_image_pins_block, format_pins_block,
-        format_scout_output_with_images, parse_audit_args, parse_modify_args, parse_scout_args,
-        parse_worker_return_json, split_compaction_transcript,
+        DEFAULT_COMPACTION_THRESHOLD, MAX_DETERMINISTIC_LEDGER_BYTES, MAX_LOOP_BREAKS_PER_TURN,
+        MIN_KEPT_REASONING_CHARS, RemovedStepLedger, build_compaction_answer_constraint,
+        build_compaction_schema, clamp_compaction_keep_recent_ratio,
+        clamp_compaction_thinking_budget, collect_verified_modified_paths,
+        extract_json_string_field, extract_removed_step_ledger,
+        format_compaction_handoff_with_ledger, format_conflicts_section, format_diff_section,
+        format_image_pins_block, format_pins_block, format_scout_output_with_images,
+        is_usable_compaction_summary, parse_audit_args, parse_modify_args, parse_scout_args,
+        parse_worker_return_json, record_worker_command, split_compaction_transcript,
+        summarize_command_outcome,
     },
     proto::{
         AnswerConstraint, AppendChunk, AppendHeader, AppendRequest, CapabilitiesResponse,
@@ -84,9 +88,9 @@ use crate::{
     },
     safety::{SafetyAction, SafetyScreener, SafetyVerdict},
     session_store::{
-        SessionRecord, SessionRevision, SessionStore, SessionSummary, StoreError, StoredMessage,
-        StoredToolCall, capture_git_tree_oid, generate_session_id, now_unix_ms,
-        restore_git_tree_oid,
+        SessionRecord, SessionRevision, SessionStore, SessionSummary, StoreError,
+        StoredCommandRecord, StoredFileEdit, StoredMessage, StoredMessageMetadata, StoredToolCall,
+        capture_git_tree_oid, generate_session_id, now_unix_ms, restore_git_tree_oid,
     },
     tools::{
         ActionAuthorizer, ShellStreamHooks, ToolExecutor, effective_max_image_bytes,
@@ -1112,6 +1116,7 @@ impl BtwHandle {
             ),
             WorkerRunOutcome::TerminatedByUser {
                 deleted_continuations,
+                ..
             } => (
                 false,
                 "Worker terminated by user before completion.".to_owned(),
@@ -1122,6 +1127,7 @@ impl BtwHandle {
             WorkerRunOutcome::Failed {
                 message,
                 deleted_continuations,
+                ..
             } => (
                 false,
                 format!("worker error: {message}"),
@@ -1279,6 +1285,7 @@ impl AgentSession {
             self.record = record;
             self.persisted_revision = None;
             self.last_prompt_tokens = initial_tokens;
+            self.touched_files.clear();
             self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         } else {
             let _ = self.rebuild_trunk_continuation().await?;
@@ -1375,6 +1382,8 @@ impl AgentSession {
             continuation_pending,
         }));
 
+        let touched_files = collect_verified_modified_paths(&record.transcript_fallback);
+
         Ok(Self {
             config,
             client,
@@ -1386,7 +1395,7 @@ impl AgentSession {
             allow_session,
             approval_lock: Arc::new(AsyncMutex::new(())),
             last_prompt_tokens: initial_tokens,
-            touched_files: BTreeSet::new(),
+            touched_files,
             workspace_backend,
             live_trunk,
         })
@@ -1597,9 +1606,10 @@ impl AgentSession {
     }
 
     fn is_compacted_transcript(messages: &[StoredMessage]) -> bool {
-        messages
-            .first()
-            .is_some_and(|m| m.role == "user" && m.text.starts_with("Compacted session context:\n"))
+        messages.first().is_some_and(|m| {
+            m.is_compaction_handoff()
+                || (m.role == "user" && m.text.starts_with("Compacted session context:\n"))
+        })
     }
 
     fn recover_pending_rewind(
@@ -1808,6 +1818,7 @@ impl AgentSession {
         self.record = record.clone();
         self.persisted_revision = rev;
         self.last_prompt_tokens = 0;
+        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
         let mut st = self.live_trunk.lock().unwrap();
         st.continuation_pending = true;
         st.anchor = LiveTrunkAnchor {
@@ -1851,6 +1862,7 @@ impl AgentSession {
         self.record = candidate.clone();
         self.persisted_revision = candidate_rev;
         self.last_prompt_tokens = tokens;
+        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
         let mut st = self.live_trunk.lock().unwrap();
         st.continuation_pending = false;
         st.anchor = LiveTrunkAnchor {
@@ -2041,6 +2053,7 @@ impl AgentSession {
         self.record = candidate;
         self.persisted_revision = Some(new_revision);
         self.last_prompt_tokens = restored_tokens;
+        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         Ok(checkpoint)
     }
@@ -2195,7 +2208,7 @@ impl AgentSession {
                 denied,
             )
             .await?;
-        let (_, res) = results.remove(0);
+        let (_, res, _) = results.remove(0);
         Ok(res)
     }
 
@@ -2276,6 +2289,7 @@ impl AgentSession {
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
         }];
 
         let denied_flag = Arc::new(AtomicBool::new(false));
@@ -2329,6 +2343,7 @@ impl AgentSession {
                         tool_name: None,
                         is_error: false,
                         image_urls: Vec::new(),
+                        metadata: None,
                     });
                 }
             }
@@ -2418,6 +2433,7 @@ impl AgentSession {
                                 tool_name: None,
                                 is_error: false,
                                 image_urls: Vec::new(),
+                                metadata: None,
                             });
                         }
                     }
@@ -2513,6 +2529,7 @@ impl AgentSession {
                             tool_name: None,
                             is_error: false,
                             image_urls: Vec::new(),
+                            metadata: None,
                         });
                         if defer_lark_answer && !*cancel_rx.borrow() {
                             let lark_prompt =
@@ -2569,6 +2586,7 @@ impl AgentSession {
                                         tool_name: None,
                                         is_error: false,
                                         image_urls: Vec::new(),
+                                        metadata: None,
                                     });
                                     pending_transcript.push(StoredMessage {
                                         role: "assistant".into(),
@@ -2580,6 +2598,7 @@ impl AgentSession {
                                         tool_name: None,
                                         is_error: false,
                                         image_urls: Vec::new(),
+                                        metadata: None,
                                     });
                                 }
                                 SingleTurnOutcome::Steered => {
@@ -2621,6 +2640,7 @@ impl AgentSession {
                         tool_name: None,
                         is_error: false,
                         image_urls: Vec::new(),
+                        metadata: None,
                     });
 
                     // Detect cross-round identical tool-call loops without imposing arbitrary
@@ -2678,6 +2698,7 @@ impl AgentSession {
                                 tool_name: Some(card.name),
                                 is_error: true,
                                 image_urls: Vec::new(),
+                                metadata: None,
                             });
                         }
                         continue;
@@ -2687,8 +2708,10 @@ impl AgentSession {
                     let mut scout_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut audit_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut modify_calls: Vec<(ToolCallPart, String)> = Vec::new();
-                    let mut results_by_call_id: BTreeMap<String, (ToolCard, Vec<String>)> =
-                        BTreeMap::new();
+                    let mut results_by_call_id: BTreeMap<
+                        String,
+                        (ToolCard, Vec<String>, Option<StoredMessageMetadata>),
+                    > = BTreeMap::new();
 
                     for tc in &done.tool_calls {
                         match tc.name.as_str() {
@@ -2700,6 +2723,7 @@ impl AgentSession {
                                         (
                                             error_tool_card(tc, "Scout (invalid args)", err),
                                             Vec::new(),
+                                            None,
                                         ),
                                     );
                                 }
@@ -2712,6 +2736,7 @@ impl AgentSession {
                                         (
                                             error_tool_card(tc, "Audit (invalid args)", err),
                                             Vec::new(),
+                                            None,
                                         ),
                                     );
                                 }
@@ -2724,6 +2749,7 @@ impl AgentSession {
                                         (
                                             error_tool_card(tc, "Modify (invalid args)", err),
                                             Vec::new(),
+                                            None,
                                         ),
                                     );
                                 }
@@ -2740,6 +2766,7 @@ impl AgentSession {
                                             ),
                                         ),
                                         Vec::new(),
+                                        None,
                                     ),
                                 );
                             }
@@ -2775,7 +2802,9 @@ impl AgentSession {
                             Err(err) => break Err(err),
                         };
                         let elapsed = started.elapsed().as_millis() as u64;
-                        for ((tc, _), (_, res)) in scout_calls.into_iter().zip(batch_results) {
+                        for ((tc, _), (_, res, executed_commands)) in
+                            scout_calls.into_iter().zip(batch_results)
+                        {
                             let pin_counts = if res.image_pins.is_empty() {
                                 format!("{} pins", res.pins.len())
                             } else {
@@ -2792,6 +2821,13 @@ impl AgentSession {
                                 .into_iter()
                                 .map(|img| img.data_url)
                                 .collect();
+                            let metadata = (!executed_commands.is_empty()).then_some(
+                                StoredMessageMetadata {
+                                    modified_files: Vec::new(),
+                                    executed_commands,
+                                    compaction_handoff: None,
+                                },
+                            );
                             results_by_call_id.insert(
                                 tc.id.clone(),
                                 (
@@ -2807,6 +2843,7 @@ impl AgentSession {
                                         elapsed_ms: elapsed,
                                     },
                                     image_urls,
+                                    metadata,
                                 ),
                             );
                         }
@@ -2829,6 +2866,7 @@ impl AgentSession {
                                             "Skipped because the user sent mid-turn steering; re-evaluate after reading the user's message.".into(),
                                         ),
                                         Vec::new(),
+                                        None,
                                     ),
                                 );
                             }
@@ -2857,7 +2895,9 @@ impl AgentSession {
                                 Err(err) => break Err(err),
                             };
                             let elapsed = started.elapsed().as_millis() as u64;
-                            for ((tc, _), (_, res)) in audit_calls.into_iter().zip(batch_results) {
+                            for ((tc, _), (_, res, executed_commands)) in
+                                audit_calls.into_iter().zip(batch_results)
+                            {
                                 let pin_counts = if res.image_pins.is_empty() {
                                     format!("{} pins", res.pins.len())
                                 } else {
@@ -2874,6 +2914,13 @@ impl AgentSession {
                                     .into_iter()
                                     .map(|img| img.data_url)
                                     .collect();
+                                let metadata = (!executed_commands.is_empty()).then_some(
+                                    StoredMessageMetadata {
+                                        modified_files: Vec::new(),
+                                        executed_commands,
+                                        compaction_handoff: None,
+                                    },
+                                );
                                 results_by_call_id.insert(
                                     tc.id.clone(),
                                     (
@@ -2889,6 +2936,7 @@ impl AgentSession {
                                             elapsed_ms: elapsed,
                                         },
                                         image_urls,
+                                        metadata,
                                     ),
                                 );
                             }
@@ -2915,6 +2963,7 @@ impl AgentSession {
                                             "Skipped because the user sent mid-turn steering; re-evaluate after reading the user's message.".into(),
                                         ),
                                         Vec::new(),
+                                        None,
                                     ),
                                 );
                             }
@@ -2936,8 +2985,9 @@ impl AgentSession {
                                 Ok(cards) => cards,
                                 Err(err) => break Err(err),
                             };
-                            for (card, image_urls) in cards {
-                                results_by_call_id.insert(card.call_id.clone(), (card, image_urls));
+                            for (card, image_urls, metadata) in cards {
+                                results_by_call_id
+                                    .insert(card.call_id.clone(), (card, image_urls, metadata));
                             }
                         }
                     }
@@ -2950,14 +3000,15 @@ impl AgentSession {
                     // Emit tool results in original call order and feed them to the next round.
                     delta_messages = Vec::with_capacity(done.tool_calls.len());
                     for tc in &done.tool_calls {
-                        let (card, image_urls) = results_by_call_id.remove(&tc.id).unwrap_or_else(
-                            || {
+                        let (card, image_urls, metadata) = results_by_call_id
+                            .remove(&tc.id)
+                            .unwrap_or_else(|| {
                                 (
                                     error_tool_card(tc, "Cancelled", "tool call cancelled".into()),
                                     Vec::new(),
+                                    None,
                                 )
-                            },
-                        );
+                            });
                         if MAIN_ALLOWED_TOOLS.contains(&tc.name.as_str()) {
                             on_event(AgentEvent::ToolResult { card: card.clone() });
                             all_tool_cards.push(card.clone());
@@ -2984,6 +3035,7 @@ impl AgentSession {
                             tool_name: Some(card.name),
                             is_error: card.is_error,
                             image_urls,
+                            metadata,
                         });
                     }
                     // Any steers submitted while workers ran are drained at the top of the next
@@ -3084,7 +3136,7 @@ impl AgentSession {
         on_event: &mut F,
         approval: &dyn ApprovalHandler,
         denied_flag: Arc<AtomicBool>,
-    ) -> Result<Vec<(String, ScoutResult)>, HarnessError>
+    ) -> Result<Vec<(String, ScoutResult, Vec<StoredCommandRecord>)>, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
@@ -3231,7 +3283,8 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
             drop(ev_tx);
 
             let max_image_bytes = effective_max_image_bytes(self.capabilities.max_image_bytes);
-            let mut indexed: Vec<Option<(String, ScoutResult)>> = vec![None; chunk.len()];
+            let mut indexed: Vec<Option<(String, ScoutResult, Vec<StoredCommandRecord>)>> =
+                vec![None; chunk.len()];
             let mut succeeded = 0usize;
             loop {
                 tokio::select! {
@@ -3239,13 +3292,14 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                         on_event(ev);
                     }
                     Some((idx, call_id, question, outcome)) = futs.next() => {
-                        let (success, summary, raw_pins, raw_image_pins, deleted) = match outcome {
+                        let (success, summary, raw_pins, raw_image_pins, deleted, executed_commands) = match outcome {
                             WorkerRunOutcome::Finished(done) => (
                                 done.ret.success,
                                 done.ret.summary,
                                 done.ret.pins,
                                 done.ret.image_pins,
                                 done.deleted_continuations,
+                                done.executed_commands,
                             ),
                             WorkerRunOutcome::Cancelled { deleted_continuations } => (
                                 false,
@@ -3253,20 +3307,30 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                                 Vec::new(),
                                 Vec::new(),
                                 deleted_continuations,
+                                Vec::new(),
                             ),
-                            WorkerRunOutcome::TerminatedByUser { deleted_continuations } => (
+                            WorkerRunOutcome::TerminatedByUser {
+                                deleted_continuations,
+                                executed_commands,
+                            } => (
                                 false,
                                 "Worker terminated by user before completion.".to_owned(),
                                 Vec::new(),
                                 Vec::new(),
                                 deleted_continuations,
+                                executed_commands,
                             ),
-                            WorkerRunOutcome::Failed { message, deleted_continuations } => (
+                            WorkerRunOutcome::Failed {
+                                message,
+                                deleted_continuations,
+                                executed_commands,
+                            } => (
                                 false,
                                 format!("worker error: {message}"),
                                 Vec::new(),
                                 Vec::new(),
                                 deleted_continuations,
+                                executed_commands,
                             ),
                         };
                         if success {
@@ -3299,6 +3363,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                                 deleted_continuations: deleted,
                                 formatted,
                             },
+                            executed_commands,
                         ));
                     }
                     else => break,
@@ -3354,7 +3419,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
         on_event: &mut F,
         approval: &dyn ApprovalHandler,
         denied_flag: Arc<AtomicBool>,
-    ) -> Result<Vec<(ToolCard, Vec<String>)>, HarnessError>
+    ) -> Result<Vec<(ToolCard, Vec<String>, Option<StoredMessageMetadata>)>, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
@@ -3520,7 +3585,22 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     conflicts: Vec::new(),
                     summary: "terminated by user (uncommitted edits discarded)".into(),
                 });
-                for (tc, _) in chunk {
+                for ((tc, _), out_opt) in chunk.iter().zip(outcomes.into_iter()) {
+                    let executed_commands = match out_opt {
+                        Some(WorkerRunOutcome::Finished(done)) => done.executed_commands,
+                        Some(WorkerRunOutcome::TerminatedByUser { executed_commands, .. })
+                        | Some(WorkerRunOutcome::Failed { executed_commands, .. }) => {
+                            executed_commands
+                        }
+                        Some(WorkerRunOutcome::Cancelled { .. }) | None => Vec::new(),
+                    };
+                    let metadata = (!executed_commands.is_empty()).then_some(
+                        StoredMessageMetadata {
+                            modified_files: Vec::new(),
+                            executed_commands,
+                            compaction_handoff: None,
+                        },
+                    );
                     all_cards.push((
                         ToolCard {
                             call_id: tc.id.clone(),
@@ -3534,49 +3614,70 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                             elapsed_ms: elapsed,
                         },
                         Vec::new(),
+                        metadata,
                     ));
                 }
                 return Ok(all_cards);
             }
 
             // AND-join: merge ONLY workspaces whose worker reported `success == true`.
+            struct ParsedModifyWorker {
+                success: bool,
+                summary: String,
+                pins: Vec<CodePin>,
+                image_pins: Vec<ImagePin>,
+                executed_commands: Vec<StoredCommandRecord>,
+            }
             let mut successful_indices: Vec<usize> = Vec::new();
-            let mut parsed_workers: Vec<(bool, String, Vec<CodePin>, Vec<ImagePin>)> =
-                Vec::with_capacity(chunk.len());
+            let mut parsed_workers: Vec<ParsedModifyWorker> = Vec::with_capacity(chunk.len());
             for (idx, out_opt) in outcomes.into_iter().enumerate() {
-                let (success, summary, pins, image_pins) = match out_opt {
-                    Some(WorkerRunOutcome::Finished(done)) => (
-                        done.ret.success,
-                        done.ret.summary,
-                        done.ret.pins,
-                        done.ret.image_pins,
-                    ),
-                    Some(WorkerRunOutcome::Cancelled { .. }) => {
-                        (false, "cancelled".to_owned(), Vec::new(), Vec::new())
+                let parsed = match out_opt {
+                    Some(WorkerRunOutcome::Finished(done)) => ParsedModifyWorker {
+                        success: done.ret.success,
+                        summary: done.ret.summary,
+                        pins: done.ret.pins,
+                        image_pins: done.ret.image_pins,
+                        executed_commands: done.executed_commands,
+                    },
+                    Some(WorkerRunOutcome::Cancelled { .. }) => ParsedModifyWorker {
+                        success: false,
+                        summary: "cancelled".to_owned(),
+                        pins: Vec::new(),
+                        image_pins: Vec::new(),
+                        executed_commands: Vec::new(),
+                    },
+                    Some(WorkerRunOutcome::TerminatedByUser { executed_commands, .. }) => {
+                        ParsedModifyWorker {
+                            success: false,
+                            summary: "Worker terminated by user before completion.".to_owned(),
+                            pins: Vec::new(),
+                            image_pins: Vec::new(),
+                            executed_commands,
+                        }
                     }
-                    Some(WorkerRunOutcome::TerminatedByUser { .. }) => (
-                        false,
-                        "Worker terminated by user before completion.".to_owned(),
-                        Vec::new(),
-                        Vec::new(),
-                    ),
-                    Some(WorkerRunOutcome::Failed { message, .. }) => (
-                        false,
-                        format!("worker error: {message}"),
-                        Vec::new(),
-                        Vec::new(),
-                    ),
-                    None => (
-                        false,
-                        "worker exited without result".to_owned(),
-                        Vec::new(),
-                        Vec::new(),
-                    ),
+                    Some(WorkerRunOutcome::Failed {
+                        message,
+                        executed_commands,
+                        ..
+                    }) => ParsedModifyWorker {
+                        success: false,
+                        summary: format!("worker error: {message}"),
+                        pins: Vec::new(),
+                        image_pins: Vec::new(),
+                        executed_commands,
+                    },
+                    None => ParsedModifyWorker {
+                        success: false,
+                        summary: "worker exited without result".to_owned(),
+                        pins: Vec::new(),
+                        image_pins: Vec::new(),
+                        executed_commands: Vec::new(),
+                    },
                 };
-                if success {
+                if parsed.success {
                     successful_indices.push(idx);
                 }
-                parsed_workers.push((success, summary, pins, image_pins));
+                parsed_workers.push(parsed);
             }
 
             let merge_inputs: Vec<(String, &BranchWorkspace)> = successful_indices
@@ -3590,12 +3691,12 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             let hydrated_images_by_worker: Vec<_> = parsed_workers
                 .iter()
                 .enumerate()
-                .map(|(idx, (_, _, _, raw_image_pins))| {
+                .map(|(idx, parsed)| {
                     if self.capabilities.supports_vision {
                         hydrate_image_pins_in_workspace(
                             &self.config.repo_root,
                             Some(workspaces[idx].upper_dir()),
-                            raw_image_pins,
+                            &parsed.image_pins,
                             max_image_bytes,
                         )
                     } else {
@@ -3618,14 +3719,53 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 .map(|c| c.rel_path.clone())
                 .collect();
 
+            let primary_modified_edits: Vec<StoredFileEdit> = {
+                let mut edits: Vec<StoredFileEdit> = merged
+                    .diff
+                    .files
+                    .iter()
+                    .map(|f| StoredFileEdit {
+                        path: f.rel_path.clone(),
+                        op: format!("modify (+{} -{})", f.added_lines, f.removed_lines),
+                    })
+                    .collect();
+                let seen: HashSet<&str> = edits.iter().map(|e| e.path.as_str()).collect();
+                let extra: Vec<StoredFileEdit> = merged
+                    .modified_paths
+                    .iter()
+                    .filter(|p| !seen.contains(p.as_str()))
+                    .map(|p| StoredFileEdit {
+                        path: p.clone(),
+                        op: "modify".into(),
+                    })
+                    .collect();
+                edits.extend(extra);
+                edits
+            };
+            let sibling_modified_edits: Vec<StoredFileEdit> = merged
+                .modified_paths
+                .iter()
+                .map(|p| StoredFileEdit {
+                    path: p.clone(),
+                    op: "modify (merged)".into(),
+                })
+                .collect();
+
             let elapsed = started.elapsed().as_millis() as u64;
             let primary_success_idx = successful_indices.first().copied();
 
-            for (idx, ((tc, _), ((success, summary, raw_pins, _), hydrated_images))) in chunk
+            for (idx, ((tc, _), (parsed, hydrated_images))) in chunk
                 .iter()
                 .zip(parsed_workers.into_iter().zip(hydrated_images_by_worker))
                 .enumerate()
             {
+                let ParsedModifyWorker {
+                    success,
+                    summary,
+                    pins: raw_pins,
+                    executed_commands,
+                    ..
+                } = parsed;
                 let hydrated = hydrate_pins(&self.config.repo_root, &raw_pins);
                 let mut content = format!("success: {success}\nSummary: {}", summary.trim());
                 content.push_str(&format_pins_block(&hydrated.pins, hydrated.dropped));
@@ -3679,6 +3819,19 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     .into_iter()
                     .map(|img| img.data_url)
                     .collect();
+                let modified_files = if !success {
+                    Vec::new()
+                } else if primary_success_idx == Some(idx) {
+                    primary_modified_edits.clone()
+                } else {
+                    sibling_modified_edits.clone()
+                };
+                let meta = StoredMessageMetadata {
+                    modified_files,
+                    executed_commands,
+                    compaction_handoff: None,
+                };
+                let metadata = (!meta.is_empty()).then_some(meta);
 
                 all_cards.push((
                     ToolCard {
@@ -3694,6 +3847,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                         elapsed_ms: elapsed,
                     },
                     image_urls,
+                    metadata,
                 ));
             }
 
@@ -3732,6 +3886,8 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
     async fn execute_compaction_pass(
         &self,
         split_idx: usize,
+        before_tokens: u64,
+        max_len: f64,
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<CompactionPassOutcome, HarnessError> {
         let evicted = &self.record.transcript_fallback[..split_idx];
@@ -3763,16 +3919,15 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             self.config.compaction_thinking_token_budget,
             self.capabilities.default_max_tokens,
         );
+        let system_prompt = Self::main_system_prompt_text(&self.config, &self.capabilities);
+        let session_tools = Self::session_tools(&self.capabilities);
 
         let build_turn_inputs = |budget: Option<u32>| {
             let constraint = strict_tools_active
                 .then(|| build_compaction_answer_constraint(&effective_touched_files));
             if is_partial {
                 let mut msgs = Vec::with_capacity(evicted.len() + 2);
-                msgs.push(text_message(
-                    Role::System,
-                    &Self::main_system_prompt_text(&self.config, &self.capabilities),
-                ));
+                msgs.push(text_message(Role::System, &system_prompt));
                 for stored in evicted {
                     msgs.push(stored_to_proto_message(stored));
                 }
@@ -3782,7 +3937,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     msgs,
                     constraint,
                     SingleTurnOverrides {
-                        tools: Self::session_tools(&self.capabilities),
+                        tools: session_tools.clone(),
                         cache_salt: self.record.session_id.clone(),
                         thinking_token_budget: budget,
                         ephemeral_prefix_cache: true,
@@ -3803,10 +3958,88 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             }
         };
 
-        let (summary_parent_id, summary_delta_messages, constraint, overrides) =
+        let (mut summary_parent_id, mut summary_delta_messages, mut constraint, mut overrides) =
             build_turn_inputs(thinking_budget);
 
-        let outcome = match self
+        // Before sending a partial compaction replay over gRPC, verify that both the evicted
+        // `StartTurn` frame and the retained `CreateContinuationRequest` fit within the client's
+        // gRPC message size limit. Large images accumulated across separate tool results can push
+        // either replay frame past `MAX_GRPC_MESSAGE_BYTES`, whereas the parented full-history
+        // pass refers to the existing trunk by continuation ID and replays no images.
+        let mut cached_retained_proto: Option<Vec<ConversationMessage>> = None;
+        if is_partial {
+            let probe_start = SessionClientEvent {
+                event: Some(session_client_event::Event::Start(StartTurn {
+                    parent_continuation_id: summary_parent_id,
+                    delta_messages: summary_delta_messages,
+                    tools: overrides.tools,
+                    tool_choice: strict_tools_active.then(|| allowed_tool_choice(&[], false)),
+                    parallel_tool_calls: false,
+                    answer_constraint: constraint,
+                    sampling: None,
+                    core_parameters: BTreeMap::new().into_iter().collect(),
+                    cache_salt: overrides.cache_salt,
+                    continue_final_message: String::new(),
+                    max_output_tokens: None,
+                    thinking_token_budget: overrides.thinking_token_budget,
+                    require_exact_prefix: false,
+                    reasoning_effort: self.config.reasoning_effort.clone(),
+                    ephemeral_prefix_cache: overrides.ephemeral_prefix_cache,
+                })),
+            };
+            let start_event_len = probe_start.encoded_len();
+            if start_event_len > MAX_GRPC_MESSAGE_BYTES {
+                return Ok(CompactionPassOutcome::FallbackToFull(
+                    HarnessError::Client(ClientError::Grpc(tonic::Status::out_of_range(format!(
+                        "partial compaction summary replay ({start_event_len} bytes) exceeds gRPC limit ({MAX_GRPC_MESSAGE_BYTES} bytes)"
+                    )))),
+                ));
+            }
+            let Some(session_client_event::Event::Start(start)) = probe_start.event else {
+                unreachable!()
+            };
+            summary_parent_id = start.parent_continuation_id;
+            summary_delta_messages = start.delta_messages;
+            constraint = start.answer_constraint;
+            overrides = SingleTurnOverrides {
+                tools: start.tools,
+                cache_salt: start.cache_salt,
+                thinking_token_budget: start.thinking_token_budget,
+                ephemeral_prefix_cache: start.ephemeral_prefix_cache,
+            };
+
+            let mut retained_probe = Vec::with_capacity(1 + retained.len());
+            retained_probe.push(text_message(Role::System, &system_prompt));
+            for stored in retained {
+                retained_probe.push(stored_to_proto_message(stored));
+            }
+            let probe_create = CreateContinuationRequest {
+                messages: retained_probe,
+                tools: session_tools.clone(),
+                core_parameters: BTreeMap::new().into_iter().collect(),
+                cache_salt: self.record.session_id.clone(),
+                prefill: true,
+                reasoning_effort: self.config.reasoning_effort.clone(),
+            };
+            let retained_req_len = probe_create.encoded_len();
+            // Reserve space for the forthcoming summary handoff plus deterministic ledger so we
+            // skip an unusable partial summary LLM call before sending it.
+            let min_handoff_headroom = MAX_DETERMINISTIC_LEDGER_BYTES + 16 * 1024;
+            if retained_req_len.saturating_add(min_handoff_headroom) > MAX_GRPC_MESSAGE_BYTES {
+                return Ok(CompactionPassOutcome::FallbackToFull(
+                    HarnessError::Client(ClientError::Grpc(tonic::Status::out_of_range(format!(
+                        "partial compaction retained replay ({retained_req_len} bytes) exceeds gRPC limit ({MAX_GRPC_MESSAGE_BYTES} bytes)"
+                    )))),
+                ));
+            }
+            let mut probe_msgs = probe_create.messages;
+            if !probe_msgs.is_empty() {
+                probe_msgs.remove(0);
+            }
+            cached_retained_proto = Some(probe_msgs);
+        }
+
+        let first_attempt = self
             .stream_single_turn(
                 &summary_parent_id,
                 summary_delta_messages,
@@ -3822,9 +4055,10 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 &mut |_| {},
                 false,
             )
-            .await
-        {
-            Ok(outcome) => outcome,
+            .await;
+
+        let turn_result = match first_attempt {
+            Ok(outcome) => Ok(outcome),
             Err(HarnessError::Session {
                 ref code,
                 ref message,
@@ -3849,7 +4083,15 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     &mut |_| {},
                     false,
                 )
-                .await?
+                .await
+            }
+            Err(err) => Err(err),
+        };
+
+        let outcome = match turn_result {
+            Ok(outcome) => outcome,
+            Err(err) if is_partial && is_partial_fallback_error(&err) => {
+                return Ok(CompactionPassOutcome::FallbackToFull(err));
             }
             Err(err) => return Err(err),
         };
@@ -3857,11 +4099,6 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         let SingleTurnOutcome::Completed(done) = outcome else {
             return Ok(CompactionPassOutcome::Cancelled);
         };
-        let handoff = format_compaction_handoff_with_ledger(
-            &done.text,
-            &effective_touched_files,
-            (!ledger.is_empty()).then_some(&ledger),
-        );
         if !done.continuation_id.is_empty() {
             let _ = self
                 .client
@@ -3871,41 +4108,98 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 )
                 .await;
         }
-
-        let mut fresh_messages = Vec::with_capacity(2 + retained.len());
-        fresh_messages.push(text_message(
-            Role::System,
-            &Self::main_system_prompt_text(&self.config, &self.capabilities),
-        ));
-        fresh_messages.push(text_message(Role::User, &handoff));
-        for stored in retained {
-            fresh_messages.push(stored_to_proto_message(stored));
+        if !is_usable_compaction_summary(&done.text, &done.finish_reason) {
+            return Ok(CompactionPassOutcome::UnusableSummary {
+                finish_reason: done.finish_reason,
+            });
         }
 
-        let fresh = match self
-            .client
-            .create_continuation(CreateContinuationRequest {
+        let handoff = format_compaction_handoff_with_ledger(
+            &done.text,
+            &effective_touched_files,
+            (!ledger.is_empty()).then_some(&ledger),
+        );
+
+        let build_create_request = |handoff_text: &str, retained_proto: Option<Vec<ConversationMessage>>| {
+            let mut fresh_messages = Vec::with_capacity(2 + retained.len());
+            fresh_messages.push(text_message(Role::System, &system_prompt));
+            fresh_messages.push(text_message(Role::User, handoff_text));
+            if let Some(cached) = retained_proto {
+                fresh_messages.extend(cached);
+            } else {
+                for stored in retained {
+                    fresh_messages.push(stored_to_proto_message(stored));
+                }
+            }
+            CreateContinuationRequest {
                 messages: fresh_messages,
-                tools: Self::session_tools(&self.capabilities),
+                tools: session_tools.clone(),
                 core_parameters: BTreeMap::new().into_iter().collect(),
                 cache_salt: self.record.session_id.clone(),
                 prefill: true,
                 reasoning_effort: self.config.reasoning_effort.clone(),
-            })
-            .await
-        {
+            }
+        };
+
+        let fresh_request = build_create_request(&handoff, cached_retained_proto.take());
+        if is_partial && fresh_request.encoded_len() > MAX_GRPC_MESSAGE_BYTES {
+            return Ok(CompactionPassOutcome::FallbackToFull(
+                HarnessError::Client(ClientError::Grpc(tonic::Status::out_of_range(format!(
+                    "partial compaction create request ({} bytes) exceeds gRPC limit ({MAX_GRPC_MESSAGE_BYTES} bytes)",
+                    fresh_request.encoded_len()
+                )))),
+            ));
+        }
+
+        let fresh = match self.client.create_continuation(fresh_request).await {
             Ok(fresh) => fresh,
             Err(ClientError::Grpc(status))
-                if is_partial && status.code() == tonic::Code::InvalidArgument =>
+                if is_partial
+                    && matches!(
+                        status.code(),
+                        tonic::Code::InvalidArgument | tonic::Code::OutOfRange
+                    ) =>
             {
-                return Ok(CompactionPassOutcome::ContextExceeded(
+                return Ok(CompactionPassOutcome::FallbackToFull(
                     HarnessError::Client(ClientError::Grpc(status)),
                 ));
             }
             Err(err) => return Err(err.into()),
         };
 
-        Ok(CompactionPassOutcome::Created { handoff, fresh })
+        let has_headroom = |tokens: u64| {
+            tokens < before_tokens
+                && (tokens as f64) / max_len < self.config.compaction_threshold
+        };
+        if !is_partial && !ledger.is_empty() && !has_headroom(fresh.consumed_tokens) {
+            // The deterministic ledger appended up to 2,400 bytes after summarization; retry the
+            // full-history continuation once without the rendered ledger text so a tight context
+            // window can still reclaim headroom when the summary itself fits.
+            let _ = self
+                .client
+                .delete_continuation_evicting(
+                    fresh.continuation_id,
+                    self.record.continuation_id.clone(),
+                )
+                .await;
+            let trimmed_handoff =
+                format_compaction_handoff_with_ledger(&done.text, &effective_touched_files, None);
+            let trimmed_fresh = self
+                .client
+                .create_continuation(build_create_request(&trimmed_handoff, None))
+                .await?;
+            return Ok(CompactionPassOutcome::Created {
+                handoff: trimmed_handoff,
+                ledger,
+                fresh: trimmed_fresh,
+            });
+        }
+
+        Ok(CompactionPassOutcome::Created {
+            handoff,
+            ledger,
+            fresh,
+        })
     }
 
     async fn compact_if_needed<F>(
@@ -3925,6 +4219,10 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             return Ok(());
         }
         let before_tokens = self.last_prompt_tokens;
+        let has_headroom = |tokens: u64| {
+            tokens < before_tokens
+                && (tokens as f64) / max_len < self.config.compaction_threshold
+        };
 
         let initial_split_idx = split_compaction_transcript(
             &self.record.transcript_fallback,
@@ -3933,18 +4231,18 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         let initial_is_partial =
             initial_split_idx > 0 && initial_split_idx < self.record.transcript_fallback.len();
 
-        let (split_idx, handoff, fresh) = if initial_is_partial {
+        let partial_selected = if initial_is_partial {
             match self
-                .execute_compaction_pass(initial_split_idx, cancel_rx)
+                .execute_compaction_pass(initial_split_idx, before_tokens, max_len, cancel_rx)
                 .await?
             {
                 CompactionPassOutcome::Cancelled => return Ok(()),
-                CompactionPassOutcome::Created { handoff, fresh }
-                    if fresh.consumed_tokens < before_tokens
-                        && (fresh.consumed_tokens as f64) / max_len
-                            < self.config.compaction_threshold =>
-                {
-                    (initial_split_idx, handoff, fresh)
+                CompactionPassOutcome::Created {
+                    handoff,
+                    ledger,
+                    fresh,
+                } if has_headroom(fresh.consumed_tokens) => {
+                    Some((initial_split_idx, handoff, ledger, fresh))
                 }
                 CompactionPassOutcome::Created { fresh, .. } => {
                     // Partial compaction did not reclaim enough headroom below
@@ -3957,37 +4255,63 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                             self.record.continuation_id.clone(),
                         )
                         .await;
-                    let full_split = self.record.transcript_fallback.len();
-                    match self.execute_compaction_pass(full_split, cancel_rx).await? {
-                        CompactionPassOutcome::Cancelled => return Ok(()),
-                        CompactionPassOutcome::Created { handoff, fresh } => {
-                            (full_split, handoff, fresh)
-                        }
-                        CompactionPassOutcome::ContextExceeded(err) => return Err(err),
-                    }
+                    None
                 }
-                CompactionPassOutcome::ContextExceeded(_) => {
-                    let full_split = self.record.transcript_fallback.len();
-                    match self.execute_compaction_pass(full_split, cancel_rx).await? {
-                        CompactionPassOutcome::Cancelled => return Ok(()),
-                        CompactionPassOutcome::Created { handoff, fresh } => {
-                            (full_split, handoff, fresh)
-                        }
-                        CompactionPassOutcome::ContextExceeded(err) => return Err(err),
-                    }
-                }
+                CompactionPassOutcome::FallbackToFull(_)
+                | CompactionPassOutcome::UnusableSummary { .. } => None,
             }
         } else {
-            let full_split = self.record.transcript_fallback.len();
-            match self.execute_compaction_pass(full_split, cancel_rx).await? {
-                CompactionPassOutcome::Cancelled => return Ok(()),
-                CompactionPassOutcome::Created { handoff, fresh } => (full_split, handoff, fresh),
-                CompactionPassOutcome::ContextExceeded(err) => return Err(err),
+            None
+        };
+
+        let (split_idx, handoff, ledger, fresh) = match partial_selected {
+            Some(selected) => selected,
+            None => {
+                let full_split = self.record.transcript_fallback.len();
+                match self
+                    .execute_compaction_pass(full_split, before_tokens, max_len, cancel_rx)
+                    .await?
+                {
+                    CompactionPassOutcome::Cancelled => return Ok(()),
+                    CompactionPassOutcome::Created {
+                        handoff,
+                        ledger,
+                        fresh,
+                    } if has_headroom(fresh.consumed_tokens) => {
+                        (full_split, handoff, ledger, fresh)
+                    }
+                    CompactionPassOutcome::Created { fresh, .. } => {
+                        let _ = self
+                            .client
+                            .delete_continuation_evicting(
+                                fresh.continuation_id,
+                                self.record.continuation_id.clone(),
+                            )
+                            .await;
+                        on_event(AgentEvent::Warning {
+                            message: format!(
+                                "Context compaction skipped: compacted continuation ({} tokens) did not reclaim headroom below {} tokens and {:.0}% threshold; preserving existing session history.",
+                                fresh.consumed_tokens,
+                                before_tokens,
+                                self.config.compaction_threshold * 100.0
+                            ),
+                        });
+                        return Ok(());
+                    }
+                    CompactionPassOutcome::UnusableSummary { finish_reason } => {
+                        on_event(AgentEvent::Warning {
+                            message: format!(
+                                "Context compaction skipped: summarization returned an unusable summary (finish_reason={finish_reason}); preserving existing session history."
+                            ),
+                        });
+                        return Ok(());
+                    }
+                    CompactionPassOutcome::FallbackToFull(err) => return Err(err),
+                }
             }
         };
 
-        let retained_owned: Vec<StoredMessage> =
-            self.record.transcript_fallback[split_idx..].to_vec();
+        let retained_owned = self.record.transcript_fallback.split_off(split_idx);
         self.record.continuation_id = fresh.continuation_id;
         self.record.model_id = self.capabilities.model_id.clone();
         self.record.prefix_fingerprint = Some(Self::prefix_fingerprint(
@@ -4004,6 +4328,11 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: Some(StoredMessageMetadata {
+                modified_files: Vec::new(),
+                executed_commands: Vec::new(),
+                compaction_handoff: Some(ledger.to_stored()),
+            }),
         });
         new_transcript.extend(retained_owned);
         self.record.transcript_fallback = new_transcript;
@@ -4280,13 +4609,33 @@ struct SingleTurnOverrides {
     ephemeral_prefix_cache: bool,
 }
 
+fn is_partial_fallback_error(err: &HarnessError) -> bool {
+    match err {
+        HarnessError::Session { code, .. } => code == "context_length_exceeded",
+        HarnessError::Client(ClientError::Grpc(status)) => {
+            status.code() == tonic::Code::OutOfRange
+        }
+        // When a partial replay `StartTurn` exceeds a server's `max_decoding_message_size` below
+        // `MAX_GRPC_MESSAGE_BYTES` (for example Helios's 16 MiB floor), the server terminates the
+        // bidi stream on inbound decode failure before sending `TurnStarted`, surfacing as
+        // `StreamClosedEarly`. Retrying once with the tiny parented full-history `StartTurn`
+        // recovers transparently while still propagating a real server outage.
+        HarnessError::StreamClosedEarly => true,
+        _ => false,
+    }
+}
+
 enum CompactionPassOutcome {
     Cancelled,
     Created {
         handoff: String,
+        ledger: RemovedStepLedger,
         fresh: proto::ContinuationInfo,
     },
-    ContextExceeded(HarnessError),
+    FallbackToFull(HarnessError),
+    UnusableSummary {
+        finish_reason: String,
+    },
 }
 
 struct SingleTurnCompleted {
@@ -4345,15 +4694,22 @@ impl WorkerExecContext {
 struct WorkerFinished {
     ret: WorkerReturn,
     deleted_continuations: usize,
+    executed_commands: Vec<StoredCommandRecord>,
 }
 
 enum WorkerRunOutcome {
     Finished(WorkerFinished),
-    Cancelled { deleted_continuations: usize },
-    TerminatedByUser { deleted_continuations: usize },
+    Cancelled {
+        deleted_continuations: usize,
+    },
+    TerminatedByUser {
+        deleted_continuations: usize,
+        executed_commands: Vec<StoredCommandRecord>,
+    },
     Failed {
         message: String,
         deleted_continuations: usize,
+        executed_commands: Vec<StoredCommandRecord>,
     },
 }
 
@@ -4713,6 +5069,7 @@ async fn run_single_worker(
     let mut disallowed_tool_hits: usize = 0;
     let mut progress_guard = WorkerProgressGuard::default();
     let mut worker_steer_cursor = ctx.initial_steer_cursor;
+    let mut executed_commands: Vec<StoredCommandRecord> = Vec::new();
 
     let final_return = loop {
         if *ctx.cancel_rx.borrow() {
@@ -4737,6 +5094,7 @@ async fn run_single_worker(
             .await;
             return WorkerRunOutcome::TerminatedByUser {
                 deleted_continuations: deleted,
+                executed_commands,
             };
         }
 
@@ -4831,6 +5189,7 @@ async fn run_single_worker(
                 .await;
                 return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
+                    executed_commands,
                 };
             }
             Ok(WorkerTurnOutcome::LoopDetected {
@@ -4886,6 +5245,7 @@ async fn run_single_worker(
                 return WorkerRunOutcome::Failed {
                     message: err.to_string(),
                     deleted_continuations: deleted,
+                    executed_commands,
                 };
             }
         };
@@ -5124,6 +5484,7 @@ async fn run_single_worker(
                 .await;
                 return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
+                    executed_commands,
                 };
             }
 
@@ -5478,6 +5839,12 @@ async fn run_single_worker(
                 model_content.push_str(notice);
                 model_is_error = true;
             }
+            if tc.name == "shell" {
+                let cmd = extract_json_string_field(&tc.arguments_json, "command")
+                    .unwrap_or_else(|| "shell".into());
+                let status = summarize_command_outcome(&model_content, model_is_error);
+                record_worker_command(&mut executed_commands, cmd, status);
+            }
 
             let card = ToolCard {
                 call_id: tc.id.clone(),
@@ -5550,6 +5917,7 @@ async fn run_single_worker(
                 .await;
                 return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
+                    executed_commands,
                 };
             }
 
@@ -5615,6 +5983,7 @@ async fn run_single_worker(
     WorkerRunOutcome::Finished(WorkerFinished {
         ret: final_return,
         deleted_continuations: deleted,
+        executed_commands,
     })
 }
 

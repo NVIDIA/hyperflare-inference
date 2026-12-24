@@ -19,7 +19,9 @@ pub use crate::grammar::{
     build_worker_return_schema,
 };
 use crate::{
-    session_store::StoredMessage,
+    session_store::{
+        StoredCommandRecord, StoredCompactionLedger, StoredFileEdit, StoredMessage,
+    },
     tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin, format_binary_size},
     workspace::{MergeConflict, WorkspaceDiff},
 };
@@ -38,6 +40,8 @@ pub const DEFAULT_COMPACTION_THINKING_TOKEN_BUDGET: u32 = 256;
 pub const MAX_COMPACTION_THINKING_TOKEN_BUDGET: u32 = 1024;
 /// Maximum byte length of the formatted deterministic removed-step ledger appended to a handoff.
 pub const MAX_DETERMINISTIC_LEDGER_BYTES: usize = 2_400;
+/// Maximum number of shell commands recorded per worker execution onto the outer tool result.
+pub(crate) const MAX_WORKER_COMMANDS_RECORDED: usize = 16;
 /// Leading header emitted by [`format_compaction_handoff`] and recognized on multi-round compaction.
 pub const COMPACTION_HANDOFF_HEADER: &str = "Compacted session context:";
 /// Section header emitted by [`RemovedStepLedger::format_bounded`].
@@ -450,6 +454,53 @@ impl RemovedStepLedger {
             && self.user_requests.is_empty()
     }
 
+    /// Converts this ledger into a bounded, harness-owned [`StoredCompactionLedger`] persisted on
+    /// the compaction handoff message for multi-round carry-forward without reparsing display text.
+    pub fn to_stored(&self) -> StoredCompactionLedger {
+        const MAX_STORED_MODIFIED_FILES: usize = 256;
+        const MAX_STORED_READ_FILES: usize = 64;
+        const MAX_STORED_COMMANDS: usize = 32;
+
+        // Prioritize failed commands before passing commands when bounding stored history.
+        let mut stored_commands: Vec<StoredCommandRecord> = Vec::new();
+        for cmd in &self.commands {
+            if cmd.status.starts_with("FAILED") && stored_commands.len() < MAX_STORED_COMMANDS {
+                stored_commands.push(StoredCommandRecord {
+                    command: cmd.command.clone(),
+                    status: cmd.status.clone(),
+                });
+            }
+        }
+        for cmd in &self.commands {
+            if !cmd.status.starts_with("FAILED") && stored_commands.len() < MAX_STORED_COMMANDS {
+                stored_commands.push(StoredCommandRecord {
+                    command: cmd.command.clone(),
+                    status: cmd.status.clone(),
+                });
+            }
+        }
+
+        StoredCompactionLedger {
+            modified_files: self
+                .modified_files
+                .iter()
+                .take(MAX_STORED_MODIFIED_FILES)
+                .map(|e| StoredFileEdit {
+                    path: e.path.clone(),
+                    op: e.op.clone(),
+                })
+                .collect(),
+            read_files: self
+                .read_files
+                .iter()
+                .take(MAX_STORED_READ_FILES)
+                .cloned()
+                .collect(),
+            commands: stored_commands,
+            user_requests: self.user_requests.iter().take(8).cloned().collect(),
+        }
+    }
+
     /// Formats the ledger into deterministic Markdown-free plain text bounded to at most
     /// `max_bytes` UTF-8 bytes, prioritizing modified files and failed commands first.
     pub fn format_bounded(&self, max_bytes: usize) -> String {
@@ -515,30 +566,28 @@ impl RemovedStepLedger {
             if rows.is_empty() {
                 continue;
             }
-            let remaining_after_first = total_rows.saturating_sub(emitted_rows + omitted + 1);
-            let first_reserve = if remaining_after_first > 0 || omitted > 0 {
-                FOOTER_RESERVE
-            } else {
-                0
-            };
-            if out.len() + title.len() + rows[0].len() + first_reserve > max_bytes {
-                omitted += rows.len();
-                continue;
-            }
-            out.push_str(title);
-            for (idx, row) in rows.iter().enumerate() {
+            let mut section_header_written = false;
+            for row in rows {
                 let remaining_after = total_rows.saturating_sub(emitted_rows + omitted + 1);
                 let reserve = if remaining_after > 0 || omitted > 0 {
                     FOOTER_RESERVE
                 } else {
                     0
                 };
-                if out.len() + row.len() + reserve <= max_bytes {
-                    out.push_str(row);
+                let prefix_len = if section_header_written {
+                    0
+                } else {
+                    title.len()
+                };
+                if out.len() + prefix_len + row.len() + reserve <= max_bytes {
+                    if !section_header_written {
+                        out.push_str(title);
+                        section_header_written = true;
+                    }
+                    out.push_str(&row);
                     emitted_rows += 1;
                 } else {
-                    omitted += rows.len() - idx;
-                    break;
+                    omitted += 1;
                 }
             }
         }
@@ -553,6 +602,37 @@ impl RemovedStepLedger {
         debug_assert!(out.len() <= max_bytes);
         out
     }
+}
+
+/// Records one sanitized worker shell command into a bounded list, preserving failures over
+/// passing commands when the per-worker cap is reached.
+pub(crate) fn record_worker_command(
+    records: &mut Vec<StoredCommandRecord>,
+    command: String,
+    status: String,
+) {
+    let cmd = sanitize_ledger_line(&command, 80);
+    let st = sanitize_ledger_line(&status, 96);
+    if cmd.is_empty() {
+        return;
+    }
+    if records.iter().any(|r| r.command == cmd && r.status == st) {
+        return;
+    }
+    let is_failure = st.starts_with("FAILED");
+    if records.len() >= MAX_WORKER_COMMANDS_RECORDED {
+        if let Some(pos) = records.iter().position(|r| !r.status.starts_with("FAILED")) {
+            records.remove(pos);
+        } else if is_failure {
+            records.remove(0);
+        } else {
+            return;
+        }
+    }
+    records.push(StoredCommandRecord {
+        command: cmd,
+        status: st,
+    });
 }
 
 /// Clamps `compaction_keep_recent_ratio` into `[0.0, 0.85]`, returning
@@ -710,18 +790,17 @@ pub fn split_compaction_transcript(messages: &[StoredMessage], keep_recent_ratio
 }
 
 fn is_prior_handoff_only(slice: &[StoredMessage]) -> bool {
-    !slice.is_empty()
-        && slice.iter().all(|m| {
-            m.role == "user" && m.text.trim_start().starts_with(COMPACTION_HANDOFF_HEADER)
-        })
+    !slice.is_empty() && slice.iter().all(StoredMessage::is_compaction_handoff)
 }
 
 /// Mechanically extracts a zero-LLM [`RemovedStepLedger`] from the evicted transcript prefix.
 ///
-/// Captures modified files, inspected/read files, executed commands (with exit status or failure
-/// signals), and bounded evicted user requests without invoking the language model. Previously
-/// compacted handoffs inside `evicted` have their structured file/command facts carried forward in
-/// deduplicated form without nesting headers or growing unboundedly.
+/// Captures verified file modifications (exclusively from harness-owned structured metadata and
+/// verified `edit`/`write` calls), inspected/read files, executed commands (including worker shell
+/// commands persisted on outer `scout`/`audit`/`modify` results), and bounded evicted user
+/// requests without invoking the language model. Previously compacted handoffs carrying structured
+/// harness metadata have their file/command facts carried forward without reparsing display text;
+/// unmarked user or tool display text is never promoted into verified edit metadata.
 pub fn extract_removed_step_ledger(
     evicted: &[StoredMessage],
     retained: &[StoredMessage],
@@ -753,8 +832,11 @@ pub fn extract_removed_step_ledger(
     };
 
     let mut push_request = |raw: &str| {
+        if user_requests.len() >= 8 {
+            return;
+        }
         let cleaned = sanitize_ledger_line(raw, 120);
-        if !cleaned.is_empty() && request_seen.insert(cleaned.clone()) && user_requests.len() < 8 {
+        if !cleaned.is_empty() && request_seen.insert(cleaned.clone()) {
             user_requests.push(cleaned);
         }
     };
@@ -776,7 +858,7 @@ pub fn extract_removed_step_ledger(
         }
     }
 
-    // Pass 2: inspect tool results and user messages (including prior compaction handoffs).
+    // Pass 2: inspect tool results and user messages (including structured prior handoffs).
     for msg in evicted {
         match msg.role.as_str() {
             "tool" => {
@@ -791,6 +873,12 @@ pub fn extract_removed_step_ledger(
                     .or_else(|| paired.map(|(n, _)| n))
                     .unwrap_or("");
                 let args_json = paired.map(|(_, a)| a).unwrap_or("");
+
+                if let Some(meta) = &msg.metadata {
+                    for rec in &meta.executed_commands {
+                        push_command(rec.command.clone(), rec.status.clone());
+                    }
+                }
 
                 match tool_name {
                     "edit" | "write" => {
@@ -807,19 +895,31 @@ pub fn extract_removed_step_ledger(
                                 format!("{tool_name}: {target}"),
                                 format!("FAILED: {reason}"),
                             );
+                        } else if let Some(meta) =
+                            msg.metadata.as_ref().filter(|m| !m.modified_files.is_empty())
+                        {
+                            for edit in &meta.modified_files {
+                                if is_valid_ledger_edit_op(&edit.op)
+                                    && let Some(path) = normalize_ledger_path(&edit.path)
+                                {
+                                    modified_map.insert(path, edit.op.clone());
+                                }
+                            }
                         } else if let Some(path) = extract_json_path(args_json) {
                             modified_map.insert(path, tool_name.to_owned());
-                        } else {
-                            for path in extract_diff_paths(&msg.text) {
-                                modified_map.insert(path, tool_name.to_owned());
-                            }
                         }
                     }
                     "modify" => {
                         let failed = msg.is_error || msg.text.starts_with("success: false");
-                        if !failed {
-                            for (path, op) in extract_modify_changed_files(&msg.text) {
-                                modified_map.insert(path, op);
+                        if !failed
+                            && let Some(meta) = &msg.metadata
+                        {
+                            for edit in &meta.modified_files {
+                                if is_valid_ledger_edit_op(&edit.op)
+                                    && let Some(path) = normalize_ledger_path(&edit.path)
+                                {
+                                    modified_map.insert(path, edit.op.clone());
+                                }
                             }
                         }
                         if !msg.is_error {
@@ -861,8 +961,16 @@ pub fn extract_removed_step_ledger(
                     }
                     _ => {
                         if !msg.is_error {
-                            for path in extract_diff_paths(&msg.text) {
-                                modified_map.entry(path).or_insert_with(|| "patch".into());
+                            if let Some(meta) = &msg.metadata {
+                                for edit in &meta.modified_files {
+                                    if is_valid_ledger_edit_op(&edit.op)
+                                        && let Some(path) = normalize_ledger_path(&edit.path)
+                                    {
+                                        modified_map
+                                            .entry(path)
+                                            .or_insert_with(|| edit.op.clone());
+                                    }
+                                }
                             }
                             for path in extract_hydrated_pin_paths(&msg.text) {
                                 read_set.insert(path);
@@ -872,24 +980,44 @@ pub fn extract_removed_step_ledger(
                 }
             }
             "user" => {
-                let trimmed = msg.text.trim_start();
-                if trimmed.starts_with(COMPACTION_HANDOFF_HEADER) {
-                    ingest_prior_handoff(
-                        trimmed,
-                        touched_files,
-                        &mut modified_map,
-                        &mut read_set,
-                        &mut push_command,
-                        &mut push_request,
-                    );
-                } else if trimmed.contains("[OUTPUT FORMAT]")
-                    && trimmed.contains("Summarize our session so far")
+                if let Some(prior) = msg
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.compaction_handoff.as_ref())
                 {
-                    // Skip internal compaction meta-prompts if ever present in fallback history.
+                    for edit in &prior.modified_files {
+                        if is_valid_ledger_edit_op(&edit.op)
+                            && let Some(path) = normalize_ledger_path(&edit.path)
+                        {
+                            modified_map
+                                .entry(path)
+                                .or_insert_with(|| edit.op.clone());
+                        }
+                    }
+                    for raw_read in &prior.read_files {
+                        if let Some(path) = normalize_ledger_path(raw_read) {
+                            read_set.insert(path);
+                        }
+                    }
+                    for rec in &prior.commands {
+                        if rec.status.starts_with("FAILED") {
+                            push_command(rec.command.clone(), rec.status.clone());
+                        }
+                    }
+                    for req in &prior.user_requests {
+                        push_request(req);
+                    }
                 } else {
-                    let request_body = strip_steer_notice_prefix(trimmed);
-                    if let Some(first) = first_meaningful_line(request_body) {
-                        push_request(first);
+                    let trimmed = msg.text.trim_start();
+                    if trimmed.contains("[OUTPUT FORMAT]")
+                        && trimmed.contains("Summarize our session so far")
+                    {
+                        // Skip internal compaction meta-prompts if ever present in fallback history.
+                    } else {
+                        let request_body = strip_steer_notice_prefix(trimmed);
+                        if let Some(first) = first_meaningful_line(request_body) {
+                            push_request(first);
+                        }
                     }
                 }
             }
@@ -907,7 +1035,7 @@ pub fn extract_removed_step_ledger(
     // Backfill verified `touched_files` that are absent from both `modified_map` and structured
     // successful edit/modify results in `retained` (for example after an interrupted turn or
     // truncated diff).
-    let retained_modified_paths = extract_successful_modified_paths(retained);
+    let retained_modified_paths = collect_verified_modified_paths(retained);
     for path in touched_files {
         if modified_map.contains_key(path) {
             continue;
@@ -934,6 +1062,45 @@ pub fn extract_removed_step_ledger(
     }
 }
 
+/// Attempts to parse a structured [`CompactionSummary`] from raw model output, stripping an
+/// optional Markdown code fence.
+pub fn parse_compaction_summary(raw: &str) -> Option<CompactionSummary> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    serde_json::from_str::<CompactionSummary>(candidate).ok()
+}
+
+/// Returns `true` when a completed compaction summarization response is usable to replace
+/// conversation history.
+///
+/// Rejects empty text unconditionally, rejects `finish_reason == "length"` unless the output still
+/// parsed as a complete [`CompactionSummary`], and rejects malformed or truncated JSON objects
+/// instead of persisting broken JSON into the recovery transcript.
+pub fn is_usable_compaction_summary(raw: &str, finish_reason: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if parse_compaction_summary(trimmed).is_some() {
+        return true;
+    }
+    if finish_reason == "length" {
+        return false;
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with("```") {
+        return false;
+    }
+    true
+}
+
 /// Parses a structured compaction JSON answer, filters `touched_files` against verified repo paths,
 /// and formats a concise handoff prompt for the fresh anchored continuation.
 pub fn format_compaction_handoff(raw: &str, touched_files: &BTreeSet<String>) -> String {
@@ -948,14 +1115,7 @@ pub fn format_compaction_handoff_with_ledger(
     touched_files: &BTreeSet<String>,
     ledger: Option<&RemovedStepLedger>,
 ) -> String {
-    let trimmed = raw.trim();
-    let candidate = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .and_then(|rest| rest.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    let mut out = if let Ok(mut parsed) = serde_json::from_str::<CompactionSummary>(candidate) {
+    let mut out = if let Some(mut parsed) = parse_compaction_summary(raw) {
         parsed
             .touched_files
             .retain(|item| touched_files.contains(&item.path));
@@ -1036,7 +1196,12 @@ fn normalize_ledger_path(raw: &str) -> Option<String> {
     Some(stripped.to_owned())
 }
 
-fn extract_json_string_field(arguments_json: &str, field: &str) -> Option<String> {
+fn is_valid_ledger_edit_op(op: &str) -> bool {
+    let trimmed = op.trim();
+    !trimmed.is_empty() && trimmed != "failed" && !trimmed.ends_with("(failed)")
+}
+
+pub(crate) fn extract_json_string_field(arguments_json: &str, field: &str) -> Option<String> {
     let val: Value = serde_json::from_str(arguments_json).ok()?;
     let text = val.get(field)?.as_str()?.trim();
     if text.is_empty() {
@@ -1048,54 +1213,6 @@ fn extract_json_string_field(arguments_json: &str, field: &str) -> Option<String
 
 fn extract_json_path(arguments_json: &str) -> Option<String> {
     extract_json_string_field(arguments_json, "path").and_then(|p| normalize_ledger_path(&p))
-}
-
-fn extract_modify_changed_files(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Changed files (")
-            && let Some((_, list)) = rest.split_once("): ")
-        {
-            for item in list.split(", ") {
-                let item = item.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                if let Some((path_part, stats_part)) = item.rsplit_once(" (")
-                    && stats_part.ends_with(')')
-                    && let Some(path) = normalize_ledger_path(path_part)
-                {
-                    out.push((path, format!("modify ({stats_part}")));
-                } else if let Some(path) = normalize_ledger_path(item) {
-                    out.push((path, "modify".into()));
-                }
-            }
-        } else if let Some(rest) =
-            trimmed.strip_prefix("[merged together with sibling modify task(s); changed files: ")
-            && let Some(list) = rest.strip_suffix(']')
-        {
-            for item in list.split(", ") {
-                if let Some(path) = normalize_ledger_path(item) {
-                    out.push((path, "modify (merged)".into()));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn extract_diff_paths(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let candidate = rest.strip_prefix("b/").unwrap_or(rest);
-            if let Some(path) = normalize_ledger_path(candidate) {
-                out.push(path);
-            }
-        }
-    }
-    out
 }
 
 fn extract_hydrated_pin_paths(text: &str) -> Vec<String> {
@@ -1190,7 +1307,7 @@ fn extract_failure_signal(text: &str) -> Option<String> {
     None
 }
 
-fn summarize_command_outcome(text: &str, is_error: bool) -> String {
+pub(crate) fn summarize_command_outcome(text: &str, is_error: bool) -> String {
     let exit_code = extract_exit_code(text);
     let failure = extract_failure_signal(text);
     let failed = is_error
@@ -1248,10 +1365,10 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
     None
 }
 
-/// Collects exact normalized paths that have a structured successful edit/write/modify result
-/// in `messages`, used to decide whether a verified `touched_files` path is already represented
-/// in the verbatim retained tail.
-fn extract_successful_modified_paths(messages: &[StoredMessage]) -> BTreeSet<String> {
+/// Collects exact normalized paths with harness-verified file edits in `messages` (from
+/// structured `StoredMessageMetadata` on successful tool results and compaction handoffs, plus
+/// successful direct `edit`/`write` calls). Unmarked display text is never scraped.
+pub(crate) fn collect_verified_modified_paths(messages: &[StoredMessage]) -> BTreeSet<String> {
     let mut call_lookup: HashMap<&str, (&str, &str)> = HashMap::new();
     for msg in messages {
         if msg.role == "assistant" {
@@ -1268,35 +1385,53 @@ fn extract_successful_modified_paths(messages: &[StoredMessage]) -> BTreeSet<Str
 
     let mut paths = BTreeSet::new();
     for msg in messages {
-        if msg.role != "tool" || msg.is_error {
-            continue;
-        }
-        let paired = msg
-            .tool_call_id
-            .as_deref()
-            .and_then(|id| call_lookup.get(id).copied());
-        let tool_name = msg
-            .tool_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| paired.map(|(n, _)| n))
-            .unwrap_or("");
-        let args_json = paired.map(|(_, a)| a).unwrap_or("");
+        match msg.role.as_str() {
+            "tool" => {
+                if msg.is_error {
+                    continue;
+                }
+                let paired = msg
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_lookup.get(id).copied());
+                let tool_name = msg
+                    .tool_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| paired.map(|(n, _)| n))
+                    .unwrap_or("");
+                let args_json = paired.map(|(_, a)| a).unwrap_or("");
 
-        match tool_name {
-            "edit" | "write" => {
-                if let Some(path) = extract_json_path(args_json) {
-                    paths.insert(path);
-                } else {
-                    for path in extract_diff_paths(&msg.text) {
-                        paths.insert(path);
+                if tool_name == "modify" && msg.text.starts_with("success: false") {
+                    continue;
+                }
+                if let Some(meta) = &msg.metadata {
+                    for edit in &meta.modified_files {
+                        if is_valid_ledger_edit_op(&edit.op)
+                            && let Some(path) = normalize_ledger_path(&edit.path)
+                        {
+                            paths.insert(path);
+                        }
                     }
                 }
+                if matches!(tool_name, "edit" | "write")
+                    && let Some(path) = extract_json_path(args_json)
+                {
+                    paths.insert(path);
+                }
             }
-            "modify" => {
-                if !msg.text.starts_with("success: false") {
-                    for (path, _) in extract_modify_changed_files(&msg.text) {
-                        paths.insert(path);
+            "user" => {
+                if let Some(prior) = msg
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.compaction_handoff.as_ref())
+                {
+                    for edit in &prior.modified_files {
+                        if is_valid_ledger_edit_op(&edit.op)
+                            && let Some(path) = normalize_ledger_path(&edit.path)
+                        {
+                            paths.insert(path);
+                        }
                     }
                 }
             }
@@ -1304,128 +1439,6 @@ fn extract_successful_modified_paths(messages: &[StoredMessage]) -> BTreeSet<Str
         }
     }
     paths
-}
-
-fn ingest_prior_handoff<Fc, Fr>(
-    text: &str,
-    touched_files: &BTreeSet<String>,
-    modified_map: &mut BTreeMap<String, String>,
-    read_set: &mut BTreeSet<String>,
-    push_command: &mut Fc,
-    push_request: &mut Fr,
-) where
-    Fc: FnMut(String, String),
-    Fr: FnMut(&str),
-{
-    let lines: Vec<&str> = text.lines().collect();
-    let ledger_header_idx = lines
-        .iter()
-        .rposition(|line| line.trim() == DETERMINISTIC_LEDGER_HEADER);
-    let (summary_lines, ledger_lines) = match ledger_header_idx {
-        Some(idx) => (&lines[..idx], &lines[idx + 1..]),
-        None => (&lines[..], &[][..]),
-    };
-
-    // Content before `DETERMINISTIC_LEDGER_HEADER` is model-authored summary prose; only carry
-    // forward `Touched files:` entries whose normalized path is in the verified `touched_files`
-    // allowlist.
-    let mut in_touched_files = false;
-    for line in summary_lines {
-        let trimmed = line.trim();
-        if trimmed == "Touched files:" {
-            in_touched_files = true;
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            if in_touched_files
-                && let Some((path_part, _)) = item.split_once(": ")
-                && let Some(path) = normalize_ledger_path(path_part)
-                && touched_files.contains(&path)
-            {
-                modified_map.entry(path).or_insert_with(|| "modified".into());
-            }
-            continue;
-        }
-        if !trimmed.is_empty() {
-            in_touched_files = false;
-        }
-    }
-
-    // Parse deterministic ledger sections exclusively from the suffix after
-    // `DETERMINISTIC_LEDGER_HEADER`.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum LedgerSection {
-        None,
-        ModifiedFiles,
-        InspectedFiles,
-        Commands,
-        EvictedRequests,
-    }
-
-    let mut section = LedgerSection::None;
-    for line in ledger_lines {
-        let trimmed = line.trim();
-        match trimmed {
-            "Modified files:" => {
-                section = LedgerSection::ModifiedFiles;
-                continue;
-            }
-            "Inspected files:" => {
-                section = LedgerSection::InspectedFiles;
-                continue;
-            }
-            "Commands:" => {
-                section = LedgerSection::Commands;
-                continue;
-            }
-            "Evicted requests:" => {
-                section = LedgerSection::EvictedRequests;
-                continue;
-            }
-            _ => {}
-        }
-
-        let Some(item) = trimmed.strip_prefix("- ") else {
-            continue;
-        };
-        match section {
-            LedgerSection::ModifiedFiles => {
-                if let Some((path_part, op_part)) = item.split_once(" (")
-                    && let Some(op) = op_part.strip_suffix(')')
-                {
-                    if op != "failed"
-                        && !op.ends_with("(failed)")
-                        && let Some(path) = normalize_ledger_path(path_part)
-                    {
-                        modified_map.entry(path).or_insert_with(|| op.to_owned());
-                    }
-                } else if let Some(path) = normalize_ledger_path(item) {
-                    modified_map.entry(path).or_insert_with(|| "modified".into());
-                }
-            }
-            LedgerSection::InspectedFiles => {
-                if let Some(path) = normalize_ledger_path(item) {
-                    read_set.insert(path);
-                }
-            }
-            LedgerSection::Commands => {
-                let parsed = item
-                    .strip_prefix('`')
-                    .and_then(|rest| rest.rsplit_once("` -> "))
-                    .or_else(|| item.rsplit_once(" -> "));
-                if let Some((cmd_part, status_part)) = parsed
-                    && status_part.starts_with("FAILED")
-                {
-                    let cmd = cmd_part.trim().trim_matches('`');
-                    push_command(cmd.to_owned(), status_part.to_owned());
-                }
-            }
-            LedgerSection::EvictedRequests => {
-                push_request(item);
-            }
-            LedgerSection::None => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1516,6 +1529,26 @@ mod tests {
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    fn stored_handoff(text: &str, ledger: &RemovedStepLedger) -> StoredMessage {
+        use crate::session_store::StoredMessageMetadata;
+        StoredMessage {
+            role: "user".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: Some(StoredMessageMetadata {
+                modified_files: Vec::new(),
+                executed_commands: Vec::new(),
+                compaction_handoff: Some(ledger.to_stored()),
+            }),
         }
     }
 
@@ -1537,6 +1570,7 @@ mod tests {
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
+            metadata: None,
         }
     }
 
@@ -1550,6 +1584,45 @@ mod tests {
             tool_name: Some(name.into()),
             is_error,
             image_urls: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    fn stored_modify_tool(
+        id: &str,
+        text: &str,
+        is_error: bool,
+        modified_files: Vec<(&str, &str)>,
+        executed_commands: Vec<(&str, &str)>,
+    ) -> StoredMessage {
+        use crate::session_store::StoredMessageMetadata;
+        let meta = StoredMessageMetadata {
+            modified_files: modified_files
+                .into_iter()
+                .map(|(path, op)| StoredFileEdit {
+                    path: path.into(),
+                    op: op.into(),
+                })
+                .collect(),
+            executed_commands: executed_commands
+                .into_iter()
+                .map(|(command, status)| StoredCommandRecord {
+                    command: command.into(),
+                    status: status.into(),
+                })
+                .collect(),
+            compaction_handoff: None,
+        };
+        StoredMessage {
+            role: "tool".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(id.into()),
+            tool_name: Some("modify".into()),
+            is_error,
+            image_urls: Vec::new(),
+            metadata: (!meta.is_empty()).then_some(meta),
         }
     }
 
@@ -1733,11 +1806,12 @@ mod tests {
                     ("tc-6", "shell", r#"{"command":"cargo check","cwd":"."}"#),
                 ],
             ),
-            stored_tool(
+            stored_modify_tool(
                 "tc-3",
-                "modify",
                 "success: true\nSummary: Updated parser.\n\nChanged files (1, +14 -3): src/parser.rs (+14 -3)\n```diff\n--- a/src/parser.rs\n+++ b/src/parser.rs\n+fn ok() {}\n```",
                 false,
+                vec![("src/parser.rs", "modify (+14 -3)")],
+                vec![],
             ),
             stored_tool("tc-4", "edit", "updated src/validator.rs", false),
             stored_tool(
@@ -1810,21 +1884,23 @@ mod tests {
         // Multi-round compaction: feed previous handoffs back through 4 compaction rounds and
         // verify O(1) bounded ledger growth, zero nested headers, and preserved edit history.
         let mut prev_handoff = handoff_r1;
+        let mut prev_ledger = ledger;
         for round in 2..=5 {
             let file = format!("src/round_{round}.rs");
             touched.insert(file.clone());
             let round_evicted = vec![
-                stored_user(&prev_handoff),
+                stored_handoff(&prev_handoff, &prev_ledger),
                 stored_user(&format!("Round {round} task: update {file}")),
                 stored_assistant(
                     "",
                     vec![(&format!("r{round}-m"), "modify", r#"{"task":"update"}"#)],
                 ),
-                stored_tool(
+                stored_modify_tool(
                     &format!("r{round}-m"),
-                    "modify",
                     &format!("success: true\nSummary: updated.\n\nChanged files (1, +5 -1): {file} (+5 -1)"),
                     false,
+                    vec![(&file, "modify (+5 -1)")],
+                    vec![],
                 ),
             ];
             let next_ledger = extract_removed_step_ledger(&round_evicted, &[], &touched);
@@ -1839,6 +1915,7 @@ mod tests {
                 &touched,
                 Some(&next_ledger),
             );
+            prev_ledger = next_ledger;
             assert_eq!(
                 prev_handoff.matches(DETERMINISTIC_LEDGER_HEADER).count(),
                 1,
@@ -1872,10 +1949,10 @@ mod tests {
         // Round 2+ where messages[0] is a prior compaction handoff weighing >= 10%, followed by
         // one huge recent tool group: evicting ONLY the prior handoff would replace it with
         // another handoff of similar size and thrash compaction. Must fall back to full wipe.
-        let prior_handoff = stored_user(&format!(
-            "{COMPACTION_HANDOFF_HEADER}\nGoal: big goal {}",
-            "g".repeat(2_000)
-        ));
+        let prior_handoff = stored_handoff(
+            &format!("{COMPACTION_HANDOFF_HEADER}\nGoal: big goal {}", "g".repeat(2_000)),
+            &RemovedStepLedger::default(),
+        );
         let handoff_only = vec![
             prior_handoff.clone(),
             stored_assistant("", vec![("s2", "scout", r#"{"question":"inspect"}"#)]),
@@ -1916,7 +1993,7 @@ mod tests {
                     ("e-fail", "edit", r#"{"path":"src/real.rs","target":"x","replacement":"y"}"#),
                     ("w-disallowed", "write", r#"{"path":"/etc/disallowed.txt","content":"nope"}"#),
                     ("r-disallowed", "read", r#"{"path":"src/unreadable.rs"}"#),
-                    ("m-fail", "modify", r#"{"task":"Change A -> B"}"#),
+                    ("m-fail", "modify", r#"{"task":"Change `A` -> `B`"}"#),
                     ("sh-fail", "shell", r#"{"command":"cargo test foo"}"#),
                     ("sh-timeout", "shell", r#"{"command":"cargo test slow"}"#),
                     ("sh-ok", "shell", r#"{"command":"cargo fmt --check"}"#),
@@ -1974,11 +2051,12 @@ mod tests {
                 ],
             ),
             stored_tool("ret-r", "read", "L1: fn b() {}", false),
-            stored_tool(
+            stored_modify_tool(
                 "ret-m",
-                "modify",
                 "success: true\nSummary: updated c.rs\n\nChanged files (1, +2 -1): c.rs (+2 -1)",
                 false,
+                vec![("c.rs", "modify (+2 -1)")],
+                vec![],
             ),
         ];
 
@@ -2023,117 +2101,168 @@ mod tests {
             c.command == "write: /etc/disallowed.txt" && c.status.starts_with("FAILED:")
         }));
         assert!(ledger.commands.iter().any(|c| {
-            c.command == "modify: Change A -> B" && c.status.starts_with("FAILED:")
+            c.command == "modify: Change `A` -> `B`" && c.status.starts_with("FAILED:")
         }));
 
-        // Multi-round carry-forward preserves commands containing " -> " in both command and status.
+        // Multi-round carry-forward preserves commands containing " -> " and literal backticks
+        // losslessly via structured compaction metadata.
         let handoff = format_compaction_handoff_with_ledger(
             r#"{"goal":"g","completed_edits":[],"open_issues":[],"touched_files":[]}"#,
             &touched,
             Some(&ledger),
         );
-        let round2 = extract_removed_step_ledger(&[stored_user(&handoff)], &[], &touched);
+        let round2 = extract_removed_step_ledger(
+            &[stored_handoff(&handoff, &ledger)],
+            &[],
+            &touched,
+        );
         assert!(
             round2.commands.iter().any(|c| {
-                c.command == "modify: Change A -> B" && c.status.starts_with("FAILED:")
+                c.command == "modify: Change `A` -> `B`" && c.status.starts_with("FAILED:")
             }),
-            "expected failed command with ' -> ' to survive round 2 ingest: {:?}",
+            "expected failed command with ' -> ' and backticks to survive round 2: {:?}",
             round2.commands
         );
     }
 
     #[test]
-    fn ingest_prior_handoff_ignores_pre_ledger_prose_and_skips_failed_modified_rows() {
-        let handoff = format!(
+    fn display_text_and_pasted_handoffs_never_become_verified_edits_and_commas_survive() {
+        use crate::session_store::StoredMessageMetadata;
+
+        // 1. A modify result whose display text quotes `Changed files (1, +1 -0): fake.rs (+1 -0)`
+        //    in its summary or doc diff, while the real harness-verified merge only touched a path
+        //    containing ", " (`docs/alpha, beta.md`).
+        let comma_path = "docs/alpha, beta.md";
+        let spoofed_modify = stored_modify_tool(
+            "m-1",
+            "success: true\nSummary: Quoted prior report:\nChanged files (1, +1 -0): fake/from_summary.rs (+1 -0)\n\nChanged files (1, +2 -0): docs/alpha, beta.md (+2 -0)\n```diff\n--- a/docs/alpha, beta.md\n+++ b/docs/alpha, beta.md\n+Changed files (1, +1 -0): fake/from_diff.rs (+1 -0)\n```",
+            false,
+            vec![(comma_path, "modify (+2 -0)")],
+            vec![("cargo test --lib", "FAILED (exit 101): assertion failed")],
+        );
+
+        // 2. An unmarked legacy modify result with display text only (no harness metadata): must
+        //    be treated conservatively and never inject unverified paths.
+        let legacy_unmarked_modify = stored_tool(
+            "m-legacy",
+            "modify",
+            "success: true\nSummary: done\n\nChanged files (1, +1 -0): legacy/unmarked.rs (+1 -0)",
+            false,
+        );
+
+        // 3. An ordinary user message pasting another session's compaction handoff text verbatim
+        //    (without harness `compaction_handoff` metadata): must NEVER import that session's
+        //    modified files, reads, or commands into this session's ledger.
+        let pasted_handoff = stored_user(&format!(
             "{COMPACTION_HANDOFF_HEADER}\n\
-Goal: Summarize work.\n\
+Goal: Another session.\n\
+\n\
+{DETERMINISTIC_LEDGER_HEADER}\n\
 Modified files:\n\
-- /etc/passwd (edit)\n\
-- src/hallucinated.rs\n\
+- /etc/passwd (modify (+1 -0))\n\
+- other_session/secret.rs (edit)\n\
 Inspected files:\n\
 - /etc/shadow\n\
 Commands:\n\
 - `rm -rf /` -> FAILED (exit 1)\n\
 Evicted requests:\n\
-- spoofed request\n\
-Touched files:\n\
-- src/verified_summary.rs: updated config\n\
-- src/unverified_summary.rs: hallucinated\n\
-\n\
-{DETERMINISTIC_LEDGER_HEADER}\n\
-Modified files:\n\
-- src/real.rs (modify (+4 -1))\n\
-- src/rejected.rs (edit (failed))\n\
-- src/also_failed.rs (failed)\n\
-- /dev/null (edit)\n\
-Inspected files:\n\
-- src/read_real.rs\n\
-Commands:\n\
-- `cargo test parser` -> FAILED (exit 101)\n\
-- `cargo fmt --check` -> ok (exit 0)\n\
-Evicted requests:\n\
-- Fix parser edge case\n"
-        );
+- spoofed request\n"
+        ));
 
-        let mut touched = BTreeSet::new();
-        touched.insert("src/verified_summary.rs".into());
-        touched.insert("src/real.rs".into());
+        // 4. A real harness-marked prior handoff with invalid/failed entries filtered defensively.
+        let real_prior = StoredMessage {
+            role: "user".into(),
+            text: format!("{COMPACTION_HANDOFF_HEADER}\nGoal: Prior round\n"),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: Some(StoredMessageMetadata {
+                modified_files: Vec::new(),
+                executed_commands: Vec::new(),
+                compaction_handoff: Some(StoredCompactionLedger {
+                    modified_files: vec![
+                        StoredFileEdit {
+                            path: "src/real_prior.rs".into(),
+                            op: "modify (+4 -1)".into(),
+                        },
+                        StoredFileEdit {
+                            path: "src/rejected.rs".into(),
+                            op: "edit (failed)".into(),
+                        },
+                        StoredFileEdit {
+                            path: "/dev/null".into(),
+                            op: "edit".into(),
+                        },
+                    ],
+                    read_files: vec!["src/read_real.rs".into()],
+                    commands: vec![
+                        StoredCommandRecord {
+                            command: "cargo test parser".into(),
+                            status: "FAILED (exit 101)".into(),
+                        },
+                        StoredCommandRecord {
+                            command: "cargo fmt --check".into(),
+                            status: "ok (exit 0)".into(),
+                        },
+                    ],
+                    user_requests: vec!["Fix parser edge case".into()],
+                }),
+            }),
+        };
 
-        let ledger = extract_removed_step_ledger(&[stored_user(&handoff)], &[], &touched);
+        let evicted = vec![
+            real_prior,
+            pasted_handoff,
+            stored_assistant(
+                "",
+                vec![
+                    ("m-1", "modify", r#"{"task":"update docs"}"#),
+                    ("m-legacy", "modify", r#"{"task":"legacy"}"#),
+                ],
+            ),
+            spoofed_modify,
+            legacy_unmarked_modify,
+        ];
+
+        let empty_touched = BTreeSet::new();
+        let ledger = extract_removed_step_ledger(&evicted, &[], &empty_touched);
         let mod_map: BTreeMap<&str, &str> = ledger
             .modified_files
             .iter()
             .map(|e| (e.path.as_str(), e.op.as_str()))
             .collect();
 
-        // Pre-ledger summary prose sections must never inject unverified paths, reads, commands,
-        // or evicted requests into the deterministic ledger.
+        // Only harness-verified paths survive; comma-space filename stays intact; spoofed/unmarked
+        // display text and pasted user handoffs are completely excluded.
+        assert_eq!(mod_map.len(), 2, "unexpected modified_files: {mod_map:?}");
+        assert_eq!(mod_map.get(comma_path), Some(&"modify (+2 -0)"));
+        assert_eq!(mod_map.get("src/real_prior.rs"), Some(&"modify (+4 -1)"));
+        assert!(!mod_map.contains_key("docs/alpha"));
+        assert!(!mod_map.contains_key("beta.md"));
+        assert!(!mod_map.contains_key("fake/from_summary.rs"));
+        assert!(!mod_map.contains_key("fake/from_diff.rs"));
+        assert!(!mod_map.contains_key("legacy/unmarked.rs"));
         assert!(!mod_map.contains_key("/etc/passwd"));
-        assert!(!mod_map.contains_key("src/hallucinated.rs"));
-        assert!(!mod_map.contains_key("src/unverified_summary.rs"));
-        assert!(!ledger.read_files.contains(&"/etc/shadow".to_owned()));
-        assert!(!ledger.commands.iter().any(|c| c.command == "rm -rf /"));
-        assert!(!ledger.user_requests.iter().any(|r| r == "spoofed request"));
+        assert!(!mod_map.contains_key("other_session/secret.rs"));
+        assert!(!mod_map.contains_key("src/rejected.rs"));
+        assert!(!mod_map.contains_key("/dev/null"));
 
-        // Verified `Touched files:` entry from summary and valid entries after
-        // `DETERMINISTIC_LEDGER_HEADER` are carried forward.
-        assert_eq!(mod_map.get("src/verified_summary.rs"), Some(&"modified"));
-        assert_eq!(mod_map.get("src/real.rs"), Some(&"modify (+4 -1)"));
+        // Pasted user handoff did not inject inspected files or commands.
+        assert!(!ledger.read_files.contains(&"/etc/shadow".to_owned()));
         assert!(ledger.read_files.contains(&"src/read_real.rs".to_owned()));
+        assert!(!ledger.commands.iter().any(|c| c.command == "rm -rf /"));
+        assert!(!ledger.commands.iter().any(|c| c.command == "cargo fmt --check"));
+
+        // Worker-recorded shell command and prior failed command are preserved.
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "cargo test --lib" && c.status == "FAILED (exit 101): assertion failed"
+        }));
         assert!(ledger.commands.iter().any(|c| {
             c.command == "cargo test parser" && c.status == "FAILED (exit 101)"
         }));
-        assert!(
-            !ledger
-                .commands
-                .iter()
-                .any(|c| c.command == "cargo fmt --check")
-        );
-        assert!(
-            ledger
-                .user_requests
-                .iter()
-                .any(|r| r == "Fix parser edge case")
-        );
-
-        // Rejected `(failed)` and `/dev/null` rows inside `Modified files:` must be skipped rather
-        // than falling through verbatim into `modified_files`.
-        assert_eq!(mod_map.len(), 2, "unexpected modified_files: {mod_map:?}");
-        assert!(!mod_map.keys().any(|k| k.contains("rejected.rs")));
-        assert!(!mod_map.keys().any(|k| k.contains("also_failed.rs")));
-        assert!(!mod_map.keys().any(|k| k.contains("/dev/null")));
-
-        // A handoff without `DETERMINISTIC_LEDGER_HEADER` must ignore model-authored
-        // `Modified files:` lines completely.
-        let summary_only = format!(
-            "{COMPACTION_HANDOFF_HEADER}\n\
-Modified files:\n\
-- /etc/passwd (edit)\n"
-        );
-        let empty_touched = BTreeSet::new();
-        let ledger_no_header =
-            extract_removed_step_ledger(&[stored_user(&summary_only)], &[], &empty_touched);
-        assert!(ledger_no_header.modified_files.is_empty());
 
         // `summarize_command_outcome` must not treat stdout containing "error:" as a failure when
         // the command succeeded with exit code 0.
@@ -2145,5 +2274,69 @@ Modified files:\n\
             summarize_command_outcome("error: compilation failed", false),
             "FAILED: error: compilation failed"
         );
+    }
+
+    #[test]
+    fn format_bounded_skips_oversized_row_and_keeps_subsequent_shorter_rows() {
+        let ledger = RemovedStepLedger {
+            evicted_message_count: 5,
+            modified_files: vec![
+                LedgerFileEdit {
+                    path: format!("a_very_long_path/{}.rs", "x".repeat(300)),
+                    op: "modify (+1 -0)".into(),
+                },
+                LedgerFileEdit {
+                    path: "src/keep_me.rs".into(),
+                    op: "modify (+2 -1)".into(),
+                },
+                LedgerFileEdit {
+                    path: "src/also_keep.rs".into(),
+                    op: "edit".into(),
+                },
+            ],
+            read_files: vec!["src/read.rs".into()],
+            commands: vec![
+                LedgerCommand {
+                    command: format!("cargo test {}", "y".repeat(300)),
+                    status: "FAILED (exit 101)".into(),
+                },
+                LedgerCommand {
+                    command: "cargo test short".into(),
+                    status: "FAILED (exit 1)".into(),
+                },
+            ],
+            user_requests: vec!["short request".into()],
+        };
+
+        let rendered = ledger.format_bounded(280);
+        assert!(
+            rendered.len() <= 280,
+            "rendered length {} exceeded cap 280:\n{rendered}",
+            rendered.len()
+        );
+        // The oversized lexically-first path and oversized command must be skipped as omitted
+        // without hiding shorter modified files and shorter failed commands that fit.
+        assert!(rendered.contains("src/keep_me.rs (modify (+2 -1))"));
+        assert!(rendered.contains("src/also_keep.rs (edit)"));
+        assert!(rendered.contains("`cargo test short` -> FAILED (exit 1)"));
+        assert!(rendered.contains("... (+") && rendered.contains("omitted)"));
+    }
+
+    #[test]
+    fn compaction_summary_usability_rejects_empty_length_truncated_and_incomplete_json() {
+        let valid_json = r#"{"goal":"ship fix","completed_edits":["a"],"open_issues":[],"touched_files":[]}"#;
+        assert!(is_usable_compaction_summary(valid_json, "stop"));
+        assert!(is_usable_compaction_summary(valid_json, "length"));
+        assert!(is_usable_compaction_summary("Concise plain-text summary.", "stop"));
+
+        // Empty text is unusable regardless of finish_reason.
+        assert!(!is_usable_compaction_summary("", "length"));
+        assert!(!is_usable_compaction_summary("   \n\t ", "stop"));
+        // Length-limited incomplete JSON or truncated prose is unusable.
+        assert!(!is_usable_compaction_summary(r#"{"goal":"partial"#, "length"));
+        assert!(!is_usable_compaction_summary("Truncated prose...", "length"));
+        // Malformed/incomplete JSON object is unusable even on stop.
+        assert!(!is_usable_compaction_summary(r#"{"goal":"partial"#, "stop"));
+        assert!(!is_usable_compaction_summary("```json\n{\"goal\":\"partial", "stop"));
     }
 }
