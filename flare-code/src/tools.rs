@@ -2538,6 +2538,7 @@ enum GrepTruncation {
 struct GrepAccumulator {
     offset_remaining: usize,
     max_matches: usize,
+    line_limit: usize,
     emitted: usize,
     skipped: usize,
     files: usize,
@@ -2588,10 +2589,7 @@ impl grep_searcher::Sink for GrepSink<'_> {
             line_number,
             grep_line_text(mat.bytes())
         );
-        // Reserve space for the truncation footer so the complete result stays within
-        // GREP_MAX_OUTPUT_BYTES.
-        let line_limit = GREP_MAX_OUTPUT_BYTES.saturating_sub(grep_marker_reserve(self.accumulator.max_matches));
-        if self.accumulator.bytes + line.len() + 1 > line_limit {
+        if self.accumulator.bytes + line.len() + 1 > self.accumulator.line_limit {
             self.accumulator.truncated = Some(GrepTruncation::Bytes);
             self.accumulator.stop = true;
             return Ok(false);
@@ -2684,21 +2682,34 @@ fn run_grep_with_cancel(
         .filter(|ov| !ov.read_only)
         .and(canon_upper_opt.as_ref());
 
+    let mut resolved_overlay_is_file = false;
+    let mut resolved_overlay_is_dir = false;
     if !rel_root.as_os_str().is_empty()
         && let Some(upper_dir) = canon_upper_for_resolve.as_deref()
-        && let Err(err) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root)
     {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            return Err(format!(
-                "path {raw_path:?} does not exist inside the repository workspace"
-            ));
+        match resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root) {
+            Ok(resolved_target) => {
+                resolved_overlay_is_file = resolved_target.is_file();
+                resolved_overlay_is_dir = resolved_target.is_dir();
+            }
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "path {raw_path:?} does not exist inside the repository workspace"
+                    ));
+                }
+                return Err(format!("path {raw_path:?} cannot be searched: {err}"));
+            }
         }
-        return Err(format!("path {raw_path:?} cannot be searched: {err}"));
     }
 
+    // Reserve space for the truncation footer once so the complete result stays within
+    // GREP_MAX_OUTPUT_BYTES without reallocating footer strings on every match.
+    let line_limit = GREP_MAX_OUTPUT_BYTES.saturating_sub(grep_marker_reserve(max_matches));
     let mut accumulator = GrepAccumulator {
         offset_remaining: offset,
         max_matches,
+        line_limit,
         emitted: 0,
         skipped: 0,
         files: 0,
@@ -2757,7 +2768,10 @@ fn run_grep_with_cancel(
         let _ = searcher.search_path(&matcher, &canon_read, sink);
     };
 
-    if upper_is_file || (!upper_is_dir && lower_path.is_file()) {
+    if upper_is_file
+        || resolved_overlay_is_file
+        || (!upper_is_dir && !resolved_overlay_is_dir && lower_path.is_file())
+    {
         if glob_allows_file(overrides.as_ref(), &rel_root) {
             search_one(&rel_root, &mut accumulator, &mut searcher);
         }
@@ -4065,6 +4079,47 @@ mod tests {
                 res.content
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_explicit_path_on_overlay_symlink_to_lower_file_finds_matches() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/target.rs"), "fn needle_hit() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        std::os::unix::fs::symlink("target.rs", upper_dir.join("src/alias.rs")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let res = exec
+            .grep("needle_hit", Some("src/alias.rs"), None, None, None)
+            .await;
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert!(
+            res.content.contains("src/alias.rs:1:fn needle_hit() {}"),
+            "expected match via overlay symlink to lower file, got: {}",
+            res.content
+        );
     }
 
     #[tokio::test]

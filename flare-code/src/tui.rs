@@ -5849,12 +5849,7 @@ fn execute_slash_command(
         }
         "/resume" => {
             if let Some(id) = parts.next().map(str::to_owned) {
-                if state.resuming.is_some() {
-                    state.push_system_note(
-                        "Wait for the current resume to finish before switching sessions.".into(),
-                        true,
-                    );
-                } else if state.working {
+                if state.working {
                     state.push_system_note(
                         "Wait for or cancel the active turn before /resume.".into(),
                         true,
