@@ -60,6 +60,15 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   live on the client (`flare-code/src/session_store.rs`), and Selene's
   `--prefix-cache-disk` matches replayed prefixes by token hash across server
   restarts.
+- **Retained reasoning history:** `CreateContinuation`, `Append`, and
+  `StartTurn` render Jinja chat templates with `preserve_thinking: true` and
+  `truncate_history_thinking: false`, so reasoning in completed assistant turns
+  stays in the prompt when a later `user` message follows. Templates that drop
+  that reasoning by default, such as those of Nemotron 3.5 and Gemma 4, would
+  otherwise rewrite tokens the parent continuation already prefilled. A
+  template that drops it and reads neither option still fails
+  `require_exact_prefix` with `failed_precondition`. HTTP routes render each
+  template with its own default.
 - **Sleep drain:** `Worker::handle_sleep_inner` flushes pending outbound Selene
   publications and deferred stores before setting `draining_for_sleep` and
   unmapping VMM physical backing.
