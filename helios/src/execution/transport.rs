@@ -90,9 +90,11 @@ pub(crate) mod host_wait {
     const MIN_CIRCUIT_BREAKER_LIMIT_US: u64 = 5;
     /// Tumbling window and trip count for missed store wakes (`UMWAIT` reached either the OS
     /// `IA32_UMWAIT_CONTROL` limit with `CF == 1` or the caller's `EDX:EAX` deadline while the
-    /// post-wait reload observed `word != old`).
+    /// post-wait reload observed `word != old`). Using 12/16 tolerates boundary exit overhead on
+    /// 5 us multi-lane slices (`P(false trip) < 1e-12` at 5% jitter, `< 2e-9` at 10%) while still
+    /// tripping within one window when store wakes genuinely fail.
     const MISSED_WAKE_WINDOW: u32 = 16;
-    const MISSED_WAKE_THRESHOLD: u32 = 4;
+    const MISSED_WAKE_THRESHOLD: u32 = 12;
     /// Tumbling window and trip count for degenerate immediate exits (`UMWAIT` `CF == 0`,
     /// unchanged word, elapsed < 500 ns while `limit_us >= 5`).
     const IMMEDIATE_EXIT_WINDOW: u32 = 64;
@@ -238,37 +240,49 @@ pub(crate) mod host_wait {
         ImmediateSpuriousExit { immediate: u32, samples: u32 },
     }
 
-    /// Lock-free tumbling-window ratio tracker packed into one `AtomicU64`:
-    /// upper 32 bits = samples in current window, lower 32 bits = anomaly count.
-    struct WindowCounter(AtomicU64);
+    /// Per-thread tumbling-window ratio tracker (zero atomics and no cross-thread contention).
+    #[derive(Clone, Copy, Debug)]
+    struct WindowCounter {
+        total: u32,
+        anomalies: u32,
+    }
 
     impl WindowCounter {
         const fn new() -> Self {
-            Self(AtomicU64::new(0))
+            Self {
+                total: 0,
+                anomalies: 0,
+            }
         }
 
-        fn record(&self, anomaly: bool, window: u32, threshold: u32) -> Option<(u32, u32)> {
-            let mut cur = self.0.load(Ordering::Relaxed);
-            loop {
-                let total = (cur >> 32) as u32;
-                let anomalies = cur as u32;
-                let next_total = total.saturating_add(1);
-                let next_anomalies = anomalies.saturating_add(u32::from(anomaly));
-                let tripped = next_anomalies >= threshold;
-                let next = if tripped || next_total >= window {
-                    0u64
-                } else {
-                    ((next_total as u64) << 32) | (next_anomalies as u64)
-                };
-                match self.0.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return tripped.then_some((next_anomalies, next_total)),
-                    Err(observed) => cur = observed,
-                }
+        fn record(&mut self, anomaly: bool, window: u32, threshold: u32) -> Option<(u32, u32)> {
+            let next_total = self.total.saturating_add(1);
+            let next_anomalies = self.anomalies.saturating_add(u32::from(anomaly));
+            let tripped = next_anomalies >= threshold;
+            if tripped || next_total >= window {
+                *self = Self::new();
+                return tripped.then_some((next_anomalies, next_total));
+            }
+            self.total = next_total;
+            self.anomalies = next_anomalies;
+            None
+        }
+    }
+
+    /// Per-thread anomaly windows for [`WaitpkgCircuitBreaker`]. Keeping windows thread-local
+    /// avoids `LOCK CMPXCHG` contention across waking TP ranks and prevents healthy CPU-store
+    /// rank handoffs on one thread from diluting GPU PCIe-DMA mailbox misses on another.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ThreadBreakerWindows {
+        missed_wakes: WindowCounter,
+        immediate_exits: WindowCounter,
+    }
+
+    impl ThreadBreakerWindows {
+        pub(super) const fn new() -> Self {
+            Self {
+                missed_wakes: WindowCounter::new(),
+                immediate_exits: WindowCounter::new(),
             }
         }
     }
@@ -278,29 +292,27 @@ pub(crate) mod host_wait {
     /// or the caller's `EDX:EAX` deadline while the post-wait reload observes a changed word
     /// (treated as a heuristic because a store can race the reload), or returns immediately without
     /// parking (`CF == 0`, unchanged word, `< 500 ns` measured strictly across `UMWAIT`).
+    /// `tripped` lives on its own 64-byte cache line and stays read-only until a trip occurs.
     /// AMD `MWAITX` never touches this breaker.
     pub(super) struct WaitpkgCircuitBreaker {
-        tripped: AtomicBool,
-        missed_wakes: WindowCounter,
-        immediate_exits: WindowCounter,
+        tripped: super::super::watchdog::CacheAligned<AtomicBool>,
     }
 
     impl WaitpkgCircuitBreaker {
         pub(super) const fn new() -> Self {
             Self {
-                tripped: AtomicBool::new(false),
-                missed_wakes: WindowCounter::new(),
-                immediate_exits: WindowCounter::new(),
+                tripped: super::super::watchdog::CacheAligned(AtomicBool::new(false)),
             }
         }
 
         #[inline]
         pub(super) fn is_tripped(&self) -> bool {
-            self.tripped.load(Ordering::Relaxed)
+            self.tripped.0.load(Ordering::Relaxed)
         }
 
         pub(super) fn observe(
             &self,
+            windows: &mut ThreadBreakerWindows,
             outcome: UmwaitOutcome,
             changed: bool,
             limit_us: u64,
@@ -317,14 +329,16 @@ pub(crate) mod host_wait {
             }
             let reason = if changed {
                 let missed = outcome == UmwaitOutcome::OsLimitReached || elapsed_tsc >= delta_tsc;
-                self.missed_wakes
+                windows
+                    .missed_wakes
                     .record(missed, MISSED_WAKE_WINDOW, MISSED_WAKE_THRESHOLD)
                     .map(|(missed, samples)| UmwaitTripReason::MissedStoreWake { missed, samples })
             } else {
                 let immediate_threshold_tsc = (ticks_per_us / 2).max(1);
                 let immediate =
                     outcome == UmwaitOutcome::Exited && elapsed_tsc < immediate_threshold_tsc;
-                self.immediate_exits
+                windows
+                    .immediate_exits
                     .record(immediate, IMMEDIATE_EXIT_WINDOW, IMMEDIATE_EXIT_THRESHOLD)
                     .map(|(immediate, samples)| UmwaitTripReason::ImmediateSpuriousExit {
                         immediate,
@@ -332,7 +346,7 @@ pub(crate) mod host_wait {
                     })
             };
             if let Some(reason) = reason
-                && !self.tripped.swap(true, Ordering::Relaxed)
+                && !self.tripped.0.swap(true, Ordering::Relaxed)
             {
                 return Some(reason);
             }
@@ -341,6 +355,11 @@ pub(crate) mod host_wait {
     }
 
     static WAITPKG_BREAKER: WaitpkgCircuitBreaker = WaitpkgCircuitBreaker::new();
+
+    thread_local! {
+        static WAITPKG_WINDOWS: std::cell::Cell<ThreadBreakerWindows> =
+            const { std::cell::Cell::new(ThreadBreakerWindows::new()) };
+    }
 
     pub(super) fn effective_mode(base: WaitMode, waitpkg_tripped: bool) -> WaitMode {
         match base {
@@ -609,13 +628,20 @@ pub(crate) mod host_wait {
                 let delta_tsc = ticks_per_us.saturating_mul(limit_us);
                 let result = umwait(delta_tsc);
                 let changed = load() != old;
-                if let Some(reason) = WAITPKG_BREAKER.observe(
-                    result.outcome,
-                    changed,
-                    limit_us,
-                    result.elapsed_tsc,
-                    ticks_per_us,
-                ) {
+                let reason = WAITPKG_WINDOWS.with(|cell| {
+                    let mut windows = cell.get();
+                    let reason = WAITPKG_BREAKER.observe(
+                        &mut windows,
+                        result.outcome,
+                        changed,
+                        limit_us,
+                        result.elapsed_tsc,
+                        ticks_per_us,
+                    );
+                    cell.set(windows);
+                    reason
+                });
+                if let Some(reason) = reason {
                     match reason {
                         UmwaitTripReason::MissedStoreWake { missed, samples } => {
                             let _ = writeln!(
@@ -674,7 +700,7 @@ pub(crate) mod host_wait {
             || word.load(Ordering::Acquire),
             old,
             limit_us,
-            |deadline| unsafe { umwait_u32(word.as_ptr() as *const u32, old, deadline) },
+            |delta_tsc| unsafe { umwait_u32(word.as_ptr() as *const u32, old, delta_tsc) },
             |cycles| unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, cycles) },
         )
     }
@@ -686,7 +712,7 @@ pub(crate) mod host_wait {
             || word.load(Ordering::Acquire),
             old,
             limit_us,
-            |deadline| unsafe { umwait_u64(word.as_ptr() as *const u64, old, deadline) },
+            |delta_tsc| unsafe { umwait_u64(word.as_ptr() as *const u64, old, delta_tsc) },
             |cycles| unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, cycles) },
         )
     }
@@ -4296,66 +4322,172 @@ mod confidence_tests {
     #[test]
     fn waitpkg_circuit_breaker_trips_on_missed_store_wakes_and_leaves_mwaitx_untouched() {
         use host_wait::{
-            UmwaitOutcome, UmwaitTripReason, WaitMode, WaitpkgCircuitBreaker, effective_mode,
+            ThreadBreakerWindows, UmwaitOutcome, UmwaitTripReason, WaitMode,
+            WaitpkgCircuitBreaker, effective_mode,
         };
 
         let breaker = WaitpkgCircuitBreaker::new();
+        let mut windows = ThreadBreakerWindows::new();
         assert!(!breaker.is_tripped());
 
         // Healthy early store wakes, idle timeouts, pre-wait changes, and sub-5 us waits never trip.
         // Run an exact multiple of MISSED_WAKE_WINDOW (16) so the next phase starts on a fresh window.
         for _ in 0..96 {
-            assert_eq!(breaker.observe(UmwaitOutcome::Exited, true, 25, 2_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, false, 25, 50_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::ChangedBeforeWait, true, 25, 0, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 4, 8_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::Exited, true, 4, 8_000, 2_000), None);
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, true, 25, 2_000, 2_000),
+                None
+            );
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::OsLimitReached,
+                    false,
+                    25,
+                    50_000,
+                    2_000
+                ),
+                None
+            );
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::ChangedBeforeWait,
+                    true,
+                    25,
+                    0,
+                    2_000
+                ),
+                None
+            );
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::OsLimitReached,
+                    true,
+                    4,
+                    8_000,
+                    2_000
+                ),
+                None
+            );
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, true, 4, 8_000, 2_000),
+                None
+            );
         }
         assert!(!breaker.is_tripped());
 
-        // Sparse races below threshold (3/16 across multiple windows) reset cleanly without tripping.
+        // Boundary exit jitter below threshold (11/16 across multiple windows) resets cleanly.
         for _ in 0..3 {
-            for _ in 0..3 {
-                assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000), None);
+            for _ in 0..11 {
+                assert_eq!(
+                    breaker.observe(
+                        &mut windows,
+                        UmwaitOutcome::OsLimitReached,
+                        true,
+                        25,
+                        50_000,
+                        2_000
+                    ),
+                    None
+                );
             }
-            for _ in 0..13 {
-                assert_eq!(breaker.observe(UmwaitOutcome::Exited, true, 25, 2_000, 2_000), None);
+            for _ in 0..5 {
+                assert_eq!(
+                    breaker.observe(&mut windows, UmwaitOutcome::Exited, true, 25, 2_000, 2_000),
+                    None
+                );
             }
         }
         assert!(!breaker.is_tripped());
 
-        // Four OS-limit missed store wakes within one 16-sample window trip the breaker once.
-        for _ in 0..3 {
-            assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000), None);
+        // Twelve OS-limit missed store wakes within one 16-sample window trip the breaker once.
+        for _ in 0..11 {
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::OsLimitReached,
+                    true,
+                    25,
+                    50_000,
+                    2_000
+                ),
+                None
+            );
             assert!(!breaker.is_tripped());
         }
         assert_eq!(
-            breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000),
+            breaker.observe(
+                &mut windows,
+                UmwaitOutcome::OsLimitReached,
+                true,
+                25,
+                50_000,
+                2_000
+            ),
             Some(UmwaitTripReason::MissedStoreWake {
-                missed: 4,
-                samples: 4,
+                missed: 12,
+                samples: 12,
             })
         );
         assert!(breaker.is_tripped());
-        assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000), None);
+        assert_eq!(
+            breaker.observe(
+                &mut windows,
+                UmwaitOutcome::OsLimitReached,
+                true,
+                25,
+                50_000,
+                2_000
+            ),
+            None
+        );
 
         // Caller EDX:EAX deadline expiry leaves CF == 0 (Exited) when the OS cap is longer than
-        // limit_us. Four 5 us waits reaching elapsed_tsc >= 10_000 with a changed word must trip,
+        // limit_us. Twelve 5 us waits reaching elapsed_tsc >= 10_000 with a changed word must trip,
         // while a genuine early store wake (elapsed_tsc < 10_000) stays healthy.
         let deadline_breaker = WaitpkgCircuitBreaker::new();
+        let mut deadline_windows = ThreadBreakerWindows::new();
         for _ in 0..16 {
-            assert_eq!(deadline_breaker.observe(UmwaitOutcome::Exited, true, 5, 2_000, 2_000), None);
+            assert_eq!(
+                deadline_breaker.observe(
+                    &mut deadline_windows,
+                    UmwaitOutcome::Exited,
+                    true,
+                    5,
+                    2_000,
+                    2_000
+                ),
+                None
+            );
         }
         assert!(!deadline_breaker.is_tripped());
-        for _ in 0..3 {
-            assert_eq!(deadline_breaker.observe(UmwaitOutcome::Exited, true, 5, 10_000, 2_000), None);
+        for _ in 0..11 {
+            assert_eq!(
+                deadline_breaker.observe(
+                    &mut deadline_windows,
+                    UmwaitOutcome::Exited,
+                    true,
+                    5,
+                    10_000,
+                    2_000
+                ),
+                None
+            );
             assert!(!deadline_breaker.is_tripped());
         }
         assert_eq!(
-            deadline_breaker.observe(UmwaitOutcome::Exited, true, 5, 10_000, 2_000),
+            deadline_breaker.observe(
+                &mut deadline_windows,
+                UmwaitOutcome::Exited,
+                true,
+                5,
+                10_000,
+                2_000
+            ),
             Some(UmwaitTripReason::MissedStoreWake {
-                missed: 4,
-                samples: 4,
+                missed: 12,
+                samples: 12,
             })
         );
         assert!(deadline_breaker.is_tripped());
@@ -4370,34 +4502,59 @@ mod confidence_tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[test]
     fn waitpkg_circuit_breaker_trips_on_immediate_spurious_exits_and_reports_once_concurrently() {
-        use host_wait::{UmwaitOutcome, UmwaitTripReason, WaitpkgCircuitBreaker};
+        use host_wait::{
+            ThreadBreakerWindows, UmwaitOutcome, UmwaitTripReason, WaitpkgCircuitBreaker,
+        };
         use std::sync::{Arc, Barrier};
 
         let breaker = WaitpkgCircuitBreaker::new();
+        let mut windows = ThreadBreakerWindows::new();
         // Normal spurious wakes (>= 500 ns) and sub-5 us waits never trip.
         // Run an exact multiple of IMMEDIATE_EXIT_WINDOW (64) so the next phase starts on a fresh window.
         for _ in 0..128 {
-            assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 25, 1_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 4, 100, 2_000), None);
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 1_000, 2_000),
+                None
+            );
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 4, 100, 2_000),
+                None
+            );
         }
         // Below threshold (31/64 across two windows) resets cleanly.
         for _ in 0..2 {
             for _ in 0..31 {
-                assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 25, 100, 2_000), None);
+                assert_eq!(
+                    breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 100, 2_000),
+                    None
+                );
             }
             for _ in 0..33 {
-                assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, false, 25, 50_000, 2_000), None);
+                assert_eq!(
+                    breaker.observe(
+                        &mut windows,
+                        UmwaitOutcome::OsLimitReached,
+                        false,
+                        25,
+                        50_000,
+                        2_000
+                    ),
+                    None
+                );
             }
         }
         assert!(!breaker.is_tripped());
 
         // 32 immediate (< 500 ns) no-change exits trip the breaker.
         for _ in 0..31 {
-            assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 25, 100, 2_000), None);
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 100, 2_000),
+                None
+            );
             assert!(!breaker.is_tripped());
         }
         assert_eq!(
-            breaker.observe(UmwaitOutcome::Exited, false, 25, 100, 2_000),
+            breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 100, 2_000),
             Some(UmwaitTripReason::ImmediateSpuriousExit {
                 immediate: 32,
                 samples: 32,
@@ -4405,18 +4562,27 @@ mod confidence_tests {
         );
         assert!(breaker.is_tripped());
 
-        // Concurrent threads racing into a trip observe the transition exactly once.
+        // Independent thread-local windows keep healthy CPU-store waits from diluting another
+        // thread's missed GPU-mailbox wakes, and concurrent threads observe the trip once.
         let shared = Arc::new(WaitpkgCircuitBreaker::new());
-        let barrier = Arc::new(Barrier::new(4));
+        let barrier = Arc::new(Barrier::new(5));
         let mut handles = Vec::new();
-        for _ in 0..4 {
+        for tid in 0..5 {
             let b = shared.clone();
             let start = barrier.clone();
             handles.push(std::thread::spawn(move || {
+                let mut local = ThreadBreakerWindows::new();
                 start.wait();
                 let mut trips = 0usize;
                 for _ in 0..16 {
-                    if b.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000).is_some() {
+                    let (outcome, elapsed_tsc) = if tid == 0 {
+                        (UmwaitOutcome::Exited, 2_000)
+                    } else {
+                        (UmwaitOutcome::OsLimitReached, 50_000)
+                    };
+                    if b.observe(&mut local, outcome, true, 25, elapsed_tsc, 2_000)
+                        .is_some()
+                    {
                         trips += 1;
                     }
                 }
