@@ -4578,36 +4578,11 @@ pub(crate) fn capture_rank(
         DeviceIdentity::None => None,
     };
     drop(store);
-    let reservations = if request.reservations.is_empty() {
-        let mut ranges = Vec::new();
-        for a in output.allocations.iter().filter(|a| a.memory == "device") {
-            ranges.push(device_reservation_range(
-                a.address,
-                a.nbytes,
-                request.granularity,
-            )?);
-        }
-        merge_ranges(ranges)
-    } else {
-        request
-            .reservations
-            .iter()
-            .filter(|&&(start, size)| {
-                output
-                    .allocations
-                    .iter()
-                    .any(|a| a.memory == "device" && start <= a.address && a.address < start + size)
-            })
-            .map(|&(start, size)| (start, start + size))
-            .collect()
-    };
-    output.index.ranks[0].reservations = reservations
-        .into_iter()
-        .map(|(address, end)| wire::Reservation {
-            address,
-            nbytes: end - address,
-        })
-        .collect();
+    output.index.ranks[0].reservations = device_reservations(
+        &output.allocations,
+        &request.reservations,
+        request.granularity,
+    )?;
     other_resources.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, source) in other_resources {
         append_resource(&mut output, name, source)?;
@@ -4624,6 +4599,43 @@ pub(crate) fn capture_rank(
     }
     stage.keep = true;
     Ok(output)
+}
+
+fn device_reservations(
+    allocations: &[Allocation],
+    requested: &[(u64, u64)],
+    granularity: u64,
+) -> ExportResult<Vec<wire::Reservation>> {
+    let ranges = if requested.is_empty() {
+        let mut ranges = Vec::new();
+        for a in allocations
+            .iter()
+            .filter(|a| a.memory == "device" && a.preserve_address)
+        {
+            ranges.push(device_reservation_range(a.address, a.nbytes, granularity)?);
+        }
+        merge_ranges(ranges)
+    } else {
+        requested
+            .iter()
+            .filter(|&&(start, size)| {
+                allocations.iter().any(|a| {
+                    a.memory == "device"
+                        && a.preserve_address
+                        && start <= a.address
+                        && a.address < start + size
+                })
+            })
+            .map(|&(start, size)| (start, start + size))
+            .collect()
+    };
+    Ok(ranges
+        .into_iter()
+        .map(|(address, end)| wire::Reservation {
+            address,
+            nbytes: end - address,
+        })
+        .collect())
 }
 
 pub(crate) fn reset_peer_storage(context: usize, ranges: &[(u64, u64)]) -> ExportResult<()> {
@@ -8390,5 +8402,62 @@ mod tests {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn device_reservations_cover_only_fixed_address_device_allocations() {
+        let mut relocatable = allocation("relocatable", 0x3_2ee0_0000, 0x1000);
+        relocatable.preserve_address = false;
+        let fixed = allocation("fixed", 0x10_0000_0000, 0x2000);
+        let mut host = allocation("host", 0x20_0000_0000, 0x1000);
+        host.memory = "mapped_host".into();
+        let mut peer = allocation("peer", 0x30_0000_0000, 0x1000);
+        peer.memory = "peer".into();
+
+        // Relocatable-only cores emit no fixed VA reservations.
+        assert!(device_reservations(&[relocatable.clone()], &[], 0)
+            .unwrap()
+            .is_empty());
+        assert!(device_reservations(
+            &[relocatable.clone()],
+            &[(0x3_0000_0000, 1 << 30)],
+            0,
+        )
+        .unwrap()
+        .is_empty());
+
+        // Mixed cores reserve only fixed-address device allocations.
+        let inferred = device_reservations(
+            &[relocatable.clone(), fixed.clone(), host.clone(), peer.clone()],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            inferred,
+            vec![wire::Reservation {
+                address: 0x10_0000_0000,
+                nbytes: 1 << 30,
+            }]
+        );
+
+        let filtered = device_reservations(
+            &[relocatable, fixed, host, peer],
+            &[
+                (0x3_0000_0000, 1 << 30),
+                (0x10_0000_0000, 2 << 30),
+                (0x20_0000_0000, 1 << 30),
+                (0x30_0000_0000, 1 << 30),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            filtered,
+            vec![wire::Reservation {
+                address: 0x10_0000_0000,
+                nbytes: 2 << 30,
+            }]
+        );
     }
 }
