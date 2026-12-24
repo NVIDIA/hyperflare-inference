@@ -2682,26 +2682,7 @@ impl NativeResources {
                     (driver.function)(&mut handle, modules[&function.module], symbol.as_ptr()),
                 )?;
                 driver.check("cuFuncLoad", (driver.function_load)(handle))?;
-                for (index, expected) in function.parameter_sizes.iter().enumerate() {
-                    let (mut offset, mut size) = (0, 0);
-                    driver.check(
-                        "cuFuncGetParamInfo",
-                        (driver.parameter_info)(handle, index, &mut offset, &mut size),
-                    )?;
-                    if size != *expected {
-                        return Err(invalid("loaded kernel parameter layout differs from core"));
-                    }
-                }
-                let (mut offset, mut size) = (0, 0);
-                let status = (driver.parameter_info)(
-                    handle,
-                    function.parameter_sizes.len(),
-                    &mut offset,
-                    &mut size,
-                );
-                if status != 1 {
-                    return Err(invalid("loaded kernel parameter count differs from core"));
-                }
+                driver.check_parameters(handle, &function.parameter_sizes)?;
                 for [attribute, value] in &function.attributes {
                     driver.check(
                         "cuFuncSetAttribute",
