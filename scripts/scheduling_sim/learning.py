@@ -157,7 +157,8 @@ def build_configurations(args, policy_type):
             (True, False) if args.funding == "both" else (args.funding == "funded",))
         for funded in funding:
             policy_parameters = {field: value for field, value in parameters.items()
-                                 if field not in ("probe_harm_ms", "harm_alpha") or name == "targeted"}
+                                 if (field not in ("probe_harm_ms", "harm_alpha") or name == "targeted")
+                                 and (field != "confirm_decode" or name == "retained-refresh")}
             base = policy_type(policy=name, funded=funded, **policy_parameters)
             for changes in ({}, *variants):
                 applicable = {"epsilon": {"epsilon"}, "temperature": {"softmax"},

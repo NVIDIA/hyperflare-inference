@@ -4153,9 +4153,9 @@ impl RequestScheduler {
             for (order, target) in targets {
                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
                 choices.clear();
-                choices.extend(candidates.iter().copied().filter(|candidate| {
+                choices.extend(candidates.iter().enumerate().filter_map(|(idx, &candidate)| {
                     if candidate.cost_key() != target {
-                        return false;
+                        return None;
                     }
                     if candidate.kind == GraphKind::Speculative {
                         let bin = self.active_spec_bin_for_mask(candidate.mask);
@@ -4163,8 +4163,10 @@ impl RequestScheduler {
                             && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
+                            || (idx >= ordinary_count
+                                && self.costs.is_stale_single_sample_for_spec_bin(target, bin))
                         {
-                            return false;
+                            return None;
                         }
                     }
                     if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
@@ -4181,7 +4183,7 @@ impl RequestScheduler {
                                     request, cut, age_price,
                                 ))
                         {
-                            return false;
+                            return None;
                         }
                     } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
                         let non_terminal = self.is_non_terminal_prefill_step(
@@ -4209,15 +4211,15 @@ impl RequestScheduler {
                                     cut,
                                 )
                             {
-                                return false;
+                                return None;
                             }
                             total_work += work;
                         }
                         if total_work > candidate.packed_token_capacity {
-                            return false;
+                            return None;
                         }
                     }
-                    true
+                    Some(candidate)
                 }));
                 if let Some(candidate) = choices.iter().copied().max_by(compare) {
                     if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {

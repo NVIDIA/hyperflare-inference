@@ -185,12 +185,14 @@ authorize retuning on heldout seeds.
 
 To screen decode timing confirmation, replace `--screen-grid` with
 `--policies retained-refresh --initial-discovery interpolated --alpha 0.002
---confirm-decode`. For rectangular decode graphs, equal width implies equal
-draft depth and packed capacity per row. A confirmed smaller batch with lower
-time per row makes a larger batch's single measurement eligible for funded
-refresh. The `cold-offload-decode` stress case measures the first 30 s with
-16 decoders, a 1.4× slowdown for the first 100 ms of busy time and correlated
-timing noise (`cv = 0.12`, `rho = 0.5`).
+--confirm-decode`. In the simulator's rectangular decode graphs, equal width
+implies equal draft depth and packed capacity per row; Helios checks draft
+depth, width, and packed capacity per row explicitly. A confirmed smaller batch
+with lower time per row makes a larger batch's single measurement eligible for
+funded refresh once the active cohort cannot fit in a smaller matching batch.
+The `cold-offload-decode` stress case measures the first 30 s with 16 decoders,
+a 1.4× slowdown for the first 100 ms of busy time and correlated timing noise
+(`cv = 0.12`, `rho = 0.5`).
 
 Acceptance gates enforced by `scripts/scheduling_sim/learning_analysis.py` and
 `tests/test_scheduling_utility.py`:

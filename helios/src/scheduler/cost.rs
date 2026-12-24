@@ -2304,6 +2304,15 @@ impl ActionCosts {
         })
     }
 
+    pub fn is_stale_single_sample_for_spec_bin(&self, key: Key, spec_bin: usize) -> bool {
+        let bin = spec_bin.min(1);
+        self.entry(key).is_some_and(|estimate| {
+            key.kind == GraphKind::Speculative
+                && estimate.spec_bin_state[bin] == ObservationState::StaleSingleSample
+                && self.now_ns.saturating_sub(estimate.spec_bin_observed_at_ns[bin]) < self.ttl_ns
+        })
+    }
+
     pub fn is_fresh_for_step(&self, step: &ScheduledStep, key: Key) -> bool {
         if key.kind == GraphKind::Speculative {
             self.is_fresh_for_spec_bin(key, spec_context_bin(step))

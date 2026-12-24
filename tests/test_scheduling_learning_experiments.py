@@ -799,3 +799,21 @@ def test_interpolated_initial_discovery_cli_and_validate_rejection(tmp_path):
         main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
               "--initial-discovery", "interpolated"])
     assert error.value.code == 2
+
+
+def test_confirm_decode_cli_scopes_only_to_retained_refresh():
+    from scripts.scheduling_sim.learning import build_configurations, parser
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+
+    for argv in (
+        ["--preset", "screen", "--confirm-decode"],
+        ["--policies", "retained-refresh,ema", "--confirm-decode"],
+    ):
+        configs = build_configurations(parser().parse_args(argv), PolicyConfig)
+        by_policy = {}
+        for item in configs:
+            by_policy.setdefault(item.config.policy, []).append(item.config.confirm_decode)
+        assert by_policy["retained-refresh"] == [True]
+        for policy, flags in by_policy.items():
+            if policy != "retained-refresh":
+                assert flags == [False], (policy, flags)
