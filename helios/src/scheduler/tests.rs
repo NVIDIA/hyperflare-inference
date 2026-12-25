@@ -6747,3 +6747,283 @@ fn inbound_gpu_cache_split_restores_row_only_with_zero_kv_pages_and_pins_child()
     s.cancel(admitted.handle).unwrap();
     assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
 }
+
+#[test]
+fn concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error() {
+    let mut s = host_scheduler(4, 16, 8);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..320).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    // Publish chain G(64) -> A(128) -> B(192) -> D(256) -> C(320) on pages [0..5].
+    let mut snaps = Vec::new();
+    for _ in 0..5 {
+        snaps.push(s.reserve_snapshot(0).unwrap());
+    }
+    for p in 0..5u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let publish_one = |s: &mut RequestScheduler,
+                       parent: Option<CheckpointId>,
+                       consumed: u64,
+                       page: u32,
+                       snap: SnapshotId| {
+        let id = s
+            .cache
+            .publish(
+                &full_history,
+                &Publication {
+                    parent,
+                    consumed_tokens: consumed,
+                    tail_pages: vec![PageId(page)],
+                    snapshot: StateSnapshot {
+                        id: snap,
+                        consumed_tokens: consumed,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id();
+        s.record_publication(id);
+        id
+    };
+    let g = publish_one(&mut s, None, 64, 0, snaps[0]);
+    let a = publish_one(&mut s, Some(g), 128, 1, snaps[1]);
+    let b = publish_one(&mut s, Some(a), 192, 2, snaps[2]);
+    let d = publish_one(&mut s, Some(b), 256, 3, snaps[3]);
+    let c = publish_one(&mut s, Some(d), 320, 4, snaps[4]);
+    let _ = s.take_publications();
+
+    // Compact A, B, and D into C (keeping G pinned so only A, B, D compact).
+    s.cache.pin(g).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 3,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    s.cache.unpin(g).unwrap();
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(g));
+    assert_eq!(
+        s.cache.checkpoint(c).unwrap().tail_pages(),
+        &[PageId(1), PageId(2), PageId(3), PageId(4)]
+    );
+    let key_a = full_history.key_at(128).unwrap();
+    let key_b = full_history.key_at(192).unwrap();
+    let key_d = full_history.key_at(256).unwrap();
+    assert_eq!(s.compacted_ancestors(c), vec![key_d, key_b, key_a]);
+
+    // Concurrently admit three row-only split tickets (D, B, A) all targeting `split_child = C`.
+    let admit_split = |s: &mut RequestScheduler, prefix_len: usize, suffix_start: u32| {
+        let mut tokens = full_tokens[..prefix_len].to_vec();
+        tokens.extend(suffix_start..suffix_start + 64);
+        let mut req = spec(tokens.len(), 1);
+        req.prompt = tokens;
+        let plan = s.plan_admission(&req).unwrap();
+        assert_eq!(plan.resident_tokens(), 64);
+        let found = s
+            .lookup_compacted_ancestor(plan.history(), 64, u64::MAX)
+            .unwrap()
+            .expect("compacted ancestor must match inside C");
+        assert_eq!(found.child, c);
+        assert_eq!(found.key.consumed_tokens, prefix_len as u64);
+        let inbound = InboundRequest {
+            key: found.key,
+            consumed_tokens: prefix_len as u64,
+            pages: 0,
+            split_child: Some(c),
+        };
+        assert!(s.can_admit_planned(&req, &plan, Some(&inbound)));
+        let admitted = s.admit_planned(req, plan, Some(inbound)).unwrap();
+        let ticket = admitted.ticket.expect("distinct split ticket");
+        assert!(ticket.pages.is_empty());
+        (admitted.handle, ticket)
+    };
+
+    let (h_d, t_d) = admit_split(&mut s, 256, 700);
+    let (h_b, t_b) = admit_split(&mut s, 192, 800);
+    let (h_a, t_a) = admit_split(&mut s, 128, 900);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 3);
+
+    // Complete deeper split D first, then shallowest A, then middle B: every
+    // split must resolve its current holder along `chain(C)` without error.
+    assert!(s.finish_inbound(t_d.key, true).unwrap().is_empty());
+    let new_d = s.request(h_d).unwrap().prefix().unwrap();
+    assert_eq!(s.request(h_d).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(
+        s.request(h_d).unwrap().shared_pages,
+        vec![PageId(0), PageId(1), PageId(2), PageId(3)]
+    );
+    assert!(s.compacted_ancestors(c).is_empty());
+    assert_eq!(s.compacted_ancestors(new_d), vec![key_b, key_a]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 2);
+
+    assert!(
+        s.finish_inbound(t_a.key, true)
+            .expect("concurrent split of transferred ancestor must resolve holder along chain")
+            .is_empty()
+    );
+    let new_a = s.request(h_a).unwrap().prefix().unwrap();
+    assert_eq!(s.request(h_a).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(
+        s.request(h_a).unwrap().shared_pages,
+        vec![PageId(0), PageId(1)]
+    );
+    assert_eq!(
+        s.compacted_ancestors(new_d),
+        vec![key_b],
+        "concurrent split must partition transferred compacted ancestors on resolved holder"
+    );
+    assert!(s.compacted_ancestors(new_a).is_empty());
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 1);
+
+    assert!(s.finish_inbound(t_b.key, true).unwrap().is_empty());
+    let new_b = s.request(h_b).unwrap().prefix().unwrap();
+    assert_eq!(s.request(h_b).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(
+        s.request(h_b).unwrap().shared_pages,
+        vec![PageId(0), PageId(1), PageId(2)]
+    );
+    assert!(s.compacted_ancestors(new_d).is_empty());
+    assert!(s.compacted_ancestors(new_b).is_empty());
+    assert!(s.compacted_ancestors(new_a).is_empty());
+
+    // Exact chain, pins, and stats invariants across all checkpoints.
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+    assert_eq!(s.cache.checkpoint(new_d).unwrap().pin_count(), 1);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 2);
+    assert_eq!(s.cache.checkpoint(new_a).unwrap().pin_count(), 3);
+    assert_eq!(s.cache.checkpoint(g).unwrap().pin_count(), 3);
+    assert_eq!(
+        s.cache.page_chain(c).unwrap(),
+        vec![PageId(0), PageId(1), PageId(2), PageId(3), PageId(4)]
+    );
+    let _ = s.stats();
+    let _ = s.cache.stats();
+
+    s.cancel(h_d).unwrap();
+    s.cancel(h_b).unwrap();
+    s.cancel(h_a).unwrap();
+    assert_eq!(s.cache.checkpoint(g).unwrap().pin_count(), 0);
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn kv_migration_commit_lenient_handles_concurrent_split_of_migrated_pages() {
+    let mut s = host_scheduler(2, 16, 6);
+    s.set_device_pages(8);
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    // Publish A(64) -> B(128) -> C(192) on device pages [0, 1, 2], then compact A and B into C.
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        s.remove_free_page(PageId(p));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+
+    // Reserve a demotion batch covering C's tail pages [0, 1, 2].
+    let batch = s
+        .begin_device_demotion_batch_excluding(3, None)
+        .unwrap()
+        .expect("demotion batch for C");
+    assert_eq!(batch.plans.len(), 1);
+    assert_eq!(batch.plans[0].checkpoint, c);
+    let free_before_commit = s.free_page_count();
+    let dst_count = batch.plans[0].pairs.len();
+
+    // While the demotion copy is in flight, split B(128) out of C, moving pages [0, 1] onto new_b.
+    let snap_split = s.reserve_snapshot(0).unwrap();
+    let new_b = s
+        .cache
+        .split_compacted_ancestor(
+            c,
+            &full_history,
+            128,
+            StateSnapshot {
+                id: snap_split,
+                consumed_tokens: 128,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            crate::cache::CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().tail_pages(), &[PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+
+    // Lenient commit must detect the moved tail pages, release all destination pages, and return Ok(0).
+    let moved = s
+        .commit_device_demotion_batch_lenient(batch)
+        .expect("lenient migration commit must skip checkpoint whose migrated pages moved in a concurrent split");
+    assert_eq!(moved, 0);
+    assert_eq!(s.free_page_count(), free_before_commit + dst_count);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+    let _ = s.cache.stats();
+}

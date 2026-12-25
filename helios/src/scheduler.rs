@@ -2153,6 +2153,26 @@ impl RequestScheduler {
             }
         }
     }
+    fn inbound_pages_valid(
+        &self,
+        inbound: &InboundRequest,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        consumed: u64,
+    ) -> bool {
+        let page_tokens = self.capabilities.page_tokens as u64;
+        match inbound.split_child {
+            Some(child_id) => {
+                inbound.pages == 0
+                    && self
+                        .cache
+                        .can_split_compacted_ancestor(child_id, history, consumed)
+                        .is_ok()
+            }
+            None => inbound.pages as u64 == consumed / page_tokens - resident_tokens / page_tokens,
+        }
+    }
+
     /// Read-only feasibility check matching `admit_planned_with_checkpoint_accounting` so
     /// inter-tier KV migration never mutates device VRAM for an admission that will fail
     /// validation or capacity checks.
@@ -2165,23 +2185,15 @@ impl RequestScheduler {
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = inbound {
             let consumed = inbound.consumed_tokens;
-            let pages_valid = match inbound.split_child {
-                Some(child_id) => {
-                    inbound.pages == 0
-                        && self
-                            .cache
-                            .can_split_compacted_ancestor(child_id, &plan.history, consumed)
-                            .is_ok()
-                }
-                None => {
-                    inbound.pages as u64
-                        == consumed / page_tokens - plan.lookup.consumed_tokens / page_tokens
-                }
-            };
             if inbound.key.consumed_tokens != consumed
                 || consumed <= plan.lookup.consumed_tokens
                 || plan.history.key_at(consumed) != Some(inbound.key)
-                || !pages_valid
+                || !self.inbound_pages_valid(
+                    inbound,
+                    &plan.history,
+                    plan.lookup.consumed_tokens,
+                    consumed,
+                )
             {
                 return false;
             }
@@ -3151,6 +3163,20 @@ impl RequestScheduler {
         self.cache.lookup_compacted(history, resident_tokens, before)
     }
 
+    /// Probes compacted ancestors matching `history` strictly above
+    /// `resident_tokens` and strictly below `before` in descending token order,
+    /// returning the first non-`None` value produced by `accept`.
+    pub fn find_compacted_ancestor<T>(
+        &self,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        before: u64,
+        accept: impl FnMut(crate::cache::CompactedMatch) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.cache
+            .find_compacted_map(history, resident_tokens, before, accept)
+    }
+
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
@@ -3221,23 +3247,10 @@ impl RequestScheduler {
                 ));
             }
             let consumed = inbound.consumed_tokens;
-            let pages_valid = match inbound.split_child {
-                Some(child_id) => {
-                    inbound.pages == 0
-                        && self
-                            .cache
-                            .can_split_compacted_ancestor(child_id, &history, consumed)
-                            .is_ok()
-                }
-                None => {
-                    inbound.pages as u64
-                        == consumed / page_tokens - lookup.consumed_tokens / page_tokens
-                }
-            };
             if inbound.key.consumed_tokens != consumed
                 || consumed <= lookup.consumed_tokens
                 || history.key_at(consumed) != Some(inbound.key)
-                || !pages_valid
+                || !self.inbound_pages_valid(inbound, &history, lookup.consumed_tokens, consumed)
             {
                 return Err(
                     "inbound checkpoint does not extend the admission plan's prefix history".into(),
@@ -3512,10 +3525,19 @@ impl RequestScheduler {
         if !success {
             return self.fail_ticket(ticket);
         }
-        let parent_tokens = match ticket.split_child {
-            Some(child_id) => self
+        // A concurrent deeper split on `ticket.split_child` transfers shallower
+        // compacted ancestors onto the newly inserted parent; resolve the
+        // current holder along `chain(child_id)` while keeping the original
+        // `ticket.pinned_checkpoint()` for unpinning.
+        let resolved_split_child = ticket.split_child.map(|child_id| {
+            self.cache
+                .resolve_split_target(child_id, key)
+                .unwrap_or(child_id)
+        });
+        let parent_tokens = match resolved_split_child {
+            Some(target_id) => self
                 .cache
-                .checkpoint(child_id)
+                .checkpoint(target_id)
                 .ok()
                 .and_then(|child| child.parent())
                 .and_then(|parent| self.cache.checkpoint(parent).ok())
@@ -3527,9 +3549,9 @@ impl RequestScheduler {
         };
         let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
-        let result = match ticket.split_child {
-            Some(child_id) => self.cache.split_compacted_ancestor(
-                child_id,
+        let result = match resolved_split_child {
+            Some(target_id) => self.cache.split_compacted_ancestor(
+                target_id,
                 &ticket.history,
                 key.consumed_tokens,
                 StateSnapshot {
@@ -3573,8 +3595,8 @@ impl RequestScheduler {
         };
         let (id, ready) = match result {
             PublishResult::Created { id, ready } => {
-                if let Some(child_id) = ticket.split_child {
-                    self.partition_compacted_ancestors_on_split(child_id, id, key);
+                if let Some(target_id) = resolved_split_child {
+                    self.partition_compacted_ancestors_on_split(target_id, id, key);
                 }
                 (id, ready)
             }

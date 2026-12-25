@@ -89,7 +89,9 @@ impl Fixture {
                         )
                     })
                     .collect(),
+                nodes_by_depth: cache.nodes_by_depth.clone(),
                 prefixes: cache.prefixes.clone(),
+                compacted_by_bucket: cache.compacted_by_bucket.clone(),
                 owned_pages: cache.owned_pages.clone(),
                 owned_snapshots: cache.owned_snapshots.clone(),
                 retirement: cache.retirement.clone(),
@@ -631,7 +633,8 @@ impl Fixture {
                 }
             }
             if checkpoint.ready {
-                for &key in &checkpoint.compacted_ancestors {
+                for &anc in &checkpoint.compacted_ancestors {
+                    let key = anc.key;
                     if let Some(anc_idx) = (0..self.created).find(|&i| {
                         self.histories[i].token_count() == key.consumed_tokens
                             && self.histories[i].key_at(key.consumed_tokens) == Some(key)

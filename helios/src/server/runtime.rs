@@ -7794,21 +7794,19 @@ fn next_host_candidate(
     let normal = store.lookup_for(pool_lookup, history, resident_tokens, before);
     let min_split = normal
         .as_ref()
-        .map_or(resident_tokens, |hit| hit.consumed_tokens.saturating_sub(1));
-    let mut split_before = before;
-    while let Ok(Some(compacted)) =
-        scheduler.lookup_compacted_ancestor(history, min_split, split_before)
+        .map_or(resident_tokens, |hit| hit.consumed_tokens.saturating_sub(1))
+        .max(resident_tokens);
+    if let Ok(Some(candidate)) =
+        scheduler.find_compacted_ancestor(history, min_split, before, |compacted| {
+            store
+                .lookup_row_for(pool_lookup, history, compacted.key)
+                .map(|hit| HostCandidate {
+                    hit,
+                    split_child: Some(compacted.child),
+                })
+        })
     {
-        if compacted.key.consumed_tokens <= resident_tokens {
-            break;
-        }
-        if let Some(hit) = store.lookup_row_for(pool_lookup, history, compacted.key) {
-            return Some(HostCandidate {
-                hit,
-                split_child: Some(compacted.child),
-            });
-        }
-        split_before = compacted.key.consumed_tokens;
+        return Some(candidate);
     }
     normal.map(|hit| HostCandidate {
         hit,

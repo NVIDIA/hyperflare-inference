@@ -1001,6 +1001,9 @@ suppress unprofitable restores and local disk spills.
   by the disk limit; `stored` counts only records that reached disk.
 - Separate-host ranks retain local records on disk only; warm memory is
   unsupported.
+- Pure-GPU serving without an attached host store cannot split compacted GPU
+  ancestors because `PrefixCheckpointCache::compact_ancestor` frees the
+  compacted ancestor's continuation row (`STATE_ROWS`).
 
 ## 6. Designed, not implemented
 

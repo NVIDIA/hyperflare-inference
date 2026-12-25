@@ -668,11 +668,6 @@ impl<L> Index<L> {
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
-    pub fn set_pins(&mut self, key: &PrefixKey, pins: u32) {
-        self.nodes.get_mut(key).expect("indexed key").pins = pins;
-    }
-
     pub fn unpin(&mut self, key: &PrefixKey) -> Result<()> {
         let node = self
             .nodes

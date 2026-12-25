@@ -2406,3 +2406,167 @@ fn split_compacted_ancestor_reuses_resident_pages_and_preserves_invariants() {
     );
     assert_eq!(cache.stats(), before_stats);
 }
+
+#[test]
+fn split_compacted_ancestor_supports_mid_page_zero_page_split() {
+    // 1. Mid-page split under an existing parent (page_tokens = 384, g=384, a=512, c=768).
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 384).unwrap();
+    let full = history(12, 0); // 768 tokens
+    let g = created(&mut cache, &full, &proposal(None, 384, &[0], 0, 0));
+    let a = created(&mut cache, &full, &proposal(Some(g), 512, &[], 1, 0));
+    let c = created(&mut cache, &full, &proposal(Some(a), 768, &[1], 2, 0));
+    cache.evict_checkpoint(a).unwrap();
+    assert_eq!(cache.checkpoint(c).unwrap().parent(), Some(g));
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(1)]);
+
+    let mut branch = PrefixHistory::new([7; 32]);
+    let mut branch_tokens: Vec<u32> = (0..512).collect();
+    branch_tokens.extend(900..964);
+    branch.append(&branch_tokens, &[]).unwrap();
+    let found = cache
+        .lookup_compacted(&branch, 384, u64::MAX)
+        .unwrap()
+        .expect("mid-page compacted ancestor must match");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, full.key_at(512).unwrap());
+
+    let owned_before = cache.owned_pages.clone();
+    let new_a = cache
+        .split_compacted_ancestor(
+            c,
+            &branch,
+            512,
+            StateSnapshot {
+                id: SnapshotId(5),
+                consumed_tokens: 512,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.owned_pages, owned_before);
+    assert!(cache.checkpoint(new_a).unwrap().tail_pages().is_empty());
+    assert_eq!(cache.checkpoint(new_a).unwrap().parent(), Some(g));
+    assert_eq!(cache.checkpoint(c).unwrap().parent(), Some(new_a));
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(1)]);
+    assert_eq!(cache.page_chain(new_a).unwrap(), vec![PageId(0)]);
+    assert_eq!(cache.page_chain(c).unwrap(), vec![PageId(0), PageId(1)]);
+    let _ = cache.stats();
+
+    // 2. Mid-page split with no parent (page_tokens = 64, a=32, c=64 -> split_pages == 0).
+    let mut root_cache = PrefixCheckpointCache::new([7; 32], 8, 8, 64).unwrap();
+    let short = history(1, 0); // 64 tokens
+    let root_a = created(&mut root_cache, &short, &proposal(None, 32, &[], 0, 0));
+    let root_c = created(
+        &mut root_cache,
+        &short,
+        &proposal(Some(root_a), 64, &[0], 1, 0),
+    );
+    root_cache.evict_checkpoint(root_a).unwrap();
+    let mut short_branch = PrefixHistory::new([7; 32]);
+    let mut short_tokens: Vec<u32> = (0..32).collect();
+    short_tokens.extend(300..332);
+    short_branch.append(&short_tokens, &[]).unwrap();
+    let found_root = root_cache
+        .lookup_compacted(&short_branch, 0, u64::MAX)
+        .unwrap()
+        .expect("root mid-page compacted ancestor must match");
+    assert_eq!(found_root.child, root_c);
+    assert_eq!(found_root.key, short.key_at(32).unwrap());
+    let new_root_a = root_cache
+        .split_compacted_ancestor(
+            root_c,
+            &short_branch,
+            32,
+            StateSnapshot {
+                id: SnapshotId(4),
+                consumed_tokens: 32,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert!(root_cache.checkpoint(new_root_a).unwrap().tail_pages().is_empty());
+    assert_eq!(root_cache.checkpoint(new_root_a).unwrap().parent(), None);
+    assert_eq!(root_cache.checkpoint(root_c).unwrap().parent(), Some(new_root_a));
+    assert_eq!(root_cache.checkpoint(root_c).unwrap().tail_pages(), &[PageId(0)]);
+    assert_eq!(root_cache.page_chain(new_root_a).unwrap(), Vec::<PageId>::new());
+    assert_eq!(root_cache.page_chain(root_c).unwrap(), vec![PageId(0)]);
+    let _ = root_cache.stats();
+}
+
+#[test]
+fn find_compacted_map_probes_unaligned_buckets_and_walk_reclaimable_stops_early() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 64).unwrap();
+    let full = history(5, 0); // 320 tokens
+    let g = created(&mut cache, &full, &proposal(None, 64, &[0], 0, 0));
+    let u1 = created(&mut cache, &full, &proposal(Some(g), 96, &[], 1, 0));
+    let u2 = created(&mut cache, &full, &proposal(Some(u1), 160, &[1], 2, 0));
+    let c = created(&mut cache, &full, &proposal(Some(u2), 256, &[2, 3], 3, 0));
+    cache.evict_checkpoint(u1).unwrap();
+    cache.evict_checkpoint(u2).unwrap();
+    let _ = cache.stats();
+
+    let mut branch = PrefixHistory::new([7; 32]);
+    let mut tokens: Vec<u32> = (0..160).collect();
+    tokens.extend(600..664);
+    branch.append(&tokens, &[]).unwrap();
+
+    // Rejecting the deepest compacted match (160) falls through to 96 in one pass.
+    let mut seen = Vec::new();
+    let picked = cache
+        .find_compacted_map(&branch, 64, u64::MAX, |m| {
+            seen.push(m.key.consumed_tokens);
+            (m.key.consumed_tokens < 160).then_some(m)
+        })
+        .unwrap()
+        .expect("shallower unaligned ancestor must match after deepest is skipped");
+    assert_eq!(seen, vec![160, 96]);
+    assert_eq!(picked.child, c);
+    assert_eq!(picked.key, full.key_at(96).unwrap());
+
+    // After splitting u2 out of c (new_u2 > c), walk_reclaimable still exits early
+    // after visiting only the deepest leaf (c).
+    let new_u2 = cache
+        .split_compacted_ancestor(
+            c,
+            &branch,
+            160,
+            StateSnapshot {
+                id: SnapshotId(10),
+                consumed_tokens: 160,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert!(new_u2 > c);
+    let mut snapshots_visited = 0usize;
+    let flow = cache
+        .walk_reclaimable(None, |step| {
+            if matches!(step, ReclaimStep::Snapshot(_)) {
+                snapshots_visited += 1;
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(flow.is_break());
+    assert_eq!(snapshots_visited, 1);
+    let _ = cache.stats();
+}

@@ -624,38 +624,6 @@ impl RecordMemory {
         ))
     }
 
-    /// Total arena capacity that [`Self::truncate_row`] would retain for `new_length`.
-    pub fn truncated_capacity(&self, new_length: u64) -> usize {
-        let mut last_kept: Option<&RecordChunk> = None;
-        let mut used_extents = 0usize;
-        for chunk in &self.chunks {
-            if chunk.record_offset < new_length {
-                used_extents = used_extents.max(chunk.extent_idx + 1);
-                last_kept = Some(chunk);
-            }
-        }
-        let Some(last) = last_kept else {
-            return 0;
-        };
-        let last_len = if last.record_offset + last.length as u64 > new_length {
-            (new_length - last.record_offset) as usize
-        } else {
-            last.length
-        };
-        self.extents[..used_extents]
-            .iter()
-            .enumerate()
-            .map(|(idx, extent)| {
-                if idx == last.extent_idx && Arc::strong_count(extent) == 1 {
-                    let needed = (last.within + last_len).max(4096).next_power_of_two();
-                    extent.capacity().min(needed)
-                } else {
-                    extent.capacity()
-                }
-            })
-            .sum()
-    }
-
     /// Truncates the resident payload to `new_length` (`header.row_segment` on
     /// former-tip row compaction), immediately freeing dropped trailing chunks and
     /// reclaiming trailing buddy halves on the final extent when no external holds exist.

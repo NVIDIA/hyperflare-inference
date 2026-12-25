@@ -1478,51 +1478,6 @@ impl Store {
         self.charged.saturating_add(self.put_staging_held())
     }
 
-    /// Whether any disk job that will reclaim NVMe or arena capacity is in flight.
-    fn has_reclaiming_disk_jobs(&self) -> bool {
-        self.jobs
-            .values()
-            .any(|job| matches!(job, Job::Write { .. } | Job::Compact { .. }))
-    }
-
-    /// Bytes that currently in-flight `Job::Compact` truncations will reclaim
-    /// from `self.charged` on completion.
-    fn pending_compact_reclaim_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        for (&job_id, job) in &self.jobs {
-            let Job::Compact { namespace, key } = job else {
-                continue;
-            };
-            let Some(node) = self
-                .namespaces
-                .get(namespace)
-                .and_then(|ns| ns.tree.node(key))
-            else {
-                continue;
-            };
-            if node.location.job != Some(job_id) {
-                continue;
-            }
-            let row_segment = node.location.header.row_segment;
-            let after_disk = node.location.header.length(false);
-            let after_bytes = match &node.location.memory {
-                Some(mem) if Arc::strong_count(mem) == 1 => {
-                    let cap = mem.truncated_capacity(row_segment) as u64;
-                    if cap == 0 {
-                        after_disk
-                    } else {
-                        cap.max(after_disk)
-                    }
-                }
-                // Disk-only records and records shared with an active reader
-                // release the manager-held arena reference on completion.
-                _ => after_disk,
-            };
-            total = total.saturating_add(node.location.bytes.saturating_sub(after_bytes));
-        }
-        total
-    }
-
     /// Staging held until each streamed Put and its disk writes finish.
     fn put_staging_held(&self) -> u64 {
         fn held(hold: &Option<Arc<Extent>>) -> u64 {
@@ -2273,7 +2228,7 @@ impl Store {
             }
         }
         if !self.writeback_waiters.is_empty() {
-            let any_reclaiming = self.has_reclaiming_disk_jobs();
+            let any_writes = self.jobs.values().any(|job| matches!(job, Job::Write { .. }));
             let is_expired = |pending: &PendingPut| {
                 pending.writeback_since.is_some_and(|start| {
                     now.saturating_duration_since(start) >= PUT_WRITEBACK_WAIT
@@ -2282,9 +2237,7 @@ impl Store {
             let mut expired = Vec::new();
             let mut wake = Vec::new();
             for waiter in self.filter_writeback_waiters(|sessions, w| {
-                any_reclaiming
-                    && sessions.contains_key(&w.pending.connection)
-                    && !is_expired(&w.pending)
+                any_writes && sessions.contains_key(&w.pending.connection) && !is_expired(&w.pending)
             }) {
                 if !self.sessions.contains_key(&waiter.pending.connection) {
                     continue;
@@ -2605,7 +2558,11 @@ impl Store {
                         }
                     }
                 }
-                None if self.has_reclaiming_disk_jobs() => {
+                None if self
+                    .jobs
+                    .values()
+                    .any(|job| matches!(job, Job::Write { .. })) =>
+                {
                     let chunks = arena_chunk_lengths(&child_grants).unwrap_or_default();
                     self.wait_for_writeback(pending, Some(chunks));
                     return;
@@ -2641,9 +2598,9 @@ impl Store {
             self.reject_put(&pending.events, proto::Reason::Budget as u8);
             return;
         }
-        for (pinned, key) in pins.iter().enumerate() {
+        for key in &pins {
             if self.namespaces.get_mut(&id).unwrap().tree.pin(key).is_err() {
-                for key in &pins[..pinned] {
+                for key in &pins {
                     let _ = self.namespaces.get_mut(&id).unwrap().tree.unpin(key);
                 }
                 self.reject_put(&pending.events, proto::Reason::Invalid as u8);
@@ -2656,7 +2613,11 @@ impl Store {
                 let _ = self.namespaces.get_mut(&id).unwrap().tree.unpin(key);
                 self.wake_inflight_waiters(id, *key);
             }
-            if self.has_reclaiming_disk_jobs() {
+            if self
+                .jobs
+                .values()
+                .any(|job| matches!(job, Job::Write { .. }))
+            {
                 self.wait_for_writeback(pending, None);
             } else {
                 self.metrics.retry_budget += 1;
@@ -3100,12 +3061,7 @@ impl Store {
         let mut compact = true;
         let mut row_children: Option<HashMap<(NamespaceId, Key), u32>> = None;
         let attached = self.attached_namespaces();
-        while self
-            .charge_total()
-            .saturating_sub(self.pending_compact_reclaim_bytes())
-            .saturating_add(bytes)
-            > self.config.nvme
-        {
+        while self.charge_total().saturating_add(bytes) > self.config.nvme {
             let counts = row_children.get_or_insert_with(|| {
                 let mut counts = HashMap::new();
                 for (&id, namespace) in &self.namespaces {
@@ -3203,7 +3159,7 @@ impl Store {
                 *n = n.saturating_sub(1);
             }
         }
-        self.charge_total().saturating_add(bytes) <= self.config.nvme
+        true
     }
 
     // ----------------------------------------------------------- Window grants
@@ -4301,11 +4257,8 @@ impl Store {
         let pages: Vec<Key> = request.keys.clone();
         {
             let namespace = self.namespaces.get_mut(&id).unwrap();
-            for (pinned, key) in pages.iter().enumerate() {
+            for key in &pages {
                 if namespace.tree.pin(key).is_err() {
-                    for key in &pages[..pinned] {
-                        let _ = namespace.tree.unpin(key);
-                    }
                     let _ = events.try_send(Ok(GetAnswer::Refused(Refused {
                         reason: proto::Reason::Invalid as u8,
                         detail: "pin".into(),
@@ -5134,38 +5087,11 @@ impl Store {
                     }
                     node.location.job = None;
                     node.location.writing = false;
-                    let mut emit_delta = false;
-                    let mut drop_arena = false;
                     if !failed {
-                        let row_segment = node.location.header.row_segment;
-                        let after_disk = node.location.header.length(false);
-                        let old_bytes = node.location.bytes;
-                        let new_bytes = match node.location.memory.as_mut() {
-                            Some(arc) => match Arc::get_mut(arc) {
-                                Some(memory) => {
-                                    memory.truncate_row(row_segment);
-                                    if memory.chunks().is_empty() {
-                                        drop_arena = true;
-                                        None
-                                    } else {
-                                        Some((memory.capacity() as u64).max(after_disk))
-                                    }
-                                }
-                                None => {
-                                    drop_arena = true;
-                                    None
-                                }
-                            },
-                            None => Some(after_disk),
-                        };
-                        if let Some(bytes) = new_bytes {
-                            node.location.bytes = bytes;
-                            self.charged = self.charged - old_bytes + bytes;
-                            emit_delta = true;
-                        }
+                        self.release_arena(namespace, key);
                     } else {
                         node.row = true;
-                        emit_delta = true;
+                        self.delta(namespace, CatalogKind::Changed, key);
                     }
                     let _ = self
                         .namespaces
@@ -5173,11 +5099,6 @@ impl Store {
                         .unwrap()
                         .tree
                         .unpin(&key);
-                    if drop_arena {
-                        self.release_arena(namespace, key);
-                    } else if emit_delta {
-                        self.delta(namespace, CatalogKind::Changed, key);
-                    }
                     self.refresh_durability(namespace, Some(key));
                     write_or_compact_done = true;
                     unblocked_keys.push((namespace, key));
@@ -5214,8 +5135,8 @@ impl Store {
             {
                 self.start_dirty_writebacks();
             }
-            let any_reclaiming = self.has_reclaiming_disk_jobs();
-            self.wake_writeback_waiters(!any_reclaiming);
+            let any_writes = self.jobs.values().any(|job| matches!(job, Job::Write { .. }));
+            self.wake_writeback_waiters(!any_writes);
         }
     }
 
@@ -14231,276 +14152,5 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&shm_dir);
         let _ = fs::remove_file(&shm_lock);
-    }
-
-    #[test]
-    fn make_room_evict_credits_pending_compact_reclaim_without_evicting_healthy_leaves() {
-        let (mut store, base, directory) = store_with_root("compact-no-overevict", 64 * 1024);
-        let value = descriptor();
-        let id = store.register_namespace(value.clone()).unwrap();
-        let (root, mid, leaf) = ((1, 1), (2, 2), (3, 3));
-        durable_records(
-            &mut store,
-            id,
-            &value,
-            &[(root, None), (mid, Some(root)), (leaf, Some(mid))],
-            None,
-        );
-        let key = |(pages, digest): (u64, u8)| Key {
-            consumed_tokens: pages * 64,
-            digest: [digest; 16],
-        };
-        let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
-        tree.access_at(&key(mid), 1);
-        tree.access_at(&key(leaf), 2);
-        tree.access_at(&key(root), 3);
-
-        // Set budget just below total charge so compacting `mid`'s row alone
-        // covers the shortfall without needing to evict `leaf`.
-        let total = store.charge_total();
-        store.config.nvme = total - 1;
-        assert!(
-            !store.make_room_evict(0),
-            "space is not yet physically reclaimed until Job::Compact finishes"
-        );
-        assert_eq!(store.metrics.compactions, 1);
-        assert_eq!(store.metrics.evictions, 0);
-        assert!(
-            store.namespaces[&id].tree.node(&key(leaf)).is_some(),
-            "healthy leaf must not be evicted while Job::Compact covers the shortfall"
-        );
-
-        finish_jobs(&mut store);
-        assert!(store.make_room_evict(0));
-        assert!(store.namespaces[&id].tree.node(&key(leaf)).is_some());
-        assert!(!store.namespaces[&id].tree[&key(mid)].row);
-
-        drop(store);
-        let _ = fs::remove_dir_all(base);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn job_compact_completion_truncates_row_and_preserves_hot_dram_pages() {
-        let (mut store, base, directory) = store_with_root("compact-keep-dram", 64 * 1024);
-        let value = descriptor();
-        let id = store.register_namespace(value.clone()).unwrap();
-        let (root, mid, leaf) = ((1, 1), (2, 2), (3, 3));
-        durable_records(
-            &mut store,
-            id,
-            &value,
-            &[(root, None), (mid, Some(root)), (leaf, Some(mid))],
-            None,
-        );
-        let key = |(pages, digest): (u64, u8)| Key {
-            consumed_tokens: pages * 64,
-            digest: [digest; 16],
-        };
-        let mid_key = key(mid);
-        {
-            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
-            tree.access_at(&mid_key, 1);
-            tree.access_at(&key(leaf), 2);
-            tree.access_at(&key(root), 3);
-        }
-        let before_bytes = store.namespaces[&id].tree[&mid_key].location.bytes;
-        let expected_after = {
-            let node = &store.namespaces[&id].tree[&mid_key];
-            let mem = node.location.memory.as_ref().unwrap();
-            (mem.truncated_capacity(node.location.header.row_segment) as u64)
-                .max(node.location.header.length(false))
-        };
-        assert!(expected_after < before_bytes);
-
-        store.config.nvme = store.charge_total() - 1;
-        assert!(!store.make_room_evict(0));
-        assert_eq!(store.metrics.compactions, 1);
-        finish_jobs(&mut store);
-
-        let ns = &store.namespaces[&id];
-        let node = &ns.tree[&mid_key];
-        assert!(!node.row);
-        assert!(
-            node.location.memory.is_some(),
-            "Job::Compact must truncate the row in place and keep hot DRAM KV pages"
-        );
-        assert!(ns.resident.contains(&mid_key));
-        assert_eq!(node.location.bytes, expected_after);
-        let sum_bytes: u64 = ns.tree.nodes().map(|n| n.location.bytes).sum();
-        assert_eq!(store.charged, sum_bytes);
-
-        // A Get through `mid` -> `leaf` still serves `mid`'s pages from DRAM.
-        let (records, _) = store
-            .plan_get(
-                id,
-                &GetRequest {
-                    namespace: id,
-                    keys: vec![key(root), mid_key, key(leaf)],
-                    skip_pages: 0,
-                    expected_pages: 3,
-                    row: true,
-                },
-            )
-            .unwrap();
-        assert!(records[1].memory.is_some());
-
-        drop(store);
-        let _ = fs::remove_dir_all(base);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn begin_put_waits_for_inflight_compact_instead_of_returning_budget() {
-        let (mut store, base, directory) = store_with_root("put-waits-compact", 128 * 1024);
-        let value = descriptor();
-        store
-            .hello(1, std::process::id(), None, value.clone())
-            .unwrap();
-        let id = store.sessions[&1].namespace;
-        let (root, mid, leaf) = ((1, 1), (2, 2), (3, 3));
-        durable_records(
-            &mut store,
-            id,
-            &value,
-            &[(root, None), (mid, Some(root)), (leaf, Some(mid))],
-            None,
-        );
-        let key = |(pages, digest): (u64, u8)| Key {
-            consumed_tokens: pages * 64,
-            digest: [digest; 16],
-        };
-        let mid_key = key(mid);
-        let leaf_key = key(leaf);
-        {
-            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
-            tree.access_at(&mid_key, 1);
-            tree.access_at(&leaf_key, 2);
-            tree.access_at(&key(root), 3);
-        }
-
-        // Incoming 0-page Anchor child under `leaf` carries a row and fits once `mid`'s
-        // row is compacted. Set NVMe budget so `charge_total + req_charge > nvme`, while
-        // `charge_total - mid_row_reclaim + req_charge <= nvme`.
-        let new_key = Key {
-            consumed_tokens: 3 * 64 + 1,
-            digest: [99; 16],
-        };
-        let req = PutRequest {
-            published_parent: Some(leaf_key),
-            ancestor_keys: vec![leaf_key, mid_key, key(root)],
-            published_tail_pages: 0,
-            ..root_put_request(id, new_key, 3, CaptureRole::Anchor)
-        };
-        let hdr = crate::record::new_header(&value, new_key, Some(leaf_key), [0; 16], 0)
-            .unwrap()
-            .with_capture_role(CaptureRole::Anchor);
-        let req_charge = hdr.length(true).max(4096);
-        let mid_reclaim = {
-            let node = &store.namespaces[&id].tree[&mid_key];
-            let mem = node.location.memory.as_ref().unwrap();
-            let after = (mem.truncated_capacity(node.location.header.row_segment) as u64)
-                .max(node.location.header.length(false));
-            node.location.bytes - after
-        };
-        assert!(mid_reclaim > 0);
-        // Set nvme so the shortfall is 1 byte (strictly within `mid_reclaim`).
-        store.config.nvme = store.charge_total() + req_charge - 1;
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        store.submit_put(1, 10, req, tx);
-        store.pump();
-
-        // Must have started Job::Compact and parked the Put in writeback_waiters
-        // rather than refusing with Reason::Budget or evicting `leaf`.
-        assert_eq!(store.metrics.compactions, 1);
-        assert_eq!(store.metrics.retry_budget, 0);
-        assert_eq!(store.writeback_waiters.len(), 1);
-        assert!(rx.try_recv().is_err());
-        assert!(store.namespaces[&id].tree.node(&leaf_key).is_some());
-
-        // expire_waiters while Job::Compact is active must keep the waiter parked.
-        store.expire_waiters();
-        assert_eq!(store.writeback_waiters.len(), 1);
-
-        // Once Job::Compact completes, the waiter wakes and is granted.
-        finish_jobs(&mut store);
-        store.pump();
-        assert_eq!(store.writeback_waiters.len(), 0);
-        assert_eq!(store.metrics.retry_budget, 0);
-        let answer = rx.try_recv().unwrap().unwrap();
-        assert!(
-            matches!(answer, PutAnswer::Accept(_)),
-            "expected Accept after Job::Compact completed"
-        );
-        assert!(store.namespaces[&id].tree.node(&leaf_key).is_some());
-
-        drop(store);
-        let _ = fs::remove_dir_all(base);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn begin_put_pin_rollback_only_unpins_previously_pinned_keys() {
-        let mut store = RootTestStore::new("pin-rollback", 64 << 10);
-        let value = descriptor();
-        store
-            .hello(1, std::process::id(), None, value.clone())
-            .unwrap();
-        let id = store.sessions[&1].namespace;
-        let parent = page_key(1);
-        let child = page_key(2);
-        commit_endpoint_put(&mut store, id, 1, parent, None, 1, 1);
-        commit_endpoint_put(&mut store, id, 2, child, Some(parent), 2, 1);
-        // Drop child's row so a replacement put for `child` is accepted into pin acquisition,
-        // and saturate `parent`'s pin count so pinning `pins[0] = parent` fails immediately
-        // while `pins[1] = child` holds an external pin of 1.
-        {
-            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
-            tree.drop_row(&child);
-            tree.set_pins(&parent, u32::MAX);
-            tree.pin(&child).unwrap();
-            assert_eq!(tree[&child].pins(), 1);
-        }
-        // First failure: `pins[0] = parent` fails -> must NOT unpin `pins[1] = child`.
-        // Replacement puts on a pinned key normally wait in `inflight_waiters`; test the
-        // inverse too: saturate `parent` while `child` has 0 pins, and saturate `child`
-        // while `parent` has 1 external pin.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        {
-            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
-            tree.unpin(&child).unwrap();
-            tree.set_pins(&parent, u32::MAX);
-        }
-        store.submit_put(1, 3, child_put_request(id, child, parent, 2, 1), tx);
-        store.pump();
-        let answer = rx.try_recv().unwrap().unwrap();
-        assert!(matches!(
-            answer,
-            PutAnswer::Refused(r) if r.reason == proto::Reason::Invalid as u8
-        ));
-        assert_eq!(store.namespaces[&id].tree[&parent].pins(), u32::MAX);
-        assert_eq!(store.namespaces[&id].tree[&child].pins(), 0);
-
-        // Now give `parent` a normal external pin of 1 and saturate `child`? Instead, add
-        // a fresh child `grandchild` under `parent` with `parent` pinned to `u32::MAX`:
-        // pinning `parent` fails and must NOT drop `parent`'s existing `u32::MAX` pins.
-        let gc = page_key(3);
-        let (tx2, mut rx2) = tokio::sync::mpsc::channel(8);
-        store.submit_put(1, 4, child_put_request(id, gc, parent, 3, 2), tx2);
-        store.pump();
-        let answer2 = rx2.try_recv().unwrap().unwrap();
-        assert!(matches!(
-            answer2,
-            PutAnswer::Refused(r) if r.reason == proto::Reason::Invalid as u8
-        ));
-        assert_eq!(
-            store.namespaces[&id].tree[&parent].pins(),
-            u32::MAX,
-            "failed pin on pins[0] must not unpin pre-existing pins on pins[0]"
-        );
-
-        // Clean up pins before drop.
-        store.namespaces.get_mut(&id).unwrap().tree.set_pins(&parent, 0);
     }
 }

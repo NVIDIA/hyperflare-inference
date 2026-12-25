@@ -136,9 +136,6 @@ pub fn plan_row(
     key: PrefixKey,
     candidates: &[Candidate],
 ) -> Option<Plan> {
-    if history.key_at(key.consumed_tokens) != Some(key) {
-        return None;
-    }
     let request = Request {
         history,
         identity,
