@@ -914,6 +914,7 @@ impl PrefixCheckpointCache {
             candidates.sort_unstable_by(|a, b| {
                 b.0.consumed_tokens
                     .cmp(&a.0.consumed_tokens)
+                    .then_with(|| a.0.digest.cmp(&b.0.digest))
                     .then_with(|| a.1.cmp(&b.1))
             });
             let mut last_rejected_key: Option<PrefixKey> = None;
@@ -1137,12 +1138,10 @@ impl PrefixCheckpointCache {
         } else {
             tail_tokens.saturating_mul(FALLBACK_NS_PER_TOKEN)
         };
-        let old_target_compacted = self.nodes[&target_id].compacted_ancestors.clone();
-        self.remove_compacted_index(target_id, &old_target_compacted);
         let (
             ancestor_pages,
             ancestor_compacted,
-            remaining_target_compacted,
+            removed_prefix,
             child_pins,
             child_last_use,
             ancestor_offloadable,
@@ -1151,12 +1150,16 @@ impl PrefixCheckpointCache {
             let suffix = child.tail_pages.split_off(split_pages);
             let ancestor_pages = std::mem::replace(&mut child.tail_pages, suffix);
             let mut ancestor_compacted = Vec::new();
+            let mut removed_prefix = None;
             child.compacted_ancestors.retain(|&anc| {
                 if anc.key.consumed_tokens < consumed_tokens {
                     ancestor_compacted.push(anc);
                     false
+                } else if anc.key == prefix {
+                    removed_prefix = Some(anc);
+                    false
                 } else {
-                    anc.key != prefix
+                    true
                 }
             });
             child.parent = Some(id);
@@ -1166,13 +1169,16 @@ impl PrefixCheckpointCache {
             (
                 ancestor_pages,
                 ancestor_compacted,
-                child.compacted_ancestors.clone(),
+                removed_prefix,
                 child.pins,
                 child.last_use,
                 offloadable || child.offloadable,
             )
         };
-        self.insert_compacted_index(target_id, &remaining_target_compacted);
+        if let Some(anc) = removed_prefix {
+            self.remove_compacted_index(target_id, std::slice::from_ref(&anc));
+        }
+        self.remove_compacted_index(target_id, &ancestor_compacted);
         self.insert_compacted_index(id, &ancestor_compacted);
         if let Some(pid) = parent {
             let parent_node = self.nodes.get_mut(&pid).unwrap();
@@ -1618,9 +1624,13 @@ impl PrefixCheckpointCache {
         let heir = node
             .only_child
             .expect("single-child ancestor must track its heir");
-        let old_heir_compacted = self.nodes[&heir].compacted_ancestors.clone();
-        self.remove_compacted_index(heir, &old_heir_compacted);
-        let (child_ready, new_heir_compacted) = {
+        let promoted = CompactedAncestor {
+            key: node.prefix,
+            bucket: node.bucket,
+        };
+        let remaining = MAX_COMPACTED_ANCESTORS_PER_CHECKPOINT
+            .saturating_sub(self.nodes[&heir].compacted_ancestors.len());
+        let child_ready = {
             let child = self.nodes.get_mut(&heir).unwrap();
             debug_assert_eq!(child.parent, Some(id));
             debug_assert_eq!(node.direct_pins, 0);
@@ -1629,20 +1639,25 @@ impl PrefixCheckpointCache {
             let mut pages = node.tail_pages;
             pages.append(&mut child.tail_pages);
             child.tail_pages = pages;
-            child.compacted_ancestors.push(CompactedAncestor {
-                key: node.prefix,
-                bucket: node.bucket,
-            });
-            child
-                .compacted_ancestors
-                .extend_from_slice(&node.compacted_ancestors);
-            child
-                .compacted_ancestors
-                .sort_unstable_by(|a, b| b.key.consumed_tokens.cmp(&a.key.consumed_tokens));
-            child.compacted_ancestors.dedup();
-            child
-                .compacted_ancestors
-                .truncate(MAX_COMPACTED_ANCESTORS_PER_CHECKPOINT);
+            if remaining > 0 {
+                debug_assert!(
+                    child
+                        .compacted_ancestors
+                        .last()
+                        .is_none_or(|anc| anc.key.consumed_tokens > node.prefix.consumed_tokens)
+                );
+                child.compacted_ancestors.extend(
+                    std::iter::once(promoted)
+                        .chain(node.compacted_ancestors.iter().copied())
+                        .take(remaining),
+                );
+                debug_assert!(
+                    child
+                        .compacted_ancestors
+                        .windows(2)
+                        .all(|w| w[0].key.consumed_tokens > w[1].key.consumed_tokens)
+                );
+            }
             child.parent = node.parent;
             if child.prefill_ns > 0 || moved_prefill_ns > 0 {
                 child.prefill_ns = child_eff_prefill_ns.saturating_add(node_eff_prefill_ns);
@@ -1652,9 +1667,13 @@ impl PrefixCheckpointCache {
             }
             // Transferred pages retain outstanding reads from the removed ancestor.
             child.last_use = child.last_use.max(node.last_use).max(node.ready_after);
-            (child.ready, child.compacted_ancestors.clone())
+            child.ready
         };
-        self.insert_compacted_index(heir, &new_heir_compacted);
+        if remaining > 0 {
+            self.insert_compacted_index(heir, std::slice::from_ref(&promoted));
+            let carried = (remaining - 1).min(node.compacted_ancestors.len());
+            self.insert_compacted_index(heir, &node.compacted_ancestors[..carried]);
+        }
         if let Some(parent) = node.parent {
             let parent_node = self.nodes.get_mut(&parent).unwrap();
             if parent_node.only_child == Some(id) {

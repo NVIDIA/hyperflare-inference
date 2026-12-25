@@ -4540,8 +4540,8 @@ impl HostStore for DiskStore {
         if history.key_at(key.consumed_tokens) != Some(key) {
             return None;
         }
-        self.stats.lookups += 1;
         let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.lookups += 1;
         self.stats.hits += 1;
         Some(self.hit(chain))
     }
@@ -6574,7 +6574,12 @@ mod tests {
         let total: u64 = records.iter().map(|record| record.bytes).sum();
         let (mut store, log) = store_with(records, 2 * total);
 
+        let missing = full.key_at(300).unwrap();
+        assert!(store.lookup_row(&full, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
         let hit = store.lookup_row(&full, child.key).expect("row-only hit");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
         assert_eq!(hit.key, child.key);
         assert_eq!(hit.consumed_tokens, 1300);
         assert_eq!(hit.resident_tokens, 1300);

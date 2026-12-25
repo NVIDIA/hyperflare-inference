@@ -504,7 +504,7 @@ reserves resources as if at depth `c`, creates or joins one scheduler-owned
 inbound ticket (`n` pages and one snapshot from free lists, pin on `A`, waiting
 handles), and starts the request in `Inbound`. When `c` matches a compacted GPU
 ancestor whose KV pages remain resident inside a ready child checkpoint `B`
-(`PrefixCheckpointCache::lookup_compacted`) and the host store supplies `c`'s
+(`PrefixCheckpointCache::find_compacted_map`) and the host store supplies `c`'s
 continuation row (`HostStore::lookup_row_for`, `pages == 0`), the ticket pins
 `B`, reserves zero KV pages and one snapshot slot, and `finish_inbound` calls
 `PrefixCheckpointCache::split_compacted_ancestor` to split `B.tail_pages` in

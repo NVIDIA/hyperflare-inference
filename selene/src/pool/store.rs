@@ -794,9 +794,12 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         let pool: Vec<_> = answer
             .candidates
             .iter()
-            .filter(|c| self.usable(now, c))
+            .filter(|c| c.plan.key == key && self.usable(now, c))
             .cloned()
             .collect();
+        if pool.is_empty() {
+            return local;
+        }
         let mut candidates: Vec<_> = pool.iter().map(|c| c.plan.clone()).collect();
         candidates.extend(local.as_ref().and_then(|hit| self.local_candidate(hit)));
         let Some(plan) = plan::plan_row(

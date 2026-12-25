@@ -2570,3 +2570,70 @@ fn find_compacted_map_probes_unaligned_buckets_and_walk_reclaimable_stops_early(
     assert_eq!(snapshots_visited, 1);
     let _ = cache.stats();
 }
+
+#[test]
+fn compact_and_middle_split_maintain_compacted_bucket_index_without_drift() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 64).unwrap();
+    let full = history(6, 0); // 384 tokens
+    let g = created(&mut cache, &full, &proposal(None, 64, &[0], 0, 0));
+    let a = created(&mut cache, &full, &proposal(Some(g), 128, &[1], 1, 0));
+    let b = created(&mut cache, &full, &proposal(Some(a), 192, &[2], 2, 0));
+    let d = created(&mut cache, &full, &proposal(Some(b), 256, &[3], 3, 0));
+    let e = created(&mut cache, &full, &proposal(Some(d), 320, &[4], 4, 0));
+    let c = created(&mut cache, &full, &proposal(Some(e), 384, &[5], 5, 0));
+
+    // Compact E into C and A into B first so both heir (C) and compacted parent (B)
+    // already carry compacted_ancestors when D and B compact into C.
+    cache.evict_checkpoint(e).unwrap();
+    cache.evict_checkpoint(a).unwrap();
+    cache.evict_checkpoint(d).unwrap();
+    cache.evict_checkpoint(b).unwrap();
+    let _ = cache.stats();
+
+    // Split middle ancestor B (192): E (320) and D (256) remain on C while A (128) moves to new_b.
+    let mut branch_b = PrefixHistory::new([7; 32]);
+    let mut tokens_b: Vec<u32> = (0..192).collect();
+    tokens_b.extend(800..864);
+    branch_b.append(&tokens_b, &[]).unwrap();
+    let new_b = cache
+        .split_compacted_ancestor(
+            c,
+            &branch_b,
+            192,
+            StateSnapshot {
+                id: SnapshotId(10),
+                consumed_tokens: 192,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    let _ = cache.stats();
+
+    let mut branch_d = PrefixHistory::new([7; 32]);
+    let mut tokens_d: Vec<u32> = (0..256).collect();
+    tokens_d.extend(900..964);
+    branch_d.append(&tokens_d, &[]).unwrap();
+    let found_d = cache
+        .lookup_compacted(&branch_d, 192, u64::MAX)
+        .unwrap()
+        .expect("deeper compacted ancestor D must remain indexed on C");
+    assert_eq!(found_d.child, c);
+    assert_eq!(found_d.key, full.key_at(256).unwrap());
+
+    let mut branch_a = PrefixHistory::new([7; 32]);
+    let mut tokens_a: Vec<u32> = (0..128).collect();
+    tokens_a.extend(950..1014);
+    branch_a.append(&tokens_a, &[]).unwrap();
+    let found_a = cache
+        .lookup_compacted(&branch_a, 64, u64::MAX)
+        .unwrap()
+        .expect("shallower compacted ancestor A must be indexed on new_b");
+    assert_eq!(found_a.child, new_b);
+    assert_eq!(found_a.key, full.key_at(128).unwrap());
+}

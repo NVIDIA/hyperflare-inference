@@ -2242,4 +2242,12 @@ fn lookup_row_for_plans_and_fetches_row_only_from_pool_candidate() {
         excluded_wait: Duration::ZERO,
     });
     assert_eq!(fetched(&rig.poll()), [(key, true)]);
+
+    // Non-matching pool candidates skip cloning and fall back to local.
+    let other_key = rig.key(400);
+    assert!(
+        rig.store
+            .lookup_row_for(Some(&ticket), &history, other_key)
+            .is_none()
+    );
 }

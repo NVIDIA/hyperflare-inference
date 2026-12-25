@@ -3169,7 +3169,7 @@ impl RequestScheduler {
 
     /// True when the in-flight inbound restore for `key` targets a zero-copy
     /// GPU cache split (`pages == 0`, row-only transfer onto a resident child).
-    pub fn is_split_inbound(&self, key: &PrefixKey) -> bool {
+    pub(crate) fn is_split_inbound(&self, key: &PrefixKey) -> bool {
         self.tickets
             .get(key)
             .is_some_and(|ticket| ticket.split_child.is_some())
@@ -3178,7 +3178,7 @@ impl RequestScheduler {
     /// Probes compacted ancestors matching `history` strictly above
     /// `resident_tokens` and strictly below `before` in descending token order,
     /// returning the first non-`None` value produced by `accept`.
-    pub fn find_compacted_ancestor<T>(
+    pub(crate) fn find_compacted_ancestor<T>(
         &self,
         history: &PrefixHistory,
         resident_tokens: u64,

@@ -2244,7 +2244,6 @@ impl HostStore for CompositeStore {
         if history.key_at(key.consumed_tokens) != Some(key) {
             return None;
         }
-        self.stats.lookups += 1;
         let (memory, stale) = (&self.memory, &self.stale);
         let chain = self.disk.index_mut().row_match(&key, |node| {
             node.ready || resident_copy(memory, stale, &node.key, node.tail_pages, true)
@@ -2263,6 +2262,7 @@ impl HostStore for CompositeStore {
         } else {
             return None;
         };
+        self.stats.lookups += 1;
         self.stats.hits += 1;
         Some(hit)
     }
@@ -4259,9 +4259,14 @@ mod tests {
         );
         written(&mut store, &dram_cp, None, 4);
 
+        let missing = dram_history.key_at(PAGE_TOKENS / 2).unwrap();
+        assert!(store.lookup_row(&dram_history, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
         let disk_split = store
             .lookup_row(&small_history, disk_only.key)
             .expect("disk-only row hit");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
         assert_eq!(disk_split.pages, 0);
         assert_eq!(disk_split.resident_tokens, disk_split.consumed_tokens);
         assert_eq!(disk_split.tier, Tier::Nvme);

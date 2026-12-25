@@ -2338,8 +2338,8 @@ impl Core {
         if self.flat || history.key_at(key.consumed_tokens) != Some(key) {
             return None;
         }
-        self.stats.lookups += 1;
         let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.lookups += 1;
         self.stats.hits += 1;
         let bytes = self.layout.record_bytes(0);
         Some(HostHit {
@@ -9499,9 +9499,14 @@ mod tests {
                 matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
             });
         }
+        let missing = chain.key_at(PT).unwrap();
+        assert!(store.lookup_row(&chain, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
         let hit = store
             .lookup_row(&chain, child.key)
             .expect("lookup_row must find resident endpoint");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
         assert_eq!(hit.key, child.key);
         assert_eq!(hit.consumed_tokens, child.key.consumed_tokens);
         assert_eq!(hit.resident_tokens, child.key.consumed_tokens);
