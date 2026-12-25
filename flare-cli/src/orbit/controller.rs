@@ -3279,6 +3279,7 @@ impl Controller {
         if self.orbit.node.is_empty() {
             return Err("the orbit file lists no paired nodes".into());
         }
+        validate_unique_node_names(&self.orbit.node)?;
         let nodes = self.orbit.node.clone();
         let statuses = all(parallel(&nodes, |_, node| {
             self.query_status_with_sync(node, None, !dry_run)
@@ -3649,6 +3650,7 @@ impl Controller {
         } else {
             None
         };
+        validate_unique_node_names(&self.orbit.node)?;
         let initial_groups = self.orbit.group.clone();
         let initial_nodes = self.orbit.node.clone();
         let nodes = self.update_target_nodes(options.cluster.as_deref(), &options.nodes)?;
@@ -4725,12 +4727,13 @@ fn reserved_host_bytes_for_placement(
         .collect()
 }
 
-/// Restrict `(nodes, statuses)` to `candidates` in candidate order, rejecting unknown node names.
+/// Restrict `(nodes, statuses)` to `candidates` in candidate order, rejecting duplicate or unknown node names.
 fn filter_candidate_pool(
     nodes: &[Node],
     statuses: &[NodeStatus],
     candidates: &[String],
 ) -> Result<(Vec<Node>, Vec<NodeStatus>), Failure> {
+    validate_unique_node_names(nodes)?;
     if candidates.is_empty() {
         return Ok((nodes.to_vec(), statuses.to_vec()));
     }
@@ -5706,16 +5709,22 @@ fn verify_placement_feasibility(
     Ok(Ok(()))
 }
 
-/// Resolve the launch pool from `orbit` after verifying configured node names are unique.
-fn resolve_launch_pool(orbit: &Orbit, candidates: &[String]) -> Result<Vec<Node>, Failure> {
-    for (position, node) in orbit.node.iter().enumerate() {
-        if orbit.node[..position]
+/// Reject duplicate configured node names before narrowing to a subset of nodes.
+fn validate_unique_node_names(nodes: &[Node]) -> Result<(), Failure> {
+    for (position, node) in nodes.iter().enumerate() {
+        if nodes[..position]
             .iter()
             .any(|prior| prior.name == node.name)
         {
             return Err(format!("the orbit file names node {} twice", node.name).into());
         }
     }
+    Ok(())
+}
+
+/// Resolve the launch pool from `orbit` after verifying configured node names are unique.
+fn resolve_launch_pool(orbit: &Orbit, candidates: &[String]) -> Result<Vec<Node>, Failure> {
+    validate_unique_node_names(&orbit.node)?;
     if candidates.is_empty() {
         Ok(orbit.node.clone())
     } else {
@@ -14336,6 +14345,57 @@ mod tests {
     }
 
     #[test]
+    fn phase2_apply_rejects_duplicate_configured_node_names_before_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let (first_node, first_agent) = spawn_phase2_agent(temp.path(), "alpha-1", |a| a);
+        let (second_node, second_agent) = spawn_phase2_agent(temp.path(), "alpha-2", |a| a);
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            orbit_path.clone(),
+        );
+        controller
+            .pair(&[first_node.address.clone(), second_node.address.clone()], None)
+            .unwrap();
+        for node in &mut controller.orbit.node {
+            node.name = "alpha".into();
+        }
+        controller.orbit.save_group(GroupSpec {
+            name: "dup-repo-svc".into(),
+            core: "nvidia/nonexistent-offline-model".into(),
+            nodes: vec!["alpha".into()],
+            ..Default::default()
+        });
+        controller.save().unwrap();
+
+        let defaults = crate::cli::Run::orbit_defaults();
+        let dry_err = controller
+            .apply_with_previews(true, &defaults)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(dry_err, "the orbit file names node alpha twice");
+        assert_eq!(first_agent.download_request_count(), 0);
+        assert_eq!(second_agent.download_request_count(), 0);
+
+        let live_err = controller.apply(false, &defaults).unwrap_err().to_string();
+        assert_eq!(live_err, "the orbit file names node alpha twice");
+        assert_eq!(first_agent.download_request_count(), 0);
+        assert_eq!(second_agent.download_request_count(), 0);
+
+        let all_nodes = controller.orbit.node.clone();
+        let all_statuses = vec![
+            controller.node_status(&first_node, None).unwrap(),
+            controller.node_status(&second_node, None).unwrap(),
+        ];
+        let filter_err = filter_candidate_pool(&all_nodes, &all_statuses, &["alpha".into()])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(filter_err, "the orbit file names node alpha twice");
+    }
+
+    #[test]
     fn check_roce_ring_write_fails_closed_on_ipv4_less_rails_and_rejects_off_subnet_probe() {
         let temp = tempfile::tempdir().unwrap();
         let (n0, _a0) = spawn_phase2_agent(temp.path(), "noip0", |a| {
@@ -15762,6 +15822,86 @@ mod tests {
             assert_eq!(updated_count.load(Ordering::SeqCst), 0);
         }
 
+        // 2b. An unrelated duplicate configured node name must abort update preflight BEFORE
+        // stopping the running saved group or sending any UPDATE RPC, even when targeting a
+        // single uniquely named node.
+        *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
+            id: "saved-run-1".into(),
+            name: "prod-llm".into(),
+            rank: 0,
+            spec_digest: Some(saved_digest.clone()),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(2),
+        });
+        *running_groups[1].lock().unwrap() = Some(MockRunningGroup {
+            id: "saved-run-1".into(),
+            name: "prod-llm".into(),
+            rank: 1,
+            spec_digest: Some(saved_digest.clone()),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(2),
+        });
+        let fast = UpdateTiming {
+            reconnect_timeout: Duration::from_secs(2),
+            reconnect_initial_delay: Duration::from_millis(10),
+            reconnect_poll_interval: Duration::from_millis(20),
+            stop_peer_grace: Duration::from_millis(50),
+            update_rpc_timeout: Duration::from_secs(5),
+        };
+        controller.orbit.node.push(Node {
+            name: "beta".into(),
+            address: "10.0.0.10:7433".into(),
+            fingerprint: "fp-beta-1".into(),
+            public_key: "pk-beta-1".into(),
+        });
+        controller.orbit.node.push(Node {
+            name: "beta".into(),
+            address: "10.0.0.11:7433".into(),
+            fingerprint: "fp-beta-2".into(),
+            public_key: "pk-beta-2".into(),
+        });
+        controller.save().unwrap();
+        for dry_run in [true, false] {
+            let err = controller
+                .update_from_api_with_timing(
+                    &api_base,
+                    UpdateOptions {
+                        cluster: None,
+                        nodes: vec!["spark-1".into()],
+                        version: None,
+                        stop: false,
+                        force: false,
+                        dry_run,
+                        config_memory_limit: None,
+                    },
+                    &defaults,
+                    fast,
+                )
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "the orbit file names node beta twice");
+        }
+        assert_eq!(updated_count.load(Ordering::SeqCst), 0);
+        assert!(stopped_groups.lock().unwrap().is_empty());
+        assert_eq!(
+            running_groups[0]
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|g| g.id.as_str()),
+            Some("saved-run-1")
+        );
+        assert_eq!(
+            running_groups[1]
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|g| g.id.as_str()),
+            Some("saved-run-1")
+        );
+        controller.orbit.node.truncate(2);
+        controller.save().unwrap();
+
         // 3. Matching saved running group across both nodes (matching owner and spec_digest) is
         // stopped cleanly (rank zero first), both agents are updated, and the saved group is
         // relaunched across both nodes.
@@ -15781,13 +15921,6 @@ mod tests {
             owner: Some(owner_hex),
             world_size: Some(2),
         });
-        let fast = UpdateTiming {
-            reconnect_timeout: Duration::from_secs(2),
-            reconnect_initial_delay: Duration::from_millis(10),
-            reconnect_poll_interval: Duration::from_millis(20),
-            stop_peer_grace: Duration::from_millis(50),
-            update_rpc_timeout: Duration::from_secs(5),
-        };
         controller
             .update_from_api_with_timing(
                 &api_base,
