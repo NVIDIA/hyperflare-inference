@@ -7147,3 +7147,435 @@ fn split_inbound_rejects_nonzero_pages_and_excludes_split_child_from_device_demo
         "urgent demotion must exclude split_child"
     );
 }
+
+#[test]
+fn split_admission_succeeds_when_ensure_resources_compacts_lookup_ancestor_under_snapshot_pressure() {
+    // 3 snapshots total: publish P(64) -> B(128) -> C(192), compact B into C, then
+    // occupy the freed snapshot with a pinned unrelated checkpoint U so 0 snapshots are free.
+    let mut s = host_scheduler(4, 16, 3);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    let snap_p = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let p = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_p,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(p);
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(p),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(b);
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(c);
+    let _ = s.take_publications();
+
+    // Compact only B into C while keeping P alive.
+    s.cache.pin(p).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    s.cache.unpin(p).unwrap();
+    assert!(s.cache.checkpoint(b).is_err());
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(p));
+
+    // Occupy the single reclaimed snapshot with a pinned unrelated checkpoint U so
+    // `ensure_resources` must compact P into C to satisfy the split ticket's snapshot.
+    let other_tokens: Vec<u32> = (5000..5064).collect();
+    let mut other_history = PrefixHistory::new(s.identity);
+    other_history.append(&other_tokens, &[]).unwrap();
+    let snap_u = s.reserve_snapshot(0).unwrap();
+    assert!(s.free_pages.remove(&PageId(3)));
+    let u = s
+        .cache
+        .publish(
+            &other_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_u,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.cache.pin(u).unwrap();
+    assert!(s.free_snapshots.is_empty());
+
+    let key_p = full_history.key_at(64).unwrap();
+    let key_b = full_history.key_at(128).unwrap();
+    let mut branch_tokens = full_tokens[..128].to_vec();
+    branch_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 1);
+    branch_spec.prompt = branch_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    assert_eq!(plan.lookup.checkpoint, Some(p));
+    assert_eq!(plan.resident_tokens(), 64);
+
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 64, u64::MAX)
+        .unwrap()
+        .expect("compacted B must match inside C");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, key_b);
+
+    let inbound = InboundRequest {
+        key: key_b,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+    };
+    assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
+    let admitted = s
+        .admit_planned(branch_spec, plan, Some(inbound))
+        .expect("split admission must succeed when ensure_resources compacts lookup.checkpoint");
+    let ticket = admitted.ticket.expect("new row-only split ticket");
+    assert!(ticket.pages.is_empty());
+    assert!(s.cache.checkpoint(p).is_err(), "P must have been compacted into C");
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), None);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 1);
+    assert_eq!(s.tickets[&key_b].parent, None);
+    assert_eq!(s.tickets[&key_b].split_child, Some(c));
+    let _ = s.stats();
+
+    assert!(s.finish_inbound(key_b, true).unwrap().is_empty());
+    let live = s.request(admitted.handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_b = live.prefix().unwrap();
+    assert_eq!(live.shared_pages, vec![PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().parent(), None);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().tail_pages(), &[PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(new_b));
+    assert_eq!(s.cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+    assert_eq!(s.compacted_ancestors(new_b), vec![key_p]);
+    assert!(s.compacted_ancestors(c).is_empty());
+
+    // Compacted P transferred onto new_b must remain discoverable for a deeper-to-shallower split.
+    let mut p_branch_tokens = full_tokens[..64].to_vec();
+    p_branch_tokens.extend(1200..1264);
+    let mut p_spec = spec(128, 1);
+    p_spec.prompt = p_branch_tokens;
+    let p_plan = s.plan_admission(&p_spec).unwrap();
+    let found_p = s
+        .lookup_compacted_ancestor(p_plan.history(), 0, u64::MAX)
+        .unwrap()
+        .expect("compacted P must transfer onto new_b");
+    assert_eq!(found_p.child, new_b);
+    assert_eq!(found_p.key, key_p);
+
+    s.cancel(admitted.handle).unwrap();
+    s.cache.unpin(u).unwrap();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+    let _ = s.stats();
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn split_admission_succeeds_when_ensure_resources_evicts_sibling_lookup_checkpoint() {
+    // Publish A(64) -> B(128) -> C(192), compact A and B into C, then re-publish A as
+    // a standalone sibling root `a_sibling` and occupy the third snapshot with pinned U.
+    let mut s = host_scheduler(4, 16, 3);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    assert!(s.cache.checkpoint(a).is_err());
+    assert!(s.cache.checkpoint(b).is_err());
+
+    // Re-publish A(64) as an unpinned sibling branch (not in chain(C)), plus pinned U
+    // so 0 free snapshots remain.
+    let snap_a_sib = s.reserve_snapshot(0).unwrap();
+    assert!(s.free_pages.remove(&PageId(3)));
+    let a_sibling = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_a_sib,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let other_tokens: Vec<u32> = (6000..6064).collect();
+    let mut other_history = PrefixHistory::new(s.identity);
+    other_history.append(&other_tokens, &[]).unwrap();
+    let snap_u = s.reserve_snapshot(0).unwrap();
+    assert!(s.free_pages.remove(&PageId(4)));
+    let u = s
+        .cache
+        .publish(
+            &other_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(4)],
+                snapshot: StateSnapshot {
+                    id: snap_u,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.cache.pin(u).unwrap();
+    assert!(s.free_snapshots.is_empty());
+
+    let key_b = full_history.key_at(128).unwrap();
+    let mut branch_tokens = full_tokens[..128].to_vec();
+    branch_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 1);
+    branch_spec.prompt = branch_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    assert_eq!(plan.lookup.checkpoint, Some(a_sibling));
+    assert_eq!(plan.resident_tokens(), 64);
+
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 64, u64::MAX)
+        .unwrap()
+        .expect("compacted B must match inside C");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, key_b);
+
+    let inbound = InboundRequest {
+        key: key_b,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+    };
+    assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
+    let admitted = s
+        .admit_planned(branch_spec, plan, Some(inbound))
+        .expect("split admission must succeed when ensure_resources evicts sibling lookup.checkpoint");
+    let ticket = admitted.ticket.expect("new row-only split ticket");
+    assert!(ticket.pages.is_empty());
+    assert!(
+        s.cache.checkpoint(a_sibling).is_err(),
+        "unpinned sibling lookup.checkpoint must have been evicted to free the ticket snapshot"
+    );
+    assert_eq!(s.tickets[&key_b].parent, None);
+    assert_eq!(s.tickets[&key_b].split_child, Some(c));
+    let _ = s.stats();
+
+    assert!(s.finish_inbound(key_b, true).unwrap().is_empty());
+    let live = s.request(admitted.handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_b = live.prefix().unwrap();
+    assert_eq!(live.shared_pages, vec![PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(new_b));
+
+    s.cancel(admitted.handle).unwrap();
+    s.cache.unpin(u).unwrap();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+    let _ = s.stats();
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn joining_inbound_ticket_succeeds_when_ensure_resources_evicts_unpinned_lookup_checkpoint() {
+    // Request 1 creates an ordinary inbound ticket for K(192) from cold (parent = None).
+    // Before K finishes, an unpinned leaf A(64) is published, leaving too few free pages
+    // for Request 2's writable tail without evicting A(64). Request 2 plans lookup = Some(A)
+    // and joins the existing ticket (`creating == false`, `pinned == None`); `ensure_resources`
+    // evicts A(64) and admission must complete without failing on `touch_hit(A)`.
+    let mut s = host_scheduler(4, 6, 4);
+    let full_tokens: Vec<u32> = (0..256).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+    let key_k = full_history.key_at(192).unwrap();
+
+    // Request 1 reserves 3 inbound pages (for K=192) + 2 writable pages (tokens 192..256 + 1) = 5 pages,
+    // leaving 1 free page.
+    let mut req1 = spec(256, 1);
+    req1.prompt = full_tokens.clone();
+    let plan1 = s.plan_admission(&req1).unwrap();
+    assert_eq!(plan1.lookup.checkpoint, None);
+    let inbound1 = InboundRequest {
+        key: key_k,
+        consumed_tokens: 192,
+        pages: 3,
+        split_child: None,
+    };
+    let adm1 = s.admit_planned(req1, plan1, Some(inbound1)).unwrap();
+    assert!(adm1.ticket.is_some());
+    assert_eq!(s.free_page_count(), 1);
+
+    // Publish unpinned A(64) using the last free page so free_page_count == 0.
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let page_a = s.pop_free_writable_page().unwrap();
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![page_a],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    assert_eq!(s.free_page_count(), 0);
+
+    // Request 2 shares the same 192-token prefix and needs 1 writable page (prompt 192 + 1 token).
+    // Joining the existing ticket leaves `a` unpinned, so `ensure_resources` evicts `a` to free `page_a`.
+    let mut req2 = spec(192, 1);
+    req2.prompt = full_tokens[..192].to_vec();
+    let plan2 = s.plan_admission(&req2).unwrap();
+    assert_eq!(plan2.lookup.checkpoint, Some(a));
+    let inbound2 = InboundRequest {
+        key: key_k,
+        consumed_tokens: 192,
+        pages: 2,
+        split_child: None,
+    };
+    assert!(s.can_admit_planned(&req2, &plan2, Some(&inbound2)));
+    let adm2 = s
+        .admit_planned(req2, plan2, Some(inbound2))
+        .expect("joining an existing ticket must succeed when ensure_resources evicts lookup.checkpoint");
+    assert!(adm2.ticket.is_none());
+    assert!(s.cache.checkpoint(a).is_err(), "unpinned lookup.checkpoint must have been evicted");
+    assert_eq!(s.tickets[&key_k].waiters.len(), 2);
+    let _ = s.stats();
+
+    assert!(s.finish_inbound(key_k, true).unwrap().is_empty());
+    assert_eq!(s.request(adm1.handle).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(s.request(adm2.handle).unwrap().phase, RequestPhase::Restore);
+    s.cancel(adm1.handle).unwrap();
+    s.cancel(adm2.handle).unwrap();
+    let _ = s.stats();
+    let _ = s.cache.stats();
+}

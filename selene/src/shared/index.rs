@@ -749,7 +749,7 @@ impl<L> Index<L> {
     pub(crate) fn row_match(
         &mut self,
         key: &PrefixKey,
-        usable: impl Fn(&Node<L>) -> bool,
+        mut usable: impl FnMut(&Node<L>) -> bool,
     ) -> Option<Match> {
         let endpoint = self.nodes.get(key)?;
         if !endpoint.row || !usable(endpoint) {

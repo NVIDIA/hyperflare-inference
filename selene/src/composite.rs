@@ -2245,22 +2245,17 @@ impl HostStore for CompositeStore {
             return None;
         }
         let (memory, stale) = (&self.memory, &self.stale);
+        let mut is_resident = false;
         let chain = self.disk.index_mut().row_match(&key, |node| {
-            node.ready || resident_copy(memory, stale, &node.key, node.tail_pages, true)
+            is_resident = resident_copy(memory, stale, &node.key, node.tail_pages, true);
+            is_resident || node.ready
         })?;
         // Serve resident records from DRAM and disk-only records directly via
         // DiskStore so a row-only split never pulls `tail_pages` off NVMe into DRAM.
-        let (tail_pages, ready) = self
-            .disk
-            .index()
-            .node(&key)
-            .map(|node| (node.tail_pages, node.ready))?;
-        let hit = if self.resident(&key, tail_pages, true) {
+        let hit = if is_resident {
             self.hit(chain)
-        } else if ready {
-            self.disk.hit(chain)
         } else {
-            return None;
+            self.disk.hit(chain)
         };
         self.stats.lookups += 1;
         self.stats.hits += 1;

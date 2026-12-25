@@ -3347,6 +3347,40 @@ impl RequestScheduler {
             generation,
         };
         let fresh_admission = accounting.is_none();
+        let mut checkpoints = match accounting {
+            Some(accounting) => accounting,
+            None => match self.cache.new_use_epoch() {
+                Ok(epoch) => CheckpointAccounting::for_epoch(
+                    epoch,
+                    consumed as usize,
+                    spec.prompt.len(),
+                ),
+                Err(error) => {
+                    if let Some(id) = pinned {
+                        self.cache.unpin(id)?;
+                    }
+                    return Err(error);
+                }
+            },
+        };
+        checkpoints.clear_reservations();
+        let demand_epoch = checkpoints.demand_epoch;
+        // Split admissions restore from the split child rather than `lookup.checkpoint`,
+        // and `ensure_resources` can compact or evict an unpinned ancestor or sibling;
+        // joined tickets likewise leave `lookup.checkpoint` unpinned.
+        let touch_lookup = inbound
+            .as_ref()
+            .is_none_or(|inbound| inbound.split_child.is_none());
+        if touch_lookup
+            && let Some(id) = lookup.checkpoint
+            && self.cache.checkpoint(id).is_ok()
+        {
+            if fresh_admission {
+                self.cache.touch_hit(id, demand_epoch)?;
+            } else {
+                self.cache.touch(id, demand_epoch)?;
+            }
+        }
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
@@ -3359,7 +3393,11 @@ impl RequestScheduler {
                 self.tickets.insert(
                     inbound.key,
                     Ticket {
-                        parent: lookup.checkpoint,
+                        parent: if inbound.split_child.is_some() {
+                            None
+                        } else {
+                            lookup.checkpoint
+                        },
                         split_child: inbound.split_child,
                         pages: pages.clone(),
                         snapshot,
@@ -3399,19 +3437,6 @@ impl RequestScheduler {
         } else {
             (RequestPhase::Initialize, None, None, Vec::new())
         };
-        let mut checkpoints = match accounting {
-            Some(accounting) => accounting,
-            None => CheckpointAccounting::for_epoch(self.cache.new_use_epoch()?, consumed as usize, spec.prompt.len()),
-        };
-        checkpoints.clear_reservations();
-        let demand_epoch = checkpoints.demand_epoch;
-        if let Some(id) = lookup.checkpoint {
-            if fresh_admission {
-                self.cache.touch_hit(id, demand_epoch)?;
-            } else {
-                self.cache.touch(id, demand_epoch)?;
-            }
-        }
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {

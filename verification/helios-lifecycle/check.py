@@ -1219,6 +1219,20 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::split_admission_succeeds_when_ensure_resources_compacts_lookup_ancestor_under_snapshot_pressure",
+                [
+                    ("split admission touches evicted lookup checkpoint",
+                     "        if touch_lookup\n"
+                     "            && let Some(id) = lookup.checkpoint\n"
+                     "            && self.cache.checkpoint(id).is_ok()\n"
+                     "        {",
+                     "        if let Some(id) = lookup.checkpoint {",
+                     "split admission must succeed when ensure_resources compacts lookup.checkpoint"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/server/runtime.rs",
                 "server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load",
                 [
