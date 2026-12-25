@@ -76,7 +76,7 @@ impl DashboardHistory {
             sample.sampled_at_ns,
             sample.uptime,
             sample.ingress_active as u64,
-            sample.model,
+            sample.model.clone(),
         )
     }
     fn observe(
@@ -94,9 +94,9 @@ impl DashboardHistory {
         }
         let reset = self.timeline.as_ref().is_none_or(|previous| {
             previous.session != session
-                || counters(model)
+                || counters(&model)
                     .into_iter()
-                    .zip(counters(previous.latest))
+                    .zip(counters(&previous.latest))
                     .any(|(after, before)| after < before)
         });
         if reset {
@@ -110,14 +110,14 @@ impl DashboardHistory {
                 last_point_ns: at,
                 uptime: uptime.as_secs_f64(),
                 ingress,
-                latest: model,
+                latest: model.clone(),
                 history: History::new(origin, model),
             });
         } else if let Some(timeline) = &mut self.timeline {
             timeline.last_seen_ns = at;
             timeline.uptime = uptime.as_secs_f64();
             timeline.ingress = ingress;
-            timeline.latest = model;
+            timeline.latest = model.clone();
             if at - timeline.last_point_ns >= SAMPLE_NS {
                 let instant = timeline.origin + Duration::from_nanos(at - timeline.origin_ns);
                 timeline.history.sample(instant, model);
@@ -127,7 +127,7 @@ impl DashboardHistory {
         self.timeline.as_ref().unwrap().view()
     }
 }
-fn counters(s: Snapshot) -> [u64; 15] {
+fn counters(s: &Snapshot) -> [u64; 15] {
     [
         s.prefill_tokens,
         s.generated_tokens,
@@ -158,7 +158,7 @@ fn point(elapsed_seconds: f64, rates: Rates) -> DashboardPoint {
 }
 impl Timeline {
     fn view(&self) -> DashboardView {
-        let s = self.latest;
+        let s = &self.latest;
         let r = self.history.rates();
         DashboardView {
             available: true,

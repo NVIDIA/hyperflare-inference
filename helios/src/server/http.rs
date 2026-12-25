@@ -728,9 +728,13 @@ pub(super) async fn start_generation(
         }
     };
     let mut pending_clamps = if !decoded.stream {
-        if let Err(e) = runtime::await_admission(&mut generation).await {
-            for generation in &generation {
-                generation.fail_output();
+        if let Err((failed_index, e)) = runtime::await_admission(&mut generation).await {
+            for (index, generation) in generation.iter().enumerate() {
+                if index == failed_index {
+                    generation.fail_output();
+                } else {
+                    generation.cancel();
+                }
             }
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);

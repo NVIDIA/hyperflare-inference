@@ -576,19 +576,22 @@ pub struct Generation {
 }
 
 /// A buffered group starts consuming output after one choice is admitted;
-/// other choices may still be waiting for model capacity.
-pub(super) async fn await_admission(generations: &mut [Generation]) -> Result<()> {
+/// other choices may still be waiting for model capacity. The error index
+/// identifies the choice that failed so callers can cancel its siblings.
+pub(super) async fn await_admission(
+    generations: &mut [Generation],
+) -> std::result::Result<(), (usize, Error)> {
     use std::{future::Future, pin::Pin, task::Poll};
     std::future::poll_fn(|cx| {
         let mut admitted = generations.is_empty();
-        for generation in generations.iter_mut() {
+        for (index, generation) in generations.iter_mut().enumerate() {
             if let Some(error) = generation
                 .failure
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
             {
-                return Poll::Ready(Err(error));
+                return Poll::Ready(Err((index, error)));
             }
             if !generation.admission_resolved {
                 match Pin::new(&mut generation.admission).poll(cx) {
@@ -598,11 +601,11 @@ pub(super) async fn await_admission(generations: &mut [Generation]) -> Result<()
                     }
                     Poll::Ready(Ok(Err(error))) => {
                         generation.admission_resolved = true;
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err((index, error)));
                     }
                     Poll::Ready(Err(_)) => {
                         generation.admission_resolved = true;
-                        return Poll::Ready(Err(generation.failure()));
+                        return Poll::Ready(Err((index, generation.failure())));
                     }
                     Poll::Pending => {}
                 }
@@ -1376,6 +1379,27 @@ fn teardown_carried(active: &Active<'_>, scheduler: &RequestScheduler) -> Carrie
     }
 }
 
+/// Settles a submission group that failed before any request pairs were
+/// constructed. Text members also record the error finish reason; diffusion
+/// members update only the aggregate failure counter.
+pub(super) fn settle_unconstructed_submission(
+    metrics: &super::metrics::Metrics,
+    text_count: usize,
+    diffusion_count: usize,
+) {
+    if text_count == 0 && diffusion_count == 0 {
+        return;
+    }
+    let _transition = metrics.transition();
+    let _guard = metrics.lock_queue();
+    for _ in 0..text_count {
+        metrics.finish_request_unlocked(FinishReason::Error);
+    }
+    for _ in 0..diffusion_count {
+        metrics.increment_failed_unlocked();
+    }
+}
+
 fn settle_text_requests(requests: Vec<Incoming>, metrics: &super::metrics::Metrics, error: &Error) {
     let _transition = metrics.transition();
     for request in requests {
@@ -1395,12 +1419,7 @@ pub(super) fn settle_diffusion_requests(
 ) {
     let _transition = metrics.transition();
     for item in requests {
-        if item.is_cancelled() {
-            metrics.increment_cancelled();
-        } else {
-            item.fail(error.clone());
-            item.count_failure(metrics);
-        }
+        item.fail(error.clone());
     }
 }
 
@@ -1637,7 +1656,9 @@ enum AdminCommand {
 pub(super) fn diffusion_request_phases(
     scheduler: &RequestScheduler,
 ) -> super::metrics::RequestPhaseRows {
-    super::metrics::RequestPhaseRows(std::array::from_fn(|slot| {
+    super::metrics::RequestPhaseRows(
+        (0..scheduler.request_capacity())
+            .map(|slot| {
         let occupied = scheduler.slot_has_live_request(slot);
         let mut row = super::metrics::RequestPhaseRow::new(
             slot as u32,
@@ -1647,7 +1668,9 @@ pub(super) fn diffusion_request_phases(
         row.phase = if occupied { 1 } else { 0 };
         row.request_generation = scheduler.slot_request_generation(slot);
         row
-    }))
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn increment_ingress(metrics: &super::metrics::Metrics, count: usize) {
@@ -2683,7 +2706,12 @@ impl ModelRuntime {
         &self,
         requests: Vec<super::diffusion_runtime::DiffusionRequest>,
     ) -> Result<Vec<super::diffusion_runtime::DiffusionGeneration>> {
+        let submission_count = requests.len();
+        let mut settled = false;
+        let mut producer_registered = false;
+        let result = (|| -> Result<Vec<super::diffusion_runtime::DiffusionGeneration>> {
         let producer_guard = self.metrics.begin_producer();
+        producer_registered = producer_guard.is_registered();
         if !producer_guard.is_registered() {
             let snapshot = producer_guard.snapshot();
             let sleep_paused = snapshot.sleep_paused;
@@ -2747,7 +2775,9 @@ impl ModelRuntime {
             requests,
             permits,
             self.event_capacity,
+            self.metrics.clone(),
         );
+        settled = true;
         let ingress_count = incoming.len();
         // Keep the admission-registered producer guard through settlement.
         let snapshot = producer_guard.current_snapshot();
@@ -2799,6 +2829,11 @@ impl ModelRuntime {
                 Err(error)
             }
         }
+        })();
+        if result.is_err() && !settled && producer_registered {
+            settle_unconstructed_submission(&self.metrics, 0, submission_count);
+        }
+        result
     }
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
@@ -3035,7 +3070,12 @@ impl ModelRuntime {
         observation: Option<bool>,
         defer_completion: bool,
     ) -> Result<Vec<Generation>> {
+        let submission_count = prompts.len();
+        let mut settled = false;
+        let mut producer_registered = false;
+        let result = (|| -> Result<Vec<Generation>> {
         let producer_guard = self.metrics.begin_producer();
+        producer_registered = producer_guard.is_registered();
         if !producer_guard.is_registered() {
             let snapshot = producer_guard.snapshot();
             let sleep_paused = snapshot.sleep_paused;
@@ -3176,6 +3216,7 @@ impl ModelRuntime {
                 enqueue_ns,
             });
         }
+        settled = true;
         let ingress_count = incoming_group.len();
         // Keep the admission-registered producer guard through settlement.
         let snapshot = producer_guard.current_snapshot();
@@ -3226,6 +3267,11 @@ impl ModelRuntime {
                 Err(error)
             }
         }
+        })();
+        if result.is_err() && !settled && producer_registered {
+            settle_unconstructed_submission(&self.metrics, submission_count, 0);
+        }
+        result
     }
     pub fn close(&self) -> Shutdown {
         // Join serialization precedes the cached result lock; request callbacks never use either.
@@ -3472,6 +3518,8 @@ struct Worker<'a> {
     omni: Option<OmniDiffusion>,
     admit_diffusion_next: bool,
     pending: VecDeque<Incoming>,
+    pending_live_prefill: u64,
+    pending_live_decode: u64,
     /// Preempted requests, readmitted before new ones.
     parked: VecDeque<(Incoming, Parked<'a>)>,
     active: Vec<Option<Active<'a>>>,
@@ -3731,6 +3779,8 @@ impl<'a> Worker<'a> {
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
+            pending_live_prefill: 0,
+            pending_live_decode: 0,
             parked: VecDeque::new(),
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
@@ -3768,19 +3818,18 @@ impl<'a> Worker<'a> {
         self.publish_telemetry();
     }
 
-    fn update_metrics_unlocked(&self) {
-        let stats = self.scheduler.stats();
-        let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
-        self.metrics.scheduler_with_pending_unlocked(stats, pending);
-    }
-
     /// Publish queue gauges and their corresponding request phases in one
     /// critical section. The dirty mark is cleared only after both are visible.
     fn publish_telemetry(&mut self) {
         let _queue_guard = self.metrics.lock_queue();
-        self.update_metrics_unlocked();
-        self.metrics.update_request_phases(self.request_phases());
-        self.metrics.queue_update_complete_unlocked();
+        let stats = self.scheduler.stats();
+        let pending = self.pending.len() + self.omni.as_ref().map_or(0, |omni| omni.waiting.len());
+        let rows = self.request_phases();
+        let expected_capacity = self.scheduler.request_capacity();
+        let prefill = std::mem::take(&mut self.pending_live_prefill);
+        let decode = std::mem::take(&mut self.pending_live_decode);
+        self.metrics
+            .publish_telemetry_unlocked(stats, pending, prefill, decode, rows, expected_capacity);
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
@@ -3854,7 +3903,9 @@ impl<'a> Worker<'a> {
     }
 
     fn request_phases(&self) -> super::metrics::RequestPhaseRows {
-        super::metrics::RequestPhaseRows(std::array::from_fn(|slot| {
+        super::metrics::RequestPhaseRows(
+            (0..self.scheduler.request_capacity())
+                .map(|slot| {
             let live = self.scheduler.request_at(slot);
             let output = live
                 .and_then(|live| {
@@ -3889,7 +3940,9 @@ impl<'a> Worker<'a> {
             row.set_generated(generated);
             row.request_generation = self.scheduler.slot_request_generation(slot);
             row
-        }))
+                })
+                .collect(),
+        )
     }
 
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
@@ -3929,7 +3982,7 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
+                    self.complete_deferred(kind, completion)?;
                 }
                 progress = true;
             }
@@ -3969,9 +4022,11 @@ impl<'a> Worker<'a> {
             if defer_store {
                 progress |= self.service_store()?;
             }
-            // Even a phase-only loop iteration must publish queue state after a
-            // transition; otherwise queue_stable can remain latched false.
-            self.publish_telemetry();
+            // Publish progress and any phase-only transition once per iteration.
+            // Clean spin-yield iterations do not rescan scheduler slots.
+            if progress || !self.metrics.queue_publication_clean() {
+                self.publish_telemetry();
+            }
             self.metrics.scheduler_trace.details(|| {
                 use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
                 SchedulerDetail {
@@ -4312,7 +4367,7 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
+                    self.complete_deferred(kind, completion)?;
                 }
                 progress = true;
             }
@@ -4344,6 +4399,12 @@ impl<'a> Worker<'a> {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
+        }
+        if !self.metrics.queue_publication_clean()
+            || self.pending_live_prefill != 0
+            || self.pending_live_decode != 0
+        {
+            self.publish_telemetry();
         }
         if self.has_undrained_image_preparation() {
             return Err(Error::execution(
@@ -4589,12 +4650,7 @@ impl<'a> Worker<'a> {
                     self.note_ingress_decrement(group.len());
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
-                        if incoming.is_cancelled() {
-                            self.metrics.increment_cancelled();
-                        } else {
-                            incoming.fail(err.clone());
-                            incoming.count_failure(&self.metrics);
-                        }
+                        incoming.fail(err.clone());
                     }
                     drop(_transition);
                     self.update_metrics();
@@ -4677,7 +4733,7 @@ impl<'a> Worker<'a> {
                 if let Some(omni) = self.omni.as_mut() {
                     for item in batch {
                         if item.is_cancelled() {
-                            self.metrics.increment_cancelled();
+                            item.settle_cancelled();
                         } else {
                             omni.waiting.push_back(item);
                         }
@@ -4688,10 +4744,7 @@ impl<'a> Worker<'a> {
                         "image generation is not supported by this model core",
                     );
                     for item in batch {
-                        if !item.is_cancelled() {
-                            item.fail(error.clone());
-                            item.count_failure(&self.metrics);
-                        }
+                        item.fail(error.clone());
                     }
                 }
             }
@@ -5025,7 +5078,6 @@ impl<'a> Worker<'a> {
                         removed
                             .incoming
                             .fail(classify_image_preparation_error(error));
-                        removed.incoming.count_failure(&self.metrics);
                         drop(_transition);
                     }
                 }
@@ -5947,8 +5999,11 @@ impl<'a> Worker<'a> {
         }
         Ok((false, progress))
         })();
+        let progressed = result.as_ref().is_ok_and(|(_, progress)| *progress);
         if result.is_ok() {
-            self.update_metrics();
+            if progressed || !self.metrics.queue_publication_clean() {
+                self.update_metrics();
+            }
         } else {
             self.metrics.queue_reconcile_started();
         }
@@ -6057,7 +6112,24 @@ impl<'a> Worker<'a> {
     fn complete(
         &mut self,
         kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+    ) -> Result<()> {
+        self.complete_inner(kind, completion, false)
+    }
+
+    fn complete_deferred(
+        &mut self,
+        kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+    ) -> Result<()> {
+        self.complete_inner(kind, completion, true)
+    }
+
+    fn complete_inner(
+        &mut self,
+        kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
+        defer_publication: bool,
     ) -> Result<()> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
@@ -6860,9 +6932,19 @@ impl<'a> Worker<'a> {
                 one_shot_mask,
             )?;
         }
-        let _queue_guard = self.metrics.lock_queue();
-        self.metrics
-            .live_progress(live_prefill, live_decode, self.request_phases());
+        if defer_publication {
+            let _transition = self.metrics.transition();
+            self.pending_live_prefill = self.pending_live_prefill.saturating_add(live_prefill);
+            self.pending_live_decode = self.pending_live_decode.saturating_add(live_decode);
+        } else {
+            let _queue_guard = self.metrics.lock_queue();
+            self.metrics.live_progress_with_capacity(
+                live_prefill,
+                live_decode,
+                self.request_phases(),
+                self.scheduler.request_capacity(),
+            );
+        }
         Ok(())
     }
 
@@ -8401,12 +8483,7 @@ impl<'a> Worker<'a> {
                 WorkerMessage::Diffusion(batch) => {
                     self.note_ingress_decrement(batch.len());
                     for item in batch {
-                        if item.is_cancelled() {
-                            self.metrics.increment_cancelled();
-                        } else {
-                            item.fail(error.clone());
-                            item.count_failure(&self.metrics);
-                        }
+                        item.fail(error.clone());
                     }
                 }
             }
@@ -9046,6 +9123,22 @@ mod tests {
     use crate::scheduler::SchedulerCapabilities;
 
     #[test]
+    fn producer_sleep_guard_reopens_only_uncommitted_drop() {
+        let metrics = super::super::metrics::Metrics::new(0, 0, 0, 16);
+        {
+            let mut guard = ProducerSleepGuard::new(&metrics);
+            assert!(!metrics.lock_producer_gate().accepting);
+            guard.commit();
+        }
+        assert!(!metrics.lock_producer_gate().accepting);
+        metrics.reopen_producer_gate();
+        {
+            let _guard = ProducerSleepGuard::new(&metrics);
+        }
+        assert!(metrics.lock_producer_gate().accepting);
+    }
+
+    #[test]
     fn general_sampler_handles_mixed_positive_temperatures_with_matching_epochs() {
         use crate::scheduler::ScheduledLane;
 
@@ -9459,20 +9552,20 @@ mod tests {
         incoming.reject_admission(Error::admission(AdmissionError::Context, "too long"));
         assert!(matches!(
             await_admission(&mut [generation]).await,
-            Err(Error::Admission(AdmissionError::Context(_)))
+            Err((0, Error::Admission(AdmissionError::Context(_))))
         ));
         let (incoming, generation) = stream(2);
         drop(incoming);
         assert!(matches!(
             await_admission(&mut [generation]).await,
-            Err(Error::Execution(ExecutionError::Worker(_)))
+            Err((0, Error::Execution(ExecutionError::Worker(_))))
         ));
         let (incoming, generation) = stream(2);
         incoming.notify_admission(Ok(()));
         incoming.fail(Error::execution(ExecutionError::Worker, "stopped"));
         assert!(matches!(
             await_admission(&mut [generation]).await,
-            Err(Error::Execution(ExecutionError::Worker(_)))
+            Err((0, Error::Execution(ExecutionError::Worker(_))))
         ));
         await_admission(&mut []).await.unwrap();
     }

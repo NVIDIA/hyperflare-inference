@@ -248,19 +248,23 @@ state only:
   `sleep: {"is_sleeping": bool, "level": 1 | 2 | null}`;
   `flare_helios::server::view` keeps rate history. The snapshot also exposes
   `time_to_first_token_ns_sum` and `time_to_first_token_count` (nanoseconds; a
-  zero count means TTFT is unknown), the fixed 64-row `request_phase` array, and
-  `live_prefill_tokens`/`live_decode_tokens`, and `instance_epoch_ns`
-  (zero when the process-start source is unavailable). Each phase row contains `slot`,
-  `phase`, an optional `generated` value, and an optional opaque
+  zero count means TTFT is unknown), the capacity-variable `request_phase` array,
+  its `request_phase_capacity`, and `live_prefill_tokens`/`live_decode_tokens`, and
+  `instance_epoch_ns` (zero when the process-start source is unavailable). The
+  array contains exactly `request_phase_capacity` rows, with slot IDs from zero
+  through capacity minus one; any other row count is incomplete. Each phase row
+  contains `slot`, `phase`, an optional `generated` value, and an optional opaque
   `request_generation` used only to invalidate rate baselines when the active
   request population changes. It is not a request identifier. `generated` is the current
   request's visible model-generated token count, excluding host-forced,
   stop-hidden, and non-publishing end-of-turn tokens when EOS termination is
   enabled; with `ignore_eos`, EOS tokens are ordinary generated tokens instead.
-  The value is unknown when not explicitly available and is never inferred from
-  the cumulative `generated_tokens` counter. Prometheus text
-  includes the `flare_sleeping` gauge (`1` while VMM physical backing is released
-  for sleep, `0` while awake).
+  This is a user-visible distinction in text, token-ID, logprob, and usage output,
+  not only a metrics change. The value is unknown when not explicitly available
+  and is never inferred from the cumulative `generated_tokens` counter. Prometheus
+  text includes `flare_request_phase_capacity` with the same row count and the
+  `flare_sleeping` gauge (`1` while VMM physical backing is released for sleep,
+  `0` while awake).
 
 See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
@@ -341,8 +345,15 @@ offload, and async-transfer series. Key invariants:
   after output validation; direct native generations count at worker completion.
   `abort` covers cancellation, including unread streams and tool limits that
   cancel the worker, and `error` covers admission, execution, or output failure.
-  The labels never contain request text. Image generations contribute only to
-  the aggregate counters.
+  For a registered producer, a synchronous `generate*` error before request
+  pairs are constructed rejects the whole submission group: every text member
+  records `failed` and an `error` finish sample, while every diffusion member
+  records only aggregate `failed`. An unregistered producer rejected by a closed
+  gate creates no request or terminal metrics. Once handles have been returned,
+  one choice failure fails that choice and cancels its siblings. Frontend and
+  ingress rejections before native `generate*` remain outside these runtime
+  counters. The labels never contain request text.
+  Image generations contribute only to the aggregate counters.
 - **Preemption (Prometheus text only).** `flare_swapped_requests` counts requests
   waiting for readmission after KV page preemption, not physical copies to host
   memory. It excludes first admissions, restore retries, and continuations parked
@@ -369,8 +380,9 @@ offload, and async-transfer series. Key invariants:
   (HTTP admission to first offered answer or reasoning text). It is a fallback
   TTFT source only when `samples` is positive; the first-generated-token
   histogram mean takes precedence when its sum and count are available.
-- **Per-slot live output.** Prometheus exposes `flare_request_phase{slot=...}`
-  and, only when known, `flare_request_live_generated_tokens{slot=...}`. The
+- **Per-slot live output.** Prometheus exposes `flare_request_phase_capacity`
+  and `flare_request_phase{slot=...}`, and, only when known,
+  `flare_request_live_generated_tokens{slot=...}`. The
   latter is a gauge for visible model-generated tokens in the current request,
   not a cumulative counter; rows with unknown or inactive output omit it. The
   completed-request `flare_request_generated_tokens` histogram is a separate

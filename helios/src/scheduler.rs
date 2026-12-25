@@ -2711,6 +2711,11 @@ impl RequestScheduler {
             .ok_or_else(|| "stale or retired request handle".into())
     }
 
+    /// Number of physical request slots available to telemetry snapshots.
+    pub fn request_capacity(&self) -> usize {
+        self.limits.request_capacity()
+    }
+
     /// Returns the request currently occupying an opaque physical slot.
     /// Telemetry uses the slot index without exposing the request generation.
     pub fn request_at(&self, slot: usize) -> Option<&LiveRequest> {

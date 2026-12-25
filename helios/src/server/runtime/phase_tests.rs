@@ -1956,31 +1956,44 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
 
 #[test]
 fn ignored_eos_at_the_output_limit_finishes_for_length() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::reasoning();
+    let eos = fixture.config.eos_token_ids[0];
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 2);
+    let mut output = reasoning_output_config(
+        &fixture,
+        crate::output::tagged::OutputStart::Content,
+    );
+    output.syntax.reasoning = None;
+    output.control_tokens.clear();
+    output.content.structured = false;
+    incoming.prompt.output = Some(output);
     incoming.prompt.ignore_eos = true;
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(5));
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
     advance(&mut worker, GraphKind::Snapshot, 3, None);
-    advance(&mut worker, GraphKind::Decode, 4, Some(5));
+    advance(&mut worker, GraphKind::Decode, 4, Some(eos));
     assert_eq!(worker.active[0].as_ref().unwrap().incoming.flying_tokens, 2);
     assert!(worker.publish().unwrap());
     let mut finished = Vec::new();
+    let mut tokens = Vec::new();
     while let Ok(event) = generation.events.try_recv() {
-        if let GenerationEvent::Finished {
-            generated_tokens,
-            reason,
-            termination,
-            ..
-        } = event
-        {
-            finished.push((generated_tokens, reason, termination));
+        match event {
+            GenerationEvent::Token(token) => tokens.push(token),
+            GenerationEvent::LogprobToken(value) => tokens.push(value.token),
+            GenerationEvent::Finished {
+                generated_tokens,
+                reason,
+                termination,
+                ..
+            } => finished.push((generated_tokens, reason, termination)),
+            _ => {}
         }
     }
+    assert_eq!(tokens, vec![0, eos]);
     assert_eq!(
         finished,
         vec![(2, "length", crate::output::Termination::OutputLimit)]
@@ -4858,7 +4871,8 @@ fn unread_responses_finish_and_release_model_resources_but_retain_admission_capa
         assert!(finished);
         assert_eq!(presented, tokens);
         assert_eq!(observed, tokens);
-        assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 1);
+        assert_finish_counts(&fixture.metrics.render(), &[("length", 2), ("error", 1)]);
         drop(slow);
         assert_eq!(runtime.capacity.available_permits(), 2);
     }
@@ -4887,6 +4901,25 @@ fn unread_response_keeps_its_budget_through_a_reasoning_continuation() {
     assert_eq!(finished, vec![(1, 161, "length")]);
     assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
     assert!(!generation.cancelled.load(Ordering::Acquire));
+}
+
+#[test]
+fn closed_producer_gate_rejection_does_not_create_terminal_metrics() {
+    let fixture = Fixture::new();
+    let (runtime, _receiver) = group_runtime(&fixture, 1);
+    fixture.metrics.close_producer_gate();
+    let prompt = Fixture::prompt_for(
+        vec![1, 2],
+        4,
+        PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1; 2],
+            ..Default::default()
+        },
+    );
+    assert!(runtime.generate(prompt).is_err());
+    assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
+    assert_finish_counts(&fixture.metrics.render(), &[]);
 }
 
 #[test]
@@ -4920,6 +4953,8 @@ fn full_runtime_queue_limits_count_admission_rejections() {
     ] {
         assert!(text.lines().any(|value| value == line), "{line}");
     }
+    assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 3);
+    assert_finish_counts(&text, &[("error", 3)]);
     drop(held);
 }
 
@@ -13906,6 +13941,51 @@ async fn http_client_disconnect_without_output_error_still_counts_as_cancelled()
         assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
         assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
         assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn http_nonstreaming_admission_failure_cancels_only_siblings() {
+    for sibling_finished in [false, true] {
+        let (response, incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": false,
+                "n": 2
+            }),
+            &[],
+        )
+        .await;
+        incoming[0].notify_admission(Ok(()));
+        if sibling_finished {
+            incoming[0].emit_finished(GenerationEvent::Finished {
+                prompt_tokens: 1,
+                generated_tokens: 0,
+                reused_prompt_tokens: 0,
+                reason: "stop",
+                stop_sequence: None,
+                termination: crate::output::Termination::Eos,
+            });
+        }
+        incoming[1].reject_admission(Error::admission(AdmissionError::Capacity, "full"));
+        let response = response.await.unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "sibling_finished={sibling_finished}"
+        );
+        incoming[0].finish_cancelled(Carried::default());
+        drop(incoming);
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+        assert_finish_counts(
+            &state.runtime.metrics().render(),
+            &[("error", 1), ("abort", 1)],
+        );
     }
 }
 

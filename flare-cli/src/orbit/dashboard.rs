@@ -486,7 +486,7 @@ fn render_groups(frame: &mut Frame, orbit: &OrbitView, area: Rect) {
                     s.pending.to_string(),
                     r.acceptance
                         .map_or_else(|| "—".into(), |v| format!("{v:.2}")),
-                    weight_bandwidth(s, r),
+                    weight_bandwidth(&s, r),
                     format!(
                         "{} / {}",
                         s.cached_pages.saturating_mul(s.page_tokens),
@@ -573,7 +573,7 @@ fn render_plots(frame: &mut Frame, orbit: &OrbitView, area: Rect) {
         .acceptance
         .map_or_else(|| "—".into(), |v| format!("{v:.2}"));
     let depth = r.depth.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-    let [kv_tokens] = kv_cache_lines(s);
+    let [kv_tokens] = kv_cache_lines(&s);
     if area.width < 64 || area.height < 12 {
         frame.render_widget(
             Paragraph::new(vec![

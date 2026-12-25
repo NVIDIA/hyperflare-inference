@@ -127,8 +127,7 @@ struct RoundMetrics {
 /// Phase codes are 0=inactive, 1=unknown, 2=prefill, 3=decode/thinking,
 /// 4=decode/writing, and 5=decode/tool_use. The slot is an opaque array index;
 /// no request identifier or request content is exported.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RequestPhaseRow {
     pub slot: u32,
     pub phase: u8,
@@ -143,6 +142,39 @@ impl Default for RequestPhaseRow {
     fn default() -> Self {
         // Missing phase data is unknown, not evidence of an inactive slot.
         Self { slot: 0, phase: 1, generated: None, request_generation: None }
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestPhaseRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("expected a phase row object"))?;
+        let mut row = Self::default();
+        if let Some(slot) = object.get("slot") {
+            row.slot = serde_json::from_value(slot.clone()).map_err(serde::de::Error::custom)?;
+        }
+        if let Some(phase) = object.get("phase") {
+            let phase: u8 = serde_json::from_value(phase.clone())
+                .map_err(serde::de::Error::custom)?;
+            if phase > 5 {
+                return Err(serde::de::Error::custom("phase must be between 0 and 5"));
+            }
+            row.phase = phase;
+        }
+        if let Some(generated) = object.get("generated") {
+            row.generated = serde_json::from_value(generated.clone())
+                .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(generation) = object.get("request_generation") {
+            row.request_generation = serde_json::from_value(generation.clone())
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(row)
     }
 }
 
@@ -176,43 +208,44 @@ impl RequestPhaseRow {
     }
 }
 
-/// Fixed-capacity phase rows keep snapshots copyable and make incomplete slot
-/// updates visible instead of allowing a stale row to be reused silently.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RequestPhaseRows(pub [RequestPhaseRow; REQUEST_LANES]);
-
-impl Serialize for RequestPhaseRows {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        self.0.as_slice().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for RequestPhaseRows {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let rows = Vec::<RequestPhaseRow>::deserialize(deserializer)?;
-        let rows: [RequestPhaseRow; REQUEST_LANES] = rows.try_into().map_err(|_| {
-            serde::de::Error::custom("request_phase must contain exactly 64 slot rows")
-        })?;
-        Ok(Self(rows))
-    }
-}
+/// Phase rows are sized to the scheduler's request capacity. The accompanying
+/// capacity field lets consumers distinguish a complete variable-length snapshot
+/// from a partial scrape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestPhaseRows(pub Vec<RequestPhaseRow>);
 
 impl RequestPhaseRows {
     /// Explicitly inactive rows used by a live scheduler snapshot.
     #[cfg(test)]
     pub(crate) fn inactive() -> Self {
-        Self(std::array::from_fn(|slot| RequestPhaseRow {
-            slot: slot as u32,
-            phase: 0,
-            generated: None,
-            request_generation: None,
-        }))
+        Self::inactive_with_capacity(REQUEST_LANES)
+    }
+
+    pub(crate) fn inactive_with_capacity(capacity: usize) -> Self {
+        Self(
+            (0..capacity)
+                .map(|slot| RequestPhaseRow {
+                    slot: slot as u32,
+                    phase: 0,
+                    generated: None,
+                    request_generation: None,
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn unknown_with_capacity(capacity: usize) -> Self {
+        Self(
+            (0..capacity)
+                .map(|slot| RequestPhaseRow {
+                    slot: slot as u32,
+                    phase: 1,
+                    generated: None,
+                    request_generation: None,
+                })
+                .collect(),
+        )
     }
 }
 
@@ -220,27 +253,44 @@ impl Default for RequestPhaseRows {
     fn default() -> Self {
         // A missing request_phase field is incomplete data, so every row is
         // unknown until the worker publishes a real snapshot.
-        Self(std::array::from_fn(|slot| RequestPhaseRow {
-            slot: slot as u32,
-            phase: 1,
-            generated: None,
-            request_generation: None,
-        }))
+        Self::unknown_with_capacity(REQUEST_LANES)
     }
 }
 
-fn normalized_request_phases(mut rows: RequestPhaseRows) -> RequestPhaseRows {
-    for (slot, row) in rows.0.iter_mut().enumerate() {
-        row.slot = slot as u32;
+fn normalized_request_phases(
+    rows: RequestPhaseRows,
+    expected_capacity: usize,
+) -> RequestPhaseRows {
+    let valid = rows.0.len() == expected_capacity
+        && rows
+            .0
+            .iter()
+            .enumerate()
+            .all(|(slot, row)| row.slot as usize == slot && row.phase <= 5);
+    if valid {
+        rows
+    } else {
+        RequestPhaseRows::unknown_with_capacity(expected_capacity)
     }
-    rows
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug)]
 struct LiveTelemetry {
     phases: RequestPhaseRows,
     prefill_tokens: u64,
     decode_tokens: u64,
+    capacity: usize,
+}
+
+impl Default for LiveTelemetry {
+    fn default() -> Self {
+        Self {
+            phases: RequestPhaseRows::default(),
+            prefill_tokens: 0,
+            decode_tokens: 0,
+            capacity: REQUEST_LANES,
+        }
+    }
 }
 
 /// Point-in-time serving counters and gauges for dashboards.
@@ -249,8 +299,7 @@ struct LiveTelemetry {
 /// keys. Totals count from server start; `active`, `pending`, the page fields,
 /// and the host record fields are instantaneous gauges. Fields absent from a
 /// serialized snapshot deserialize as zero.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Snapshot {
     /// Prompt tokens consumed by completed prefill work, excluding padding and prefix reuse.
     pub prefill_tokens: u64,
@@ -264,6 +313,9 @@ pub struct Snapshot {
     pub time_to_first_token_count: u64,
     /// Anonymous current phase for each reusable physical request slot.
     pub request_phase: RequestPhaseRows,
+    /// Number of rows in `request_phase`, allowing consumers to validate complete
+    /// variable-capacity snapshots without confusing missing rows with inactive slots.
+    pub request_phase_capacity: usize,
     /// Tokens committed by validated live prefill scheduler steps since server start.
     pub live_prefill_tokens: u64,
     /// Tokens committed by validated live decode scheduler steps since server start.
@@ -342,6 +394,189 @@ pub struct Snapshot {
     /// when it declares none. Times verification steps per second, the weight bandwidth consumed.
     #[serde(default)]
     pub decode_weight_bytes: u64,
+}
+
+macro_rules! snapshot_default {
+    ($($field:ident),* $(,)?) => {
+        Snapshot {
+            $($field: Default::default(),)*
+            request_phase: RequestPhaseRows::default(),
+            request_phase_capacity: REQUEST_LANES,
+        }
+    };
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        snapshot_default!(
+            prefill_tokens,
+            instance_epoch_ns,
+            generated_tokens,
+            time_to_first_token_ns_sum,
+            time_to_first_token_count,
+            live_prefill_tokens,
+            live_decode_tokens,
+            draft_steps,
+            verify_steps,
+            verification_drafts,
+            verification_rounds,
+            accepted_drafts,
+            draft_rounds,
+            active,
+            pending,
+            parked,
+            ingress_pending,
+            queue_stable,
+            admitted,
+            completed,
+            cancelled,
+            reasoning_budget_cuts,
+            failed,
+            replay_gpu_ns,
+            replay_readiness_wait_ns,
+            grammar_readiness_wait_ns,
+            replay_readiness_samples,
+            reused_tokens,
+            cached_pages,
+            cached_pages_pinned,
+            cached_pages_idle,
+            request_kv_pages,
+            reserved_kv_pages,
+            free_pages,
+            total_pages,
+            page_tokens,
+            host_hits,
+            host_reused_tokens,
+            host_memory_records,
+            host_disk_records,
+            host_bytes_out,
+            host_bytes_in,
+            decode_weight_bytes
+        )
+    }
+}
+
+macro_rules! snapshot_assign {
+    ($snapshot:ident, $object:ident, $($field:ident),* $(,)?) => {
+        $(
+            if let Some(value) = $object.get(stringify!($field)) {
+                $snapshot.$field = serde_json::from_value(value.clone())
+                    .map_err(serde::de::Error::custom)?;
+            }
+        )*
+    };
+}
+
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("expected a snapshot object"))?;
+        let rows_value = object.get("request_phase");
+        let rows_len = match rows_value {
+            Some(value) => value
+                .as_array()
+                .ok_or_else(|| serde::de::Error::custom("request_phase must be an array"))?
+                .len(),
+            None => REQUEST_LANES,
+        };
+        let capacity = match object.get("request_phase_capacity") {
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| serde::de::Error::custom("request_phase_capacity must be an integer"))?
+                as usize,
+            None if rows_len == REQUEST_LANES => REQUEST_LANES,
+            None => {
+                return Err(serde::de::Error::custom(
+                    "request_phase_capacity is required for variable row counts",
+                ))
+            }
+        };
+        if capacity == 0 || capacity != rows_len {
+            return Err(serde::de::Error::custom(
+                "request_phase_capacity must be positive and match the row count",
+            ));
+        }
+        if let Some(rows) = rows_value.and_then(|value| value.as_array()) {
+            for (index, row) in rows.iter().enumerate() {
+                let slot = row
+                    .get("slot")
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| serde::de::Error::custom("phase row slot must be an integer"))?;
+                if slot != index as u64 {
+                    return Err(serde::de::Error::custom(
+                        "phase rows must have contiguous slot IDs starting at zero",
+                    ));
+                }
+                let phase = row
+                    .get("phase")
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| serde::de::Error::custom("phase row phase must be an integer"))?;
+                if phase > 5 {
+                    return Err(serde::de::Error::custom("phase must be between 0 and 5"));
+                }
+            }
+        }
+
+        let mut snapshot = Self::default();
+        snapshot_assign!(
+            snapshot,
+            object,
+            prefill_tokens,
+            instance_epoch_ns,
+            generated_tokens,
+            time_to_first_token_ns_sum,
+            time_to_first_token_count,
+            live_prefill_tokens,
+            live_decode_tokens,
+            draft_steps,
+            verify_steps,
+            verification_drafts,
+            verification_rounds,
+            accepted_drafts,
+            draft_rounds,
+            active,
+            pending,
+            parked,
+            ingress_pending,
+            queue_stable,
+            admitted,
+            completed,
+            cancelled,
+            reasoning_budget_cuts,
+            failed,
+            replay_gpu_ns,
+            replay_readiness_wait_ns,
+            grammar_readiness_wait_ns,
+            replay_readiness_samples,
+            reused_tokens,
+            cached_pages,
+            cached_pages_pinned,
+            cached_pages_idle,
+            request_kv_pages,
+            reserved_kv_pages,
+            free_pages,
+            total_pages,
+            page_tokens,
+            host_hits,
+            host_reused_tokens,
+            host_memory_records,
+            host_disk_records,
+            host_bytes_out,
+            host_bytes_in,
+            decode_weight_bytes
+        );
+        if let Some(rows) = rows_value {
+            snapshot.request_phase = serde_json::from_value(rows.clone())
+                .map_err(serde::de::Error::custom)?;
+            snapshot.request_phase_capacity = capacity;
+        }
+        Ok(snapshot)
+    }
 }
 
 impl Snapshot {
@@ -510,6 +745,34 @@ impl<const N: usize> Default for Histogram<N> {
     }
 }
 
+struct HistogramSnapshot<const N: usize> {
+    counts: [u64; N],
+    sum: u64,
+}
+
+impl<const N: usize> HistogramSnapshot<N> {
+    fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
+        let _ = writeln!(
+            text,
+            "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
+        );
+        let mut cumulative = 0;
+        for (count, &bound) in self.counts.iter().zip(&buckets.bounds) {
+            cumulative += *count;
+            let _ = write!(text, "flare_{name}_bucket{{le=\"");
+            if bound == u64::MAX {
+                text.push_str("+Inf");
+            } else {
+                buckets.write_exposed(text, bound);
+            }
+            let _ = writeln!(text, "\"}} {cumulative}");
+        }
+        let _ = write!(text, "flare_{name}_sum ");
+        buckets.write_exposed(text, self.sum);
+        let _ = writeln!(text, "\nflare_{name}_count {cumulative}");
+    }
+}
+
 impl<const N: usize> Histogram<N> {
     fn observe(&self, buckets: &Buckets<N>, value: u64) {
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -530,34 +793,24 @@ impl<const N: usize> Histogram<N> {
         self.sum.fetch_add(sum, Ordering::Relaxed);
     }
 
-    fn sum_and_count(&self) -> (u64, u64) {
+    fn snapshot(&self) -> HistogramSnapshot<N> {
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
-        let count = self.counts.iter().fold(0u64, |total, count| {
-            total.saturating_add(count.load(Ordering::Relaxed))
+        HistogramSnapshot {
+            counts: std::array::from_fn(|index| self.counts[index].load(Ordering::Relaxed)),
+            sum: self.sum.load(Ordering::Relaxed),
+        }
+    }
+
+    fn sum_and_count(&self) -> (u64, u64) {
+        let snapshot = self.snapshot();
+        let count = snapshot.counts.iter().fold(0u64, |total, count| {
+            total.saturating_add(*count)
         });
-        (self.sum.load(Ordering::Relaxed), count)
+        (snapshot.sum, count)
     }
 
     fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
-        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
-        let _ = writeln!(
-            text,
-            "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
-        );
-        let mut cumulative = 0;
-        for (count, &bound) in self.counts.iter().zip(&buckets.bounds) {
-            cumulative += count.load(Ordering::Relaxed);
-            let _ = write!(text, "flare_{name}_bucket{{le=\"");
-            if bound == u64::MAX {
-                text.push_str("+Inf");
-            } else {
-                buckets.write_exposed(text, bound);
-            }
-            let _ = writeln!(text, "\"}} {cumulative}");
-        }
-        let _ = write!(text, "flare_{name}_sum ");
-        buckets.write_exposed(text, self.sum.load(Ordering::Relaxed));
-        let _ = writeln!(text, "\nflare_{name}_count {cumulative}");
+        self.snapshot().render(text, name, help, buckets);
     }
 }
 
@@ -1271,29 +1524,69 @@ impl Metrics {
     /// Publishes one coherent phase snapshot. Slot numbers are normalized to
     /// the fixed array indices so callers cannot introduce request identities.
     pub fn update_request_phases(&self, rows: RequestPhaseRows) {
-        self.live
+        let expected_capacity = rows.0.len();
+        self.update_request_phases_with_capacity(rows, expected_capacity);
+    }
+
+    pub fn update_request_phases_with_capacity(
+        &self,
+        rows: RequestPhaseRows,
+        expected_capacity: usize,
+    ) {
+        let mut live = self
+            .live
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .phases = normalized_request_phases(rows);
+            .unwrap_or_else(|error| error.into_inner());
+        live.capacity = expected_capacity;
+        live.phases = normalized_request_phases(rows, expected_capacity);
     }
 
     fn live_snapshot(&self) -> LiveTelemetry {
-        *self
+        self
             .live
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Publishes validated step-level work and its phase snapshot together.
     /// Completed-request counters and host-forced output remain separate.
     pub fn live_progress(&self, prefill: u64, decode: u64, rows: RequestPhaseRows) {
+        let expected_capacity = rows.0.len();
+        self.live_progress_with_capacity(prefill, decode, rows, expected_capacity);
+    }
+
+    pub fn live_progress_with_capacity(
+        &self,
+        prefill: u64,
+        decode: u64,
+        rows: RequestPhaseRows,
+        expected_capacity: usize,
+    ) {
         let mut live = self
             .live
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         live.prefill_tokens = live.prefill_tokens.saturating_add(prefill);
         live.decode_tokens = live.decode_tokens.saturating_add(decode);
-        live.phases = normalized_request_phases(rows);
+        live.capacity = expected_capacity;
+        live.phases = normalized_request_phases(rows, expected_capacity);
+    }
+
+    /// Publishes scheduler gauges, live counters, and phase rows as one queue
+    /// snapshot. The caller holds `queue_lock` across the whole operation.
+    pub(super) fn publish_telemetry_unlocked(
+        &self,
+        stats: SchedulerStats,
+        pending: usize,
+        prefill: u64,
+        decode: u64,
+        rows: RequestPhaseRows,
+        expected_capacity: usize,
+    ) {
+        self.scheduler_with_pending_unlocked(stats, pending);
+        self.live_progress_with_capacity(prefill, decode, rows, expected_capacity);
+        self.queue_update_complete_unlocked();
     }
 
     pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
@@ -1302,27 +1595,83 @@ impl Metrics {
             .map(crate::execution::PersistentWorkerReader::snapshot)
     }
 
-    fn load_cached_pages(&self) -> (u64, u64, u64) {
-        let packed = self.cached_pages_packed.load(Ordering::Relaxed);
-        let cached = packed >> 32;
-        let pinned = (packed & 0xffff_ffff).min(cached);
-        (cached, pinned, cached - pinned)
-    }
-
-    fn load_request_and_reserved_pages(&self) -> (u64, u64) {
-        let packed = self.request_and_reserved_pages.load(Ordering::Relaxed);
-        (packed >> 32, packed & 0xffff_ffff)
+    fn scheduler_stats(&self) -> SchedulerStats {
+        SchedulerStats {
+            cache_lookups: self.cache_lookups.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_lookup_tokens: self.cache_lookup_tokens.load(Ordering::Relaxed),
+            reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
+            snapshot_publications: self.snapshot_publications.load(Ordering::Relaxed),
+            snapshot_evictions: self.snapshot_evictions.load(Ordering::Relaxed),
+            message_checkpoints: self.message_checkpoints.load(Ordering::Relaxed),
+            prompt_checkpoints: self.prompt_checkpoints.load(Ordering::Relaxed),
+            active_requests: self.active_requests.load(Ordering::Relaxed) as usize,
+            free_slots: self.free_slots.load(Ordering::Relaxed) as usize,
+            retiring_slots: self.retiring_slots.load(Ordering::Relaxed) as usize,
+            free_pages: self.free_pages.load(Ordering::Relaxed) as usize,
+            free_device_pages: self.free_device_pages.load(Ordering::Relaxed) as usize,
+            free_host_pages: self.free_host_pages.load(Ordering::Relaxed) as usize,
+            device_pages_demoted: self.device_pages_demoted.load(Ordering::Relaxed),
+            device_pages_promoted: self.device_pages_promoted.load(Ordering::Relaxed),
+            free_snapshots: self.free_snapshots.load(Ordering::Relaxed) as usize,
+            snapshot_capacity: self.snapshot_capacity.load(Ordering::Relaxed) as usize,
+            snapshot_backing_pages: self.snapshot_backing_pages.load(Ordering::Relaxed) as usize,
+            cached_checkpoints: self.cached_checkpoints.load(Ordering::Relaxed) as usize,
+            cached_pages: (self.cached_pages_packed.load(Ordering::Relaxed) >> 32) as usize,
+            cached_pages_pinned: self.cached_pages_packed.load(Ordering::Relaxed) as u32 as usize,
+            request_kv_pages: (self.request_and_reserved_pages.load(Ordering::Relaxed) >> 32) as usize,
+            reserved_kv_pages: self.request_and_reserved_pages.load(Ordering::Relaxed) as u32 as usize,
+            host_lookups: self.host_lookups.load(Ordering::Relaxed),
+            host_hits: self.host_hits.load(Ordering::Relaxed),
+            host_reused_tokens: self.host_reused_tokens.load(Ordering::Relaxed),
+            inbound_waiting: self.host_inbound_waiting.load(Ordering::Relaxed) as usize,
+            preemptions: self.preemptions.load(Ordering::Relaxed),
+            checkpoint_anchor_captures: self.checkpoint_captures[0].load(Ordering::Relaxed),
+            checkpoint_message_captures: self.checkpoint_captures[1].load(Ordering::Relaxed),
+            checkpoint_endpoint_captures: self.checkpoint_captures[2].load(Ordering::Relaxed),
+            checkpoint_skip_unknown_cost: self.checkpoint_skips[0].load(Ordering::Relaxed),
+            checkpoint_skip_work_budget: self.checkpoint_skips[1].load(Ordering::Relaxed),
+            checkpoint_skip_storage: self.checkpoint_skips[2].load(Ordering::Relaxed),
+            checkpoint_extra_work_ns: self.checkpoint_extra_work_ns.load(Ordering::Relaxed),
+            checkpoint_anchor_guards: self.checkpoint_anchor_guards.load(Ordering::Relaxed) as usize,
+        }
     }
 
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
-        let _queue_guard = self.lock_queue();
-        let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
-        let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();
-        let (time_to_first_token_ns_sum, time_to_first_token_count) =
-            self.time_to_first_token.sum_and_count();
-        let parked = self.parked_and_swapped.load(Ordering::Relaxed) >> 32;
-        let ingress_pending = self.ingress_pending.load(Ordering::Relaxed);
-        let live = self.live_snapshot();
+        let (
+            stats,
+            pending,
+            parked,
+            ingress_pending,
+            admitted,
+            completed,
+            cancelled,
+            failed,
+            queue_stable,
+            live,
+            (time_to_first_token_ns_sum, time_to_first_token_count),
+        ) = {
+            let _queue_guard = self.lock_queue();
+            (
+                self.scheduler_stats(),
+                self.pending.load(Ordering::Relaxed),
+                self.parked_and_swapped.load(Ordering::Relaxed) >> 32,
+                self.ingress_pending.load(Ordering::Relaxed),
+                self.admitted.load(Ordering::Relaxed),
+                self.completed.load(Ordering::Relaxed),
+                self.cancelled.load(Ordering::Relaxed),
+                self.failed.load(Ordering::Relaxed),
+                self.queue_is_stable(),
+                self.live_snapshot(),
+                self.time_to_first_token.sum_and_count(),
+            )
+        };
+        let LiveTelemetry {
+            phases,
+            prefill_tokens: live_prefill_tokens,
+            decode_tokens: live_decode_tokens,
+            capacity: request_phase_capacity,
+        } = live;
         let mut snapshot = Snapshot {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
@@ -1330,38 +1679,39 @@ impl Metrics {
             generated_tokens: self.generated_tokens.load(Ordering::Relaxed),
             time_to_first_token_ns_sum,
             time_to_first_token_count,
-            request_phase: live.phases,
-            live_prefill_tokens: live.prefill_tokens,
-            live_decode_tokens: live.decode_tokens,
+            request_phase: phases,
+            request_phase_capacity,
+            live_prefill_tokens,
+            live_decode_tokens,
             accepted_drafts: self.accepted_drafts.load(Ordering::Relaxed),
             draft_rounds: self.draft_rounds.load(Ordering::Relaxed),
             verification_drafts: self.verification_drafts.load(Ordering::Relaxed),
             verification_rounds: self.verification_rounds.load(Ordering::Relaxed),
-            active: self.active_requests.load(Ordering::Relaxed),
-            pending: self.pending.load(Ordering::Relaxed),
+            active: stats.active_requests as u64,
+            pending,
             parked,
             ingress_pending,
-            queue_stable: self.queue_is_stable(),
-            admitted: self.admitted.load(Ordering::Relaxed),
-            completed: self.completed.load(Ordering::Relaxed),
-            cancelled: self.cancelled.load(Ordering::Relaxed),
+            queue_stable,
+            admitted,
+            completed,
+            cancelled,
             reasoning_budget_cuts: self.reasoning_budget_cuts.load(Ordering::Relaxed),
-            failed: self.failed.load(Ordering::Relaxed),
+            failed,
             replay_gpu_ns: self.replay_gpu_ns.load(Ordering::Relaxed),
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
             grammar_readiness_wait_ns: self.grammar_readiness_wait_ns.load(Ordering::Relaxed),
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
-            reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
-            cached_pages,
-            cached_pages_pinned,
-            cached_pages_idle,
-            request_kv_pages,
-            reserved_kv_pages,
-            free_pages: self.free_pages.load(Ordering::Relaxed),
+            reused_tokens: stats.reused_tokens,
+            cached_pages: stats.cached_pages as u64,
+            cached_pages_pinned: stats.cached_pages_pinned as u64,
+            cached_pages_idle: stats.cached_pages_idle() as u64,
+            request_kv_pages: stats.request_kv_pages as u64,
+            reserved_kv_pages: stats.reserved_kv_pages as u64,
+            free_pages: stats.free_pages as u64,
             total_pages: self.total_pages,
             page_tokens: self.page_tokens,
-            host_hits: self.host_hits.load(Ordering::Relaxed),
-            host_reused_tokens: self.host_reused_tokens.load(Ordering::Relaxed),
+            host_hits: stats.host_hits,
+            host_reused_tokens: stats.host_reused_tokens,
             host_memory_records: self.host_memory_records.load(Ordering::Relaxed),
             host_disk_records: self.host_disk_records.load(Ordering::Relaxed),
             host_bytes_out: self.host_bytes_out.load(Ordering::Relaxed),
@@ -1750,7 +2100,68 @@ impl Metrics {
     }
 
     pub fn render(&self) -> String {
-        let _queue_guard = self.lock_queue();
+        let (
+            capture_stats,
+            capture_finished,
+            capture_admitted,
+            capture_completed,
+            capture_cancelled,
+            capture_failed,
+            capture_active,
+            capture_pending,
+            capture_parked_and_swapped,
+            capture_ingress_pending,
+            capture_queue_stable,
+            capture_live,
+            capture_request_e2e,
+            capture_request_queue,
+            capture_request_prefill,
+            capture_request_decode,
+            capture_request_inference,
+            capture_time_to_first_token,
+            capture_time_to_first_response,
+            capture_time_per_output_token,
+            capture_inter_token_latency,
+            capture_request_prompt_tokens,
+            capture_request_prefill_computed_tokens,
+            capture_request_generated_tokens,
+            capture_request_max_tokens,
+            capture_request_max_choice_generated_tokens,
+            capture_request_choices,
+            capture_request_preemptions,
+        ) = {
+            let _queue_guard = self.lock_queue();
+            (
+                self.scheduler_stats(),
+                self.finished.each_ref().map(|value| value.load(Ordering::Relaxed)),
+                self.admitted.load(Ordering::Relaxed),
+                self.completed.load(Ordering::Relaxed),
+                self.cancelled.load(Ordering::Relaxed),
+                self.failed.load(Ordering::Relaxed),
+                self.active_requests.load(Ordering::Relaxed),
+                self.pending.load(Ordering::Relaxed),
+                self.parked_and_swapped.load(Ordering::Relaxed),
+                self.ingress_pending.load(Ordering::Relaxed),
+                self.queue_is_stable(),
+                self.live_snapshot(),
+                self.request_e2e.snapshot(),
+                self.request_queue.snapshot(),
+                self.request_prefill.snapshot(),
+                self.request_decode.snapshot(),
+                self.request_inference.snapshot(),
+                self.time_to_first_token.snapshot(),
+                self.time_to_first_response.snapshot(),
+                self.time_per_output_token.snapshot(),
+                self.inter_token_latency.snapshot(),
+                self.request_prompt_tokens.snapshot(),
+                self.request_prefill_computed_tokens.snapshot(),
+                self.request_generated_tokens.snapshot(),
+                self.request_max_tokens.snapshot(),
+                self.request_max_choice_generated_tokens.snapshot(),
+                self.request_choices.snapshot(),
+                self.request_preemptions.snapshot(),
+            )
+        };
         let mut text = String::with_capacity(4096);
         use crate::offload::KvCompression;
         let placement = self.codec_state.get().copied().unwrap_or_default();
@@ -1949,21 +2360,38 @@ impl Metrics {
                 self.host_spill_skipped_unprofitable_bytes[i].load(Ordering::Relaxed)
             );
         }
-        for (name, label, names, counters) in [
-            ("checkpoint_captures_total", "role", &["anchor", "message", "endpoint"][..], &self.checkpoint_captures[..]),
-            ("checkpoint_skips_total", "reason", &["unknown_cost", "work_budget", "storage"][..], &self.checkpoint_skips[..]),
+        for (name, label, values) in [
+            (
+                "checkpoint_captures_total",
+                "role",
+                [
+                    ("anchor", capture_stats.checkpoint_anchor_captures),
+                    ("message", capture_stats.checkpoint_message_captures),
+                    ("endpoint", capture_stats.checkpoint_endpoint_captures),
+                ],
+            ),
+            (
+                "checkpoint_skips_total",
+                "reason",
+                [
+                    ("unknown_cost", capture_stats.checkpoint_skip_unknown_cost),
+                    ("work_budget", capture_stats.checkpoint_skip_work_budget),
+                    ("storage", capture_stats.checkpoint_skip_storage),
+                ],
+            ),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} counter");
-            for (value, counter) in names.iter().zip(counters) {
-                let _ = writeln!(text, "flare_{name}{{{label}=\"{value}\"}} {}", counter.load(Ordering::Relaxed));
+            for (value, count) in values {
+                let _ = writeln!(text, "flare_{name}{{{label}=\"{value}\"}} {count}");
             }
         }
-        for (name, kind, counter) in [
-            ("checkpoint_extra_work_nanoseconds_total", "counter", &self.checkpoint_extra_work_ns),
-            ("checkpoint_anchor_reservations", "gauge", &self.checkpoint_anchor_guards),
-            ("host_cache_copyout_headroom_deferrals_total", "counter", &self.copyout_headroom_deferrals),
+        let copyout_headroom_deferrals = self.copyout_headroom_deferrals.load(Ordering::Relaxed);
+        for (name, kind, value) in [
+            ("checkpoint_extra_work_nanoseconds_total", "counter", capture_stats.checkpoint_extra_work_ns),
+            ("checkpoint_anchor_reservations", "gauge", capture_stats.checkpoint_anchor_guards as u64),
+            ("host_cache_copyout_headroom_deferrals_total", "counter", copyout_headroom_deferrals),
         ] {
-            let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {}", counter.load(Ordering::Relaxed));
+            let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
         }
         let gate_stats = self
             .copy_gate
@@ -2167,7 +2595,7 @@ impl Metrics {
         }
         text.push_str("# HELP flare_requests_finished_total Terminal text generations by finish reason.\n# TYPE flare_requests_finished_total counter\n");
         for (reason, label) in FinishReason::LABELS {
-            let value = self.finished[reason as usize].load(Ordering::Relaxed);
+            let value = capture_finished[reason as usize];
             let _ = writeln!(
                 text,
                 "flare_requests_finished_total{{finish_reason=\"{label}\"}} {value}"
@@ -2205,104 +2633,14 @@ impl Metrics {
                 &self.verification_rounds,
             ),
             (
-                "requests_admitted_total",
-                "Requests admitted into a physical model slot.",
-                &self.admitted,
-            ),
-            (
-                "requests_completed_total",
-                "Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.",
-                &self.completed,
-            ),
-            (
                 "reasoning_budget_cuts_total",
                 "Requests whose reasoning was closed by their hard token budget.",
                 &self.reasoning_budget_cuts,
             ),
             (
-                "requests_cancelled_total",
-                "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
-                &self.cancelled,
-            ),
-            (
-                "requests_failed_total",
-                "Model requests failed by admission, execution, grammar, or output processing.",
-                &self.failed,
-            ),
-            (
                 "mixed_grammar_decode_steps_total",
                 "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
                 &self.mixed_grammar_decode_steps,
-            ),
-            (
-                "cache_lookups_total",
-                "Prefix lookups during model admission, including admissions rejected for resource pressure.",
-                &self.cache_lookups,
-            ),
-            (
-                "cache_hits_total",
-                "Prefix lookups returning a GPU-ready checkpoint.",
-                &self.cache_hits,
-            ),
-            (
-                "cache_lookup_tokens_total",
-                "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
-                &self.cache_lookup_tokens,
-            ),
-            (
-                "cache_reused_tokens_total",
-                "Tokens covered by checkpoints returned from prefix lookups.",
-                &self.reused_tokens,
-            ),
-            (
-                "snapshot_publications_total",
-                "Unique checkpoints made visible after completed GPU writes.",
-                &self.snapshot_publications,
-            ),
-            (
-                "message_checkpoints_total",
-                "Exact rendered message endpoints retained after completed snapshot copies.",
-                &self.message_checkpoints,
-            ),
-            (
-                "prompt_checkpoints_total",
-                "Exact prompt endpoints retained after completed snapshot copies.",
-                &self.prompt_checkpoints,
-            ),
-            (
-                "snapshot_evictions_total",
-                "Checkpoints logically evicted; GPU retirement may still be pending.",
-                &self.snapshot_evictions,
-            ),
-            (
-                "preemptions_total",
-                "KV page preemptions initiated, including repeat preemptions of a request.",
-                &self.preemptions,
-            ),
-            (
-                "device_kv_pages_demoted_total",
-                "Idle checkpoint KV pages migrated from device memory (VRAM) to host-backed CUDA VMM.",
-                &self.device_pages_demoted,
-            ),
-            (
-                "device_kv_pages_promoted_total",
-                "Prefix-hit checkpoint KV pages promoted from host-backed CUDA VMM back into device memory (VRAM).",
-                &self.device_pages_promoted,
-            ),
-            (
-                "host_cache_lookups_total",
-                "Host prefix store lookups above the GPU checkpoint during admission.",
-                &self.host_lookups,
-            ),
-            (
-                "host_cache_hits_total",
-                "Requests attached to a successfully restored host prefix.",
-                &self.host_hits,
-            ),
-            (
-                "host_cache_reused_tokens_total",
-                "Successfully restored tokens beyond each request's admission GPU prefix.",
-                &self.host_reused_tokens,
             ),
             (
                 "host_cache_row_refills_total",
@@ -2368,12 +2706,54 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        for (name, help, value) in [
+            ("cache_lookups_total", "Prefix lookups during model admission, including admissions rejected for resource pressure.", capture_stats.cache_lookups),
+            ("cache_hits_total", "Prefix lookups returning a GPU-ready checkpoint.", capture_stats.cache_hits),
+            ("cache_lookup_tokens_total", "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.", capture_stats.cache_lookup_tokens),
+            ("cache_reused_tokens_total", "Tokens covered by checkpoints returned from prefix lookups.", capture_stats.reused_tokens),
+            ("snapshot_publications_total", "Unique checkpoints made visible after completed GPU writes.", capture_stats.snapshot_publications),
+            ("message_checkpoints_total", "Exact rendered message endpoints retained after completed snapshot copies.", capture_stats.message_checkpoints),
+            ("prompt_checkpoints_total", "Exact prompt endpoints retained after completed snapshot copies.", capture_stats.prompt_checkpoints),
+            ("snapshot_evictions_total", "Checkpoints logically evicted; GPU retirement may still be pending.", capture_stats.snapshot_evictions),
+            ("preemptions_total", "KV page preemptions initiated, including repeat preemptions of a request.", capture_stats.preemptions),
+            ("device_kv_pages_demoted_total", "Idle checkpoint KV pages migrated from device memory (VRAM) to host-backed CUDA VMM.", capture_stats.device_pages_demoted),
+            ("device_kv_pages_promoted_total", "Prefix-hit checkpoint KV pages promoted from host-backed CUDA VMM back into device memory (VRAM).", capture_stats.device_pages_promoted),
+            ("host_cache_lookups_total", "Host prefix store lookups above the GPU checkpoint during admission.", capture_stats.host_lookups),
+            ("host_cache_hits_total", "Requests attached to a successfully restored host prefix.", capture_stats.host_hits),
+            ("host_cache_reused_tokens_total", "Successfully restored tokens beyond each request's admission GPU prefix.", capture_stats.host_reused_tokens),
+        ] {
+            metric(&mut text, name, "counter", help, value);
+        }
+        for (name, help, value) in [
+            (
+                "requests_admitted_total",
+                "Requests admitted into a physical model slot.",
+                capture_admitted,
+            ),
+            (
+                "requests_completed_total",
+                "Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.",
+                capture_completed,
+            ),
+            (
+                "requests_cancelled_total",
+                "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
+                capture_cancelled,
+            ),
+            (
+                "requests_failed_total",
+                "Model requests failed by admission, execution, grammar, or output processing.",
+                capture_failed,
+            ),
+        ] {
+            metric(&mut text, name, "counter", help, value);
+        }
         metric(
             &mut text,
             "cache_misses_total",
             "counter",
             "Prefix lookups without a GPU-ready checkpoint.",
-            self.cache_misses.load(Ordering::Relaxed),
+            capture_stats.cache_lookups.saturating_sub(capture_stats.cache_hits),
         );
         text.push_str("# HELP flare_graph_launches_total Successful native CUDA graph submissions.\n# TYPE flare_graph_launches_total counter\n");
         for (kind, count) in [
@@ -2402,37 +2782,37 @@ impl Metrics {
         }
         for (histogram, name, help) in [
             (
-                &self.request_e2e,
+                &capture_request_e2e,
                 "request_e2e_seconds",
                 "Server-side generation admission to the completed response of a successful HTTP or WebSocket generation request.",
             ),
             (
-                &self.request_queue,
+                &capture_request_queue,
                 "request_queue_seconds",
                 "Model-scheduler arrival to the first model step that includes the request after any requeue before token generation, for completed requests.",
             ),
             (
-                &self.request_prefill,
+                &capture_request_prefill,
                 "request_prefill_seconds",
                 "First model step that includes the request to its first committed generated token, for completed requests.",
             ),
             (
-                &self.request_decode,
+                &capture_request_decode,
                 "request_decode_seconds",
                 "First to last committed generated token, for completed requests whose first token was followed by another committing step.",
             ),
             (
-                &self.request_inference,
+                &capture_request_inference,
                 "request_inference_seconds",
                 "First model step that includes the request to its last committed generated token, for completed requests.",
             ),
             (
-                &self.time_to_first_token,
+                &capture_time_to_first_token,
                 "time_to_first_token_seconds",
                 "Model-scheduler arrival to the first committed generated token, for completed requests.",
             ),
             (
-                &self.time_to_first_response,
+                &capture_time_to_first_response,
                 "time_to_first_response_seconds",
                 "Server-side generation admission to the first offered answer or reasoning text on HTTP or WebSocket.",
             ),
@@ -2441,12 +2821,12 @@ impl Metrics {
         }
         for (histogram, name, help) in [
             (
-                &self.time_per_output_token,
+                &capture_time_per_output_token,
                 "time_per_output_token_seconds",
                 "Decode time divided by generated tokens after the first, excluding forced reasoning-close tokens, for completed requests whose first token was followed by another committing step.",
             ),
             (
-                &self.inter_token_latency,
+                &capture_inter_token_latency,
                 "inter_token_latency_seconds",
                 "Interval between successive model steps that committed generated tokens for a request, observed once per step after the first, for completed requests.",
             ),
@@ -2455,40 +2835,40 @@ impl Metrics {
         }
         for (histogram, name, help) in [
             (
-                &self.request_prompt_tokens,
+                &capture_request_prompt_tokens,
                 "request_prompt_tokens",
                 "Prompt tokens per completed request, including tokens reused from the prefix cache.",
             ),
             (
-                &self.request_prefill_computed_tokens,
+                &capture_request_prefill_computed_tokens,
                 "request_prefill_computed_tokens",
                 "Prompt tokens per completed request minus the tokens GPU or host prefix reuse supplied at its first admission.",
             ),
             (
-                &self.request_generated_tokens,
+                &capture_request_generated_tokens,
                 "request_generated_tokens",
                 "Committed generated tokens per completed request, including EOS and tokens withheld by text stops.",
             ),
             (
-                &self.request_max_tokens,
+                &capture_request_max_tokens,
                 "request_max_tokens",
                 "Output token limit of each completed request: the client's limit, else the server default capped by the remaining context.",
             ),
             (
-                &self.request_max_choice_generated_tokens,
+                &capture_request_max_choice_generated_tokens,
                 "request_max_choice_generated_tokens",
                 "Largest generated-token count among the delivered choices of one prompt, for successful HTTP or WebSocket generation responses.",
             ),
         ] {
             histogram.render(&mut text, name, help, &TOKEN_COUNTS);
         }
-        self.request_choices.render(
+        capture_request_choices.render(
             &mut text,
             "request_choices",
             "Choices (the n parameter) per prompt in successful HTTP or WebSocket generation responses, excluding choices cancelled by the parallel-tool-call limit.",
             &CHOICE_COUNTS,
         );
-        self.request_preemptions.render(
+        capture_request_preemptions.render(
             &mut text,
             "request_preemptions",
             "Times each completed request was preempted and readmitted.",
@@ -2513,7 +2893,7 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
-        let parked_and_swapped = self.parked_and_swapped.load(Ordering::Relaxed);
+        let parked_and_swapped = capture_parked_and_swapped;
         let parked = parked_and_swapped >> 32;
         let swapped = parked_and_swapped & 0xffff_ffff;
         for (name, help, value) in [
@@ -2521,61 +2901,6 @@ impl Metrics {
                 "constrained_max_inflight",
                 "Maximum outstanding executor frames immediately after a successful grammar-constrained graph submission; zero until the first such submission.",
                 &self.constrained_max_inflight,
-            ),
-            (
-                "active_requests",
-                "Physical model slots with a live request.",
-                &self.active_requests,
-            ),
-            (
-                "free_request_slots",
-                "Request slots available for admission.",
-                &self.free_slots,
-            ),
-            (
-                "retiring_request_slots",
-                "Cancelled slots waiting for GPU completion.",
-                &self.retiring_slots,
-            ),
-            (
-                "free_kv_pages",
-                "KV pages reusable after completed GPU fences.",
-                &self.free_pages,
-            ),
-            (
-                "free_device_kv_pages",
-                "Free KV pages in the device-VRAM tier [0..device_pages) reusable after completed GPU fences.",
-                &self.free_device_pages,
-            ),
-            (
-                "free_host_kv_pages",
-                "Free KV pages in the host-extended tier [device_pages..total_pages) (unpinned planes in host VMM; pin_in_device planes remain in VRAM) reusable after completed GPU fences.",
-                &self.free_host_pages,
-            ),
-            (
-                "snapshot_capacity",
-                "Prepared snapshot slot capacity.",
-                &self.snapshot_capacity,
-            ),
-            (
-                "free_snapshots",
-                "Unowned snapshot slots; shared backing may be held by KV pages.",
-                &self.free_snapshots,
-            ),
-            (
-                "snapshot_backing_pages",
-                "KV page ids excluded by owned snapshots, including pending GPU retirement.",
-                &self.snapshot_backing_pages,
-            ),
-            (
-                "cached_checkpoints",
-                "GPU-ready immutable checkpoints.",
-                &self.cached_checkpoints,
-            ),
-            (
-                "pending_requests",
-                "Requests waiting inside the model scheduler for first admission, excluding its ingress channel.",
-                &self.pending,
             ),
             (
                 "host_cache_outbound_in_flight",
@@ -2591,11 +2916,6 @@ impl Metrics {
                 "host_cache_inbound_in_flight",
                 "Host store restores in progress.",
                 &self.host_inbound_in_flight,
-            ),
-            (
-                "host_cache_inbound_waiting",
-                "Admitted requests waiting for a host store restore.",
-                &self.host_inbound_waiting,
             ),
             (
                 "host_cache_slots_in_use",
@@ -2661,6 +2981,34 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        for (name, help, value) in [
+            ("free_request_slots", "Request slots available for admission.", capture_stats.free_slots),
+            ("retiring_request_slots", "Cancelled slots waiting for GPU completion.", capture_stats.retiring_slots),
+            ("free_kv_pages", "KV pages reusable after completed GPU fences.", capture_stats.free_pages),
+            ("free_device_kv_pages", "Free KV pages in the device-VRAM tier [0..device_pages) reusable after completed GPU fences.", capture_stats.free_device_pages),
+            ("free_host_kv_pages", "Free KV pages in the host-extended tier [device_pages..total_pages) (unpinned planes in host VMM; pin_in_device planes remain in VRAM) reusable after completed GPU fences.", capture_stats.free_host_pages),
+            ("snapshot_capacity", "Prepared snapshot slot capacity.", capture_stats.snapshot_capacity),
+            ("free_snapshots", "Unowned snapshot slots; shared backing may be held by KV pages.", capture_stats.free_snapshots),
+            ("snapshot_backing_pages", "KV page ids excluded by owned snapshots, including pending GPU retirement.", capture_stats.snapshot_backing_pages),
+            ("cached_checkpoints", "GPU-ready immutable checkpoints.", capture_stats.cached_checkpoints),
+            ("host_cache_inbound_waiting", "Admitted requests waiting for a host store restore.", capture_stats.inbound_waiting),
+        ] {
+            metric(&mut text, name, "gauge", help, value);
+        }
+        metric(
+            &mut text,
+            "active_requests",
+            "gauge",
+            "Physical model slots with a live request.",
+            capture_active,
+        );
+        metric(
+            &mut text,
+            "pending_requests",
+            "gauge",
+            "Requests waiting inside the model scheduler for first admission, excluding its ingress channel.",
+            capture_pending,
+        );
         metric(
             &mut text,
             "swapped_requests",
@@ -2680,14 +3028,14 @@ impl Metrics {
             "ingress_pending_requests",
             "gauge",
             "Requests waiting in the worker receiver ingress queue.",
-            self.ingress_pending.load(Ordering::Relaxed),
+            capture_ingress_pending,
         );
         metric(
             &mut text,
             "queue_stable",
             "gauge",
             "Whether request queue state is stable for derived flying, queued, and total values.",
-            u64::from(self.queue_is_stable()),
+            u64::from(capture_queue_stable),
         );
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
@@ -2709,7 +3057,11 @@ impl Metrics {
                 );
             }
         }
-        let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
+        let (cached_pages, cached_pages_pinned, cached_pages_idle) = (
+            capture_stats.cached_pages as u64,
+            capture_stats.cached_pages_pinned as u64,
+            capture_stats.cached_pages_idle() as u64,
+        );
         for (name, help, value) in [
             (
                 "total_kv_pages",
@@ -2744,9 +3096,7 @@ impl Metrics {
             (
                 "free_kv_tokens",
                 "Logical token capacity of KV pages reusable after completed GPU fences.",
-                self.free_pages
-                    .load(Ordering::Relaxed)
-                    .saturating_mul(self.page_tokens),
+                (capture_stats.free_pages as u64).saturating_mul(self.page_tokens),
             ),
             (
                 "cached_kv_pages",
@@ -2773,7 +3123,10 @@ impl Metrics {
         }
         // Load once so request_kv_pages, request_kv_tokens, reserved_kv_pages,
         // and kv_cache_usage_ratio agree atomically within one scrape.
-        let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();
+        let (request_kv_pages, reserved_kv_pages) = (
+            capture_stats.request_kv_pages as u64,
+            capture_stats.reserved_kv_pages as u64,
+        );
         for (name, help, value) in [
             (
                 "request_kv_pages",
@@ -2806,7 +3159,7 @@ impl Metrics {
             "Fraction of total KV pool pages held or reserved by active requests ((flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages).",
             kv_usage_ratio,
         );
-        let live = self.live_snapshot();
+        let live = capture_live;
         metric(
             &mut text,
             "live_prefill_tokens_total",
@@ -2820,6 +3173,13 @@ impl Metrics {
             "counter",
             "Tokens committed by validated live decode scheduler steps since server start.",
             live.decode_tokens,
+        );
+        metric(
+            &mut text,
+            "request_phase_capacity",
+            "gauge",
+            "Number of rows in the current request phase snapshot.",
+            live.capacity,
         );
         text.push_str(
             "# HELP flare_request_phase Anonymous current phase by reusable physical slot: 0=inactive, 1=unknown, 2=prefill, 3=decode/thinking, 4=decode/writing, 5=decode/tool_use.\n\
@@ -2978,6 +3338,7 @@ fn render_async_transfer_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[cfg(feature = "runtime-core")]
     #[test]
@@ -3147,6 +3508,52 @@ mod tests {
     }
 
     #[test]
+    fn histogram_snapshots_stay_coherent_with_concurrent_writers() {
+        let histogram = Arc::new(Histogram::<2>::default());
+        let buckets = Arc::new(Buckets {
+            bounds: [1, u64::MAX],
+            per_unit: 1,
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut writers = Vec::new();
+        for writer in 0..4 {
+            let histogram = histogram.clone();
+            let buckets = buckets.clone();
+            let barrier = barrier.clone();
+            writers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..1000 {
+                    if writer == 0 {
+                        histogram.absorb(&[1, 0], 1);
+                    } else {
+                        histogram.observe(&buckets, 1);
+                    }
+                }
+            }));
+        }
+        let reader = {
+            let histogram = histogram.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..1000 {
+                    let snapshot = histogram.snapshot();
+                    let count = snapshot.counts.iter().sum::<u64>();
+                    assert_eq!(snapshot.sum, count);
+                }
+            })
+        };
+        barrier.wait();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        reader.join().unwrap();
+        let snapshot = histogram.snapshot();
+        assert_eq!(snapshot.sum, 4000);
+        assert_eq!(snapshot.counts.iter().sum::<u64>(), 4000);
+    }
+
+    #[test]
     fn queue_transition_marks_derived_state_unstable_until_publication() {
         let metrics = Metrics::new(0, 0, 0, 16);
         assert!(metrics.snapshot(false).queue_stable);
@@ -3166,6 +3573,25 @@ mod tests {
         metrics.output_pending.store(1, Ordering::Relaxed);
         assert!(!metrics.snapshot(false).queue_stable);
         metrics.output_pending.store(0, Ordering::Relaxed);
+        {
+            let _guard = metrics.lock_queue();
+            metrics.queue_update_complete_unlocked();
+        }
+        assert!(metrics.snapshot(false).queue_stable);
+    }
+
+    #[test]
+    fn queue_reconciliation_preserves_unrelated_transition_dirty_state() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let transition = metrics.transition();
+        metrics.queue_reconcile_started();
+        metrics.queue_reconcile_completed();
+        {
+            let _guard = metrics.lock_queue();
+            metrics.queue_update_complete_unlocked();
+        }
+        assert!(!metrics.snapshot(false).queue_stable);
+        drop(transition);
         {
             let _guard = metrics.lock_queue();
             metrics.queue_update_complete_unlocked();
@@ -3391,6 +3817,70 @@ mod tests {
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_render_uses_one_scheduler_capture() {
+        let metrics = Arc::new(Metrics::new(0, 0, 0, 16));
+        let state_a = SchedulerStats {
+            checkpoint_anchor_captures: 1,
+            checkpoint_message_captures: 2,
+            checkpoint_endpoint_captures: 3,
+            checkpoint_skip_unknown_cost: 4,
+            checkpoint_skip_work_budget: 5,
+            checkpoint_skip_storage: 6,
+            checkpoint_extra_work_ns: 7,
+            checkpoint_anchor_guards: 8,
+            ..Default::default()
+        };
+        let state_b = SchedulerStats {
+            checkpoint_anchor_captures: 11,
+            checkpoint_message_captures: 12,
+            checkpoint_endpoint_captures: 13,
+            checkpoint_skip_unknown_cost: 14,
+            checkpoint_skip_work_budget: 15,
+            checkpoint_skip_storage: 16,
+            checkpoint_extra_work_ns: 17,
+            checkpoint_anchor_guards: 18,
+            ..Default::default()
+        };
+        metrics.scheduler(state_a);
+        let writer_metrics = metrics.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..100 {
+                writer_metrics.scheduler(state_a);
+                writer_metrics.scheduler(state_b);
+            }
+        });
+        let value = |text: &str, prefix: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        for _ in 0..100 {
+            let text = metrics.render();
+            let labeled = |name: &str, key: &str, label: &str| {
+                value(&text, &format!("flare_{name}{{{key}=\"{label}\"}} "))
+            };
+            let actual = (
+                labeled("checkpoint_captures_total", "role", "anchor"),
+                labeled("checkpoint_captures_total", "role", "message"),
+                labeled("checkpoint_captures_total", "role", "endpoint"),
+                labeled("checkpoint_skips_total", "reason", "unknown_cost"),
+                labeled("checkpoint_skips_total", "reason", "work_budget"),
+                labeled("checkpoint_skips_total", "reason", "storage"),
+                value(&text, "flare_checkpoint_extra_work_nanoseconds_total "),
+                value(&text, "flare_checkpoint_anchor_reservations "),
+            );
+            assert!(
+                actual == (1, 2, 3, 4, 5, 6, 7, 8)
+                    || actual == (11, 12, 13, 14, 15, 16, 17, 18),
+                "mixed checkpoint states: {actual:?}"
+            );
+        }
+        writer.join().unwrap();
     }
 
     #[test]
@@ -4376,14 +4866,14 @@ mod telemetry_tests {
     fn phase_rows_are_fixed_normalized_and_rendered_with_live_counters() {
         let metrics = Metrics::new(100, 128, 0, 16);
         let mut rows = RequestPhaseRows::inactive();
-        rows.0[0] = RequestPhaseRow::new(99, Some(RequestPhase::Decode), OutputPhase::Writing);
-        rows.0[1] = RequestPhaseRow::new(98, Some(RequestPhase::Prefill), OutputPhase::Unknown);
+        rows.0[0] = RequestPhaseRow::new(0, Some(RequestPhase::Decode), OutputPhase::Writing);
+        rows.0[1] = RequestPhaseRow::new(1, Some(RequestPhase::Prefill), OutputPhase::Unknown);
         rows.0[0].generated = Some(7);
         rows.0[1].generated = Some(2);
         rows.0[0].request_generation = Some(11);
         rows.0[1].request_generation = Some(12);
-        metrics.update_request_phases(rows);
-        metrics.live_progress(40, 3, rows);
+        metrics.update_request_phases(rows.clone());
+        metrics.live_progress(40, 3, rows.clone());
         metrics.live_progress(5, 2, rows);
         metrics.progress(40, 3, 2, 1, 5, 2);
 
@@ -4427,6 +4917,78 @@ mod telemetry_tests {
     }
 
     #[test]
+    fn phase_rows_export_variable_capacity_and_high_slots() {
+        let metrics = Metrics::new(100, 128, 0, 16);
+        let mut rows = RequestPhaseRows::inactive_with_capacity(65);
+        rows.0[64] = RequestPhaseRow::new(
+            64,
+            Some(RequestPhase::Decode),
+            OutputPhase::Writing,
+        );
+        rows.0[64].generated = Some(9);
+        metrics.update_request_phases(rows);
+
+        let snapshot = metrics.snapshot(false);
+        assert_eq!(snapshot.request_phase_capacity, 65);
+        assert_eq!(snapshot.request_phase.0.len(), 65);
+        assert_eq!(snapshot.request_phase.0[64].generated, Some(9));
+        let json = snapshot.json(false);
+        assert_eq!(json["request_phase_capacity"], 65);
+        assert_eq!(json["request_phase"].as_array().unwrap().len(), 65);
+        assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snapshot);
+
+        let text = metrics.render();
+        assert!(text.contains("flare_request_phase_capacity 65\n"));
+        assert!(text.contains("flare_request_phase{slot=\"64\"} 4\n"));
+        assert!(text.contains("flare_request_live_generated_tokens{slot=\"64\"} 9\n"));
+    }
+
+    #[test]
+    fn invalid_phase_rows_and_legacy_capacity_are_handled_explicitly() {
+        let metrics = Metrics::new(100, 128, 0, 16);
+        let mut rows = RequestPhaseRows::inactive();
+        rows.0[0].slot = 99;
+        metrics.update_request_phases(rows);
+        let snapshot = metrics.snapshot(false);
+        assert!(snapshot.request_phase.0.iter().all(|row| row.phase == 1));
+        assert_eq!(snapshot.request_phase_capacity, 64);
+
+        let mut legacy = Snapshot::default().json(false);
+        legacy.as_object_mut().unwrap().remove("request_phase_capacity");
+        let decoded: Snapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.request_phase_capacity, 64);
+
+        let mut mismatch = Snapshot::default().json(false);
+        mismatch["request_phase_capacity"] = 63.into();
+        assert!(serde_json::from_value::<Snapshot>(mismatch).is_err());
+
+        let mut variable = Snapshot {
+            request_phase: RequestPhaseRows::inactive_with_capacity(2),
+            request_phase_capacity: 2,
+            ..Snapshot::default()
+        }
+        .json(false);
+        variable.as_object_mut().unwrap().remove("request_phase_capacity");
+        assert!(serde_json::from_value::<Snapshot>(variable).is_err());
+    }
+
+    #[test]
+    fn invalid_phase_codes_fail_closed_or_reject_deserialization() {
+        let metrics = Metrics::new(100, 128, 0, 16);
+        let mut rows = RequestPhaseRows::inactive();
+        rows.0[0].phase = 6;
+        metrics.update_request_phases(rows);
+        assert!(metrics.snapshot(false).request_phase.0.iter().all(|row| row.phase == 1));
+
+        let invalid_row = serde_json::json!({"slot": 0, "phase": 6});
+        assert!(serde_json::from_value::<RequestPhaseRow>(invalid_row).is_err());
+
+        let mut snapshot = Snapshot::default().json(false);
+        snapshot["request_phase"][0]["phase"] = 6.into();
+        assert!(serde_json::from_value::<Snapshot>(snapshot).is_err());
+    }
+
+    #[test]
     fn unknown_phase_rows_never_export_generated_counts() {
         let mut unknown = RequestPhaseRow::new(
             0,
@@ -4457,12 +5019,12 @@ mod telemetry_tests {
         let mut rows = RequestPhaseRows::inactive();
         rows.0[0] = RequestPhaseRow::new(0, Some(RequestPhase::Decode), OutputPhase::Thinking);
         rows.0[1] = RequestPhaseRow::new(1, Some(RequestPhase::Decode), OutputPhase::Writing);
-        metrics.update_request_phases(rows);
+        metrics.update_request_phases(rows.clone());
         assert_eq!(metrics.live_snapshot().phases.0[0].phase, 3);
         assert_eq!(metrics.live_snapshot().phases.0[1].phase, 4);
 
         rows.0[0] = RequestPhaseRow::new(0, Some(RequestPhase::Decode), OutputPhase::ToolUse);
-        metrics.update_request_phases(rows);
+        metrics.update_request_phases(rows.clone());
         let current = metrics.live_snapshot().phases;
         assert_eq!(current.0[0].phase, 5);
         assert_eq!(current.0[1].phase, 4);
@@ -4474,5 +5036,37 @@ mod telemetry_tests {
         for (slot, row) in current.0.iter().enumerate() {
             assert_eq!(row.slot as usize, slot);
         }
+    }
+
+    #[test]
+    fn producer_gate_waits_for_registered_guards_and_reopens() {
+        let metrics = std::sync::Arc::new(Metrics::new(0, 0, 0, 16));
+        let guard = metrics.begin_producer();
+        assert!(guard.is_registered());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter_metrics = metrics.clone();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            waiter_metrics.pause_producer_gate();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        drop(guard);
+        done_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        waiter.join().unwrap();
+        metrics.reopen_producer_gate();
+
+        let registered = metrics.begin_producer();
+        assert!(registered.is_registered());
+        drop(registered);
+        metrics.close_producer_gate();
+        let unregistered = metrics.begin_producer();
+        assert!(!unregistered.is_registered());
+        drop(unregistered);
+        metrics.reopen_producer_gate();
+        let reopened = metrics.begin_producer();
+        assert!(reopened.is_registered());
     }
 }
