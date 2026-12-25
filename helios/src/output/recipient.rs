@@ -240,7 +240,7 @@ impl RecipientOutput {
         Ok(events)
     }
     fn parse_calls(&self, body: &str) -> Result<Vec<(String, String)>> {
-        let calls = parse_atem(body, &self.tools)?;
+        let calls = parse_atem(body, &self.tools, self.recipient.as_deref())?;
         if calls.len() != 1 {
             return Err("recipient frames require exactly one ATEM invocation".into());
         }
@@ -312,6 +312,45 @@ fn resolve_tool_name<'a>(emitted: &str, tools: &'a [Value]) -> Option<&'a str> {
         .flatten()
 }
 
+/// Resolves an ATEM invoke name against the registered tools and bound recipient.
+///
+/// Exact matches and doubled bare names (`name.name`) resolve via
+/// [`resolve_tool_name`]. When the frame header already explicitly bound a
+/// registered bare tool `recipient`, an unregistered `recipient.method`
+/// spelling (single ASCII identifier suffix that is not another registered tool,
+/// with no registered `recipient.*` siblings) also collapses to `recipient`
+/// (for example `to=bash` with `name="bash.exec"` -> `bash`).
+fn resolve_invoke_name<'a>(
+    emitted: &str,
+    tools: &'a [Value],
+    recipient: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(resolved) = resolve_tool_name(emitted, tools) {
+        return Some(resolved);
+    }
+    let expected = recipient?;
+    if expected.contains('.') {
+        return None;
+    }
+    let tail = emitted.strip_prefix(expected)?.strip_prefix('.')?;
+    if tail.is_empty()
+        || !tail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || registered_tool_name(tools, tail).is_some()
+    {
+        return None;
+    }
+    let has_sibling = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .any(|name| {
+            name.strip_prefix(expected)
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+    (!has_sibling).then_some(expected)
+}
+
 fn attribute(value: &str) -> String {
     value
         .replace("&quot;", "\"")
@@ -321,7 +360,7 @@ fn attribute(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+fn parse_atem(text: &str, tools: &[Value], recipient: Option<&str>) -> Result<Vec<(String, String)>> {
     let mut rest = text
         .trim()
         .strip_prefix("<atem:function_calls>")
@@ -345,7 +384,7 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         if name.is_empty() {
             return Err("ATEM function name is empty".into());
         }
-        let name = resolve_tool_name(&name, tools)
+        let name = resolve_invoke_name(&name, tools, recipient)
             .map(str::to_owned)
             .unwrap_or(name);
         rest = tail;
@@ -575,7 +614,7 @@ mod tests {
 
     #[test]
     fn atem_attributes_decode_entities_and_preserve_scalar_strings() {
-        let calls=parse_atem("<atem:function_calls><atem:invoke name=\"a&amp;&quot;&#39;&lt;&gt;\"><atem:parameter name=\"p&amp;\">  3\n</atem:parameter></atem:invoke></atem:function_calls>",&[]).unwrap();
+        let calls=parse_atem("<atem:function_calls><atem:invoke name=\"a&amp;&quot;&#39;&lt;&gt;\"><atem:parameter name=\"p&amp;\">  3\n</atem:parameter></atem:invoke></atem:function_calls>",&[], None).unwrap();
         assert_eq!(calls[0].0, "a&\"'<>");
         assert_eq!(
             serde_json::from_str::<Value>(&calls[0].1).unwrap(),
@@ -696,7 +735,7 @@ mod tests {
             "<atem:parameter name=\"extra\">plain text</atem:parameter>",
             "</atem:invoke></atem:function_calls>"
         );
-        let calls = parse_atem(body, &tools).unwrap();
+        let calls = parse_atem(body, &tools, None).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(
             serde_json::from_str::<Value>(&calls[0].1).unwrap(),
@@ -808,18 +847,74 @@ mod tests {
         let single_tool = vec![
             json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
         ];
+        // Bare-recipient method suffixes (`to=lookup` + `name="lookup.fetch"`)
+        // collapse when no `lookup.*` sibling exists, while preserving schema
+        // lookup; non-bound headers, namespace siblings, malformed tails, and
+        // distinct registered tools must still fail.
         for (recipient, invoke) in [
-            ("lookup", "lookup.temperature"),
             ("lookup", "lookup.fetch"),
+            ("lookup", "lookup.run_query"),
+            ("lookup", "lookup.exec-1"),
+        ] {
+            let mut p = parser_with_tools(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "n": {"type": "integer"}
+                        }
+                    }
+                }
+            })]);
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"><atem:parameter name="text">true</atem:parameter><atem:parameter name="n">3</atem:parameter></atem:invoke></atem:function_calls>"#
+            );
+            let events = feed(&mut p, &text, 0);
+            assert!(
+                events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup")),
+                "recipient={recipient} invoke={invoke}"
+            );
+            let args = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolArguments { text, .. } => Some(serde_json::from_str::<Value>(text).unwrap()),
+                    _ => None,
+                })
+                .expect("expected ToolArguments");
+            assert_eq!(args, json!({"text": "true", "n": 3}));
+        }
+
+        // Namespace siblings block method-suffix collapse (`lookup.fetch` fails
+        // when `lookup.temperature` is registered).
+        for (recipient, invoke) in [
+            ("lookup", "lookup.fetch"),
+            ("lookup", "lookup.temperature"),
+        ] {
+            let mut p = parser_with_tools(with_sibling.clone());
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls>"#
+            );
+            assert!(
+                try_feed(&mut p, &text, 0).is_err(),
+                "expected error with sibling for recipient={recipient} invoke={invoke}"
+            );
+        }
+
+        for (recipient, invoke) in [
             ("lookup", "lookup."),
             ("lookup", "lookup.lookup."),
             ("lookup", "lookup.lookup.extra"),
             ("lookup", "lookup. lookup"),
+            ("lookup", "lookup.exec/sh"),
             ("lookup.alpha", "lookup.beta"),
             ("tool", "lookup.fetch"),
             ("tool", "lookup."),
             ("tool", "weather.lookup"),
             ("lookup.fetch", "lookup"),
+            ("lookup.fetch", "lookup.fetch"),
         ] {
             let mut p = parser_with_tools(single_tool.clone());
             let text = format!(
@@ -853,6 +948,39 @@ mod tests {
                 try_feed(&mut p, &text, 0).is_err(),
                 "expected error for recipient={recipient} invoke={invoke}"
             );
+        }
+
+        // Bare-recipient method-suffix normalization survives every UTF-8 split.
+        let bash_tool = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}}
+                }
+            }
+        })];
+        let streamed_text = r#" to=bash<|message|><atem:function_calls><atem:invoke name="bash.exec"><atem:parameter name="command">ls -la</atem:parameter></atem:invoke></atem:function_calls>"#;
+        for split in 0..=streamed_text.len() {
+            let mut p = parser_with_tools(bash_tool.clone());
+            let events = feed(&mut p, streamed_text, split);
+            assert!(
+                events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "bash")),
+                "split={split}"
+            );
+            assert!(
+                events.iter().any(|e| matches!(e, Event::ToolEnd { .. })),
+                "split={split}"
+            );
+            let args = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolArguments { text, .. } => Some(serde_json::from_str::<Value>(text).unwrap()),
+                    _ => None,
+                })
+                .expect("expected streamed ToolArguments");
+            assert_eq!(args, json!({"command": "ls -la"}), "split={split}");
         }
     }
 }
