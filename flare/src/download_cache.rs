@@ -110,13 +110,12 @@ fn component_matches_root(component: &std::ffi::OsStr, expected: &str) -> bool {
         .is_some_and(|name| names_match(name, expected))
 }
 
-fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::metadata(parent) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    }
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn real_transport_root_chain(parent: &Path) -> io::Result<Option<PathBuf>> {
     let mut current = strip_trailing_separators(parent);
     for component in ROOT {
         current.push(component);
@@ -130,7 +129,23 @@ fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
     Ok(Some(current))
 }
 
+fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
+    if has_parent_dir(parent) {
+        return Ok(None);
+    }
+    match fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    real_transport_root_chain(parent)
+}
+
 fn is_real_transport_root(root: &Path) -> io::Result<bool> {
+    if has_parent_dir(root) {
+        return Ok(false);
+    }
     let clean = strip_trailing_separators(root);
     // When called with a standard `<parent>/transport/hub/v1` root, verify
     // `transport`, `transport/hub`, and `transport/hub/v1` in ancestor-first
@@ -144,16 +159,9 @@ fn is_real_transport_root(root: &Path) -> io::Result<bool> {
         && let Some(transport) = hub.parent()
         && let Some(transport_name) = transport.file_name()
         && component_matches_root(transport_name, ROOT[0])
+        && let Some(parent) = transport.parent()
     {
-        for dir in [transport, hub, clean.as_path()] {
-            match fs::symlink_metadata(dir) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => return Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error),
-            }
-        }
-        return Ok(true);
+        return Ok(real_transport_root_chain(parent)?.is_some());
     }
     match fs::symlink_metadata(&clean) {
         Ok(metadata) => Ok(metadata.is_dir()),
@@ -1168,15 +1176,14 @@ fn reclaim_installed_commit(
 ) -> Result<bool, Failure> {
     let snapshots_dir = match real_dir_chain(root, &["repos", scope, folder, "snapshots"]) {
         Ok(RealDir::Dir(directory)) => directory,
-        Ok(RealDir::Missing) => return Ok(true),
-        Ok(RealDir::NotDir) => return Ok(false),
+        Ok(RealDir::Missing | RealDir::NotDir) => return Ok(true),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     let snapshots = snapshots_dir.join(commit);
     match fs::symlink_metadata(&snapshots) {
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Ok(false),
+        Ok(_) => return Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
         Err(error) => return Err(error.into()),
@@ -1877,6 +1884,8 @@ enum LegacyEntryKind {
     Unknown,
 }
 
+// Rejecting single-segment `---` and case-insensitive `.git` suffixes is an
+// intentional conservative legacy-GC guard beyond `is_valid_repository_id`.
 fn valid_legacy_repo_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment.len() <= 128
@@ -3837,6 +3846,156 @@ mod adoption_tests {
         assert!(snap_a.is_file());
         assert!(rec_a.is_file());
         assert!(rec_b.is_file());
+    }
+
+    #[test]
+    fn non_directory_snapshots_clear_install_records_and_do_not_latch_deferred() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("cache");
+        let root = root(&parent);
+        fs::create_dir_all(root.join("blobs")).unwrap();
+        fs::create_dir_all(root.join("repos")).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+
+        // Parent-dir traversal components (`..`) are rejected by transport-root checks.
+        assert!(real_transport_root(&parent).unwrap().is_some());
+        assert!(is_real_transport_root(&root).unwrap());
+        assert!(!is_real_transport_root(&root.join("..")).unwrap());
+        assert!(!is_real_transport_root(&root.join("../v1")).unwrap());
+        assert!(
+            real_transport_root(&parent.join("transport/.."))
+                .unwrap()
+                .is_none()
+        );
+
+        let scope_a = "a".repeat(64);
+        let scope_b = "b".repeat(64);
+        let scope_c = "c".repeat(64);
+
+        // Repo A: regular file where `snapshots` directory would be.
+        let repo_a = root.join("repos").join(&scope_a).join("models--o--alpha");
+        fs::create_dir_all(&repo_a).unwrap();
+        let file_snapshots_a = repo_a.join("snapshots");
+        fs::write(&file_snapshots_a, b"not-a-dir").unwrap();
+        let consumed_a =
+            reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a").unwrap();
+        assert!(!consumed_a.deferred);
+        assert!(file_snapshots_a.is_file());
+        assert!(!repo_a.join("installed/commit-a").exists());
+
+        // Repo B: regular file where `snapshots/<commit>` directory would be.
+        let repo_b = root.join("repos").join(&scope_b).join("models--o--beta");
+        fs::create_dir_all(repo_b.join("snapshots")).unwrap();
+        let file_commit_b = repo_b.join("snapshots/commit-b");
+        fs::write(&file_commit_b, b"not-a-snapshot-dir").unwrap();
+        let consumed_b = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b").unwrap();
+        assert!(!consumed_b.deferred);
+        assert!(file_commit_b.is_file());
+        assert!(!repo_b.join("installed/commit-b").exists());
+
+        // Subsequent install on unrelated healthy Repo C sees no stuck records and deferred == false.
+        let blobs_c = root.join("blobs").join(&scope_c);
+        let blob_c = blobs_c.join("etag-c");
+        let snap_c = root
+            .join("repos")
+            .join(&scope_c)
+            .join("models--o--gamma/snapshots/commit-c/payload");
+        fs::create_dir_all(&blobs_c).unwrap();
+        fs::create_dir_all(snap_c.parent().unwrap()).unwrap();
+        fs::write(&blob_c, b"healthy-gamma").unwrap();
+        fs::hard_link(&blob_c, &snap_c).unwrap();
+        let consumed_c =
+            reclaim_installed(&root, &scope_c, "models--o--gamma", "commit-c").unwrap();
+        assert!(!consumed_c.deferred);
+        assert_eq!(consumed_c.complete_files, 1);
+        assert_eq!(consumed_c.snapshot_files, 1);
+        assert!(!blob_c.exists());
+        assert!(!snap_c.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_snapshots_clear_install_records_without_touching_targets_or_latching_deferred() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("cache");
+        let root = root(&parent);
+        fs::create_dir_all(root.join("blobs")).unwrap();
+        fs::create_dir_all(root.join("repos")).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+
+        // Symlinked `transport/` bypassed via `../v1` must still be rejected.
+        let sym_parent = temporary.path().join("sym-parent");
+        let ext_transport = temporary.path().join("ext-transport");
+        fs::create_dir_all(ext_transport.join("hub/v1")).unwrap();
+        fs::create_dir_all(&sym_parent).unwrap();
+        std::os::unix::fs::symlink(&ext_transport, sym_parent.join("transport")).unwrap();
+        let sym_root = sym_parent.join("transport/hub/v1");
+        assert!(!is_real_transport_root(&sym_root).unwrap());
+        assert!(!is_real_transport_root(&sym_root.join("../v1")).unwrap());
+        assert!(!is_real_transport_root(&sym_root.join("..")).unwrap());
+
+        let scope_a = "1".repeat(64);
+        let scope_b = "2".repeat(64);
+        let scope_c = "3".repeat(64);
+
+        // Repo A: symlinked `snapshots` container.
+        let ext_a = temporary.path().join("ext-snap-container");
+        fs::create_dir_all(ext_a.join("commit-a")).unwrap();
+        fs::write(ext_a.join("commit-a/payload"), b"keep-a").unwrap();
+        let repo_a = root.join("repos").join(&scope_a).join("models--o--alpha");
+        fs::create_dir_all(&repo_a).unwrap();
+        std::os::unix::fs::symlink(&ext_a, repo_a.join("snapshots")).unwrap();
+
+        let consumed_a =
+            reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a").unwrap();
+        assert!(!consumed_a.deferred);
+        assert!(ext_a.join("commit-a/payload").is_file());
+        assert!(
+            fs::symlink_metadata(repo_a.join("snapshots"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!repo_a.join("installed/commit-a").exists());
+
+        // Repo B: symlinked `snapshots/<commit>` directory.
+        let ext_b = temporary.path().join("ext-snap-commit");
+        fs::create_dir_all(&ext_b).unwrap();
+        fs::write(ext_b.join("payload"), b"keep-b").unwrap();
+        let repo_b = root.join("repos").join(&scope_b).join("models--o--beta");
+        fs::create_dir_all(repo_b.join("snapshots")).unwrap();
+        std::os::unix::fs::symlink(&ext_b, repo_b.join("snapshots/commit-b")).unwrap();
+
+        let consumed_b = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b").unwrap();
+        assert!(!consumed_b.deferred);
+        assert!(ext_b.join("payload").is_file());
+        assert!(
+            fs::symlink_metadata(repo_b.join("snapshots/commit-b"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!repo_b.join("installed/commit-b").exists());
+
+        // Repo C: unrelated healthy install succeeds without deferred latching.
+        let blobs_c = root.join("blobs").join(&scope_c);
+        let blob_c = blobs_c.join("etag-c");
+        let snap_c = root
+            .join("repos")
+            .join(&scope_c)
+            .join("models--o--gamma/snapshots/commit-c/payload");
+        fs::create_dir_all(&blobs_c).unwrap();
+        fs::create_dir_all(snap_c.parent().unwrap()).unwrap();
+        fs::write(&blob_c, b"healthy-gamma").unwrap();
+        fs::hard_link(&blob_c, &snap_c).unwrap();
+
+        let consumed_c =
+            reclaim_installed(&root, &scope_c, "models--o--gamma", "commit-c").unwrap();
+        assert!(!consumed_c.deferred);
+        assert_eq!(consumed_c.complete_files, 1);
+        assert_eq!(consumed_c.snapshot_files, 1);
+        assert!(!blob_c.exists());
+        assert!(!snap_c.exists());
     }
 
     #[cfg(windows)]
