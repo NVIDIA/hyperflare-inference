@@ -17,7 +17,7 @@ import time
 import warnings
 import zipfile
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -2024,15 +2024,14 @@ def _compile_sm_budget_for_worker(resolved_budget, resolved_effective_sms, *, wo
 
 
 def _balance_compilations(counts, workers):
-    """Spread forwards missing from one host's cache over its ranks' compilers.
+    """Balance missing forwards over one host's workers or the whole preparation group.
 
-    Rank `i` must compile `counts[i]` forwards with `workers[i]` workers; a rank without admitted
-    workers lends all of them. Returns, per rank, the (owner, index)
-    forwards it compiles: each rank keeps its own until lending one finishes sooner elsewhere.
-    Every rank derives the same assignment.
+    Rank `i` owns `counts[i]` forwards and has `workers[i]` compilers. It keeps each forward
+    unless another rank can finish it in an earlier wave. Ranks without workers lend all their
+    forwards. Every rank derives the same list of (owner, index) jobs for each compiler rank.
     """
     if not any(workers):
-        raise MemoryError("no rank on this host has room for a forward compiler")
+        raise MemoryError("no rank has room for a forward compiler")
     assigned = [[(owner, index) for index in range(count)] for owner, count in enumerate(counts)]
     able = [rank for rank, count in enumerate(workers) if count]
 
@@ -2739,15 +2738,16 @@ class ForwardCache:
                        before_run, stream=False):
         """Compile the catalog for a rank group, then bind and warm it on every rank.
 
-        Compiled forwards serve every rank, so the catalog compiles once: each forward variant a
-        rank selects through `compilation_variant` compiles on a rank that selects it, from that
-        rank's own forward, unless an idle rank on the same host borrows it and compiles it from
-        the owner's traced forward metadata. Compiler pools are budgeted for the host's ranks.
-        Ranks on one host share its cache directory; a rank on another host receives the
-        artifacts it lacks from the ranks that compiled them. While any rank compiles or closes
-        its compiler pool, all ranks periodically exchange compact status on the process group so
-        healthy compilations do not exhaust the Gloo timeout while preserving failure propagation
-        and dead-peer detection. Every rank then binds the same artifacts.
+        For each variant, one rank that selects it owns cache lookup and publication after
+        warmup. Missing variants compile once from the owner's metadata. Ranks balance work
+        within each host unless a host has missing variants but no compiler, in which case
+        they balance across the group. Each host retains its own worker budget and cache.
+        A cross-host borrower shares the compiled artifact from its cache before each rank
+        binds and warms its selected variants.
+
+        While any rank compiles or closes its compiler pool, all ranks periodically exchange
+        status so healthy compilations do not exhaust the Gloo timeout while preserving
+        failure propagation and dead-peer detection.
         """
         import torch.distributed as dist
         from ignition.progress import phase
@@ -2819,15 +2819,9 @@ class ForwardCache:
             for (item_key, _variant), compiler_rank in compilers.items()
             if compiler_rank == share
         ]
-        selected, outcome, error, compiler, paths, lent, sent = {}, (None, None), None, None, {}, set(), []
-        loans = []
+        selected, error = {}, None
         with ExitStack() as scope:
             stage = scope.enter_context(phase(progress, "Compile model forwards", total=len(work)))
-            compiler_scope = scope.enter_context(ExitStack())
-            # Variants that only one rank selects, such as rank zero's sampling, can leave that rank most of
-            # the catalog. Ranks on one host share its cache, so a rank lends forwards it cannot restore, whether
-            # missing or bound differently by another launch, to ranks whose compilers would otherwise finish
-            # first; the borrower compiles the owner's metadata under the resolved variant SM budget.
             restored, sizes_cache, missing = {}, {}, []
             check_token = _CHECK_ONLY.set(stream)
             try:
@@ -2899,7 +2893,10 @@ class ForwardCache:
             explicit_compile_gpus = getattr(self, "compile_gpus", None)
             use_compile_gpus, effective_compile_gpus = _resolve_effective_compile_gpus(explicit_compile_gpus)
             my_host = coordinator.hosts[share]
-            local_members = [index for index, host in enumerate(coordinator.hosts) if host == my_host]
+            host_members = {}
+            for index, host in enumerate(coordinator.hosts):
+                host_members.setdefault(host, []).append(index)
+            local_members = host_members[my_host]
             local_rank = local_members.index(share)
             local_world_size = len(local_members)
             if use_compile_gpus:
@@ -2920,16 +2917,16 @@ class ForwardCache:
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
-            dist.all_gather_object(demand, (len(stage_missing), len(forward_missing), resources, error), group=group)
+            cache_key = self.root.relative_to(share_root).as_posix()
+            dist.all_gather_object(demand, (len(stage_missing), len(forward_missing), resources, error, cache_key),
+                                   group=group)
             rank_batches = []
             try:
-                failures = [(rank, failure) for rank, (_, _, _, failure) in zip(ranks, demand) if failure is not None]
+                stage_counts, forward_counts, all_resources, errors, cache_keys = zip(*demand)
+                failures = [(rank, failure) for rank, failure in zip(ranks, errors) if failure is not None]
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
-                stage_counts = [count for count, _, _, _ in demand]
-                forward_counts = [count for _, count, _, _ in demand]
                 total_counts = [sc + fc for sc, fc in zip(stage_counts, forward_counts)]
-                all_resources = [res for _, _, res, _ in demand]
                 staged_resources = [res.for_staged() for res in all_resources]
                 if not any(total_counts):
                     rank_batches.append((None, [], total_counts, [0] * len(ranks), all_resources))
@@ -2963,6 +2960,7 @@ class ForwardCache:
             for batch_index, (batch_label, batch_missing, batch_counts, workers, batch_resources) in enumerate(rank_batches):
                 compiler_scope = scope.enter_context(ExitStack())
                 outcome, compiler, batch_paths, lent, sent = (None, None), None, {}, set(), []
+                local_jobs = []
                 batch_error = error
                 try:
                     if batch_error is None:
@@ -2978,15 +2976,24 @@ class ForwardCache:
                         if batch_label is not None:
                             detail = f"{batch_label}: {detail}"
                         stage.update(detail)
-                        assigned = [[] for _ in ranks]
-                        for host in dict.fromkeys(coordinator.hosts):
-                            members = [index for index, name in enumerate(coordinator.hosts) if name == host]
-                            if not any(batch_counts[index] for index in members):
-                                continue
-                            local = _balance_compilations([batch_counts[index] for index in members],
-                                                          [workers[index] for index in members])
-                            for borrower, forwards in zip(members, local):
-                                assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+                        needs_cross_host = any(
+                            any(batch_counts[i] for i in members) and not any(workers[i] for i in members)
+                            for members in host_members.values()
+                        )
+                        if needs_cross_host:
+                            # The borrower compiles with its own device and settings for the owner's cache key.
+                            if len(set(cache_keys)) != 1:
+                                raise RuntimeError("cross-host forward compilation requires matching forward cache keys")
+                            assigned = _balance_compilations(batch_counts, workers)
+                        else:
+                            assigned = [[] for _ in ranks]
+                            for members in host_members.values():
+                                if not any(batch_counts[index] for index in members):
+                                    continue
+                                local = _balance_compilations([batch_counts[index] for index in members],
+                                                              [workers[index] for index in members])
+                                for borrower, forwards in zip(members, local):
+                                    assigned[borrower] = [(members[owner], index) for owner, index in forwards]
                         if workers[share]:
                             if use_compile_gpus:
                                 pool_helper_kwargs = {
@@ -3003,29 +3010,28 @@ class ForwardCache:
                         lent = {(work[index].item_key, work[index].variant) for _, index in loans}
                         from .forward_metadata import dumps
 
-                        if loans:
-                            jobs = self.root / 'lent'
-                            jobs.mkdir(parents=True, exist_ok=True)
-                            for borrower, index in loans:
-                                unit = work[index]
-                                variant_key = (unit.item_key, unit.variant)
-                                sm_key = self._variant_sm_budget_key(variant_effective_sms[variant_key])
-                                sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
-                                if unit.kind == "stage":
-                                    rep_stage = unit.payload[0][1]
-                                    path = self._stage_path(rep_stage, **sm_kwargs)
-                                    target = CompilePool.compile_payload(
-                                        rep_stage.forward,
-                                        example_args=rep_stage.example_args,
-                                        isolate_outputs=rep_stage.isolate_outputs,
-                                    )
-                                else:
-                                    name, forward = unit.target_key, unit.payload
-                                    path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name], **sm_kwargs)
-                                    target = forward
-                                loan_budget = variant_sm_budgets[variant_key]
-                                loan_effective_sms = variant_effective_sms[variant_key]
-                                job = jobs / f"{path.stem}.forward"
+                        for borrower, index in loans:
+                            unit = work[index]
+                            key = unit.item_key, unit.variant
+                            sm_key = self._variant_sm_budget_key(variant_effective_sms[key])
+                            sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
+                            if unit.kind == "stage":
+                                rep_stage = unit.payload[0][1]
+                                path = self._stage_path(rep_stage, **sm_kwargs)
+                                target = CompilePool.compile_payload(
+                                    rep_stage.forward,
+                                    example_args=rep_stage.example_args,
+                                    isolate_outputs=rep_stage.isolate_outputs,
+                                )
+                            else:
+                                name, forward = unit.target_key, unit.payload
+                                path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name], **sm_kwargs)
+                                target = forward
+                            loan_budget = variant_sm_budgets[key]
+                            loan_effective_sms = variant_effective_sms[key]
+                            rel_path = path.relative_to(share_root).as_posix()
+                            if coordinator.hosts[borrower] == my_host:
+                                job = self.root / 'lent' / f"{path.stem}.forward"
                                 _atomic_write_file(
                                     job,
                                     lambda file, target=target, path=path, loan_budget=loan_budget,
@@ -3033,16 +3039,19 @@ class ForwardCache:
                                         (dumps(target), str(path), loan_budget, loan_effective_sms), file
                                     ),
                                 )
-                                sent.append((borrower, str(job)))
-                                # The borrower compiles it before every rank gathers the outcome below.
-                                batch_paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                                local_jobs.append(job)
+                                sent.append((borrower, ("file", job.relative_to(share_root).as_posix())))
+                                batch_paths[key] = rel_path, True
+                            else:
+                                sent.append((borrower, ("inline", key, dumps(target), rel_path, loan_budget, loan_effective_sms)))
                 except Exception as failure:
                     batch_error = batch_error or f"{type(failure).__name__}: {failure}"
-                mailed = [None] * len(ranks)
-                dist.all_gather_object(mailed, sent, group=group)
-                borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
-                heartbeat = _CompilationHeartbeat(group, len(ranks))
                 try:
+                    mailed = [None] * len(ranks)
+                    dist.all_gather_object(mailed, sent, group=group)
+                    borrowed = deque(job for jobs in mailed for borrower, job in jobs if borrower == share)
+                    del mailed, sent
+                    heartbeat = _CompilationHeartbeat(group, len(ranks))
                     try:
                         if batch_error is not None:
                             raise RuntimeError(batch_error)
@@ -3109,17 +3118,27 @@ class ForwardCache:
                                 pending.append((unit, bound, path))
                                 if compiler is not None and len(pending) >= compiler.workers:
                                     finish()
-                        for job in borrowed:
+                        while borrowed:
                             heartbeat.poll()
-                            with open(job, 'rb') as file:
-                                payload, path, loan_budget, loan_effective_sms = pickle.load(file)
-                            os.unlink(job)
+                            entry = borrowed.popleft()
+                            if entry[0] == "file":
+                                job = _resolve_shared_path(share_root, entry[1])
+                                with job.open('rb') as file:
+                                    payload, path, loan_budget, loan_effective_sms = pickle.load(file)
+                                job.unlink()
+                                path = Path(path)
+                            else:
+                                _, key, payload, rel_path, loan_budget, loan_effective_sms = entry
+                                path = _resolve_shared_path(share_root, rel_path)
+                                # Only the borrower can share this artifact; the owner counts it as lent.
+                                batch_paths[key] = rel_path, True
                             compile_budget = _compile_sm_budget_for_worker(
                                 loan_budget,
                                 loan_effective_sms,
                                 worker_physical_sms=local_physical_sms,
                             )
-                            future = compiler.submit_payload(payload, Path(path), sm_budget=compile_budget)
+                            future = compiler.submit_payload(payload, path, sm_budget=compile_budget)
+                            del entry, payload
                             pending.append((None, BoundForward(None, None, False, future), path))
                             if len(pending) >= compiler.workers:
                                 finish()
@@ -3151,8 +3170,8 @@ class ForwardCache:
                     outcomes = [None] * len(ranks)
                     dist.all_gather_object(outcomes, outcome, group=group)
                 finally:
-                    for _, job in sent:
-                        Path(job).unlink(missing_ok=True)
+                    for job in local_jobs:
+                        job.unlink(missing_ok=True)
                 # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
                 # outcomes, so every rank raises here and none skips a collective.
                 failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]
