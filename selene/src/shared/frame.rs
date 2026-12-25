@@ -21,7 +21,7 @@
 //!   WINDOW  0x01  index u32, record u32, first_page u32, page_count u32,
 //!                 row u8, length u64, row_xxh3 u64, slot u64,
 //!                 page_xxh3 u64 * page_count
-//!   PACKED_WINDOW 0x08  same shape through length, manifest length u32, PackedWindow
+//!   PACKED_WINDOW 0x08  same shape through length, slot u64, manifest length u32, PackedWindow
 //!                       protobuf, then length bytes on the stream
 //!   END     0x02  no window follows; the transfer is complete
 //!   ABORT   0x03  text_len u16, text: the manager ended the transfer
@@ -161,6 +161,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
 fn put_shape(out: &mut Vec<u8>, shape: &Shape) {
     out.extend_from_slice(&shape.index.to_le_bytes());
     out.extend_from_slice(&shape.record.to_le_bytes());
@@ -189,10 +193,30 @@ fn parse_shape(bytes: &[u8; SHAPE_BYTES]) -> io::Result<Shape> {
     })
 }
 
-fn put_handshake(out: &mut Vec<u8>, handshake: &[u8]) {
-    let handshake = &handshake[..handshake.len().min(MAX_HANDSHAKE)];
+fn validate_packed_window(shape: &Shape, window: &PackedWindow) -> Result<(), &'static str> {
+    if window.units.len() > packed::MAX_UNITS {
+        return Err("packed window has too many units");
+    }
+    if window
+        .units
+        .iter()
+        .try_fold(0u64, |sum, u| sum.checked_add(u.stored_length))
+        != Some(shape.length)
+    {
+        return Err("packed window length disagrees with units");
+    }
+    Ok(())
+}
+
+fn put_handshake(out: &mut Vec<u8>, handshake: &[u8]) -> io::Result<()> {
+    if handshake.is_empty() || handshake.len() > MAX_HANDSHAKE {
+        return Err(invalid_input(
+            "a queue-pair description has an unusable length",
+        ));
+    }
     out.extend_from_slice(&(handshake.len() as u16).to_le_bytes());
     out.extend_from_slice(handshake);
+    Ok(())
 }
 
 async fn read_handshake<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
@@ -211,36 +235,64 @@ fn put_sums(out: &mut Vec<u8>, sums: &[u64]) {
     }
 }
 
-async fn read_sums<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    count: u32,
-    max_pages: u32,
-) -> io::Result<Vec<u64>> {
+fn checked_sums_byte_len(count: u32, max_pages: u32) -> io::Result<usize> {
     if count > max_pages {
         return Err(invalid(format!(
             "a window names {count} pages, more than the {max_pages} allowed"
         )));
     }
-    let mut bytes = vec![0u8; count as usize * 8];
+    const OVERFLOW: &str = "window checksum table size overflows address space";
+    let count_usize = usize::try_from(count).map_err(|_| invalid(OVERFLOW))?;
+    let layout = std::alloc::Layout::array::<u64>(count_usize).map_err(|_| invalid(OVERFLOW))?;
+    Ok(layout.size())
+}
+
+async fn read_sums<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    count: u32,
+    max_pages: u32,
+) -> io::Result<Vec<u64>> {
+    let byte_len = checked_sums_byte_len(count, max_pages)?;
+    let no_memory = |_| invalid("window checksum table exceeds available memory");
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(byte_len).map_err(no_memory)?;
+    bytes.resize(byte_len, 0);
     reader.read_exact(&mut bytes).await?;
-    Ok(bytes
-        .chunks_exact(8)
-        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-        .collect())
+    let chunks = bytes.chunks_exact(8);
+    let mut sums = Vec::new();
+    sums.try_reserve_exact(chunks.len()).map_err(no_memory)?;
+    sums.extend(chunks.map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())));
+    Ok(sums)
 }
 
 impl ToInstance {
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("frame violates wire invariants")
+    }
+
+    pub fn try_encode(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
             ToInstance::Window(window) => {
                 if let Some(units) = &window.packed {
+                    validate_packed_window(&window.shape, units).map_err(invalid_input)?;
+                    let encoded_len = units.encoded_len();
+                    if encoded_len > packed::MAX_DIRECTORY {
+                        return Err(invalid_input("oversized packed window"));
+                    }
+                    let size = u32::try_from(encoded_len)
+                        .map_err(|_| invalid_input("packed window manifest length exceeds u32"))?;
                     out.push(PACKED_WINDOW);
                     put_shape(&mut out, &window.shape);
                     out.extend_from_slice(&window.slot.to_le_bytes());
-                    out.extend_from_slice(&(units.encoded_len() as u32).to_le_bytes());
+                    out.extend_from_slice(&size.to_le_bytes());
                     units.encode(&mut out).expect("Vec write");
                 } else {
+                    if window.page_xxh3.len() != window.shape.page_count as usize {
+                        return Err(invalid_input(
+                            "window checksum count disagrees with page count",
+                        ));
+                    }
                     out.push(WINDOW);
                     put_shape(&mut out, &window.shape);
                     out.extend_from_slice(&window.row_xxh3.to_le_bytes());
@@ -250,7 +302,11 @@ impl ToInstance {
             }
             ToInstance::End => out.push(END),
             ToInstance::Abort(text) => {
-                let text = &text.as_bytes()[..text.len().min(MAX_ABORT_TEXT)];
+                let mut end = text.len().min(MAX_ABORT_TEXT);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let text = &text.as_bytes()[..end];
                 out.push(ABORT);
                 out.extend_from_slice(&(text.len() as u16).to_le_bytes());
                 out.extend_from_slice(text);
@@ -261,10 +317,10 @@ impl ToInstance {
             }
             ToInstance::Accept(handshake) => {
                 out.push(ACCEPT);
-                put_handshake(&mut out, handshake);
+                put_handshake(&mut out, handshake)?;
             }
         }
-        out
+        Ok(out)
     }
 
     /// Read one frame. A window's payload is left unread on the reader.
@@ -333,15 +389,7 @@ impl ToInstance {
                 reader.read_exact(&mut bytes).await?;
                 let window =
                     PackedWindow::decode(&*bytes).map_err(|_| invalid("bad packed window"))?;
-                if window.units.len() > packed::MAX_UNITS
-                    || window
-                        .units
-                        .iter()
-                        .try_fold(0u64, |sum, u| sum.checked_add(u.stored_length))
-                        != Some(shape.length)
-                {
-                    return Err(invalid("packed window length disagrees with units"));
-                }
+                validate_packed_window(&shape, &window).map_err(invalid)?;
                 Ok(Self::Window(Window::packed_in_slot(shape, window, slot)))
             }
             GRANT => {
@@ -355,12 +403,17 @@ impl ToInstance {
     }
 
     pub async fn write<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(&self.encode()).await
+        let bytes = self.try_encode()?;
+        writer.write_all(&bytes).await
     }
 }
 
 impl ToManager {
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("frame violates wire invariants")
+    }
+
+    pub fn try_encode(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
             ToManager::Hello(carrier) => {
@@ -369,7 +422,7 @@ impl ToManager {
                     Carrier::Stream => out.push(1),
                     Carrier::Rdma(handshake) => {
                         out.push(2);
-                        put_handshake(&mut out, handshake);
+                        put_handshake(&mut out, handshake)?;
                     }
                 }
             }
@@ -378,12 +431,14 @@ impl ToManager {
                 row_xxh3,
                 page_xxh3,
             } => {
+                let count = u32::try_from(page_xxh3.len())
+                    .map_err(|_| invalid_input("filled window has too many page checksums"))?;
                 out.push(FILLED);
                 out.extend_from_slice(&index.to_le_bytes());
                 // A row's checksum is carried with a presence byte.
                 out.push(u8::from(row_xxh3.is_some()));
                 out.extend_from_slice(&row_xxh3.unwrap_or(0).to_le_bytes());
-                out.extend_from_slice(&(page_xxh3.len() as u32).to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
                 put_sums(&mut out, page_xxh3);
             }
             ToManager::Credit { offset, length } => {
@@ -392,7 +447,7 @@ impl ToManager {
                 out.extend_from_slice(&length.to_le_bytes());
             }
         }
-        out
+        Ok(out)
     }
 
     /// Read one frame. A filled window's payload is left unread on the reader.
@@ -452,13 +507,15 @@ impl ToManager {
     }
 
     pub async fn write<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(&self.encode()).await
+        let bytes = self.try_encode()?;
+        writer.write_all(&bytes).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::wire::PackedUnit;
 
     fn shape() -> Shape {
         Shape {
@@ -573,22 +630,161 @@ mod tests {
         assert!(ToInstance::read_or_end(&mut reader, 64).await.is_err());
     }
 
+    async fn assert_invalid_to_instance(frame: ToInstance) {
+        let mut buf = Vec::new();
+        assert_eq!(
+            frame.try_encode().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            frame.write(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn window_write_rejects_checksum_count_mismatch_without_writing() {
+        for page_xxh3 in [vec![1], vec![1, 2, 3]] {
+            assert_invalid_to_instance(ToInstance::Window(Window {
+                packed: None,
+                shape: Shape {
+                    page_count: 2,
+                    ..shape()
+                },
+                page_xxh3,
+                row_xxh3: 0,
+                slot: NO_SLOT,
+            }))
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_write_rejects_empty_and_oversized_descriptions_and_round_trips_bounds() {
+        for len in [0, MAX_HANDSHAKE + 1] {
+            assert_invalid_to_instance(ToInstance::Accept(vec![1; len])).await;
+            let hello = ToManager::Hello(Carrier::Rdma(vec![2; len]));
+            let mut buf = Vec::new();
+            assert_eq!(
+                hello.try_encode().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                hello.write(&mut buf).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(buf.is_empty());
+        }
+        for len in [1, MAX_HANDSHAKE] {
+            let accept = ToInstance::Accept(vec![1; len]);
+            let hello = ToManager::Hello(Carrier::Rdma(vec![2; len]));
+            let mut buf = Vec::new();
+            accept.write(&mut buf).await.unwrap();
+            hello.write(&mut buf).await.unwrap();
+            let mut reader = &buf[..];
+            assert_eq!(ToInstance::read(&mut reader, 0).await.unwrap(), accept);
+            assert_eq!(ToManager::read(&mut reader, 0).await.unwrap(), hello);
+            assert!(reader.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn packed_window_validates_manifest_on_encode_and_round_trips() {
+        let unit = |stored_length| PackedUnit {
+            stored_length,
+            original_length: stored_length,
+            ..Default::default()
+        };
+        let frame = |length, units| {
+            ToInstance::Window(Window::packed_in_slot(
+                Shape {
+                    first_page: 0,
+                    page_count: 1,
+                    row: false,
+                    length,
+                    ..shape()
+                },
+                PackedWindow { units },
+                8192,
+            ))
+        };
+        assert_invalid_to_instance(frame(2, vec![unit(1)])).await;
+        assert_invalid_to_instance(frame(0, vec![unit(u64::MAX), unit(1)])).await;
+        let count = packed::MAX_UNITS + 1;
+        assert_invalid_to_instance(frame(count as u64, vec![unit(1); count])).await;
+        let oversized = PackedUnit {
+            profile: vec![0; packed::MAX_DIRECTORY],
+            ..unit(1)
+        };
+        assert_invalid_to_instance(frame(1, vec![oversized])).await;
+
+        let valid = frame(4096, vec![unit(4096)]);
+        let mut bytes = valid.encode();
+        let mut reader = &bytes[..];
+        assert_eq!(ToInstance::read(&mut reader, 1).await.unwrap(), valid);
+        assert!(reader.is_empty());
+
+        // Change the high byte of length without changing the manifest.
+        bytes[SHAPE_BYTES] ^= 1;
+        let mut reader = &bytes[..];
+        assert_eq!(
+            ToInstance::read(&mut reader, 1).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_truncation_preserves_valid_utf8_boundaries() {
+        let prefix = "a".repeat(MAX_ABORT_TEXT - 1);
+        let bytes = ToInstance::Abort(format!("{prefix}\u{2603}")).encode();
+        let encoded_text_len = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
+        assert!(encoded_text_len <= MAX_ABORT_TEXT);
+        assert!(std::str::from_utf8(&bytes[3..]).is_ok());
+        let mut reader = &bytes[..];
+        let ToInstance::Abort(text) = ToInstance::read(&mut reader, 0).await.unwrap() else {
+            panic!("expected an abort frame");
+        };
+        assert!(!text.contains('\u{fffd}'));
+        assert_eq!(text, prefix);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn checked_sums_byte_len_rejects_bounds_and_overflow() {
+        assert_eq!(
+            checked_sums_byte_len(65, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for count in [0, 1, 64] {
+            assert_eq!(
+                checked_sums_byte_len(count, 64).unwrap(),
+                count as usize * 8
+            );
+        }
+        #[cfg(target_pointer_width = "32")]
+        for count in [1 << 29, 1 << 28] {
+            assert_eq!(
+                checked_sums_byte_len(count, u32::MAX).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
     #[tokio::test]
     async fn hostile_frames_are_refused_without_allocating_what_they_claim() {
         // More pages than the reader allows.
-        let mut bytes = ToInstance::Window(Window {
-            packed: None,
-            shape: Shape {
-                page_count: 1 << 30,
-                ..shape()
-            },
-            page_xxh3: vec![],
-            row_xxh3: 0,
-            slot: NO_SLOT,
-        })
-        .encode();
+        let mut bytes = vec![WINDOW];
+        let mut shape_bytes = [0; SHAPE_BYTES];
+        shape_bytes[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        bytes.extend(shape_bytes);
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(NO_SLOT.to_le_bytes());
         let mut reader = &bytes[..];
-        assert!(ToInstance::read(&mut reader, 64).await.is_err());
+        assert_eq!(
+            ToInstance::read(&mut reader, 64).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         // An unknown kind, a bad row flag, and a truncated frame.
         bytes[0] = 0x7f;
         let mut reader = &bytes[..];
