@@ -470,18 +470,57 @@ fn function_layout(cuda: &Cuda, function: usize) -> ExportResult<Vec<(usize, usi
 
 const KERNEL_ATTRIBUTES: [c_int; 10] = [1, 2, 4, 5, 8, 9, 10, 11, 13, 14];
 
-fn kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
-    let Some(attribute) = kernel
-        .attributes
-        .iter()
-        .find(|attr| attr.id == helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
-    else {
-        return Ok(0);
-    };
-    let Some(blob) = attribute.value.as_ref() else {
-        return Ok(0);
-    };
-    helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+fn explicit_kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
+    let mut max_explicit = 0u32;
+    for attribute in &kernel.attributes {
+        if attribute.id != helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+            continue;
+        }
+        let Some(blob) = attribute.value.as_ref() else {
+            continue;
+        };
+        let size = helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+            .map_err(|error| invalid(error.to_string()))?;
+        max_explicit = max_explicit.max(size);
+    }
+    Ok(max_explicit)
+}
+
+fn kernel_cluster_size(
+    kernel: &wire::Kernel,
+    function_required_cluster_sizes: &[u32],
+) -> ExportResult<u32> {
+    let fn_index = usize::try_from(kernel.function)
+        .map_err(|_| invalid("kernel function index exceeds usize range"))?;
+    let required = *function_required_cluster_sizes
+        .get(fn_index)
+        .ok_or_else(|| {
+            invalid(format!(
+                "kernel references out-of-range function index {fn_index}"
+            ))
+        })?;
+    Ok(explicit_kernel_cluster_size(kernel)?.max(required))
+}
+
+fn query_function_required_cluster_size(cuda: &Cuda, function: usize) -> ExportResult<u32> {
+    let attrs = [
+        helios_core::runtime_core::CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH,
+        helios_core::runtime_core::CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT,
+        helios_core::runtime_core::CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH,
+    ];
+    let mut raw = [0i32; 3];
+    for (slot, id) in raw.iter_mut().zip(attrs) {
+        cu!(
+            cuda,
+            "cuFuncGetAttribute",
+            (*mut c_int, c_int, Handle),
+            slot,
+            id,
+            function as Handle
+        )?;
+    }
+    helios_core::runtime_core::required_cluster_dims_from_attributes(raw)
+        .map(|dims| dims.map_or(0, |(_, size)| size))
         .map_err(|error| invalid(error.to_string()))
 }
 
@@ -508,13 +547,17 @@ fn kernel_is_cooperative(kernel: &wire::Kernel) -> bool {
 
 fn graph_sm_requirements(
     nodes: &[wire::Node],
+    function_required_cluster_sizes: &[u32],
     declared_min_compute_sms: u32,
 ) -> ExportResult<(u32, u32)> {
     let mut min_compute_sms = declared_min_compute_sms;
     let mut max_cluster_size = 0u32;
     for node in nodes {
         if let Some(wire::node::Operation::Kernel(kernel)) = &node.operation {
-            max_cluster_size = max_cluster_size.max(kernel_cluster_size(kernel)?);
+            max_cluster_size = max_cluster_size.max(kernel_cluster_size(
+                kernel,
+                function_required_cluster_sizes,
+            )?);
             let node_required =
                 kernel_required_compute_sms(kernel.reserve_sms, kernel.min_compute_sms)?;
             min_compute_sms = min_compute_sms.max(node_required);
@@ -4248,6 +4291,7 @@ pub(crate) fn capture_rank(
     }
     let mut layouts = Vec::new();
     let mut functions = Vec::new();
+    let mut function_required_cluster_sizes = Vec::new();
     for kernel in &mut kernels {
         if kernel.function == 0 || !modules.contains_key(&kernel.module) {
             return Err(invalid(
@@ -4323,12 +4367,14 @@ pub(crate) fn capture_rank(
             )?;
             attributes.push(wire::FunctionAttribute { id, value });
         }
+        let required_cluster_size = query_function_required_cluster_size(&cuda, kernel.function)?;
         functions.push(wire::Function {
             module: kernel.module.clone(),
             symbol,
             parameter_sizes: kernel.arguments.iter().map(|a| a.size as u64).collect(),
             attributes,
         });
+        function_required_cluster_sizes.push(required_cluster_size);
         layouts.push(layout);
     }
     let (raw_deduped_modules, raw_deduped_bytes) = deduplicate_discovered_modules(
@@ -4486,8 +4532,11 @@ pub(crate) fn capture_rank(
                 _ => None,
             })
             .collect();
-        let (min_compute_sms, max_cluster_size) =
-            graph_sm_requirements(&nodes, graph.min_compute_sms)?;
+        let (min_compute_sms, max_cluster_size) = graph_sm_requirements(
+            &nodes,
+            &function_required_cluster_sizes,
+            graph.min_compute_sms,
+        )?;
         output.index.ranks[0].graphs.push(wire::GraphIndex {
             name: graph.name.clone(),
             flags,
@@ -6532,7 +6581,7 @@ mod tests {
         );
 
         // graph_sm_requirements folds per-node (reserve_sms + max(1, min_compute_sms)) and min_compute_sms.
-        assert_eq!(graph_sm_requirements(&nodes, 0).unwrap(), (8, 0));
+        assert_eq!(graph_sm_requirements(&nodes, &[0], 0).unwrap(), (8, 0));
 
         // Export gate passes when ceiling >= 8 and rejects when ceiling < 8.
         let funcs = vec![wire::Function {
@@ -7334,11 +7383,251 @@ mod tests {
             },
         ];
 
-        assert_eq!(graph_sm_requirements(&nodes, 0)?, (0, 8));
-        assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
-        assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
-        assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&nodes, &[0, 0], 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, &[0, 0], 128)?, (128, 8));
+        assert_eq!(graph_sm_requirements(&nodes[..1], &[0, 0], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&[], &[0, 0], 0)?, (0, 0));
+
+        // Compile-time __cluster_dims__ (no explicit CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+        // contributes to max_cluster_size while preserving unspecified declared_min_compute_sms.
+        assert_eq!(graph_sm_requirements(&nodes[..1], &[4, 0], 0)?, (0, 4));
+        assert_eq!(graph_sm_requirements(&nodes[..1], &[4, 0], 128)?, (128, 4));
+        assert_eq!(graph_sm_requirements(&nodes, &[4, 0], 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, &[16, 0], 0)?, (0, 16));
+
+        // Explicit all-zero attribute 4 (unspecified) still picks up compile-time cluster size.
+        let zero_attr_node = vec![wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![8, 1, 1],
+                block: vec![128, 1, 1],
+                shared: 0,
+                arguments: vec![],
+                attributes: vec![wire::Attribute {
+                    id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                    value: Some(wire::Blob {
+                        data: vec![0u8; 64],
+                        relocations: vec![],
+                    }),
+                }],
+                cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+            })),
+        }];
+        assert_eq!(graph_sm_requirements(&zero_attr_node, &[4], 0)?, (0, 4));
+
+        // Out-of-range function index fails closed.
+        let oob_err = graph_sm_requirements(&nodes, &[0], 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            oob_err.contains("out-of-range function index 1"),
+            "{oob_err}"
+        );
+
+        // Truncated explicit cluster attribute still fails closed even with compile-time dims.
+        let truncated_node = vec![wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![8, 1, 1],
+                block: vec![128, 1, 1],
+                shared: 0,
+                arguments: vec![],
+                attributes: vec![wire::Attribute {
+                    id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                    value: Some(wire::Blob {
+                        data: vec![0u8; 4],
+                        relocations: vec![],
+                    }),
+                }],
+                cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+            })),
+        }];
+        let trunc_err = graph_sm_requirements(&truncated_node, &[4], 0)
+            .unwrap_err()
+            .to_string();
+        assert!(trunc_err.contains("truncated"), "{trunc_err}");
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly assigned CUDA device (SM90+)"]
+    fn compile_time_cluster_dims_query_and_graph_sm_requirements_cuda() -> ExportResult<()> {
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (u32), 0)?;
+        let previous = cuda.current()?;
+        let mut device = 0i32;
+        cu!(&cuda, "cuDeviceGet", (*mut c_int, c_int), &mut device, 0)?;
+        let (mut major, mut minor) = (0i32, 0i32);
+        cu!(
+            &cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut major,
+            75,
+            device
+        )?;
+        cu!(
+            &cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut minor,
+            76,
+            device
+        )?;
+        if major < 9 {
+            return Ok(());
+        }
+
+        let cu_source = r#"
+extern "C" __global__ __cluster_dims__(2, 1, 1) void ct_cluster_2cta(int* out) {
+    if (threadIdx.x == 0 && out != nullptr) {
+        out[blockIdx.x] = 2;
+    }
+}
+
+extern "C" __global__ void plain_noop(int* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && out != nullptr) {
+        out[0] = 1;
+    }
+}
+"#;
+        let unique = format!(
+            "flare-heliopause-ct-cluster-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        fs::write(&cu_path, cu_source)?;
+        let nvcc = if Path::new("/usr/local/cuda-13.2/bin/nvcc").exists() {
+            "/usr/local/cuda-13.2/bin/nvcc"
+        } else if Path::new("/usr/local/cuda/bin/nvcc").exists() {
+            "/usr/local/cuda/bin/nvcc"
+        } else {
+            "nvcc"
+        };
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()?;
+        let _ = fs::remove_file(&cu_path);
+        let cubin_bytes = if compiled.status.success() {
+            let bytes = fs::read(&cubin_path)?;
+            let _ = fs::remove_file(&cubin_path);
+            bytes
+        } else {
+            let _ = fs::remove_file(&cubin_path);
+            return Err(invalid(format!(
+                "nvcc failed ({}): {}",
+                compiled.status,
+                String::from_utf8_lossy(&compiled.stderr)
+            )));
+        };
+
+        let mut context = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, u32, c_int),
+            &mut context,
+            0,
+            device
+        )?;
+        let mut module = std::ptr::null_mut();
+        let result = (|| -> ExportResult<()> {
+            cu!(
+                &cuda,
+                "cuModuleLoadData",
+                (*mut Handle, *const c_void),
+                &mut module,
+                cubin_bytes.as_ptr().cast()
+            )?;
+            let mut ct_fn = std::ptr::null_mut();
+            let mut plain_fn = std::ptr::null_mut();
+            let ct_sym = std::ffi::CString::new("ct_cluster_2cta").unwrap();
+            let plain_sym = std::ffi::CString::new("plain_noop").unwrap();
+            cu!(
+                &cuda,
+                "cuModuleGetFunction",
+                (*mut Handle, Handle, *const c_char),
+                &mut ct_fn,
+                module,
+                ct_sym.as_ptr()
+            )?;
+            cu!(
+                &cuda,
+                "cuModuleGetFunction",
+                (*mut Handle, Handle, *const c_char),
+                &mut plain_fn,
+                module,
+                plain_sym.as_ptr()
+            )?;
+
+            let plain_req = query_function_required_cluster_size(&cuda, plain_fn as usize)?;
+            let ct_req = query_function_required_cluster_size(&cuda, ct_fn as usize)?;
+            assert_eq!(plain_req, 0);
+            assert_eq!(ct_req, 2);
+
+            let nodes = vec![
+                wire::Node {
+                    operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                        function: 0,
+                        grid: vec![1, 1, 1],
+                        block: vec![32, 1, 1],
+                        shared: 0,
+                        arguments: vec![],
+                        attributes: vec![],
+                        cooperative_grid_policy: 0,
+                        reserve_sms: 0,
+                        min_compute_sms: 0,
+                    })),
+                },
+                wire::Node {
+                    operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                        function: 1,
+                        grid: vec![4, 1, 1],
+                        block: vec![32, 1, 1],
+                        shared: 0,
+                        arguments: vec![],
+                        attributes: vec![],
+                        cooperative_grid_policy: 0,
+                        reserve_sms: 0,
+                        min_compute_sms: 0,
+                    })),
+                },
+            ];
+            assert_eq!(
+                graph_sm_requirements(&nodes, &[plain_req, ct_req], 0)?,
+                (0, 2)
+            );
+            assert_eq!(
+                graph_sm_requirements(&nodes[..1], &[plain_req, ct_req], 0)?,
+                (0, 0)
+            );
+            Ok(())
+        })();
+        if !module.is_null() {
+            let _ = status!(&cuda, "cuModuleUnload", (Handle), module);
+        }
+        let _ = status!(&cuda, "cuCtxDestroy_v2", (Handle), context);
+        let _ = status!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle);
+        result
     }
 
     #[test]

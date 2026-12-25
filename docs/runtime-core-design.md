@@ -741,15 +741,19 @@ driver API version (`unavailable` if `cuDriverGetVersion` fails), without
 exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
-`min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
-with zero `max_cluster_size` or zero `min_compute_sms` (including legacy cores),
-it scans recorded kernel node records, folding per-node SM requirements
+`min_compute_sms` and `max_cluster_size` across non-worker graphs (at export
+time, `max_cluster_size` captures both explicit
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes and compile-time
+`CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` requirements). For
+graphs with zero `max_cluster_size` or zero `min_compute_sms` (including legacy
+cores), it scans recorded kernel node records, folding per-node SM requirements
 (`reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0`, or
 `min_compute_sms` otherwise) into `min_compute_sms` and (when `max_cluster_size`
-is zero) extracting recorded regular cluster dimensions (attribute 4). Graph and
-per-node SM bounds apply to the compute partition, or to the physical device for
-unpartitioned loads. Structured splits must also satisfy the required
-co-scheduled alignment.
+is zero) extracting recorded regular cluster dimensions (attribute 4). Graph
+bounds, per-node SM bounds, and per-node explicit or compile-time required
+cluster dimensions apply to the active partition (including structured-split
+co-scheduled alignment and worker partitions), or to the physical device for
+unpartitioned loads.
 
 On a count-based compute partition, a regular cluster wider than the reported
 alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)
