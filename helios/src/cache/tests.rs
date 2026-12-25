@@ -2637,3 +2637,84 @@ fn compact_and_middle_split_maintain_compacted_bucket_index_without_drift() {
     assert_eq!(found_a.child, new_b);
     assert_eq!(found_a.key, full.key_at(128).unwrap());
 }
+
+#[test]
+fn try_remap_tail_pages_returns_false_without_mutation_when_pages_moved() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 8, 64).unwrap();
+    let full = history(3, 0); // 192 tokens
+    let a = created(&mut cache, &full, &proposal(None, 64, &[0], 0, 0));
+    let b = created(&mut cache, &full, &proposal(Some(a), 128, &[1], 1, 0));
+    let c = created(&mut cache, &full, &proposal(Some(b), 192, &[2], 2, 0));
+
+    cache.evict_checkpoint(a).unwrap();
+    cache.evict_checkpoint(b).unwrap();
+    assert_eq!(
+        cache.checkpoint(c).unwrap().tail_pages(),
+        &[PageId(0), PageId(1), PageId(2)]
+    );
+
+    // Split B(128) back out of C so pages [0, 1] move onto new_b while C retains [2].
+    let new_b = cache
+        .split_compacted_ancestor(
+            c,
+            &full,
+            128,
+            StateSnapshot {
+                id: SnapshotId(4),
+                consumed_tokens: 128,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(
+        cache.checkpoint(new_b).unwrap().tail_pages(),
+        &[PageId(0), PageId(1)]
+    );
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+
+    // Remapping pages that moved to new_b must return Ok(false) without mutating C or owned_pages.
+    let applied = cache
+        .try_remap_tail_pages(c, &[(PageId(1), PageId(10)), (PageId(2), PageId(11))])
+        .unwrap();
+    assert!(!applied);
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+    assert!(cache.owned_pages.contains(&PageId(1)));
+    assert!(cache.owned_pages.contains(&PageId(2)));
+    assert!(!cache.owned_pages.contains(&PageId(10)));
+    assert!(!cache.owned_pages.contains(&PageId(11)));
+
+    // Strict remap_tail_pages must still return Err when a source page moved.
+    assert!(
+        cache
+            .remap_tail_pages(c, &[(PageId(1), PageId(10)), (PageId(2), PageId(11))])
+            .is_err()
+    );
+
+    // Structural errors (duplicate destination / unowned source) must return Err, not Ok(false).
+    assert!(
+        cache
+            .try_remap_tail_pages(c, &[(PageId(1), PageId(10)), (PageId(2), PageId(10))])
+            .is_err()
+    );
+    assert!(
+        cache
+            .try_remap_tail_pages(c, &[(PageId(9), PageId(10))])
+            .is_err()
+    );
+
+    // Remapping C's remaining owned page succeeds and updates owned_pages atomically.
+    let applied = cache
+        .try_remap_tail_pages(c, &[(PageId(2), PageId(11))])
+        .unwrap();
+    assert!(applied);
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(11)]);
+    assert!(!cache.owned_pages.contains(&PageId(2)));
+    assert!(cache.owned_pages.contains(&PageId(11)));
+    let _ = cache.stats();
+}

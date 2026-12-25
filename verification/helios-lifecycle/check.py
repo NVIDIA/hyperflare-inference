@@ -1212,8 +1212,8 @@ def main():
                 "scheduler::tests::kv_migration_commit_lenient_handles_concurrent_split_of_migrated_pages",
                 [
                     ("kv migration lenient commit skips split tail-page check",
-                     "                || !plan.pairs.iter().all(|(old, _)| cp.tail_pages().contains(old))",
-                     "",
+                     "            match self.cache.try_remap_tail_pages(plan.checkpoint, &plan.pairs) {",
+                     "            match self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs).map(|()| true) {",
                      "lenient migration commit must skip checkpoint whose migrated pages moved in a concurrent split"),
                 ],
             )

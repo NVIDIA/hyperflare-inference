@@ -2604,17 +2604,23 @@ impl RequestScheduler {
             if !cp.ready()
                 || cp.pin_count() > 0
                 || cp.last_use_fence() > self.cache.completed()
-                || !plan.pairs.iter().all(|(old, _)| cp.tail_pages().contains(old))
             {
                 self.release_unaliased_destinations(&plan.pairs);
                 continue;
             }
-            if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
-                for unremapped in &batch.plans[index..] {
-                    self.release_unaliased_destinations(&unremapped.pairs);
+            match self.cache.try_remap_tail_pages(plan.checkpoint, &plan.pairs) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.release_unaliased_destinations(&plan.pairs);
+                    continue;
                 }
-                self.count_migrated_pages(direction, total_moved);
-                return Err(error);
+                Err(error) => {
+                    for unremapped in &batch.plans[index..] {
+                        self.release_unaliased_destinations(&unremapped.pairs);
+                    }
+                    self.count_migrated_pages(direction, total_moved);
+                    return Err(error);
+                }
             }
             for &(old, _) in &plan.pairs {
                 debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);

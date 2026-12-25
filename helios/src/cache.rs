@@ -321,7 +321,7 @@ pub struct PrefixCheckpointCache {
     prefixes: HashMap<PrefixKey, CheckpointId>,
     /// Compacted ancestors indexed by their aligned hash-block bucket digest so
     /// split lookups probe only matching prefix blocks without scanning `nodes`.
-    compacted_by_bucket: HashMap<[u8; 16], Vec<(PrefixKey, CheckpointId)>>,
+    compacted_by_bucket: HashMap<[u8; 16], HashSet<(PrefixKey, CheckpointId)>>,
     owned_pages: HashSet<PageId>,
     owned_snapshots: HashSet<SnapshotId>,
     retirement: Vec<RetiredResources>,
@@ -837,17 +837,17 @@ impl PrefixCheckpointCache {
 
     fn insert_compacted_index(&mut self, child_id: CheckpointId, entries: &[CompactedAncestor]) {
         for &anc in entries {
-            let bucket = self.compacted_by_bucket.entry(anc.bucket).or_default();
-            if !bucket.contains(&(anc.key, child_id)) {
-                bucket.push((anc.key, child_id));
-            }
+            self.compacted_by_bucket
+                .entry(anc.bucket)
+                .or_default()
+                .insert((anc.key, child_id));
         }
     }
 
     fn remove_compacted_index(&mut self, child_id: CheckpointId, entries: &[CompactedAncestor]) {
         for &anc in entries {
             if let Some(bucket) = self.compacted_by_bucket.get_mut(&anc.bucket) {
-                bucket.retain(|&entry| entry != (anc.key, child_id));
+                bucket.remove(&(anc.key, child_id));
                 if bucket.is_empty() {
                     self.compacted_by_bucket.remove(&anc.bucket);
                 }
@@ -1475,8 +1475,22 @@ impl PrefixCheckpointCache {
         id: CheckpointId,
         swaps: &[(PageId, PageId)],
     ) -> Result<()> {
+        if self.try_remap_tail_pages(id, swaps)? {
+            Ok(())
+        } else {
+            Err("page migration source does not belong to target checkpoint".into())
+        }
+    }
+
+    /// Like [`Self::remap_tail_pages`], returning `Ok(false)` without mutating state when a
+    /// concurrent split has moved one or more source pages out of `id`'s `tail_pages`.
+    pub(crate) fn try_remap_tail_pages(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<bool> {
         if swaps.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let node = self.checkpoint(id)?;
         if !node.ready || node.pins != 0 || node.last_use > self.completed {
@@ -1496,23 +1510,21 @@ impl PrefixCheckpointCache {
             }
         }
         let node = self.nodes.get_mut(&id).unwrap();
-        let mut matched = 0usize;
-        for page in &node.tail_pages {
-            if mapping.contains_key(page) {
-                matched += 1;
-            }
-        }
-        if matched != swaps.len() {
-            return Err("page migration source does not belong to target checkpoint".into());
-        }
-        for page in &mut node.tail_pages {
+        let mut matched_positions = Vec::with_capacity(swaps.len());
+        for (pos, page) in node.tail_pages.iter().enumerate() {
             if let Some(&new) = mapping.get(page) {
-                self.owned_pages.remove(page);
-                self.owned_pages.insert(new);
-                *page = new;
+                matched_positions.push((pos, *page, new));
             }
         }
-        Ok(())
+        if matched_positions.len() != swaps.len() {
+            return Ok(false);
+        }
+        for (pos, old, new) in matched_positions {
+            self.owned_pages.remove(&old);
+            self.owned_pages.insert(new);
+            node.tail_pages[pos] = new;
+        }
+        Ok(true)
     }
 
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
@@ -2267,25 +2279,18 @@ impl PrefixCheckpointCache {
                 self.nodes_by_depth, expected_depth,
                 "nodes_by_depth drifted from cache nodes"
             );
-            let mut expected_compacted: HashMap<[u8; 16], Vec<(PrefixKey, CheckpointId)>> =
+            let mut expected_compacted: HashMap<[u8; 16], HashSet<(PrefixKey, CheckpointId)>> =
                 HashMap::new();
             for node in self.nodes.values() {
                 for &anc in &node.compacted_ancestors {
                     expected_compacted
                         .entry(anc.bucket)
                         .or_default()
-                        .push((anc.key, node.id));
+                        .insert((anc.key, node.id));
                 }
             }
-            for entries in expected_compacted.values_mut() {
-                entries.sort_unstable_by_key(|&(k, id)| (k.consumed_tokens, k.digest, id));
-            }
-            let mut actual_compacted = self.compacted_by_bucket.clone();
-            for entries in actual_compacted.values_mut() {
-                entries.sort_unstable_by_key(|&(k, id)| (k.consumed_tokens, k.digest, id));
-            }
             assert_eq!(
-                actual_compacted, expected_compacted,
+                self.compacted_by_bucket, expected_compacted,
                 "compacted_by_bucket drifted from checkpoint compacted_ancestors"
             );
         }
