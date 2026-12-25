@@ -770,7 +770,7 @@ impl Agent {
                 return false;
             }
             match conn::reach(&link, ATTACH_TIMEOUT).await {
-                Ok((_client, hello, _tls)) => {
+                Ok((_client, hello, _tls, _observed)) => {
                     if !self.startup.begin() {
                         return false;
                     }
@@ -819,7 +819,8 @@ impl Agent {
     /// Reach the manager, attach, and serve until the attachment ends.
     async fn attempt(&mut self) -> Attempt {
         let link = self.link();
-        let (mut client, hello, tls) = match conn::reach(&link, ATTACH_TIMEOUT).await {
+        let (mut client, hello, tls, observed_alert) = match conn::reach(&link, ATTACH_TIMEOUT).await
+        {
             Ok(reached) => reached,
             Err(attempt) => return attempt,
         };
@@ -861,7 +862,9 @@ impl Agent {
         .await;
         let mut stream = match response {
             Ok(Ok(response)) => response.into_inner(),
-            Ok(Err(status)) => return conn::status_attempt("attach failed", status),
+            Ok(Err(status)) => {
+                return conn::status_attempt("attach failed", status, Some(&observed_alert));
+            }
             Err(_) => return Attempt::Retry("attaching timed out".into()),
         };
         let attached = match tokio::time::timeout(ATTACH_TIMEOUT, stream.message()).await {
@@ -869,7 +872,9 @@ impl Agent {
                 m: Some(rs::M::Attached(attached)),
             }))) => attached,
             Ok(Ok(other)) => return Attempt::Retry(format!("unexpected answer {other:?}")),
-            Ok(Err(status)) => return conn::status_attempt("attach failed", status),
+            Ok(Err(status)) => {
+                return conn::status_attempt("attach failed", status, Some(&observed_alert));
+            }
             Err(_) => return Attempt::Retry("the manager did not answer the attach".into()),
         };
         use wire::RankAttachStatus as S;

@@ -568,8 +568,18 @@ pub fn verify_auth_token_hash(expected: &[u8; 32], presented: &str) -> bool {
 /// Load and validate a pool bearer authentication token from `path`.
 pub fn read_auth_token(path: &Path) -> Result<AuthToken> {
     use std::io::Read;
-    let file = std::fs::File::open(path)
-        .map_err(|e| Error::caused_by(format!("cannot read auth token file {}", path.display()), e))?;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Open nonblocking so a FIFO without a writer cannot hang startup before the
+        // regular-file check below rejects it.
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open.open(path).map_err(|e| {
+        Error::caused_by(format!("cannot read auth token file {}", path.display()), e)
+    })?;
     let meta = file.metadata().map_err(|e| {
         Error::caused_by(format!("cannot stat auth token file {}", path.display()), e)
     })?;
@@ -1912,6 +1922,23 @@ mod tests {
         assert!(read_auth_token(&oversized).is_err());
         assert!(read_auth_token(&dir).is_err());
         assert!(read_auth_token(&dir.join("missing")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.join("blocked.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let started = std::time::Instant::now();
+            let err = read_auth_token(&fifo).unwrap_err().to_string();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "FIFO rejection must not block: {:?}",
+                started.elapsed()
+            );
+            assert!(err.contains("regular file"), "{err}");
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

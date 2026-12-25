@@ -280,7 +280,7 @@ mod tests {
         assert!(svc.session_permits.clone().try_acquire_owned().is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pool_service_authorizes_network_rpcs_and_exempts_unix_peers() {
         let (_core, handle, _rx) = Core::new(
             PoolConfig::default(),
@@ -329,21 +329,69 @@ mod tests {
             assert!(svc.hello(req).await.is_ok(), "{good:?}");
         }
 
-        // Authorization runs before permit acquisition, so unauthenticated requests never
-        // consume or race against session permits.
-        let net_peer = OpenPeer {
-            unix: false,
-            pid: 0,
-            uid: 0,
-            gid: 0,
-            pidfd: None,
-        };
-        let req = Request::new(());
-        assert_eq!(
-            svc.authorize(&req, &net_peer).unwrap_err().code(),
-            tonic::Code::Unauthenticated
-        );
-        assert_eq!(svc.session_permits.available_permits(), MAX_SESSIONS);
+        // Authorization runs before permit acquisition in both Session and Rank handlers:
+        // with every session permit already held, unauthenticated calls must still return
+        // Unauthenticated, whereas authenticated calls pass auth and hit ResourceExhausted.
+        let _held: Vec<_> = (0..MAX_SESSIONS)
+            .map(|_| svc.session_permits.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert_eq!(svc.session_permits.available_permits(), 0);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_svc = svc.clone();
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(v2::pool_server::PoolServer::new(server_svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = v2::pool_client::PoolClient::new(channel);
+        let deadline = std::time::Duration::from_secs(5);
+
+        // Unauthenticated Session and Rank return Unauthenticated even with 0 permits left.
+        let (_tx, rx) = mpsc::channel::<ClientMessage>(1);
+        let err = tokio::time::timeout(deadline, client.session(ReceiverStream::new(rx)))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
+
+        let (_rtx, rrx) = mpsc::channel::<v2::RankClientMessage>(1);
+        let err = tokio::time::timeout(deadline, client.rank(ReceiverStream::new(rrx)))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
+
+        // Authenticated Session and Rank pass auth and hit ResourceExhausted.
+        let (_tx, rx) = mpsc::channel::<ClientMessage>(1);
+        let mut req = Request::new(ReceiverStream::new(rx));
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {secret}").parse().unwrap());
+        let err = tokio::time::timeout(deadline, client.session(req))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+
+        let (_rtx, rrx) = mpsc::channel::<v2::RankClientMessage>(1);
+        let mut req = Request::new(ReceiverStream::new(rrx));
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {secret}").parse().unwrap());
+        let err = tokio::time::timeout(deadline, client.rank(req))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+
+        server.abort();
     }
 
     #[tokio::test]

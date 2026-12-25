@@ -819,38 +819,79 @@ async fn unauthenticated_network_peer_cannot_supersede_a_live_unix_session() {
         config.auth_token_file = Some(token.clone());
     });
     let mut unix = net.unix().await;
-    let mut local = open(&mut unix, "local-worker").await;
+    let ident = Ident::new("local-worker");
+    let mut local = unix.open(&ident).await;
+    assert_eq!(local.opened.status, v2::OpenStatus::OpenOk as i32);
+    local.snapshot(vec![]).await;
 
-    // An unauthenticated network peer attempting to open a Session replaying the exact same
-    // instance_id is rejected at gRPC auth before reaching Core::open.
+    // An unauthenticated network peer sending a populated OpenSession replaying the exact
+    // same instance_id is rejected at gRPC auth before reaching Core::open.
+    let deadline = Duration::from_secs(5);
     let channel = Endpoint::from_shared(format!("http://{}", net.address))
         .unwrap()
         .connect()
         .await
         .unwrap();
     let mut client = v2::pool_client::PoolClient::new(channel);
-    let (_tx, rx) = tokio::sync::mpsc::channel(4);
-    let err = client
-        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
-        .await
-        .unwrap_err();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(v2::ClientMessage {
+        header: None,
+        m: Some(c::M::Open(v2::OpenSession {
+            manager_incarnation: unix.hello.manager_incarnation,
+            instance_id: ident.instance_id.to_vec(),
+            scope: Some(pool::scope()),
+            process_nonce: [0x99; 16].to_vec(),
+            export_slots: 2,
+            claim_slots: 2,
+            rank_secret: Vec::new(),
+            codec: None,
+        })),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let err = tokio::time::timeout(
+        deadline,
+        client.session(tokio_stream::wrappers::ReceiverStream::new(rx)),
+    )
+    .await
+    .expect("unauthenticated Session must reject promptly")
+    .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
 
     // The original Unix session is still open and serves lookups cleanly.
     let reply = local.lookup(1, 1024, 0).await;
     assert_eq!(reply.lookup_id, 1);
 
-    // An unauthenticated Hello and Rank RPC are equally rejected.
-    let err = client
-        .hello(v2::HelloRequest { protocol: 2 })
+    // Unauthenticated Hello and populated Rank RPCs are equally rejected within the deadline.
+    let err = tokio::time::timeout(deadline, client.hello(v2::HelloRequest { protocol: 2 }))
         .await
+        .expect("unauthenticated Hello must reject promptly")
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
-    let (_rtx, rrx) = tokio::sync::mpsc::channel(4);
-    let err = client
-        .rank(tokio_stream::wrappers::ReceiverStream::new(rrx))
-        .await
-        .unwrap_err();
+
+    let (rtx, rrx) = tokio::sync::mpsc::channel(4);
+    rtx.send(v2::RankClientMessage {
+        m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+            manager_incarnation: unix.hello.manager_incarnation,
+            instance_id: ident.instance_id.to_vec(),
+            rank0_nonce: ident.nonce.to_vec(),
+            rank: 1,
+            agent_nonce: [0x77; 16].to_vec(),
+            rank_secret: Vec::new(),
+            codec: None,
+        })),
+    })
+    .await
+    .unwrap();
+    drop(rtx);
+    let err = tokio::time::timeout(
+        deadline,
+        client.rank(tokio_stream::wrappers::ReceiverStream::new(rrx)),
+    )
+    .await
+    .expect("unauthenticated Rank must reject promptly")
+    .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
 
     let _ = std::fs::remove_dir_all(dir);

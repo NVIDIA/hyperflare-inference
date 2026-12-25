@@ -242,9 +242,10 @@ files outside images and mounted read-only (`deploy/compose-network.yaml`).
   - **Shared bearer token (`--auth-token-file FILE`).** Requires `--listen`; enforces
     constant-time `Authorization: Bearer <token>` verification on every non-Unix `Hello`,
     `Session`, and `Rank` RPC before session permits are acquired (works with TLS, plaintext
-    TCP, and `--rdma`). Token files hold a single trimmed visible-ASCII secret (at most 4,096
-    bytes). Instances supply `--prefix-cache-pool-token-file`. Both `--tls-client-ca` and
-    `--auth-token-file` may be enabled together.
+    TCP, and `--rdma`; plaintext TCP and `--rdma` transmit the reusable token in cleartext and
+    require an isolated trusted fabric). Token files hold a single trimmed visible-ASCII secret
+    (at most 4,096 bytes). Instances supply `--prefix-cache-pool-token-file`. Both
+    `--tls-client-ca` and `--auth-token-file` may be enabled together.
 - **Listeners and warnings.** `--listen ADDR:PORT` enables network sessions alongside the Unix
   socket. `--listen-data ADDR:PORT` defaults to `--listen`'s IP on `port + 1` (ephemeral when
   `--listen` uses port `0`; explicit `--listen-data` is required when `--listen` uses port

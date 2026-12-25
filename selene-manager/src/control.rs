@@ -483,21 +483,23 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                                 let _permit = permit;
                                 let conn = match tls {
                                     Some(config) => {
-                                        // Keep a duplicate socket handle across the handshake so a
-                                        // rejected TLS 1.3 client certificate can half-close cleanly
-                                        // (FIN) instead of sending a TCP RST that discards the fatal
-                                        // alert when the client has already piped its HTTP/2 preface.
-                                        let linger = stream
-                                            .into_std()
-                                            .ok()
-                                            .and_then(|s| s.try_clone().ok().map(|dup| (s, dup)));
-                                        let Some((stream, linger)) = linger.and_then(|(s, dup)| {
-                                            Some((
-                                                tokio::net::TcpStream::from_std(s).ok()?,
-                                                tokio::net::TcpStream::from_std(dup).ok(),
-                                            ))
-                                        }) else {
-                                            return;
+                                        // Best-effort duplicate socket handle across the handshake
+                                        // so a rejected TLS 1.3 client certificate can half-close
+                                        // cleanly (FIN) instead of sending a TCP RST that discards
+                                        // the fatal alert when the client already piped HTTP/2.
+                                        // If duplication fails (e.g. under fd pressure), retain the
+                                        // original socket and run the TLS handshake normally.
+                                        let linger = {
+                                            use std::os::fd::AsFd;
+                                            stream
+                                                .as_fd()
+                                                .try_clone_to_owned()
+                                                .ok()
+                                                .map(std::net::TcpStream::from)
+                                                .and_then(|s| {
+                                                    s.set_nonblocking(true).ok()?;
+                                                    tokio::net::TcpStream::from_std(s).ok()
+                                                })
                                         };
                                         match tokio::time::timeout(
                                             Duration::from_secs(5),
