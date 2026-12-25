@@ -835,12 +835,12 @@ fn probe_video_input_capabilities<F>(
     cuda_context: usize,
     log_to_stderr: bool,
     probe: F,
-) -> Option<ImageProcessor>
+) -> std::result::Result<Option<ImageProcessor>, StartFailure>
 where
     F: FnOnce(usize) -> Result<Arc<dyn crate::frontend::images::video::VideoDecoder>>,
 {
     if !capabilities.accepts(crate::model::Modality::Video) {
-        return images;
+        return Ok(images);
     }
     let disable_video = |caps: &mut crate::model::CoreCapabilities| {
         caps.input_modalities
@@ -848,26 +848,33 @@ where
     };
     let Some(processor) = images.take() else {
         disable_video(capabilities);
-        return None;
+        return Ok(None);
     };
     if processor.has_video_decoder() {
-        return Some(processor);
+        return Ok(Some(processor));
     }
     if cuda_context == 0 {
         if log_to_stderr {
             eprintln!("warning: disabling video input (no live CUDA context available for NVDEC)");
         }
         disable_video(capabilities);
-        return Some(processor);
+        return Ok(Some(processor));
     }
     match probe(cuda_context) {
-        Ok(decoder) => Some(processor.with_video_decoder(decoder)),
+        Ok(decoder) => Ok(Some(processor.with_video_decoder(decoder))),
+        Err(error @ Error::Execution(ExecutionError::Drain(_))) => {
+            disable_video(capabilities);
+            Err(StartFailure {
+                message: error,
+                drained: false,
+            })
+        }
         Err(error) => {
             if log_to_stderr {
                 eprintln!("warning: disabling video input (NVDEC probe failed: {error})");
             }
             disable_video(capabilities);
-            Some(processor)
+            Ok(Some(processor))
         }
     }
 }
@@ -879,9 +886,10 @@ fn finalize_video_decoder_shutdown(
     shutdown: &mut Shutdown,
     images: Option<&Arc<ImageProcessor>>,
 ) {
-    if let Some(images) = images
-        && images.is_video_decoder_undrained()
-    {
+    let Some(images) = images else {
+        return;
+    };
+    if images.is_video_decoder_undrained() {
         shutdown.drained = false;
         if shutdown.error.is_none() {
             shutdown.error = Some(Error::execution(
@@ -890,6 +898,12 @@ fn finalize_video_decoder_shutdown(
             ));
         }
         std::mem::forget(Arc::clone(images));
+    } else if !shutdown.drained {
+        // Runtime GPU work or persistent workers may still be resident on the shared CUDA
+        // context; retain the decoder until process exit instead of invoking cuvidDestroyDecoder.
+        std::mem::forget(Arc::clone(images));
+    } else {
+        images.close_video_decoder();
     }
 }
 
@@ -967,6 +981,10 @@ impl Server {
         let diffusion_only = has_diffusion && !has_text;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        // Probe and open the persistent NVDEC decoder before ModelRuntime::start launches any
+        // persistent worker graph: libnvcuvid calls cuModuleLoadData() inside cuvidCreateDecoder(),
+        // which deadlocks in the CUDA driver while a persistent worker kernel is resident on the
+        // same parent context. Per-request decodes reuse this decoder via cuvidReconfigureDecoder().
         let images = probe_video_input_capabilities(
             &mut capabilities,
             images,
@@ -976,13 +994,14 @@ impl Server {
                 // SAFETY: `manifest.context` is a live rank-0 CUDA context owned by the caller
                 // through confirmed drain of this server.
                 let decoder = unsafe {
-                    crate::frontend::images::video::NvdecVideoDecoder::probe(
+                    crate::frontend::images::video::NvdecVideoDecoder::probe_with_logging(
                         ctx as *mut std::ffi::c_void,
+                        config.log_to_stderr,
                     )
                 }?;
                 Ok(Arc::new(decoder))
             },
-        );
+        )?;
         let capabilities = Arc::new(capabilities);
         for variant in &capabilities.video_outputs {
             if !manifest.is_video_output(variant.graph_index, &variant.buffer) {
@@ -1041,7 +1060,7 @@ impl Server {
         // native worker and reports uncertain drain through StartFailure or close.
         let runtime = if diffusion_only {
             let _ = graph_cost_cache;
-            ServingRuntime::Diffusion(Arc::new(unsafe {
+            let started = unsafe {
                 DiffusionRuntime::start_retaining_drain(
                     manifest,
                     model,
@@ -1049,8 +1068,19 @@ impl Server {
                     config.event_capacity,
                     peers,
                     config.diffusion_scheduling_policy,
-                )?
-            }))
+                )
+            };
+            let started = match started {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let failure: StartFailure = err.into();
+                    if !failure.drained {
+                        std::mem::forget(images);
+                    }
+                    return Err(failure);
+                }
+            };
+            ServingRuntime::Diffusion(Arc::new(started))
         } else {
             let grammar = if capabilities.produces(crate::model::Modality::Text) {
                 let delimiters =
@@ -1064,7 +1094,7 @@ impl Server {
             } else {
                 None
             };
-            let runtime = Arc::new(unsafe {
+            let started = unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,
                     model,
@@ -1076,8 +1106,18 @@ impl Server {
                     config.diffusion_scheduling_policy,
                     config.log_to_stderr,
                     graph_cost_cache,
-                )?
-            });
+                )
+            };
+            let runtime = match started {
+                Ok(rt) => Arc::new(rt),
+                Err(err) => {
+                    let failure: StartFailure = err.into();
+                    if !failure.drained {
+                        std::mem::forget(images);
+                    }
+                    return Err(failure);
+                }
+            };
             ServingRuntime::Text {
                 model: runtime,
                 grammar,
@@ -1210,7 +1250,8 @@ impl Server {
             }) {
             Ok(thread) => thread,
             Err(error) => {
-                let shutdown = runtime.close();
+                let mut shutdown = runtime.close();
+                finalize_video_decoder_shutdown(&mut shutdown, server_state.images.as_ref());
                 return Err(StartFailure {
                     message: Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot start HTTP thread: {error}"), error))),
                     drained: shutdown.drained,
@@ -1232,7 +1273,8 @@ impl Server {
             }),
             result => {
                 let returned = thread.join().ok().and_then(Result::err);
-                let shutdown = runtime.close();
+                let mut shutdown = runtime.close();
+                finalize_video_decoder_shutdown(&mut shutdown, server_state.images.as_ref());
                 Err(StartFailure {
                     message: match result {
                         Ok(Err(error)) => error,
@@ -2821,6 +2863,7 @@ mod observation_tests {
 
         struct DrainTestDecoder {
             undrained: Arc<AtomicBool>,
+            closed: Arc<AtomicBool>,
             dropped: Arc<AtomicBool>,
         }
         impl Drop for DrainTestDecoder {
@@ -2856,6 +2899,9 @@ mod observation_tests {
             }
             fn is_undrained(&self) -> bool {
                 self.undrained.load(Ordering::Acquire)
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
             }
         }
 
@@ -2913,6 +2959,7 @@ mod observation_tests {
         let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0, false, |_| {
             panic!("probe must not run when cuda_context == 0");
         })
+        .unwrap()
         .unwrap();
         assert!(caps.accepts(Modality::Image));
         assert!(!caps.accepts(Modality::Video));
@@ -2923,26 +2970,49 @@ mod observation_tests {
         let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
             Err("libnvcuvid unavailable".into())
         })
+        .unwrap()
         .unwrap();
         assert!(caps.accepts(Modality::Image));
         assert!(!caps.accepts(Modality::Video));
         assert!(!proc.has_video_decoder());
 
+        // 2b. Undrained NVDEC probe failure (ExecutionError::Drain) propagates as StartFailure
+        // with `drained: false` instead of swallowing the failure as a soft disable.
+        let (mut caps, proc) = make_caps_and_processor();
+        let err = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Err(Error::execution(
+                ExecutionError::Drain,
+                "NVDEC warmup decode left CUDA stream undrained",
+            ))
+        })
+        .err()
+        .expect("undrained NVDEC probe must fail startup");
+        assert!(!err.drained);
+        assert!(
+            matches!(err.message, Error::Execution(ExecutionError::Drain(_))),
+            "expected ExecutionError::Drain, got {:?}",
+            err.message
+        );
+        assert!(!caps.accepts(Modality::Video));
+
         // 3. Successful NVDEC probe attaches decoder and preserves Modality::Video.
         let (mut caps, proc) = make_caps_and_processor();
         let undrained_ok = Arc::new(AtomicBool::new(false));
+        let closed_ok = Arc::new(AtomicBool::new(false));
         let dropped_ok = Arc::new(AtomicBool::new(false));
         let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
             Ok(Arc::new(DrainTestDecoder {
                 undrained: undrained_ok.clone(),
+                closed: closed_ok.clone(),
                 dropped: dropped_ok.clone(),
             }))
         })
+        .unwrap()
         .unwrap();
         assert!(caps.accepts(Modality::Video));
         assert!(proc.has_video_decoder());
 
-        // 4. Drained shutdown leaves `Shutdown { drained: true, error: None }` and drops decoder.
+        // 4. Drained shutdown closes the persistent decoder before return and drops it normally.
         let proc_arc = Arc::new(proc);
         let mut shutdown = Shutdown {
             drained: true,
@@ -2951,6 +3021,10 @@ mod observation_tests {
         finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+        assert!(
+            closed_ok.load(Ordering::Acquire),
+            "drained shutdown must release the persistent NVDEC decoder before returning"
+        );
         drop(proc_arc);
         assert!(
             dropped_ok.load(Ordering::Acquire),
@@ -2961,13 +3035,16 @@ mod observation_tests {
         // the decoder until process exit rather than unloading libnvcuvid while stream may be live.
         let (mut caps, proc) = make_caps_and_processor();
         let undrained_flag = Arc::new(AtomicBool::new(true));
+        let closed_flag = Arc::new(AtomicBool::new(false));
         let dropped_flag = Arc::new(AtomicBool::new(false));
         let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
             Ok(Arc::new(DrainTestDecoder {
                 undrained: undrained_flag.clone(),
+                closed: closed_flag.clone(),
                 dropped: dropped_flag.clone(),
             }))
         })
+        .unwrap()
         .unwrap();
         let proc_arc = Arc::new(proc);
         let mut shutdown = Shutdown {
@@ -2976,6 +3053,10 @@ mod observation_tests {
         };
         finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
         assert!(!shutdown.drained);
+        assert!(
+            !closed_flag.load(Ordering::Acquire),
+            "undrained shutdown must not invoke NVDEC teardown on an undrained context"
+        );
         assert!(
             shutdown
                 .error
@@ -2988,6 +3069,42 @@ mod observation_tests {
         assert!(
             !dropped_flag.load(Ordering::Acquire),
             "undrained video decoder must be retained until process exit"
+        );
+
+        // 6. When runtime shutdown failed to drain (`shutdown.drained == false`), a drained
+        // video decoder is still retained without calling `close()` so `cuvidDestroyDecoder`
+        // cannot run while persistent GPU workers may remain resident on the context.
+        let (mut caps, proc) = make_caps_and_processor();
+        let rt_undrained_video_ok = Arc::new(AtomicBool::new(false));
+        let rt_undrained_closed = Arc::new(AtomicBool::new(false));
+        let rt_undrained_dropped = Arc::new(AtomicBool::new(false));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Ok(Arc::new(DrainTestDecoder {
+                undrained: rt_undrained_video_ok.clone(),
+                closed: rt_undrained_closed.clone(),
+                dropped: rt_undrained_dropped.clone(),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+        let proc_arc = Arc::new(proc);
+        let mut shutdown = Shutdown {
+            drained: false,
+            error: Some(Error::execution(
+                ExecutionError::Drain,
+                "runtime worker failed to drain",
+            )),
+        };
+        finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
+        assert!(!shutdown.drained);
+        assert!(
+            !rt_undrained_closed.load(Ordering::Acquire),
+            "runtime-undrained shutdown must not invoke NVDEC teardown"
+        );
+        drop(proc_arc);
+        assert!(
+            !rt_undrained_dropped.load(Ordering::Acquire),
+            "video decoder must be retained until process exit when runtime did not drain"
         );
     }
 

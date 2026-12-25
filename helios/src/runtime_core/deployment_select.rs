@@ -3797,7 +3797,7 @@ mod tests {
         cap.reserve_bytes = 2 * GIB;
         assert_eq!(cap.serving_headroom_bytes(), 2 * GIB + HEADROOM_BYTES);
 
-        // Video-input deployments reserve the same 256 MiB NVDEC transient headroom as `memory::headroom`.
+        // Video-input deployments reserve the same 384 MiB NVDEC headroom as `memory::headroom`.
         let mut video_dep = pwire::DeploymentBody {
             deployment_id: "video-dep".into(),
             architecture: vec![12, 0],

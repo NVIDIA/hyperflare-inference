@@ -715,9 +715,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   PNG, JPEG, static WebP, and non-animated GIF (no remote fetch/animation). On
   vision cores declaring `image_tokens.video_feature_token` and video
   preprocessing settings whose host passes hardware NVDEC H.264 probing at
-  startup, `video_url` content parts also accept base64 MP4
-  (`data:video/mp4;base64,...`, H.264, no remote fetch) and advertise `"video"`
-  in `input_modalities`; when NVDEC is unavailable, servers fail closed by
+  startup (opening a server-lifetime persistent H.264 decoder at `4096x2160`
+  with 21 DPB surfaces, or `1920x1088` on out-of-memory fallback, before
+  launching persistent GPU workers), `video_url` content parts also accept
+  base64 MP4 (`data:video/mp4;base64,...`, 8-bit 4:2:0 H.264 within the active
+  tier and 21-surface DPB cap, no remote fetch) and advertise `"video"` in
+  `input_modalities`; when NVDEC is unavailable, servers fail closed by
   omitting `"video"` from `input_modalities` and rejecting `video_url` requests
   with HTTP 400 `unsupported_feature` (or HTTP 503 `server_unavailable` if an
   unconfirmed NVDEC stream drain disables the decoder). Admission demuxes MP4

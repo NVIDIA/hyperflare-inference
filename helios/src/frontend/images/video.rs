@@ -12,12 +12,17 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Maximum coded H.264 frame extent admitted for NVDEC decoding (4K UHD).
-/// 20 NV12 DPB surfaces at 4096x2160 require ~253 MiB, fitting within the 256 MiB
-/// `NVDEC_TRANSIENT_HEADROOM_BYTES` device budget in `runtime_core/memory.rs`.
+/// Maximum H.264 frame extent admitted for NVDEC decoding (4K DCI 4096x2160).
+/// The server-lifetime persistent decoder pre-allocates 21 NV12 DPB surfaces at 4096x2176 coded
+/// height plus post-processing output and crop pitch buffers (~350 MiB measured), fitting within the
+/// 384 MiB `NVDEC_TRANSIENT_HEADROOM_BYTES` device budget in `runtime_core/memory.rs`.
 pub const MAX_NVDEC_WIDTH: u32 = 4096;
 pub const MAX_NVDEC_HEIGHT: u32 = 2160;
 pub const MAX_NVDEC_PIXELS: u64 = (MAX_NVDEC_WIDTH as u64) * (MAX_NVDEC_HEIGHT as u64);
+
+/// Fallback persistent NVDEC ceiling (1080p 1920x1088) used when primary 4K allocation hits OOM.
+const PERSISTENT_NVDEC_FALLBACK_WIDTH: u32 = 1920;
+const PERSISTENT_NVDEC_FALLBACK_HEIGHT: u32 = 1088;
 
 /// Maximum transient full-resolution host NV12 bytes decoded in one `decode_mp4_window` call.
 const MAX_TRANSIENT_NV12_BYTES: u64 = 64 << 20;
@@ -482,23 +487,23 @@ fn cap_window_for_nv12_ram(
 
 /// Serialize an NVDEC decode call under `lock` and latch `undrained` before releasing `lock`
 /// whenever CUDA stream drain confirmation fails.
-fn run_serialized_decode<T, F>(
-    lock: &Mutex<()>,
+fn run_serialized_decode<S, T, F>(
+    lock: &Mutex<S>,
     undrained: &AtomicBool,
     decode: F,
 ) -> Result<T>
 where
-    F: FnOnce() -> tinymp4::Result<T>,
+    F: FnOnce(&mut S) -> tinymp4::Result<T>,
 {
     let res = {
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if undrained.load(Ordering::Acquire) {
             return Err(Error::execution(
                 ExecutionError::Drain,
                 "NVDEC decoder is disabled after an unconfirmed CUDA stream drain",
             ));
         }
-        let res = decode();
+        let res = decode(&mut guard);
         if let Err(ref e) = res
             && !e.is_drained()
         {
@@ -556,35 +561,65 @@ pub(crate) trait VideoDecoder: Send + Sync {
     fn is_undrained(&self) -> bool {
         false
     }
+
+    /// Release any persistent GPU decoder handles while the bound CUDA context is live.
+    /// Must be a no-op if [`Self::is_undrained`] is `true`.
+    fn close(&self) {}
 }
 
 /// Hardware NVDEC H.264 MP4 decoder bound to a live rank-0 CUDA context.
+///
+/// Owns a single persistent `tinymp4::PersistentNvdecSession` created during `probe()` before
+/// persistent GPU worker graphs launch, and reconfigured strictly downward per clip via
+/// `cuvidReconfigureDecoder()` so `cuModuleLoadData()` and `cuMemFree_v2()` stay off the live
+/// serving path.
 pub struct NvdecVideoDecoder {
-    lib: std::mem::ManuallyDrop<tinymp4::NvdecLibrary>,
-    cuda_ctx: usize,
+    session: Mutex<Option<tinymp4::PersistentNvdecSession>>,
     caps: tinymp4::NvdecCapabilities,
-    lock: Mutex<()>,
+    max_width: u32,
+    max_height: u32,
     undrained: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Drop for NvdecVideoDecoder {
     fn drop(&mut self) {
+        let session = self
+            .session
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if !self.undrained.load(Ordering::Acquire) {
-            // SAFETY: `self.lib` is only dropped once when no CUDA stream was left undrained.
-            unsafe {
-                std::mem::ManuallyDrop::drop(&mut self.lib);
+            if let Some(session) = session {
+                session.close();
             }
+        } else {
+            // Retain GPU handles until process exit after an unconfirmed stream drain.
+            std::mem::forget(session);
         }
     }
 }
 
 impl NvdecVideoDecoder {
-    /// Load `libnvcuvid` and verify H.264 4:2:0 8-bit NV12 decode support on `cuda_ctx`.
+    /// Load `libnvcuvid`, verify H.264 4:2:0 8-bit NV12 decode support on `cuda_ctx`, open and
+    /// warm the persistent high-water `CUvideodecoder` before persistent GPU workers launch.
     ///
     /// # Safety
     /// `cuda_ctx` must be a valid, live `CUcontext` that outlives this decoder through confirmed
     /// shutdown drain.
     pub unsafe fn probe(cuda_ctx: *mut c_void) -> Result<Self> {
+        unsafe { Self::probe_with_logging(cuda_ctx, false) }
+    }
+
+    /// Same as [`Self::probe`], emitting a stderr warning if OOM fallback downgrades the
+    /// persistent high-water decoder tier when `log_to_stderr` is true.
+    ///
+    /// # Safety
+    /// Same safety contract as [`Self::probe`].
+    pub(crate) unsafe fn probe_with_logging(
+        cuda_ctx: *mut c_void,
+        log_to_stderr: bool,
+    ) -> Result<Self> {
         if cuda_ctx.is_null() {
             return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
                 "NVDEC requires a live CUDA context",
@@ -596,19 +631,71 @@ impl NvdecVideoDecoder {
                 e,
             )))
         })?;
-        let caps = unsafe { lib.probe_h264_nv12(cuda_ctx) }.map_err(|e| {
-            Error::frontend(FrontendError::ImageDecode(Failure::caused_by(
-                format!("NVDEC H.264 probe failed: {e}"),
-                e,
-            )))
-        })?;
+        let persistent_cfg = tinymp4::PersistentNvdecConfig {
+            max_width: MAX_NVDEC_WIDTH,
+            max_height: MAX_NVDEC_HEIGHT,
+            fallback_dimensions: Some((
+                PERSISTENT_NVDEC_FALLBACK_WIDTH,
+                PERSISTENT_NVDEC_FALLBACK_HEIGHT,
+            )),
+            num_decode_surfaces: tinymp4::DEFAULT_PERSISTENT_DECODE_SURFACES,
+            warmup: true,
+        };
+        let session =
+            unsafe { lib.open_persistent_h264_session(cuda_ctx, &persistent_cfg) }.map_err(|e| {
+                if !e.is_drained() {
+                    Error::Execution(ExecutionError::Drain(Failure::caused_by(
+                        format!("NVDEC persistent warmup left CUDA stream undrained: {e}"),
+                        e,
+                    )))
+                } else {
+                    Error::frontend(FrontendError::ImageDecode(Failure::caused_by(
+                        format!("NVDEC H.264 probe failed: {e}"),
+                        e,
+                    )))
+                }
+            })?;
+        if session.used_fallback() && log_to_stderr {
+            let (pw, ph) = session.primary_dimensions();
+            eprintln!(
+                "warning: NVDEC persistent decoder fell back from {pw}x{ph} to {}x{} due to insufficient VRAM (video inputs exceeding {}x{} will be rejected)",
+                session.max_width(),
+                session.max_height(),
+                session.max_width(),
+                session.max_height()
+            );
+        }
+        let caps = session.capabilities();
+        let max_width = session
+            .max_width()
+            .min(caps.max_width)
+            .min(MAX_NVDEC_WIDTH);
+        let max_height = session
+            .max_height()
+            .min(caps.max_height)
+            .min(MAX_NVDEC_HEIGHT);
         Ok(Self {
-            lib: std::mem::ManuallyDrop::new(lib),
-            cuda_ctx: cuda_ctx as usize,
+            session: Mutex::new(Some(session)),
             caps,
-            lock: Mutex::new(()),
+            max_width,
+            max_height,
             undrained: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         })
+    }
+
+    /// Release the persistent NVDEC session while the bound CUDA context is still live.
+    /// No-op if already closed or if an unconfirmed CUDA stream drain was latched.
+    pub fn close(&self) {
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if self.undrained.load(Ordering::Acquire) {
+            return;
+        }
+        let session = guard.take();
+        self.closed.store(true, Ordering::Release);
+        if let Some(session) = session {
+            session.close();
+        }
     }
 
     pub fn capabilities(&self) -> tinymp4::NvdecCapabilities {
@@ -619,12 +706,19 @@ impl NvdecVideoDecoder {
         self.undrained.load(Ordering::Acquire)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     fn demux_limits(&self, limits: ImageLimits) -> tinymp4::DemuxLimits {
+        let session_pixels = u64::from(self.max_width)
+            .saturating_mul(u64::from(self.max_height))
+            .min(MAX_NVDEC_PIXELS);
         tinymp4::DemuxLimits {
             max_samples: 100_000,
-            max_width: self.caps.max_width.min(MAX_NVDEC_WIDTH),
-            max_height: self.caps.max_height.min(MAX_NVDEC_HEIGHT),
-            max_pixels: (limits.max_input_pixels as u64).min(MAX_NVDEC_PIXELS),
+            max_width: self.max_width,
+            max_height: self.max_height,
+            max_pixels: (limits.max_input_pixels as u64).min(session_pixels),
         }
     }
 
@@ -646,16 +740,20 @@ impl NvdecVideoDecoder {
         };
 
         let mut tracker = KeepTracker::new(keep_indices);
-        // Serialize only the hardware NVDEC call on `self.lock`; release before CPU color
+        // Serialize only the hardware NVDEC call on `self.session`; release before CPU color
         // conversion and bicubic resizing so concurrent requests do not serialize on CPU work.
-        // Any unconfirmed CUDA stream drain latches `self.undrained` before releasing `self.lock`.
-        let decoded_nv12 = run_serialized_decode(&self.lock, &self.undrained, || unsafe {
-            self.lib.decode_h264_track(
-                self.cuda_ctx as *mut c_void,
-                track,
-                &decode_cfg,
-                |display_idx, _ts| tracker.next_action(display_idx),
-            )
+        // Any unconfirmed CUDA stream drain latches `self.undrained` before releasing `self.session`.
+        let decoded_nv12 = run_serialized_decode(&self.session, &self.undrained, |session_slot| {
+            let Some(session) = session_slot.as_mut() else {
+                return Err(tinymp4::Error::NvdecSessionOpen(
+                    "NVDEC video decoder is closed".to_owned(),
+                ));
+            };
+            unsafe {
+                session.decode_h264_track(track, &decode_cfg, |display_idx, _ts| {
+                    tracker.next_action(display_idx)
+                })
+            }
         })?;
 
         tracker.verify_complete(decoded_nv12.len())?;
@@ -775,6 +873,11 @@ impl VideoDecoder for NvdecVideoDecoder {
                 "NVDEC decoder is disabled after an unconfirmed CUDA stream drain",
             ));
         }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
+                "NVDEC video decoder is closed",
+            ))));
+        }
         let demux_limits = self.demux_limits(limits);
         let mut track = tinymp4::demux_h264_mp4(mp4_bytes, &demux_limits).map_err(|e| {
             Error::frontend(FrontendError::ImageDecode(Failure::caused_by(
@@ -831,6 +934,10 @@ impl VideoDecoder for NvdecVideoDecoder {
 
     fn is_undrained(&self) -> bool {
         self.undrained.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        NvdecVideoDecoder::close(self);
     }
 }
 
@@ -1013,13 +1120,17 @@ mod tests {
         }
         use std::ffi::{c_int, c_uint};
 
-        #[cfg(target_os = "windows")]
-        let lib_name = "nvcuda.dll";
-        #[cfg(not(target_os = "windows"))]
-        let lib_name = "libcuda.so.1";
-
-        let lib = unsafe { libloading::Library::new(lib_name) }.expect("load CUDA driver");
-        let (ctx, stream, stream_destroy, primary_ctx_release, mp4) = unsafe {
+        let lib = crate::os::cuda_library().expect("load CUDA driver");
+        let (
+            ctx,
+            stream,
+            mem_alloc,
+            mem_free,
+            memcpy_htod,
+            stream_destroy,
+            primary_ctx_release,
+            nvenc,
+        ) = unsafe {
             let cu_init = *lib
                 .get::<unsafe extern "system" fn(c_uint) -> c_int>(b"cuInit\0")
                 .unwrap();
@@ -1060,45 +1171,152 @@ mod tests {
             assert_eq!(set_ctx(ctx), 0, "cuCtxSetCurrent failed");
             let mut stream = std::ptr::null_mut();
             assert_eq!(stream_create(&mut stream, 1), 0, "cuStreamCreate failed");
-
-            let (width, height) = (256u32, 192u32);
-            let lumas: Vec<u8> = (0..36u8).map(|i| 20 + i * 6).collect();
-            let mut raw =
-                Vec::with_capacity((width as usize * height as usize * 3 / 2) * lumas.len());
-            for &y_val in &lumas {
-                raw.extend(std::iter::repeat_n(y_val, (width * height) as usize));
-                raw.extend(std::iter::repeat_n(128u8, (width * height / 2) as usize));
-            }
-            let mut dptr = 0u64;
-            assert_eq!(mem_alloc(&mut dptr, raw.len()), 0, "cuMemAlloc_v2 failed");
-            assert_eq!(
-                memcpy_htod(dptr, raw.as_ptr().cast(), raw.len()),
-                0,
-                "cuMemcpyHtoD_v2 failed"
-            );
-
-            let nvenc = tinymp4::NvencLibrary::load().expect("load NVENC for fixture");
-            let encoded = nvenc
-                .encode_nv12_clip(
-                    ctx,
-                    stream,
-                    &tinymp4::Nv12ClipInput {
-                        device_ptr: dptr,
-                        width,
-                        height,
-                        frame_count: lumas.len(),
-                        fps: 4,
-                    },
-                    &tinymp4::H264EncodeConfig {
-                        target_quality: 16,
-                        gop_length: 8,
-                    },
-                )
-                .expect("NVENC encode fixture");
-            assert_eq!(mem_free(dptr), 0);
-            let mp4 = tinymp4::mux_mp4(&encoded, None).expect("mux fixture MP4");
-            (ctx, stream, stream_destroy, primary_ctx_release, mp4)
+            let nvenc = tinymp4::NvencLibrary::load().ok();
+            (
+                ctx,
+                stream,
+                mem_alloc,
+                mem_free,
+                memcpy_htod,
+                stream_destroy,
+                primary_ctx_release,
+                nvenc,
+            )
         };
+
+        let encode_mp4 = |w: u32, h: u32, frames_nv12: &[u8], count: usize, gop: u32| -> Vec<u8> {
+            if let Some(ref nvenc) = nvenc {
+                unsafe {
+                    let mut dptr = 0u64;
+                    assert_eq!(mem_alloc(&mut dptr, frames_nv12.len()), 0, "cuMemAlloc_v2 failed");
+                    assert_eq!(
+                        memcpy_htod(dptr, frames_nv12.as_ptr().cast(), frames_nv12.len()),
+                        0,
+                        "cuMemcpyHtoD_v2 failed"
+                    );
+                    let res = nvenc.encode_nv12_clip(
+                        ctx,
+                        stream,
+                        &tinymp4::Nv12ClipInput {
+                            device_ptr: dptr,
+                            width: w,
+                            height: h,
+                            frame_count: count,
+                            fps: 4,
+                        },
+                        &tinymp4::H264EncodeConfig {
+                            target_quality: 16,
+                            gop_length: gop,
+                        },
+                    );
+                    assert_eq!(mem_free(dptr), 0);
+                    match res {
+                        Ok(encoded) => {
+                            return tinymp4::mux_mp4(&encoded, None).expect("mux fixture MP4");
+                        }
+                        Err(
+                            tinymp4::Error::NvencUnavailable(_)
+                            | tinymp4::Error::NvencSessionOpen(_),
+                        ) => {}
+                        Err(err) => panic!("NVENC encode fixture failed: {err}"),
+                    }
+                }
+            }
+            use std::io::{Read, Write};
+            use std::process::{Command, Stdio};
+            use std::sync::atomic::{AtomicU64, Ordering};
+            struct TempFileGuard(std::path::PathBuf);
+            impl Drop for TempFileGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let out_guard = TempFileGuard(std::env::temp_dir().join(format!(
+                "helios-nvdec-fixture-{}-{}-{w}x{h}.mp4",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+            )));
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
+                    "-s",
+                    &format!("{w}x{h}"),
+                    "-r",
+                    "4",
+                    "-i",
+                    "-",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "16",
+                    "-g",
+                    &gop.to_string(),
+                    "-keyint_min",
+                    &gop.to_string(),
+                    "-sc_threshold",
+                    "0",
+                    "-bf",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                    "-video_track_timescale",
+                    "4",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&out_guard.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn ffmpeg libx264 fallback (GPU lacks NVENC)");
+            let mut stderr_pipe = child.stderr.take().expect("ffmpeg stderr");
+            let mut stdin_pipe = child.stdin.take().expect("ffmpeg stdin");
+            let (write_res, stderr_buf) = std::thread::scope(|s| {
+                let err_handle = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr_pipe.read_to_end(&mut buf);
+                    buf
+                });
+                let write_res = stdin_pipe.write_all(frames_nv12);
+                drop(stdin_pipe);
+                (write_res, err_handle.join().unwrap_or_default())
+            });
+            let status = child.wait().expect("wait for ffmpeg");
+            let stderr_text = String::from_utf8_lossy(&stderr_buf);
+            assert!(
+                write_res.is_ok() && status.success(),
+                "ffmpeg libx264 fixture encode failed (write={write_res:?}, status={status}): {stderr_text}"
+            );
+            std::fs::read(&out_guard.0).expect("read ffmpeg MP4 fixture")
+        };
+
+        let (width, height) = (256u32, 192u32);
+        let lumas: Vec<u8> = (0..36u8).map(|i| 20 + i * 6).collect();
+        let mut raw = Vec::with_capacity((width as usize * height as usize * 3 / 2) * lumas.len());
+        for &y_val in &lumas {
+            raw.extend(std::iter::repeat_n(y_val, (width * height) as usize));
+            raw.extend(std::iter::repeat_n(128u8, (width * height / 2) as usize));
+        }
+        let mp4 = encode_mp4(width, height, &raw, lumas.len(), 8);
 
         let decoder = unsafe { NvdecVideoDecoder::probe(ctx) }.expect("probe NVDEC");
         assert!(decoder.capabilities().max_width >= 1920);
@@ -1199,6 +1417,157 @@ mod tests {
         assert_eq!(tail_offset.len(), 1);
         assert_eq!(tail_offset[0].pixels(), full[17].pixels());
 
+        let pixel_at = |buf: &[u8], w: usize, x: usize, y: usize| -> (u8, u8, u8) {
+            let off = (y * w + x) * 3;
+            (buf[off], buf[off + 1], buf[off + 2])
+        };
+
+        // 1. Non-16-aligned cropped clip (256x180 -> coded_height=192, display_height=180) with
+        // saturated chroma bands (top half red, bottom half blue) verifies NV12 UV alignment.
+        let (crop_w, crop_h) = (256u32, 180u32);
+        let mut crop_nv12 = Vec::with_capacity((crop_w * crop_h * 3 / 2) as usize * 4);
+        for _ in 0..4 {
+            crop_nv12.extend(std::iter::repeat_n(63u8, (crop_w * 90) as usize));
+            crop_nv12.extend(std::iter::repeat_n(32u8, (crop_w * 90) as usize));
+            for _ in 0..((crop_w / 2) * 45) {
+                crop_nv12.push(102);
+                crop_nv12.push(240);
+            }
+            for _ in 0..((crop_w / 2) * 45) {
+                crop_nv12.push(240);
+                crop_nv12.push(118);
+            }
+        }
+        let crop_mp4 = encode_mp4(crop_w, crop_h, &crop_nv12, 4, 4);
+        let crop_cfg = VideoConfig {
+            min_frames: 2,
+            max_frames: 4,
+            fps: 4.0,
+            ..cfg
+        };
+        let crop_probe = decoder
+            .probe_mp4(&crop_mp4, &crop_cfg, limits, ChunkTimestampMode::Midpoint)
+            .expect("probe cropped 256x180 MP4");
+        assert_eq!((crop_probe.width, crop_probe.height), (256, 180));
+        let crop_frames = decoder
+            .decode_mp4_window(
+                &crop_mp4,
+                &crop_cfg,
+                limits,
+                &crop_probe.seek_plan,
+                256,
+                180,
+                256,
+                180,
+                0,
+                2,
+                crop_probe.seek_plan.keep_indices.len(),
+            )
+            .expect("decode cropped 256x180 MP4");
+        assert!(!decoder.is_undrained());
+        let crop_px = crop_frames[0].pixels();
+        for &y in &[16usize, 45, 76] {
+            let (r, g, b) = pixel_at(crop_px, 256, 128, y);
+            assert!(
+                r > 170 && g < 80 && b < 80,
+                "expected red in top half at y={y}, got rgb=({r},{g},{b})"
+            );
+        }
+        for &y in &[104usize, 140, 174] {
+            let (r, g, b) = pixel_at(crop_px, 256, 128, y);
+            assert!(
+                b > 170 && r < 80 && g < 80,
+                "expected blue in bottom half at y={y}, got rgb=({r},{g},{b})"
+            );
+        }
+
+        // 2. Full active tier clip (4096x2160 on 4K-capable GPUs) verifies full-resolution decode
+        // through the persistent session with zero upward pitch reallocation.
+        let (tier_w, tier_h) = (decoder.max_width, decoder.max_height);
+        if decoder.capabilities().max_width >= MAX_NVDEC_WIDTH
+            && decoder.capabilities().max_height >= MAX_NVDEC_HEIGHT
+        {
+            assert_eq!((tier_w, tier_h), (MAX_NVDEC_WIDTH, MAX_NVDEC_HEIGHT));
+        }
+        let mut tier_nv12 = Vec::with_capacity((tier_w * tier_h * 3 / 2) as usize * 2);
+        for _ in 0..2 {
+            tier_nv12.extend(std::iter::repeat_n(173u8, (tier_w * tier_h) as usize));
+            for _ in 0..((tier_w / 2) * (tier_h / 2)) {
+                tier_nv12.push(42);
+                tier_nv12.push(26);
+            }
+        }
+        let tier_mp4 = encode_mp4(tier_w, tier_h, &tier_nv12, 2, 4);
+        let tier_limits = ImageLimits {
+            max_input_pixels: (tier_w as usize * tier_h as usize).max(limits.max_input_pixels),
+            ..limits
+        };
+        let tier_probe = decoder
+            .probe_mp4(&tier_mp4, &crop_cfg, tier_limits, ChunkTimestampMode::Midpoint)
+            .expect("probe full-tier MP4");
+        assert_eq!(
+            (tier_probe.width, tier_probe.height),
+            (tier_w as usize, tier_h as usize)
+        );
+        let tier_frames = decoder
+            .decode_mp4_window(
+                &tier_mp4,
+                &crop_cfg,
+                tier_limits,
+                &tier_probe.seek_plan,
+                tier_w as usize,
+                tier_h as usize,
+                tier_w as usize,
+                tier_h as usize,
+                0,
+                2,
+                tier_probe.seek_plan.keep_indices.len(),
+            )
+            .expect("decode full-tier MP4");
+        assert!(!decoder.is_undrained());
+        let tier_px = tier_frames[0].pixels();
+        for &y in &[tier_h as usize / 2, tier_h as usize - 6] {
+            let (r, g, b) = pixel_at(tier_px, tier_w as usize, tier_w as usize / 2, y);
+            assert!(
+                g > 170 && r < 80 && b < 80,
+                "expected green in full-tier {tier_w}x{tier_h} clip at y={y}, got rgb=({r},{g},{b})"
+            );
+        }
+
+        // 3. Oversize limit rejection leaves the persistent session drained and closed-state clean.
+        let tight_limits = ImageLimits {
+            max_input_pixels: 64 * 64,
+            ..limits
+        };
+        assert!(
+            decoder
+                .probe_mp4(&crop_mp4, &crop_cfg, tight_limits, ChunkTimestampMode::Midpoint)
+                .is_err()
+        );
+        assert!(!decoder.is_undrained());
+
+        // 4. Explicit close tears down the persistent session cleanly and marks `is_closed()`.
+        assert!(!decoder.is_closed());
+        decoder.close();
+        assert!(decoder.is_closed());
+        assert!(
+            decoder
+                .decode_mp4_window(
+                    &crop_mp4,
+                    &crop_cfg,
+                    limits,
+                    &crop_probe.seek_plan,
+                    256,
+                    180,
+                    256,
+                    180,
+                    0,
+                    2,
+                    2,
+                )
+                .is_err()
+        );
+        assert!(!decoder.is_undrained());
         drop(decoder);
         unsafe {
             let _ = stream_destroy(stream);
@@ -1220,7 +1589,7 @@ mod tests {
         let undrained1 = undrained.clone();
         let started1 = started.clone();
         let t1 = std::thread::spawn(move || {
-            run_serialized_decode(&lock1, &undrained1, || -> tinymp4::Result<()> {
+            run_serialized_decode(&lock1, &undrained1, |_| -> tinymp4::Result<()> {
                 started1.wait();
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 Err(tinymp4::Error::NvdecDecode {
@@ -1235,7 +1604,7 @@ mod tests {
         let undrained2 = undrained.clone();
         let second_invoked2 = second_invoked.clone();
         let t2 = std::thread::spawn(move || {
-            run_serialized_decode(&lock2, &undrained2, || -> tinymp4::Result<()> {
+            run_serialized_decode(&lock2, &undrained2, |_| -> tinymp4::Result<()> {
                 second_invoked2.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             })
@@ -1250,7 +1619,7 @@ mod tests {
 
         let clean_lock = Mutex::new(());
         let clean_undrained = AtomicBool::new(false);
-        let drained_err = run_serialized_decode(&clean_lock, &clean_undrained, || -> tinymp4::Result<()> {
+        let drained_err = run_serialized_decode(&clean_lock, &clean_undrained, |_| -> tinymp4::Result<()> {
             Err(tinymp4::Error::NvdecDecode {
                 drained: true,
                 message: "bad packet".to_owned(),
@@ -1259,7 +1628,7 @@ mod tests {
         assert!(matches!(drained_err, Err(Error::Frontend(_))));
         assert!(!clean_undrained.load(Ordering::Acquire));
         assert_eq!(
-            run_serialized_decode(&clean_lock, &clean_undrained, || Ok(42)).unwrap(),
+            run_serialized_decode(&clean_lock, &clean_undrained, |_| Ok(42)).unwrap(),
             42
         );
     }

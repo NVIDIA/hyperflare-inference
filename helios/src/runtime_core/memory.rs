@@ -635,9 +635,11 @@ impl NativeResources {
 /// Transient VRAM headroom reserved on video-output cores for per-clip NVENC sessions.
 pub(super) const NVENC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
 
-/// Transient VRAM headroom reserved on video-input cores for per-clip NVDEC sessions
-/// (20 NV12 DPB surfaces at the 4096×2160 decode cap ≈ 253 MiB).
-pub(super) const NVDEC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
+/// Device VRAM headroom reserved on video-input cores for the server-lifetime persistent
+/// H.264 NVDEC decoder (21 NV12 DPB surfaces at 4096×2176 coded height plus post-processing
+/// output and crop pitch buffers at the 4096×2160 primary tier ≈ 350 MiB measured, with margin for
+/// driver allocations).
+pub(super) const NVDEC_TRANSIENT_HEADROOM_BYTES: u64 = 384 << 20;
 
 fn contract_declares_nvenc_video(contract: &crate::model::PreparedContract) -> bool {
     contract.graphs.iter().any(|graph| {
@@ -9505,7 +9507,7 @@ Threads:\t48
             (64 << 20) + HEADROOM_BYTES
         );
 
-        // Video-input core reserves 256 MiB for NVDEC DPB surfaces.
+        // Video-input core reserves 384 MiB for the persistent NVDEC decoder.
         contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
             feature_token: 248_056,
             video_feature_token: Some(248_057),
