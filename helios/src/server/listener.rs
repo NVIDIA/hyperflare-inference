@@ -390,15 +390,15 @@ impl Listener for HttpListener {
 }
 
 /// Replays bytes already read during bounded HTTP/1.1 vs HTTP/2 protocol detection
-/// before delegating subsequent reads and all writes to the underlying `TrackedStream`.
-struct PrefixedStream {
+/// before delegating subsequent reads and all writes to the underlying stream.
+struct PrefixedStream<S = TrackedStream> {
     prefix: [u8; H2_PREFACE.len()],
     offset: usize,
     len: usize,
-    inner: TrackedStream,
+    inner: S,
 }
 
-impl AsyncRead for PrefixedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -415,7 +415,7 @@ impl AsyncRead for PrefixedStream {
     }
 }
 
-impl AsyncWrite for PrefixedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -448,11 +448,11 @@ impl AsyncWrite for PrefixedStream {
 /// Reads initial bytes up to the 24-byte HTTP/2 prior-knowledge preface within `timeout`
 /// so 0-byte or partial-preface stalled sockets cannot bypass `header_read_timeout` while
 /// `hyper_util::server::conn::auto` waits to detect HTTP/1.1 vs HTTP/2.
-async fn read_protocol_preface(
-    mut stream: TrackedStream,
+async fn read_protocol_preface<S: AsyncRead + Unpin>(
+    mut stream: S,
     timeout: Duration,
     close_rx: &mut watch::Receiver<()>,
-) -> Option<PrefixedStream> {
+) -> Option<PrefixedStream<S>> {
     if close_rx.has_changed().unwrap_or(true) {
         return None;
     }
@@ -504,7 +504,6 @@ where
     let mut shutdown = std::pin::pin!(shutdown);
     let header_read_timeout = listener.header_read_timeout;
     let shutdown_grace = listener.shutdown_grace;
-    let log_to_stderr = listener.log_to_stderr;
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -516,7 +515,7 @@ where
         .keep_alive_interval(listener.http2_keep_alive_interval)
         .keep_alive_timeout(listener.http2_keep_alive_timeout);
     loop {
-        let (stream, peer) = tokio::select! {
+        let (stream, _) = tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => accepted,
         };
@@ -536,15 +535,7 @@ where
                 _ = conn.as_mut() => {}
                 _ = close_rx.changed() => {
                     conn.as_mut().graceful_shutdown();
-                    if tokio::time::timeout(shutdown_grace, conn.as_mut())
-                        .await
-                        .is_err()
-                        && log_to_stderr
-                    {
-                        eprintln!(
-                            "closing HTTP connection to {peer} during shutdown: did not drain within {shutdown_grace:?}"
-                        );
-                    }
+                    let _ = tokio::time::timeout(shutdown_grace, conn.as_mut()).await;
                 }
             }
         });
@@ -1009,6 +1000,63 @@ mod tests {
                 read_protocol_preface(stream, HEADER_READ_TIMEOUT, &mut close_rx)
                     .await
                     .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_wins_biased_select_after_partial_preface_read() {
+        struct StagedPrefaceStream {
+            first_sent: bool,
+            rest_sent: bool,
+            release_rest: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl AsyncRead for StagedPrefaceStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.first_sent {
+                    self.first_sent = true;
+                    buf.put_slice(&H2_PREFACE[..4]);
+                    return Poll::Ready(Ok(()));
+                }
+                if !self.release_rest.load(std::sync::atomic::Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                if !self.rest_sent {
+                    self.rest_sent = true;
+                    buf.put_slice(&H2_PREFACE[4..]);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for _ in 0..16 {
+            let release_rest = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stream = StagedPrefaceStream {
+                first_sent: false,
+                rest_sent: false,
+                release_rest: release_rest.clone(),
+            };
+            let (close_tx, mut close_rx) = watch::channel(());
+            let mut preface = std::pin::pin!(read_protocol_preface(
+                stream,
+                HEADER_READ_TIMEOUT,
+                &mut close_rx,
+            ));
+            assert!(
+                futures_util::poll!(preface.as_mut()).is_pending(),
+                "partial HTTP/2 preface must advance past the entry guard and park in select"
+            );
+            // Make both the remaining preface bytes and shutdown ready before the next poll.
+            release_rest.store(true, std::sync::atomic::Ordering::Release);
+            close_tx.send(()).unwrap();
+            assert!(
+                preface.await.is_none(),
+                "shutdown must preempt a ready socket read after partial preface progress"
             );
         }
     }
