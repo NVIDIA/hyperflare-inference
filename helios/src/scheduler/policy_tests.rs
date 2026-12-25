@@ -16059,3 +16059,73 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
     );
     s.cancel(po).unwrap();
 }
+
+#[test]
+fn post_ttl_prefill_spike_keeps_large_chunk_selected_over_split_chunks() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 32_768,
+            prefill_chunk_size: 8192,
+            pages: 512,
+            snapshots: 16,
+        },
+        &[4096, 8192],
+        &[],
+        false,
+        |cap| if cap == 8192 { 550 * MS } else { 300 * MS },
+        |_| MS,
+    );
+    let ttl = s.policy.estimate_ttl_ns;
+    let step_8192 = ScheduledStep {
+        kind: GraphKind::Prefill,
+        batch_capacity: 1,
+        draft_tokens: 0,
+        token_capacity: 8192,
+        packed_token_capacity: 0,
+        mixed: None,
+        requires_feedback: false,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            tokens: 8192,
+            start_position: 0,
+        }],
+    };
+    let step_4096 = ScheduledStep {
+        token_capacity: 4096,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            tokens: 4096,
+            start_position: 0,
+        }],
+        ..step_8192.clone()
+    };
+
+    let timing = |ns: u64| {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None, grammar_wait_ns: None }
+    };
+
+    // Establish confirmed baselines for p4096 (300 ms) and p8192 (550 ms).
+    s.costs.advance_to(1_000, ttl);
+    for _ in 0..3 {
+        s.costs.observe(&step_4096, timing(300 * MS));
+        s.costs.observe(&step_8192, timing(550 * MS));
+    }
+
+    // After > ttl_ns idle, an isolated 1,192 ms spike on p8192 (> 2x p4096) must not lock out
+    // Prefill(8192) in favor of two Prefill(4096) launches on the next 16K prompt.
+    s.costs.advance_to(ttl + 5_000, ttl);
+    s.costs.observe(&step_8192, timing(1192 * MS));
+
+    let req = add(&mut s, 1, 16_384, 16);
+    initialize(&mut s, req);
+    let planned = s.plan().unwrap();
+    assert_eq!(
+        (planned.kind, planned.token_capacity),
+        (GraphKind::Prefill, 8192),
+        "single post-TTL outlier spike must not lock out Prefill(8192) for 2x Prefill(4096)"
+    );
+}
