@@ -12,7 +12,7 @@ fn pool(address: &str) -> PoolOptions {
 #[test]
 fn startup_fails_and_releases_registration_when_a_rank_rejects_the_pool() {
     use flare_selene::pool::{Budget, PoolBuilder};
-    use flare_selene::testing::{TrackingRegistrar, geometry};
+    use flare_selene::testing::{TrackingRegistrar, geometry, unbacked_shm_host_bytes};
     use std::sync::Arc;
 
     let mut manager = selene_manager::testing::Manager::new();
@@ -32,8 +32,11 @@ fn startup_fails_and_releases_registration_when_a_rank_rejects_the_pool() {
                     gpu_uuids: vec![[1; 16]],
                     registration_context: 0,
                     budget: Budget {
-                        host: Ok(if local_approved { u64::MAX } else { 0 }),
-                        devices: vec![(u64::MAX, false), (u64::MAX, true)],
+                        host: Ok(u64::MAX),
+                        devices: vec![
+                            (if local_approved { u64::MAX } else { 1 }, false),
+                            (u64::MAX, true),
+                        ],
                     },
                     peers: None,
                     disk: false,
@@ -58,7 +61,7 @@ fn startup_fails_and_releases_registration_when_a_rank_rejects_the_pool() {
             reason.contains(if local_approved {
                 "a rank could not attach"
             } else {
-                "host budget has 0 bytes left"
+                "budget has 1 bytes left"
             }),
             "{reason}"
         );
@@ -67,6 +70,45 @@ fn startup_fails_and_releases_registration_when_a_rank_rejects_the_pool() {
             *registrar.drops.lock().unwrap(),
             if local_approved { 2 } else { 0 }
         );
+    }
+
+    if unbacked_shm_host_bytes(&manager.shm_directory()) == 0 {
+        let options = pool(&manager.address());
+        let geometry = vec![geometry(64, &[("kv", 4096)], 4096)];
+        let registrar = Arc::new(TrackingRegistrar::default());
+        let mut startup = Startup::default();
+        let mut agreed = false;
+        let reason = startup
+            .start_pool(
+                PoolBuilder {
+                    options: &options,
+                    identity: [3; 32],
+                    geometry: &geometry,
+                    gpu_uuids: vec![[1; 16]],
+                    registration_context: 0,
+                    budget: Budget {
+                        host: Ok(0),
+                        devices: vec![(u64::MAX, false), (u64::MAX, true)],
+                    },
+                    peers: None,
+                    disk: false,
+                },
+                registrar.clone(),
+                |approved| {
+                    agreed = true;
+                    assert!(approved);
+                    assert_eq!(registrar.calls.lock().unwrap().len(), 2);
+                    assert_eq!(*registrar.drops.lock().unwrap(), 0);
+                    Ok(false)
+                },
+            )
+            .err()
+            .expect("a peer rejection must fail startup")
+            .to_string();
+        assert!(agreed);
+        assert!(reason.contains("a rank could not attach"), "{reason}");
+        assert!(reason.contains("remove --prefix-cache-pool"), "{reason}");
+        assert_eq!(*registrar.drops.lock().unwrap(), 2);
     }
 }
 

@@ -256,12 +256,14 @@ impl PreparedPool {
         Ok(Budget::costs(
             self.registered_regions()
                 .iter()
-                .map(|region| region.bytes as u64),
+                .map(|region| (region.bytes as u64, region.backed_bytes)),
         )?)
     }
     pub fn summary(&self) -> Result<String> {
         let (host, device) = self.registration_costs()?;
-        Ok(format!("{host} host bytes · {device} device bytes per GPU"))
+        Ok(format!(
+            "{host} additional host bytes · {device} device bytes per GPU"
+        ))
     }
     fn registered_regions(&self) -> &[RegisteredRegion] {
         match (&self.client, &self.agent) {
