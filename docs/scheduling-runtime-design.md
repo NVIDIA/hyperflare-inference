@@ -362,10 +362,12 @@ medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`
 `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
 for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
 by relative-error NNLS while requiring a positive base cost (`theta_0 + theta_1 > 0`)
-that accounts for at least 25% of the fitted duration at the shallowest observed
-positive-fill context position (`theta_2 * pos_h_at_min_ctx <= 3 * (theta_0 + theta_1 * pos_u_at_min_ctx)`,
-excluding degenerate context-dominated fits that collapse `start_position == 0`
-durations and retained full-chunk baselines toward `1 ns`):
+and solving the constrained cone `theta_2 * pos_h_at_min_ctx <= 3 * (theta_0 + theta_1 * pos_u_at_min_ctx)`
+(including its active boundary across `(theta_0, theta_1)` subsets) so base cost
+accounts for at least 25% of fitted duration at the shallowest observed
+positive-fill context position without collapsing deep-context-only fits to a
+constant predictor or collapsing `start_position == 0` predictions and retained
+full-chunk baselines toward `1 ns`:
 narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
 floor base cost for `u > pos_u_max` at `pos_t_at_umax * min(u / pos_u_max, 4)`
 and, without a `zero_fill` observation, floor base cost for `u < pos_u_min` at
@@ -383,7 +385,7 @@ above it (floored at the fitted base cost at `pos_u_max` for monotonicity);
 decode-only `MIXED` uses `theta_0` only when anchored
 by `zero_fill` with `theta_0 > 0` (else `t_at_umin`, and zero-fill-only entries
 keep `work > 0` at `0`); capacities without observations in at least two distinct
-context strata borrow `theta_2 / peer_capacity` from the largest fresh strictly
+context strata spanning at least 4096 tokens borrow `theta_2 / peer_capacity` from the largest fresh strictly
 larger peer of the same kind (falling back from `TERMINAL_PREFILL` to `PREFILL`,
 and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 (`estimate_ttl_ns`), remain usable for ranking and normalizers, and clear/replace
