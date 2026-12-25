@@ -953,12 +953,15 @@ impl IncomingDiffusion {
             return false;
         }
         *guard = Some(error.clone());
+        // Outcome transitions may acquire the queue lock; never hold the
+        // failure mutex across that transition.
+        drop(guard);
         let won = self.outcome.fail();
         if !won {
+            let mut guard = self.failure.lock().unwrap_or_else(|e| e.into_inner());
             *guard = None;
             return false;
         }
-        drop(guard);
         self.emit(DiffusionEvent::Error(error));
         true
     }
@@ -2286,20 +2289,29 @@ impl DiffusionWorker {
             return Ok(self.commit_sleep_outcome(level, local, peer, transition));
         }
         let metrics = self.metrics.clone();
-        let mut _sleep_guard = super::runtime::ProducerSleepGuard::new(metrics.as_ref());
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
-            ));
-        }
-        controller.validate(level)?;
-        let started = Instant::now();
-        // Close direct request admission atomically with the enqueue lock before draining so
-        // every request accepted before cutoff completes and no new work can enter during drain.
+        let _sleep_guard = super::runtime::ProducerSleepGuard::new(metrics.as_ref());
+        // Close direct request admission atomically with the enqueue lock before validation and
+        // draining so every request accepted before cutoff completes and no new work can enter.
         // Admission stays closed by default on fatal errors or panics and reopens only on an
         // explicit recoverable rejection or successful rollback.
         let admission_pause = AdmissionPauseGuard::pause(self.admission_gate.clone());
+        let validation = (|| -> Result<()> {
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
+            controller.validate(level)
+        })();
+        if let Err(error) = validation {
+            if matches!(error, Error::Admission(_)) {
+                admission_pause.reopen();
+                _sleep_guard.reopen();
+            }
+            return Err(error);
+        }
+        let started = Instant::now();
         let drain_result: Result<()> = (|| {
             if self.drain_incoming().is_break() {
                 return Err(Error::admission(
@@ -2376,6 +2388,7 @@ impl DiffusionWorker {
         if let Err(err) = drain_result {
             if matches!(err, Error::Admission(_)) {
                 admission_pause.reopen();
+                _sleep_guard.reopen();
             }
             return Err(err);
         }
@@ -2386,6 +2399,7 @@ impl DiffusionWorker {
                 if matches!(err, Error::Admission(_)) {
                     transition.rollback();
                     admission_pause.reopen();
+                    _sleep_guard.reopen();
                 }
                 return Err(err);
             }
@@ -2414,11 +2428,11 @@ impl DiffusionWorker {
                     }
                     transition.rollback();
                     admission_pause.reopen();
+                    _sleep_guard.reopen();
                 }
                 return Err(err);
             }
         };
-        _sleep_guard.commit();
         Ok(self.commit_sleep_outcome(level, local, peer, transition))
     }
 
@@ -5522,6 +5536,7 @@ pub(crate) mod tests {
                     ExecutionError::Completion,
                     "completion before failure",
                 )));
+                assert!(generation.failure.lock().unwrap().is_none());
                 generation.cancel();
                 assert!(matches!(
                     generation.events.try_recv(),
@@ -5532,6 +5547,46 @@ pub(crate) mod tests {
                 assert_terminal_counts(&metrics, 1, 0, 0);
             }
         }
+    }
+
+    #[test]
+    fn diffusion_fail_releases_failure_mutex_before_queue_transition() {
+        let (incoming, mut generation, metrics) = diffusion_outcome_pair();
+        let failure = incoming.failure.clone();
+        let queue_guard = metrics.lock_queue();
+        let worker = std::thread::spawn(move || {
+            let won = incoming.fail(Error::execution(
+                ExecutionError::Completion,
+                "failure while queue is locked",
+            ));
+            (incoming, won)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let published = loop {
+            match failure.try_lock() {
+                Ok(guard) if guard.is_some() => break true,
+                Ok(_) => {}
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    panic!("failure mutex poisoned: {error}")
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(queue_guard);
+        let (incoming, won) = worker.join().unwrap();
+        let event = generation.events.try_recv();
+        drop(generation);
+        drop(incoming);
+
+        assert!(published, "failure mutex remained held while the queue transition was blocked");
+        assert!(won, "failure transition did not win");
+        assert!(matches!(event, Ok(DiffusionEvent::Error(_))));
+        assert_terminal_counts(&metrics, 0, 0, 1);
     }
 
     #[test]
@@ -6057,6 +6112,8 @@ pub(crate) mod tests {
             );
             assert_eq!(controller.sleep_calls.load(Ordering::Acquire), 0);
             assert!(runtime.healthy());
+            assert!(runtime.admission_gate.lock().unwrap().accepting);
+            assert!(runtime.metrics.lock_producer_gate().accepting);
             assert!(runtime.close().drained);
         }
 
@@ -6237,6 +6294,7 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert!(matches!(err, Error::Execution(_)));
             assert!(!runtime.healthy());
+            assert!(!runtime.metrics.lock_producer_gate().accepting);
             let shutdown = runtime.close();
             assert!(shutdown.error.is_some());
         }
@@ -6391,6 +6449,7 @@ pub(crate) mod tests {
             // Must already be unhealthy and keep admission closed at the instant the caller receives the reply.
             assert!(!runtime.healthy());
             assert!(!runtime.admission_gate.lock().unwrap().accepting);
+            assert!(!runtime.metrics.lock_producer_gate().accepting);
             assert!(runtime.sleep_or_transitioning());
             let shutdown = runtime.close();
             assert!(shutdown.error.is_some());

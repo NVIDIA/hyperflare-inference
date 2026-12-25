@@ -180,6 +180,14 @@ impl Fixture {
 
     fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         let manifest = crate::model::testing::manifest(&self.config);
+        self.worker_with_manifest(receiver, manifest)
+    }
+
+    fn worker_with_manifest(
+        &self,
+        receiver: mpsc::Receiver<WorkerMessage>,
+        manifest: ExecutionManifest,
+    ) -> Worker<'_> {
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
             self.config.limits,
@@ -204,7 +212,7 @@ impl Fixture {
             4,
         );
         worker.inputs = Some(
-            crate::model::Inputs::new(&self.config, &crate::model::testing::manifest(&self.config))
+            crate::model::Inputs::new(&self.config, &manifest)
                 .unwrap(),
         );
         worker
@@ -1589,6 +1597,223 @@ fn all_lanes_validate_before_scheduler_or_observation_mutation() {
         .unwrap();
     assert_eq!(worker.scheduler.completed(), Fence(1));
     assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(1000));
+}
+
+#[test]
+fn post_commit_completion_error_preserves_live_deltas_for_both_publication_modes() {
+    for defer_publication in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
+        let mut scored_graph = fixture
+            .config
+            .contract
+            .graphs
+            .iter()
+            .find(|graph| {
+                graph.kind == crate::model::contract::GraphOperation::Prefill
+                    && graph.graph == "Prefill-1-1"
+            })
+            .unwrap()
+            .clone();
+        scored_graph.graph = "ScoredPrefill-1-64".into();
+        scored_graph.kind = crate::model::contract::GraphOperation::ScoredPrefill;
+        scored_graph
+            .inputs
+            .push(crate::model::contract::ValueBinding {
+                buffer: "prompt_target_tokens".into(),
+                source: crate::model::contract::ValueSource::PromptTargetToken,
+                indexing: crate::model::contract::InputIndexing::PackedToken,
+                value_offset: 0,
+                padding: -1,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        scored_graph.outputs = vec![
+            crate::model::contract::OutputBinding {
+                buffer: "completion_records".into(),
+                kind: crate::model::contract::OutputKind::TextTokens,
+                rate_hz: 0,
+                default_variant: false,
+            },
+            crate::model::contract::OutputBinding {
+                buffer: "completion_logprobs".into(),
+                kind: crate::model::contract::OutputKind::Logprobs,
+                rate_hz: 0,
+                default_variant: false,
+            },
+            crate::model::contract::OutputBinding {
+                buffer: "prompt_logprobs".into(),
+                kind: crate::model::contract::OutputKind::PromptLogprobs,
+                rate_hz: 0,
+                default_variant: false,
+            },
+        ];
+        fixture.config.contract.graphs.push(scored_graph);
+
+        let mut scored_manifest = crate::model::testing::manifest(&fixture.config);
+        let prompt_cap = fixture.config.limits.prefill_chunk_size;
+        let next_addr = scored_manifest
+            .buffers
+            .iter()
+            .map(|buffer| buffer.address + buffer.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(8);
+        let target_buf = scored_manifest
+            .buffers
+            .iter_mut()
+            .find(|buffer| buffer.name == "prompt_target_tokens")
+            .unwrap();
+        target_buf.dtype = crate::execution::Dtype::Int32;
+        target_buf.nbytes = prompt_cap * 4;
+        for graph in &mut scored_manifest.graphs {
+            if graph.kind == GraphKind::ScoredPrefill {
+                graph.token_capacity = prompt_cap;
+                if let Some(binding) = graph
+                    .input_bindings
+                    .iter_mut()
+                    .find(|binding| binding.buffer_name == "prompt_target_tokens")
+                {
+                    binding.nbytes = prompt_cap * 4;
+                }
+            }
+        }
+        scored_manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "prompt_logprobs".into(),
+            address: next_addr,
+            nbytes: 2 * prompt_cap * crate::execution::PROMPT_FIELDS * 4,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![2, prompt_cap, crate::execution::PROMPT_FIELDS],
+            strides: vec![
+                prompt_cap * crate::execution::PROMPT_FIELDS,
+                crate::execution::PROMPT_FIELDS,
+                1,
+            ],
+        });
+        for (index, graph) in scored_manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        scored_manifest.validate().unwrap();
+        fixture.config.contract.validate(&scored_manifest).unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 8);
+        incoming.prompt.prompt_logprobs = true;
+        incoming.prompt_score_end = incoming.prompt.tokens.len();
+        sender
+            .send(WorkerMessage::Text(vec![incoming]))
+            .unwrap();
+        let mut worker = fixture.worker_with_manifest(receiver, scored_manifest);
+        worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        let step = planned(&mut worker, GraphKind::ScoredPrefill, 2);
+        let frame = completion(&worker, &step, 2, None);
+        let error = if defer_publication {
+            worker.complete_deferred(GraphKind::ScoredPrefill, frame)
+        } else {
+            worker.complete(GraphKind::ScoredPrefill, frame)
+        }
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("scored prefill lacks results"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(worker.scheduler.completed(), Fence(2));
+        let expected = step.lanes[0].tokens as u64;
+        assert!(expected > 0);
+
+        if defer_publication {
+            assert_eq!(worker.pending_live_prefill, expected);
+            assert_eq!(worker.pending_live_decode, 0);
+            worker.publish_telemetry();
+        }
+        let snapshot = fixture.metrics.snapshot(false);
+        assert_eq!(snapshot.live_prefill_tokens, expected);
+        assert_eq!(snapshot.live_decode_tokens, 0);
+        worker.publish_telemetry();
+        assert_eq!(
+            fixture.metrics.snapshot(false).live_prefill_tokens,
+            expected,
+            "live prefill delta was counted more than once"
+        );
+    }
+}
+
+#[test]
+fn post_commit_decode_error_preserves_live_decode_for_both_publication_modes() {
+    for defer_publication in [false, true] {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            true,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0, ids.end], 16);
+        incoming.prompt.tml_guard = Some(guard);
+        sender
+            .send(WorkerMessage::Text(vec![incoming]))
+            .unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let prefill_baseline = fixture.metrics.snapshot(false).live_prefill_tokens;
+        assert!(prefill_baseline > 0);
+
+        let handle = worker.active[0].as_ref().unwrap().request;
+        worker.active[handle.slot as usize]
+            .as_mut()
+            .unwrap()
+            .incoming
+            .prompt
+            .data
+            .positions
+            .pop()
+            .unwrap();
+
+        let step = planned(&mut worker, GraphKind::Decode, 4);
+        let frame = completion(&worker, &step, 4, Some(4));
+        let expected_decode = (frame.records[handle.slot as usize].generated_tokens
+            - worker.scheduler.request(handle).unwrap().generated_tokens as i64) as u64;
+        assert_eq!(expected_decode, 1);
+        let error = if defer_publication {
+            worker.complete_deferred(GraphKind::Decode, frame)
+        } else {
+            worker.complete(GraphKind::Decode, frame)
+        }
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("text continuation metadata does not match its token history"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(worker.scheduler.completed(), Fence(4));
+
+        if defer_publication {
+            assert_eq!(worker.pending_live_prefill, 0);
+            assert_eq!(worker.pending_live_decode, expected_decode);
+            worker.publish_telemetry();
+        }
+        let snapshot = fixture.metrics.snapshot(false);
+        assert_eq!(snapshot.live_prefill_tokens, prefill_baseline);
+        assert_eq!(snapshot.live_decode_tokens, expected_decode);
+        worker.publish_telemetry();
+        let final_snapshot = fixture.metrics.snapshot(false);
+        assert_eq!(
+            final_snapshot.live_decode_tokens,
+            expected_decode,
+            "live decode delta was counted more than once"
+        );
+        assert_eq!(final_snapshot.live_prefill_tokens, prefill_baseline);
+    }
 }
 
 #[test]
@@ -7575,6 +7800,45 @@ fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_co
             "{mapped}"
         );
     }
+}
+
+#[test]
+fn handle_sleep_fatal_error_keeps_producer_gate_closed() {
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+
+    struct FatalSleep;
+    impl SleepController for FatalSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            Err(Error::execution(
+                ExecutionError::Worker,
+                "injected fatal sleep failure",
+            ))
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            unreachable!("wake is not called by this test")
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(FatalSleep));
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let error = worker
+        .handle_sleep_inner(
+            &mut executor,
+            SleepLevel::Level1,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::Execution(_)));
+    assert!(!worker.metrics.lock_producer_gate().accepting);
 }
 
 #[test]

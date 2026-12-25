@@ -2016,30 +2016,27 @@ pub(super) fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics
     Ok(())
 }
 
-/// Keeps producer admission paused for the duration of a sleep attempt unless
-/// the attempt commits. Recoverable errors reopen it during unwinding.
+/// Keeps producer admission paused for the duration of a sleep attempt.
+/// Dropping the guard never reopens admission: committed sleeps remain paused
+/// until wake, and fatal errors or panics fail closed. Recoverable admission
+/// rollbacks must explicitly reopen it.
 pub(super) struct ProducerSleepGuard<'a> {
     metrics: &'a super::metrics::Metrics,
-    committed: bool,
 }
 
 impl<'a> ProducerSleepGuard<'a> {
     pub(super) fn new(metrics: &'a super::metrics::Metrics) -> Self {
         metrics.pause_producer_gate();
-        Self { metrics, committed: false }
+        Self { metrics }
     }
 
-    pub(super) fn commit(&mut self) {
-        self.committed = true;
+    pub(super) fn reopen(self) {
+        self.metrics.reopen_producer_gate();
     }
 }
 
 impl Drop for ProducerSleepGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.metrics.reopen_producer_gate();
-        }
-    }
+    fn drop(&mut self) {}
 }
 
 struct SleepTransitionGuard<'a>(Option<&'a AtomicBool>);
@@ -4322,15 +4319,24 @@ impl<'a> Worker<'a> {
             });
         }
         let metrics = self.metrics;
-        let mut _sleep_guard = ProducerSleepGuard::new(metrics);
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
-            ));
+        let _sleep_guard = ProducerSleepGuard::new(metrics);
+        let validation = (|| -> Result<()> {
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
+            controller.validate(level)
+        })();
+        if let Err(error) = validation {
+            if matches!(error, Error::Admission(_)) {
+                _sleep_guard.reopen();
+            }
+            return Err(error);
         }
-        controller.validate(level)?;
         let started = std::time::Instant::now();
+        let reset = (|| -> Result<crate::execution::CacheResetReport> {
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
         while !self.pending.is_empty()
             || !self.parked.is_empty()
@@ -4500,8 +4506,27 @@ impl<'a> Worker<'a> {
         }
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
+        Ok(reset)
+        })();
+        let reset = match reset {
+            Ok(reset) => reset,
+            Err(error) => {
+                if matches!(error, Error::Admission(_)) {
+                    _sleep_guard.reopen();
+                }
+                return Err(error);
+            }
+        };
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.sleep_peers(level, timeout)?;
+        let peer = match executor.sleep_peers(level, timeout) {
+            Ok(peer) => peer,
+            Err(error) => {
+                if matches!(error, Error::Admission(_)) {
+                    _sleep_guard.reopen();
+                }
+                return Err(error);
+            }
+        };
         let local = match controller.sleep(level) {
             Ok(local) => local,
             Err(err) => {
@@ -4530,6 +4555,9 @@ impl<'a> Worker<'a> {
                         ));
                     }
                 }
+                if matches!(err, Error::Admission(_)) {
+                    _sleep_guard.reopen();
+                }
                 return Err(err);
             }
         };
@@ -4549,7 +4577,6 @@ impl<'a> Worker<'a> {
             kept_mapped_bytes,
             host_backup_bytes,
         });
-        _sleep_guard.commit();
         Ok(SleepReport {
             level: level.as_u8(),
             reclaimed_bytes,
@@ -6322,6 +6349,7 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        let result = (|| -> Result<()> {
         if let Some(audio_variant) = audio_variant
             && !pending_audio_chunks.is_empty()
         {
@@ -6932,6 +6960,8 @@ impl<'a> Worker<'a> {
                 one_shot_mask,
             )?;
         }
+        Ok(())
+        })();
         if defer_publication {
             let _transition = self.metrics.transition();
             self.pending_live_prefill = self.pending_live_prefill.saturating_add(live_prefill);
@@ -6945,7 +6975,7 @@ impl<'a> Worker<'a> {
                 self.scheduler.request_capacity(),
             );
         }
-        Ok(())
+        result
     }
 
     fn publish(&mut self) -> Result<bool> {
@@ -9123,19 +9153,29 @@ mod tests {
     use crate::scheduler::SchedulerCapabilities;
 
     #[test]
-    fn producer_sleep_guard_reopens_only_uncommitted_drop() {
+    fn producer_sleep_guard_fails_closed_and_reopens_only_explicitly() {
         let metrics = super::super::metrics::Metrics::new(0, 0, 0, 16);
         {
-            let mut guard = ProducerSleepGuard::new(&metrics);
+            let _guard = ProducerSleepGuard::new(&metrics);
             assert!(!metrics.lock_producer_gate().accepting);
-            guard.commit();
         }
         assert!(!metrics.lock_producer_gate().accepting);
-        metrics.reopen_producer_gate();
         {
-            let _guard = ProducerSleepGuard::new(&metrics);
+            let guard = ProducerSleepGuard::new(&metrics);
+            guard.reopen();
         }
         assert!(metrics.lock_producer_gate().accepting);
+    }
+
+    #[test]
+    fn producer_sleep_guard_stays_closed_on_panic() {
+        let metrics = super::super::metrics::Metrics::new(0, 0, 0, 16);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ProducerSleepGuard::new(&metrics);
+            panic!("sleep panic");
+        }));
+        assert!(result.is_err());
+        assert!(!metrics.lock_producer_gate().accepting);
     }
 
     #[test]

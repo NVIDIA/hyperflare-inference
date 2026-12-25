@@ -508,7 +508,7 @@ pub fn gibibytes(bytes: u64) -> String {
 }
 
 /// Weight bandwidth as `N GB/s`, or a dash when the core declares no decode weight bytes.
-pub fn weight_bandwidth(s: &Snapshot, r: Rates) -> String {
+pub fn weight_bandwidth(s: Snapshot, r: Rates) -> String {
     if s.decode_weight_bytes == 0 {
         "—".into()
     } else {
@@ -517,7 +517,7 @@ pub fn weight_bandwidth(s: &Snapshot, r: Rates) -> String {
 }
 
 /// Muted summary line of cached, free, and total KV capacity in tokens.
-pub fn kv_cache_lines(s: &Snapshot) -> [Line<'static>; 1] {
+pub fn kv_cache_lines(s: Snapshot) -> [Line<'static>; 1] {
     [
         // Line::from(format!(
         //     " KV PAGES {} cached / {} free / {} total",
@@ -581,7 +581,7 @@ fn render_overview(
         .acceptance
         .map_or_else(|| "—".into(), |v| format!("{v:.2}"));
     let depth = r.depth.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-    let [kv_tokens] = kv_cache_lines(s);
+    let [kv_tokens] = kv_cache_lines(history.snapshot.clone());
     if area.width < 64 || area.height < 22 {
         let mut lines = vec![
             Line::from(format!(" Prefill      {} tok/s", rate(r.prefill))),
@@ -589,7 +589,10 @@ fn render_overview(
             Line::from(format!(" Verify       {} steps/s", rate(r.verify))),
             Line::from(format!(" Acceptance   {acceptance} drafts/round")),
             Line::from(format!(" Verify depth {depth} drafts/step")),
-            Line::from(format!(" Weights      {}", weight_bandwidth(s, r))),
+            Line::from(format!(
+                " Weights      {}",
+                weight_bandwidth(history.snapshot.clone(), r)
+            )),
             Line::from(format!(" Active {}  Queued {}", s.active, s.pending)),
             kv_tokens,
         ];
