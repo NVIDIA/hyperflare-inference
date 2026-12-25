@@ -110,11 +110,6 @@ fn component_matches_root(component: &std::ffi::OsStr, expected: &str) -> bool {
         .is_some_and(|name| names_match(name, expected))
 }
 
-fn has_parent_dir(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::ParentDir))
-}
-
 fn real_transport_root_chain(parent: &Path) -> io::Result<Option<PathBuf>> {
     let mut current = strip_trailing_separators(parent);
     for component in ROOT {
@@ -130,9 +125,6 @@ fn real_transport_root_chain(parent: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
-    if has_parent_dir(parent) {
-        return Ok(None);
-    }
     match fs::metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Ok(None),
@@ -143,14 +135,12 @@ fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn is_real_transport_root(root: &Path) -> io::Result<bool> {
-    if has_parent_dir(root) {
-        return Ok(false);
-    }
     let clean = strip_trailing_separators(root);
-    // When called with a standard `<parent>/transport/hub/v1` root, verify
+    // Require the standard `<parent>/transport/hub/v1` suffix and verify
     // `transport`, `transport/hub`, and `transport/hub/v1` in ancestor-first
-    // order so symlinked intermediate directories are rejected before touching
-    // leaf paths.
+    // order so symlinked intermediate directories and suffix `..` traversals
+    // are rejected before touching leaf paths, while valid `..`-containing
+    // parent paths remain accepted.
     if let Some(v1_name) = clean.file_name()
         && component_matches_root(v1_name, ROOT[2])
         && let Some(hub) = clean.parent()
@@ -163,11 +153,7 @@ fn is_real_transport_root(root: &Path) -> io::Result<bool> {
     {
         return Ok(real_transport_root_chain(parent)?.is_some());
     }
-    match fs::symlink_metadata(&clean) {
-        Ok(metadata) => Ok(metadata.is_dir()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
+    Ok(false)
 }
 
 #[cfg(unix)]
@@ -1898,6 +1884,10 @@ fn valid_legacy_repo_segment(segment: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+fn ends_with_git_suffix(name: &str) -> bool {
+    name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".git")
+}
+
 fn is_legacy_repo_dir(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix("models--")
@@ -1906,13 +1896,13 @@ fn is_legacy_repo_dir(name: &str) -> bool {
     else {
         return false;
     };
-    if valid_legacy_repo_segment(rest) && !rest.to_ascii_lowercase().ends_with(".git") {
+    if valid_legacy_repo_segment(rest) && !ends_with_git_suffix(rest) {
         return true;
     }
     rest.match_indices("--").any(|(index, _)| {
         let owner = &rest[..index];
         let repo = &rest[index + 2..];
-        !repo.to_ascii_lowercase().ends_with(".git")
+        !ends_with_git_suffix(repo)
             && flare_helios::core::schema::is_valid_repository_id(&format!("{owner}/{repo}"))
     })
 }
@@ -3857,16 +3847,55 @@ mod adoption_tests {
         fs::create_dir_all(root.join("repos")).unwrap();
         fs::write(root.join("version"), VERSION).unwrap();
 
-        // Parent-dir traversal components (`..`) are rejected by transport-root checks.
+        // Valid `..`-containing parent directories remain accepted while non-standard
+        // roots and suffix traversals (`..`, `../v1`, `transport/hub/../hub/v1`) are rejected.
         assert!(real_transport_root(&parent).unwrap().is_some());
         assert!(is_real_transport_root(&root).unwrap());
+        assert!(!is_real_transport_root(&parent).unwrap());
         assert!(!is_real_transport_root(&root.join("..")).unwrap());
         assert!(!is_real_transport_root(&root.join("../v1")).unwrap());
+        assert!(!is_real_transport_root(&parent.join("transport/hub/../hub/v1")).unwrap());
+        let sibling = temporary.path().join("sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let dotdot_parent = sibling.join("../cache");
+        let dotdot_root = super::root(&dotdot_parent);
+        assert!(real_transport_root(&dotdot_parent).unwrap().is_some());
+        assert!(is_real_transport_root(&dotdot_root).unwrap());
         assert!(
             real_transport_root(&parent.join("transport/.."))
                 .unwrap()
-                .is_none()
+                .is_some()
         );
+        let dotdot_models = temporary.path().join("models-dotdot");
+        let dotdot_inspection = inspect(&dotdot_parent, &dotdot_models).unwrap();
+        assert!(dotdot_inspection.transport.present);
+        assert_eq!(dotdot_inspection.transport.marker, "valid");
+
+        // `reclaim_installed` and `reclaim` operate normally through a `..`-containing parent.
+        let scope_dotdot = "d".repeat(64);
+        let blobs_dd = root.join("blobs").join(&scope_dotdot);
+        let blob_dd = blobs_dd.join("etag-dd");
+        let snap_dd = root
+            .join("repos")
+            .join(&scope_dotdot)
+            .join("models--o--dd/snapshots/commit-dd/payload");
+        fs::create_dir_all(&blobs_dd).unwrap();
+        fs::create_dir_all(snap_dd.parent().unwrap()).unwrap();
+        fs::write(&blob_dd, b"dotdot-installed").unwrap();
+        fs::hard_link(&blob_dd, &snap_dd).unwrap();
+        let consumed_dd =
+            reclaim_installed(&dotdot_root, &scope_dotdot, "models--o--dd", "commit-dd").unwrap();
+        assert!(!consumed_dd.deferred);
+        assert_eq!(consumed_dd.complete_files, 1);
+        assert_eq!(consumed_dd.snapshot_files, 1);
+        assert!(!blob_dd.exists());
+        assert!(!snap_dd.exists());
+        let orphan_dd = blobs_dd.join("etag-orphan-dd");
+        fs::write(&orphan_dd, b"dotdot-orphan").unwrap();
+        let reclaimed_dd = reclaim(&dotdot_parent, &dotdot_models).unwrap();
+        assert!(reclaimed_dd.present);
+        assert_eq!(reclaimed_dd.complete_files, 1);
+        assert!(!orphan_dd.exists());
 
         let scope_a = "a".repeat(64);
         let scope_b = "b".repeat(64);
@@ -3923,7 +3952,8 @@ mod adoption_tests {
         fs::create_dir_all(root.join("repos")).unwrap();
         fs::write(root.join("version"), VERSION).unwrap();
 
-        // Symlinked `transport/` bypassed via `../v1` must still be rejected.
+        // Symlinked `transport/` must be rejected whether accessed directly, via `../v1`,
+        // or through a `..`-containing parent path.
         let sym_parent = temporary.path().join("sym-parent");
         let ext_transport = temporary.path().join("ext-transport");
         fs::create_dir_all(ext_transport.join("hub/v1")).unwrap();
@@ -3933,6 +3963,9 @@ mod adoption_tests {
         assert!(!is_real_transport_root(&sym_root).unwrap());
         assert!(!is_real_transport_root(&sym_root.join("../v1")).unwrap());
         assert!(!is_real_transport_root(&sym_root.join("..")).unwrap());
+        let sym_dotdot_parent = parent.join("../sym-parent");
+        assert!(real_transport_root(&sym_dotdot_parent).unwrap().is_none());
+        assert!(!is_real_transport_root(&super::root(&sym_dotdot_parent)).unwrap());
 
         let scope_a = "1".repeat(64);
         let scope_b = "2".repeat(64);
