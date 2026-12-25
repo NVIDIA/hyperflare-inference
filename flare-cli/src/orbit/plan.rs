@@ -105,7 +105,10 @@ pub struct Placement {
 /// A multi-host core yields one member per rank, in rank order, on distinct nodes, each with
 /// one GPU. A single-host core yields one member, rank zero, holding one GPU per
 /// tensor-parallel rank in rank order; a GPU chosen by the planner serves ranks in ascending
-/// index order. The error names the nodes and GPUs that cannot serve and why.
+/// index order. Rejects overflowing rank-plus-reserve byte sums, duplicate pool or candidate
+/// node names, duplicate non-empty candidate agent fingerprints, and disqualifies nodes with
+/// malformed GPU inventories (empty UUID or duplicate NVML index/UUID). The error names the
+/// nodes and GPUs that cannot serve and why.
 pub fn plan(
     needs: &Needs,
     nodes: &[String],
@@ -115,10 +118,12 @@ pub fn plan(
     if needs.rank_bytes.is_empty() {
         return Err("the core has no ranks".into());
     }
+    let mut rank_needs = Vec::with_capacity(needs.rank_bytes.len());
     for (rank, &bytes) in needs.rank_bytes.iter().enumerate() {
-        if bytes.checked_add(needs.reserve_bytes).is_none() {
+        let Some(total) = bytes.checked_add(needs.reserve_bytes) else {
             return Err(format!("rank {rank} device bytes plus reserve overflow u64").into());
-        }
+        };
+        rank_needs.push(total);
     }
     if nodes.len() != statuses.len() {
         return Err(format!(
@@ -140,7 +145,7 @@ pub fn plan(
     }
     let candidates = candidates(nodes, constraints)?;
     validate_candidate_fingerprints(nodes, statuses, &candidates)?;
-    let pool = Pool::new(needs, nodes, statuses);
+    let pool = Pool::new(needs, rank_needs, nodes, statuses);
     if !needs.multi_host {
         return pool.single_host(&candidates, &constraints.gpus);
     }
@@ -245,16 +250,23 @@ fn candidates(nodes: &[String], constraints: &Constraints) -> Result<Vec<usize>,
 /// A core's needs with the pool it is placed on.
 struct Pool<'a> {
     needs: &'a Needs,
+    rank_needs: Vec<u64>,
     nodes: &'a [String],
     statuses: &'a [NodeStatus],
     gpu_validity: Vec<Result<(), String>>,
 }
 
 impl<'a> Pool<'a> {
-    fn new(needs: &'a Needs, nodes: &'a [String], statuses: &'a [NodeStatus]) -> Self {
+    fn new(
+        needs: &'a Needs,
+        rank_needs: Vec<u64>,
+        nodes: &'a [String],
+        statuses: &'a [NodeStatus],
+    ) -> Self {
         let gpu_validity = statuses.iter().map(validate_node_gpus).collect();
         Self {
             needs,
+            rank_needs,
             nodes,
             statuses,
             gpu_validity,
@@ -262,9 +274,7 @@ impl<'a> Pool<'a> {
     }
     /// Free device bytes `rank` needs on its GPU.
     fn need(&self, rank: usize) -> u64 {
-        self.needs.rank_bytes[rank]
-            .checked_add(self.needs.reserve_bytes)
-            .expect("plan validated rank_bytes + reserve_bytes fits in u64")
+        self.rank_needs[rank]
     }
 
     fn holds(&self, node: usize, directory: &str) -> bool {
@@ -565,7 +575,7 @@ impl<'a> Pool<'a> {
                 }
                 Err(NodeGpuError::Unfit(reason)) => reasons.push((node, reason)),
                 Err(NodeGpuError::Workspace(error)) => {
-                    return Err(Box::new(WorkspaceAllocationError(error)));
+                    return Err(Box::new(error));
                 }
             }
         }
@@ -669,7 +679,7 @@ impl<'a> Pool<'a> {
         }
         let needs: Vec<u64> = (0..ranks).map(|rank| self.need(rank)).collect();
         best_set(&free, &needs)
-            .map_err(NodeGpuError::Workspace)?
+            .map_err(|msg| NodeGpuError::Workspace(WorkspaceAllocationError(msg)))?
             .ok_or_else(|| {
                 let wanted = if needs.iter().all(|&n| n == needs[0]) {
                     format!("{} on each GPU", gib(needs[0]))
@@ -735,7 +745,7 @@ fn augment(
 
 enum NodeGpuError {
     Unfit(String),
-    Workspace(String),
+    Workspace(WorkspaceAllocationError),
 }
 
 /// Validate that a node's GPU inventory names distinct NVML indices and distinct non-empty UUIDs.
@@ -1847,15 +1857,20 @@ mod tests {
             ),
         ]);
         let core = needs("gb300", false, 2);
-        let pool_ctx = Pool::new(&core, &nodes, &statuses);
+        let rank_needs: Vec<u64> = core
+            .rank_bytes
+            .iter()
+            .map(|&bytes| bytes + core.reserve_bytes)
+            .collect();
+        let pool_ctx = Pool::new(&core, rank_needs, &nodes, &statuses);
         let mut visited = Vec::new();
         let err = pool_ctx
             .single_host_with(&[0, 1], |node| {
                 visited.push(node);
                 if node == 0 {
-                    Err(NodeGpuError::Workspace(
+                    Err(NodeGpuError::Workspace(WorkspaceAllocationError(
                         "failed to allocate GPU placement workspace".into(),
-                    ))
+                    )))
                 } else {
                     pool_ctx.node_gpus(node, &[])
                 }

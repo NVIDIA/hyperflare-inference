@@ -99,6 +99,10 @@ exclusions through `plan_resolved_core`):
 1. Candidate GPUs must match the core's signed platform hardware revision (falling back to
    compute capability only for cores without a device identity), be unheld, and have free
    memory covering the rank's recorded device bytes plus the core's serving reserve.
+   Placement fails closed on overflowing rank-plus-reserve byte sums, duplicate configured or
+   candidate node names, and distinct candidate names reporting the same non-empty agent
+   fingerprint; nodes reporting empty GPU UUIDs or duplicate NVML indices or UUIDs are
+   disqualified while healthy siblings remain eligible.
 2. Multi-host cores take one GPU per node across `N` nodes; single-host tensor-parallel cores
    take `N` free GPUs on one node (most adjacent indices, lowest on ties, or exact `--gpus`).
 3. With an explicit candidate list (`--nodes`, `--cluster`, or saved `nodes`), list order

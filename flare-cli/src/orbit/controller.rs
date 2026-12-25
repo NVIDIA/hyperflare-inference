@@ -939,6 +939,9 @@ impl Controller {
         if let Some(banner) = banner {
             banner.finish();
         }
+        let node_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let all_indices: Vec<usize> = (0..node_names.len()).collect();
+        plan::validate_candidate_fingerprints(&node_names, &statuses, &all_indices)?;
         let pool_ctx = PoolPlacementContext {
             nodes: &nodes,
             statuses: &statuses,
@@ -3743,7 +3746,7 @@ impl Controller {
         let mut queried_nodes: Vec<Node> = inspected.iter().map(|i| i.node.clone()).collect();
         let mut queried_statuses: Vec<NodeStatus> =
             inspected.iter().map(|i| i.status.clone()).collect();
-        let mut unreachable_peers: Vec<String> = Vec::new();
+        let mut unreachable_peers: BTreeMap<String, String> = BTreeMap::new();
         if !affected_group_ids.is_empty() {
             let inspected_names: std::collections::BTreeSet<&str> =
                 inspected.iter().map(|i| i.node.name.as_str()).collect();
@@ -3765,7 +3768,7 @@ impl Controller {
                             queried_statuses.push(status);
                         }
                         Err(error) => {
-                            unreachable_peers.push(format!("{}: {error}", node.name));
+                            unreachable_peers.insert(node.name, error.to_string());
                         }
                     }
                 }
@@ -3814,10 +3817,11 @@ impl Controller {
                 let unreachable = if unreachable_peers.is_empty() {
                     String::new()
                 } else {
-                    format!(
-                        "; unreachable peer node(s): {}",
-                        unreachable_peers.join("; ")
-                    )
+                    let formatted: Vec<String> = unreachable_peers
+                        .iter()
+                        .map(|(node_name, err)| format!("{node_name}: {err}"))
+                        .collect();
+                    format!("; unreachable peer node(s): {}", formatted.join("; "))
                 };
                 return Err(format!(
                     "cannot verify all ranks of affected running group(s) before stopping: {}{unreachable}",
@@ -4007,6 +4011,17 @@ impl Controller {
         // Validate every affected saved group's effective relaunch candidates against the
         // planner's identity rules before returning dry-run success or sending STOP.
         for (name, saved) in &affected_saved {
+            resolve_launch_pool(&self.orbit, &saved.spec.nodes).map_err(|error| {
+                format!("cannot relaunch saved group {name:?} after update: {error}")
+            })?;
+            for candidate in &saved.spec.nodes {
+                if let Some(peer_err) = unreachable_peers.get(candidate) {
+                    return Err(format!(
+                        "cannot relaunch saved group {name:?} after update: candidate node {candidate} is unreachable: {peer_err}"
+                    )
+                    .into());
+                }
+            }
             filter_candidate_pool(&queried_nodes, &queried_statuses, &saved.spec.nodes).map_err(
                 |error| format!("cannot relaunch saved group {name:?} after update: {error}"),
             )?;
@@ -5739,64 +5754,51 @@ fn validate_unique_node_names(nodes: &[Node]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Resolve the launch pool from `orbit` after verifying configured node names are unique.
+/// Resolve the launch pool from `orbit` after verifying configured node names and candidates
+/// are unique.
 fn resolve_launch_pool(orbit: &Orbit, candidates: &[String]) -> Result<Vec<Node>, Failure> {
     validate_unique_node_names(&orbit.node)?;
     if candidates.is_empty() {
         Ok(orbit.node.clone())
     } else {
-        candidates
-            .iter()
-            .map(|name| {
-                orbit
-                    .node(name)
-                    .cloned()
-                    .ok_or_else(|| format!("the orbit file has no node named {name}").into())
-            })
-            .collect()
+        let mut resolved = Vec::with_capacity(candidates.len());
+        for (position, name) in candidates.iter().enumerate() {
+            if candidates[..position].contains(name) {
+                return Err(format!("the node list names {name} twice").into());
+            }
+            let Some(node) = orbit.node(name) else {
+                return Err(format!("the orbit file has no node named {name}").into());
+            };
+            resolved.push(node.clone());
+        }
+        Ok(resolved)
     }
+}
+
+struct DeploymentPoolRequest<'a> {
+    names: &'a [String],
+    statuses: &'a [NodeStatus],
+    adjusted_statuses: &'a [NodeStatus],
+    constraints: &'a plan::Constraints,
+    options: &'a runtime_core::LoadOptions,
+    complete_directory: String,
+    rank_directories: Vec<String>,
+    source_node: Option<String>,
 }
 
 /// Plan `cand` on `(names, statuses)` under `constraints` and `options`, verifying pre-context
 /// feasibility (host RAM, unified DRAM, async-transfer reserves, and `--pool-vram` minimums) and
 /// retrying around excluded nodes or GPUs.
-#[allow(clippy::too_many_arguments)]
 fn plan_deployment_on_pool(
     cand: &runtime_core::DeploymentCapabilities,
-    names: &[String],
-    statuses: &[NodeStatus],
-    adjusted_statuses: &[NodeStatus],
-    constraints: &plan::Constraints,
-    options: &runtime_core::LoadOptions,
-    complete_directory: String,
-    rank_directories: Vec<String>,
-    source_node: Option<String>,
+    req: DeploymentPoolRequest<'_>,
 ) -> Result<Vec<plan::Placement>, Failure> {
-    plan_deployment_on_pool_with(
-        cand,
-        names,
-        statuses,
-        adjusted_statuses,
-        constraints,
-        options,
-        complete_directory,
-        rank_directories,
-        source_node,
-        plan::plan,
-    )
+    plan_deployment_on_pool_with(cand, req, plan::plan)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_deployment_on_pool_with<F>(
     cand: &runtime_core::DeploymentCapabilities,
-    names: &[String],
-    statuses: &[NodeStatus],
-    adjusted_statuses: &[NodeStatus],
-    constraints: &plan::Constraints,
-    options: &runtime_core::LoadOptions,
-    complete_directory: String,
-    rank_directories: Vec<String>,
-    source_node: Option<String>,
+    req: DeploymentPoolRequest<'_>,
     mut planner: F,
 ) -> Result<Vec<plan::Placement>, Failure>
 where
@@ -5807,6 +5809,16 @@ where
         &plan::Constraints,
     ) -> Result<Vec<plan::Placement>, Failure>,
 {
+    let DeploymentPoolRequest {
+        names,
+        statuses,
+        adjusted_statuses,
+        constraints,
+        options,
+        complete_directory,
+        rank_directories,
+        source_node,
+    } = req;
     let revision = super::gpu::core_revision(
         &cand.hardware_identity,
         cand.architecture[0],
@@ -5933,14 +5945,16 @@ fn plan_resolved_core(
     if let Some(cap) = &resolved.capabilities {
         return plan_deployment_on_pool(
             cap,
-            names,
-            statuses,
-            &adjusted_statuses,
-            constraints,
-            options,
-            complete_directory,
-            rank_directories,
-            source_node,
+            DeploymentPoolRequest {
+                names,
+                statuses,
+                adjusted_statuses: &adjusted_statuses,
+                constraints,
+                options,
+                complete_directory,
+                rank_directories,
+                source_node,
+            },
         );
     }
     let reserve_bytes = match options.memory_limit {
@@ -5977,7 +5991,6 @@ fn choose_pool_deployment(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn choose_pool_deployment_with<F>(
     mut candidates: Vec<runtime_core::DeploymentCapabilities>,
     requested_tp: Option<u32>,
@@ -5989,14 +6002,7 @@ fn choose_pool_deployment_with<F>(
 where
     F: FnMut(
         &runtime_core::DeploymentCapabilities,
-        &[String],
-        &[NodeStatus],
-        &[NodeStatus],
-        &plan::Constraints,
-        &runtime_core::LoadOptions,
-        String,
-        Vec<String>,
-        Option<String>,
+        DeploymentPoolRequest<'_>,
     ) -> Result<Vec<plan::Placement>, Failure>,
 {
     if let Some(tp) = requested_tp {
@@ -6082,14 +6088,16 @@ where
     for cand in &capable {
         match plan_candidate(
             cand,
-            &names,
-            pool.statuses,
-            &adjusted_statuses,
-            &constraints,
-            options,
-            String::new(),
-            vec![String::new(); cand.ranks.len()],
-            None,
+            DeploymentPoolRequest {
+                names: &names,
+                statuses: pool.statuses,
+                adjusted_statuses: &adjusted_statuses,
+                constraints: &constraints,
+                options,
+                complete_directory: String::new(),
+                rank_directories: vec![String::new(); cand.ranks.len()],
+                source_node: None,
+            },
         ) {
             Ok(_) => return Ok(Some(cand.deployment_id.clone())),
             Err(err) if err.is::<plan::WorkspaceAllocationError>() => return Err(err),
@@ -16153,12 +16161,12 @@ mod tests {
         assert_eq!(updated_count.load(Ordering::SeqCst), 0);
         assert!(stopped_groups.lock().unwrap().is_empty());
 
-        // A saved group naming a missing/unreachable explicit candidate fails before dry-run
+        // A saved group naming a missing explicit candidate fails before dry-run
         // success or STOP so the running workload is not taken offline before a doomed relaunch.
         let mut solo_missing = solo_unpinned;
         solo_missing.nodes = vec!["spark-1".into(), "forgotten-node".into()];
         let solo_missing_digest = solo_missing.digest();
-        controller.orbit.save_group(solo_missing);
+        controller.orbit.save_group(solo_missing.clone());
         controller.save().unwrap();
         *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
             id: "solo-run-1".into(),
@@ -16189,6 +16197,61 @@ mod tests {
             assert!(
                 err.contains("the orbit file has no node named forgotten-node"),
                 "dry_run={dry_run}: expected missing explicit candidate failure, got: {err}"
+            );
+        }
+        assert_eq!(updated_count.load(Ordering::SeqCst), 0);
+        assert!(stopped_groups.lock().unwrap().is_empty());
+
+        // A saved group naming a paired-but-unreachable explicit candidate fails before dry-run
+        // success or STOP with an unreachable-peer diagnostic rather than claiming the node is
+        // missing from `orbit.toml`.
+        let unreachable_addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let mut unreachable_node = controller.orbit.node[1].clone();
+        unreachable_node.name = "spark-3".into();
+        unreachable_node.address = unreachable_addr;
+        unreachable_node.fingerprint = "deadbeef33".into();
+        controller.orbit.node.push(unreachable_node);
+        let mut solo_unreachable = solo_missing.clone();
+        solo_unreachable.nodes = vec!["spark-1".into(), "spark-3".into()];
+        let solo_unreachable_digest = solo_unreachable.digest();
+        controller.orbit.save_group(solo_unreachable);
+        controller.save().unwrap();
+        *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
+            id: "solo-run-1".into(),
+            name: "solo-llm".into(),
+            rank: 0,
+            spec_digest: Some(solo_unreachable_digest),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(1),
+        });
+        for dry_run in [true, false] {
+            let err = controller
+                .update_from_api_with_timing(
+                    &api_base,
+                    UpdateOptions {
+                        cluster: None,
+                        nodes: vec!["spark-1".into()],
+                        version: None,
+                        stop: false,
+                        force: false,
+                        dry_run,
+                        config_memory_limit: None,
+                    },
+                    &defaults,
+                    fast,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("candidate node spark-3 is unreachable"),
+                "dry_run={dry_run}: expected unreachable candidate failure, got: {err}"
+            );
+            assert!(
+                !err.contains("the orbit file has no node named spark-3"),
+                "dry_run={dry_run}: must not misreport paired unreachable node as absent: {err}"
             );
         }
         assert_eq!(updated_count.load(Ordering::SeqCst), 0);
@@ -17684,6 +17747,10 @@ mod tests {
             missing.to_string(),
             "the orbit file has no node named gamma"
         );
+        let repeated =
+            resolve_launch_pool(&unique, &[String::from("alpha"), String::from("alpha")])
+                .unwrap_err();
+        assert_eq!(repeated.to_string(), "the node list names alpha twice");
     }
 
     #[test]
@@ -17766,7 +17833,7 @@ mod tests {
             &options,
             Some(&pool_ctx),
             None,
-            |cand, _, _, _, _, _, _, _, _| {
+            |cand, _| {
                 tried.push(cand.deployment_id.clone());
                 if cand.deployment_id == "dep-a-preferred" {
                     Err(Box::new(plan::WorkspaceAllocationError(
@@ -17798,7 +17865,7 @@ mod tests {
             &options,
             Some(&pool_ctx),
             None,
-            |cand, _, _, _, _, _, _, _, _| {
+            |cand, _| {
                 fallback_tried.push(cand.deployment_id.clone());
                 if cand.deployment_id == "dep-a-preferred" {
                     Err("no free GPU on preferred deployment".into())
@@ -17840,14 +17907,16 @@ mod tests {
         let mut call = 0usize;
         let retry_err = plan_deployment_on_pool_with(
             &cap,
-            &names,
-            &statuses,
-            &statuses,
-            &constraints,
-            &options,
-            String::new(),
-            vec![String::new()],
-            None,
+            DeploymentPoolRequest {
+                names: &names,
+                statuses: &statuses,
+                adjusted_statuses: &statuses,
+                constraints: &constraints,
+                options: &options,
+                complete_directory: String::new(),
+                rank_directories: vec![String::new()],
+                source_node: None,
+            },
             |_, _, _, _| {
                 call += 1;
                 if call == 1 {
