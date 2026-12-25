@@ -313,29 +313,27 @@ impl SliceLayout {
         let Some(window_end) = window_start.checked_add(window_len) else {
             return Err(Error::new("shared window address range overflow"));
         };
-        if !packed.is_empty() {
-            let packed_start = packed.as_ptr().addr();
-            let packed_end = packed_start.saturating_add(packed.len());
-            if packed_start < window_end && window_start < packed_end {
-                for page in 0..pages {
-                    let to = self.page_at(rank, page) as usize;
-                    let dst_start = window_start + to;
-                    let dst_end = dst_start + r.page_len as usize;
-                    if packed_start < dst_end && dst_start < packed_end {
-                        return Err(Error::new(
-                            "packed slice overlaps rank destination in shared window",
-                        ));
-                    }
+        let packed_start = packed.as_ptr().addr();
+        let packed_end = packed_start.saturating_add(packed.len());
+        if packed_start < window_end && window_start < packed_end {
+            for page in 0..pages {
+                let to = self.page_at(rank, page) as usize;
+                let dst_start = window_start + to;
+                let dst_end = dst_start + r.page_len as usize;
+                if packed_start < dst_end && dst_start < packed_end {
+                    return Err(Error::new(
+                        "packed slice overlaps rank destination in shared window",
+                    ));
                 }
-                if row {
-                    let to = self.row_at(rank, pages) as usize;
-                    let dst_start = window_start + to;
-                    let dst_end = dst_start + r.row_len as usize;
-                    if packed_start < dst_end && dst_start < packed_end {
-                        return Err(Error::new(
-                            "packed slice overlaps rank destination in shared window",
-                        ));
-                    }
+            }
+            if row {
+                let to = self.row_at(rank, pages) as usize;
+                let dst_start = window_start + to;
+                let dst_end = dst_start + r.row_len as usize;
+                if packed_start < dst_end && dst_start < packed_end {
+                    return Err(Error::new(
+                        "packed slice overlaps rank destination in shared window",
+                    ));
                 }
             }
         }
@@ -516,6 +514,14 @@ mod tests {
             assert_eq!(next, layout.page_record_bytes());
             assert_eq!(layout.slice_bytes(0, 3, true), 3 * 12288 + 4096);
             assert_eq!(layout.slice_bytes(0, 0, true), 4096);
+            let whole = layout.whole();
+            assert_eq!(whole.world(), 1);
+            assert_eq!(whole.rank(0).page_offset, 0);
+            assert_eq!(whole.rank(0).page_len, layout.page_record_bytes());
+            assert_eq!(whole.rank(0).row_offset, 0);
+            assert_eq!(whole.rank(0).row_len, layout.row_record_bytes());
+            assert_eq!(whole.page_record_bytes(), layout.page_record_bytes());
+            assert_eq!(whole.row_record_bytes(), layout.row_record_bytes());
         }
     }
 
@@ -523,6 +529,9 @@ mod tests {
     fn mismatched_sizes_are_refused() {
         let mut g = geometry(2);
         g.page_record_bytes += 4096;
+        assert!(SliceLayout::new(&g).is_err());
+        let mut g = geometry(2);
+        g.row_record_bytes += 4096;
         assert!(SliceLayout::new(&g).is_err());
         let mut g = geometry(2);
         g.ranks.clear();
@@ -677,6 +686,23 @@ mod tests {
             row_record_bytes: 8192,
         };
         assert!(SliceLayout::new(&sum_overflow).is_err());
+
+        let row_sum_overflow = Geometry {
+            page_tokens: 64,
+            ranks: vec![
+                RankPlanes {
+                    plane_bytes: vec![4096],
+                    row_bytes: 1u64 << 63,
+                },
+                RankPlanes {
+                    plane_bytes: vec![4096],
+                    row_bytes: 1u64 << 63,
+                },
+            ],
+            page_record_bytes: 8192,
+            row_record_bytes: 0,
+        };
+        assert!(SliceLayout::new(&row_sum_overflow).is_err());
     }
 
     #[test]
@@ -809,6 +835,83 @@ mod tests {
             shared_row[..layout.rank(0).page_len as usize]
                 .iter()
                 .all(|&b| b == 0x7C)
+        );
+
+        // Adjacent non-overlapping slices inside the same allocation (packed_end == dst_start
+        // and dst_end == packed_start) must succeed without falsely triggering overlap.
+        let mut adj = vec![0x11u8; layout2.window_bytes(1, false) as usize];
+        let half = layout2.rank(0).page_len as usize;
+        adj[half..].fill(0x22);
+        let adj_base = adj.as_mut_ptr();
+        let adj_len = adj.len();
+        // SAFETY: rank 0 owns `[0..half)` while `packed` reads `[half..adj_len)`.
+        unsafe {
+            let src = std::slice::from_raw_parts(adj_base.add(half), half);
+            layout2
+                .scatter_disjoint(0, adj_base, adj_len, 1, false, src)
+                .unwrap();
+        }
+        assert!(adj[..half].iter().all(|&b| b == 0x22));
+        adj[..half].fill(0x55);
+        let adj_base = adj.as_mut_ptr();
+        // SAFETY: rank 1 owns `[half..adj_len)` while `packed` reads `[0..half)`.
+        unsafe {
+            let src = std::slice::from_raw_parts(adj_base, half);
+            layout2
+                .scatter_disjoint(1, adj_base, adj_len, 1, false, src)
+                .unwrap();
+        }
+        assert!(adj[half..].iter().all(|&b| b == 0x55));
+
+        // Window length exceeding `isize::MAX` must be rejected before pointer arithmetic or
+        // copying, even when rank 0's own packed slice is a single 4 KiB page.
+        let half_addr_space = (isize::MAX as u64) + 1;
+        let oversize_layout = SliceLayout::new(&Geometry {
+            page_tokens: 64,
+            ranks: vec![
+                RankPlanes {
+                    plane_bytes: vec![4096],
+                    row_bytes: 4096,
+                },
+                RankPlanes {
+                    plane_bytes: vec![half_addr_space],
+                    row_bytes: 4096,
+                },
+            ],
+            page_record_bytes: half_addr_space + 4096,
+            row_record_bytes: 8192,
+        })
+        .unwrap();
+        let tiny_packed = vec![0x99u8; 4096];
+        let oversize_window_len = usize::try_from(half_addr_space + 4096).unwrap();
+        let non_null = std::ptr::without_provenance_mut::<u8>(4096);
+        // SAFETY: `window_len > isize::MAX` fails before pointer arithmetic or copying runs.
+        let isize_err = unsafe {
+            oversize_layout.scatter_disjoint(
+                0,
+                non_null,
+                oversize_window_len,
+                1,
+                false,
+                &tiny_packed,
+            )
+        }
+        .unwrap_err();
+        assert!(isize_err.to_string().contains("isize::MAX"), "{isize_err}");
+
+        // Address range wraparound (`window.addr() + window_len > usize::MAX`) must fail
+        // before pointer arithmetic or copying runs.
+        let wrap_ptr = std::ptr::without_provenance_mut::<u8>(usize::MAX - 4095);
+        let wrap_packed = vec![0x66u8; layout2.slice_bytes(0, 1, false) as usize];
+        let wrap_window_len = layout2.window_bytes(1, false) as usize;
+        // SAFETY: `window.addr().checked_add(window_len)` fails before any copy runs.
+        let wrap_err = unsafe {
+            layout2.scatter_disjoint(0, wrap_ptr, wrap_window_len, 1, false, &wrap_packed)
+        }
+        .unwrap_err();
+        assert!(
+            wrap_err.to_string().contains("address range overflow"),
+            "{wrap_err}"
         );
     }
 }
