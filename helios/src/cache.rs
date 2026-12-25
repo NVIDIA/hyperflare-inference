@@ -858,7 +858,8 @@ impl PrefixCheckpointCache {
     /// Deepest compacted ancestor matching `history` strictly above
     /// `resident_tokens` and strictly below `before` whose KV pages remain
     /// resident inside a ready GPU checkpoint.
-    pub fn lookup_compacted(
+    #[cfg(test)]
+    pub(crate) fn lookup_compacted(
         &self,
         history: &PrefixHistory,
         resident_tokens: u64,
@@ -2113,7 +2114,10 @@ impl PrefixCheckpointCache {
             self.nodes[&pair[0]].prefix.consumed_tokens
                 > self.nodes[&pair[1]].prefix.consumed_tokens
         }));
-        let mut chain_cursor = chain.iter().peekable();
+        let mut chain_cursor = chain
+            .iter()
+            .map(|&id| (self.nodes[&id].prefix.consumed_tokens, id))
+            .peekable();
         let direct =
             |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
         let mut live: HashMap<CheckpointId, usize> = HashMap::new();
@@ -2123,11 +2127,8 @@ impl PrefixCheckpointCache {
                 continue;
             }
             let node_key = (node.prefix.consumed_tokens, node.id);
-            while chain_cursor
-                .next_if(|&&id| (self.nodes[&id].prefix.consumed_tokens, id) > node_key)
-                .is_some()
-            {}
-            let in_chain = chain_cursor.next_if(|&&id| id == node.id).is_some();
+            while chain_cursor.next_if(|&key| key > node_key).is_some() {}
+            let in_chain = chain_cursor.next_if(|&(_, cid)| cid == node.id).is_some();
             let pinned = node.pins + u64::from(in_chain);
             let children = live.get(&node.id).copied().unwrap_or(node.child_count);
             if pinned == 0 && children == 0 {

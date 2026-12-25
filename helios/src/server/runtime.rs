@@ -6874,9 +6874,16 @@ impl<'a> Worker<'a> {
                 }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
+                    let split_fetch = self.scheduler.is_split_inbound(&key);
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
                     if let Ok(bytes) = result
                         && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+                        && (!split_fetch
+                            || self
+                                .scheduler
+                                .cache()
+                                .checkpoint(id)
+                                .is_ok_and(|cp| cp.tail_pages().is_empty()))
                     {
                         self.scheduler
                             .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));

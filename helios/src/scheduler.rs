@@ -2279,7 +2279,10 @@ impl RequestScheduler {
         } else {
             tail_pages
         };
-        let promotable_host_pages = if !spec.prompt_logprobs
+        let split_child = inbound.and_then(|i| i.split_child);
+        let hit_checkpoint = split_child.or(plan.lookup.checkpoint);
+        let promotable_host_pages = if split_child.is_none()
+            && !spec.prompt_logprobs
             && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
         {
             plan.lookup
@@ -2290,7 +2293,7 @@ impl RequestScheduler {
             0
         };
         Some(DeviceAdmissionDemand {
-            hit_checkpoint: plan.lookup.checkpoint,
+            hit_checkpoint,
             tail_pages,
             reserve_pages,
             promotable_host_pages,
@@ -3154,13 +3157,22 @@ impl RequestScheduler {
     /// Deepest compacted ancestor matching `history` strictly above
     /// `resident_tokens` and strictly below `before` whose KV pages remain
     /// resident inside a ready GPU checkpoint.
-    pub fn lookup_compacted_ancestor(
+    #[cfg(test)]
+    pub(crate) fn lookup_compacted_ancestor(
         &self,
         history: &PrefixHistory,
         resident_tokens: u64,
         before: u64,
     ) -> Result<Option<crate::cache::CompactedMatch>> {
         self.cache.lookup_compacted(history, resident_tokens, before)
+    }
+
+    /// True when the in-flight inbound restore for `key` targets a zero-copy
+    /// GPU cache split (`pages == 0`, row-only transfer onto a resident child).
+    pub fn is_split_inbound(&self, key: &PrefixKey) -> bool {
+        self.tickets
+            .get(key)
+            .is_some_and(|ticket| ticket.split_child.is_some())
     }
 
     /// Probes compacted ancestors matching `history` strictly above

@@ -7027,3 +7027,123 @@ fn kv_migration_commit_lenient_handles_concurrent_split_of_migrated_pages() {
     assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
     let _ = s.cache.stats();
 }
+
+#[test]
+fn split_inbound_rejects_nonzero_pages_and_excludes_split_child_from_device_demotion() {
+    let mut s = host_scheduler(4, 16, 8);
+    s.set_device_pages(8);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        s.remove_free_page(PageId(p));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+
+    let mut branch_tokens = full_tokens[..128].to_vec();
+    branch_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 16);
+    branch_spec.prompt = branch_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 0, u64::MAX)
+        .unwrap()
+        .expect("compacted B must match inside C");
+    assert_eq!(found.child, c);
+
+    // Split inbound requests must carry pages == 0; nonzero pages fail both
+    // `can_admit_planned` and `admit_planned` without mutating pins or free pages.
+    let bad_inbound = InboundRequest {
+        key: found.key,
+        consumed_tokens: 128,
+        pages: 1,
+        split_child: Some(c),
+    };
+    let free_before = s.free_page_count();
+    assert!(!s.can_admit_planned(&branch_spec, &plan, Some(&bad_inbound)));
+    assert!(s.device_admission_demand_for_plan(&branch_spec, &plan, Some(&bad_inbound)).is_none());
+    assert!(s.admit_planned(branch_spec.clone(), plan.clone(), Some(bad_inbound)).is_err());
+    assert_eq!(s.free_page_count(), free_before);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+
+    // Valid row-only split reports `split_child` as `hit_checkpoint` so urgent
+    // device demotion excludes `c` rather than demoting its pages before split.
+    let good_inbound = InboundRequest {
+        key: found.key,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+    };
+    let demand = s
+        .device_admission_demand_for_plan(&branch_spec, &plan, Some(&good_inbound))
+        .expect("two-tier demand for valid split");
+    assert_eq!(demand.hit_checkpoint, Some(c));
+    assert_eq!(demand.promotable_host_pages, 0);
+    assert!(
+        s.begin_device_demotion_excluding(3, demand.hit_checkpoint)
+            .unwrap()
+            .is_none(),
+        "urgent demotion must exclude split_child"
+    );
+}

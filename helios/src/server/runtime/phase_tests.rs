@@ -22797,8 +22797,17 @@ fn admit_with_host_store_prefers_zero_copy_gpu_cache_split_for_compacted_ancesto
     assert!(fetched[0].1.pages.is_empty());
     assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().pin_count(), 1);
 
-    // Completing the row-only fetch splits A back out of B using B's exact original page 0.
-    worker.scheduler.finish_inbound(a_key, true).unwrap();
+    // Completing the row-only fetch via `StoreEvent::Fetched` splits A back out
+    // of B using B's exact original page 0 and leaves `host_restore_ns` unset so
+    // row-only bytes do not underprice full-tail restore if B is later evicted.
+    let fs = fake_store(&mut worker);
+    fs.store_outcomes
+        .push_back(flare_selene::StoreOutcome::Unprofitable);
+    fs.events.push_back(flare_selene::StoreEvent::Fetched {
+        key: a_key,
+        result: Ok(128),
+    });
+    assert!(worker.service_store().unwrap());
     let handle = worker.active[0].as_ref().unwrap().request;
     let live = worker.scheduler.request(handle).unwrap();
     assert_eq!(live.phase, RequestPhase::Restore);
@@ -22807,6 +22816,7 @@ fn admit_with_host_store_prefers_zero_copy_gpu_cache_split_for_compacted_ancesto
         worker.scheduler.cache().page_chain(new_a).unwrap(),
         vec![b_pages_before[0]]
     );
+    assert_eq!(worker.scheduler.cache().checkpoint(new_a).unwrap().host_restore_ns(), None);
     assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().parent(), Some(new_a));
     assert_eq!(worker.scheduler.cache().page_chain(b).unwrap(), b_pages_before);
 }

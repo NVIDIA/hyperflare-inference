@@ -334,6 +334,10 @@ its ready surviving heir without copying pages, advance completion, and publish
 a duplicate.
 Invariants require immutable descendant page chains, disjoint owned pages,
 inherited read fences, retirement retention, and completion-gated reclamation.
+The TLA+ `Split` action models `n < child` with non-empty `taken` and `kept`
+page partitions; production's monotonic `CheckpointId` allocation above `child`
+and mid-page zero-page (`split_pages == 0`) splits are covered by the unit
+tests in `helios/src/cache/tests.rs`.
 
 `cache::lifecycle_tests::bounded_cache_ownership_matches_tla` calls the production
 `PrefixCheckpointCache` methods through depth ten. Successor branches copy every
