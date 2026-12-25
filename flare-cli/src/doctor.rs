@@ -8,6 +8,8 @@
 
 #[cfg(any(target_os = "linux", test))]
 mod spark;
+#[cfg(any(target_os = "linux", test))]
+mod thp;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -349,6 +351,7 @@ fn evaluate_linux_host(
     };
 
     checks.extend(spark_check);
+    checks.extend(thp::check_host(sysfs_root));
 
     Report {
         platform: "linux",
