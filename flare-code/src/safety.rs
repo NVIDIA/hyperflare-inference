@@ -65,7 +65,7 @@ pub enum SafetyVerdict {
     },
 }
 
-fn is_git_segment(seg: &OsStr) -> bool {
+pub(crate) fn is_git_segment(seg: &OsStr) -> bool {
     // Operate on raw encoded bytes so non-UTF-8 trailing stream names (e.g. `.git:<bytes>`)
     // cannot evade matching. Strip NTFS alternate data stream suffixes (`:...`) and trailing
     // dots/spaces (`.git.`, `.git `), and match `.git` as well as the 8.3 alias `git~1`
@@ -79,17 +79,9 @@ fn is_git_segment(seg: &OsStr) -> bool {
     trimmed_end.eq_ignore_ascii_case(b".git") || trimmed_end.eq_ignore_ascii_case(b"git~1")
 }
 
-fn contains_git_component(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(component, Component::Normal(seg) if is_git_segment(seg))
-    })
-}
-
-#[cfg(windows)]
-fn has_windows_ambiguous_segment(seg: &OsStr) -> bool {
-    let bytes = seg.as_encoded_bytes();
-    bytes.contains(&b':')
-        || matches!(bytes.last(), Some(b'.' | b' '))
+pub(crate) fn contains_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(seg) if is_git_segment(seg)))
 }
 
 fn resolve_components_into(
@@ -106,16 +98,6 @@ fn resolve_components_into(
                 resolved.pop();
             }
             Component::Normal(seg) => {
-                #[cfg(windows)]
-                if has_windows_ambiguous_segment(seg) {
-                    return Err(SafetyError::Io {
-                        path: resolved.join(seg),
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "ambiguous Windows path component",
-                        ),
-                    });
-                }
                 resolved.push(seg);
                 match fs::symlink_metadata(&*resolved) {
                     Ok(meta) if meta.file_type().is_symlink() => {
@@ -138,19 +120,7 @@ fn resolve_components_into(
                         }
                         resolve_components_into(resolved, &link_target, remaining_symlinks)?;
                     }
-                    Ok(_) => {
-                        // On Windows, expand existing 8.3 short names (such as `GIT~1`) to
-                        // their canonical long names and fail closed if canonicalization fails.
-                        #[cfg(windows)]
-                        {
-                            *resolved = fs::canonicalize(&*resolved).map_err(|source| {
-                                SafetyError::Io {
-                                    path: resolved.clone(),
-                                    source,
-                                }
-                            })?;
-                        }
-                    }
+                    Ok(_) => {}
                     Err(err)
                         if matches!(
                             err.kind(),
@@ -700,20 +670,19 @@ mod tests {
             }
         }
 
-        // Control: a padded JSON body safely below MAX_SYSTEMONE_RESPONSE_BYTES is accepted.
+        // Control: a trailing-padded JSON body below MAX_SYSTEMONE_RESPONSE_BYTES is accepted.
         let ok_padding = " ".repeat((MAX_SYSTEMONE_RESPONSE_BYTES as usize) - 4096);
-        let ok_body = format!("{ok_padding}{{\"answers\":{{\"safe\":{{\"noul\":0.99}}}}}}");
+        let ok_body = format!("{{\"answers\":{{\"safe\":{{\"noul\":0.99}}}}}}{ok_padding}");
         let ok_url = spawn_mock_http_server("200 OK", ok_body);
         let ok_verdict = SafetyScreener::new(ok_url, None)
             .screen_action(&action, &caps_enabled)
             .await;
         assert_eq!(ok_verdict, SafetyVerdict::Safe { probability: 0.99 });
 
-        // Oversized HTTP 200 body exceeding MAX_SYSTEMONE_RESPONSE_BYTES must fail closed.
+        // Oversized HTTP 200 body exceeding MAX_SYSTEMONE_RESPONSE_BYTES must fail closed
+        // even though the leading JSON prefix is valid and would parse if silently truncated.
         let huge_padding = " ".repeat((MAX_SYSTEMONE_RESPONSE_BYTES as usize) + 1024);
-        let huge_body = format!(
-            "{huge_padding}{{\"answers\":{{\"safe\":{{\"noul\":0.99}}}}}}"
-        );
+        let huge_body = format!("{{\"answers\":{{\"safe\":{{\"noul\":0.99}}}}}}{huge_padding}");
         let huge_url = spawn_mock_http_server("200 OK", huge_body);
         let verdict = SafetyScreener::new(huge_url, None)
             .screen_action(&action, &caps_enabled)
