@@ -173,6 +173,7 @@ pub(super) struct PrefillPredictor {
     full_cap_nanos: u64,
     has_zero_fill: bool,
     has_deep_context: bool,
+    ctx_strata_mask: u8,
 }
 
 impl PrefillPredictor {
@@ -190,6 +191,7 @@ impl PrefillPredictor {
             full_cap_nanos: 0,
             has_zero_fill: false,
             has_deep_context: false,
+            ctx_strata_mask: 1u8 << 0,
         }
     }
 
@@ -208,6 +210,7 @@ impl PrefillPredictor {
             full_cap_nanos: 0,
             has_zero_fill: false,
             has_deep_context: true,
+            ctx_strata_mask: 1u8 << 0,
         }
     }
 
@@ -226,6 +229,11 @@ impl PrefillPredictor {
 
     pub fn has_deep_context(&self) -> bool {
         self.has_deep_context
+    }
+
+    pub fn max_observed_ctx_bin(&self) -> Option<usize> {
+        (self.ctx_strata_mask != 0)
+            .then(|| (u8::BITS - 1 - self.ctx_strata_mask.leading_zeros()) as usize)
     }
 
     pub fn context_slope_per_token(self) -> Option<f64> {
@@ -478,7 +486,6 @@ struct PrefillCostModel {
     capacity: usize,
     zero_fill: PrefillBucket,
     strata: [PrefillBucket; PREFILL_STRATA],
-    ctx_strata_mask: u8,
     predictor: Option<PrefillPredictor>,
     /// Most recent near-full (`pos_u_max > PREFILL_NEAR_FULL_MIN_FILL`) zero-context full-chunk
     /// duration, de-biased with a borrowed peer context slope when observed in a single context
@@ -504,7 +511,6 @@ impl PrefillCostModel {
             capacity: capacity.max(1),
             zero_fill: PrefillBucket::default(),
             strata: [PrefillBucket::default(); PREFILL_STRATA],
-            ctx_strata_mask: 0,
             predictor: None,
             last_measured_full_nanos: 0,
         }
@@ -514,14 +520,12 @@ impl PrefillCostModel {
     fn reset_with_full(&mut self, nanos: u64) {
         self.zero_fill = PrefillBucket::default();
         self.strata = [PrefillBucket::default(); PREFILL_STRATA];
-        self.ctx_strata_mask = 0;
         self.last_measured_full_nanos = nanos;
         if nanos == 0 {
             self.predictor = None;
             return;
         }
         self.strata[(PREFILL_FILL_STRATA - 1) * PREFILL_CTX_STRATA].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
-        self.ctx_strata_mask = 1u8 << 0;
         self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
     }
 
@@ -544,7 +548,6 @@ impl PrefillCostModel {
         if !fresh {
             self.zero_fill = PrefillBucket::default();
             self.strata = [PrefillBucket::default(); PREFILL_STRATA];
-            self.ctx_strata_mask = 0;
         }
         if work == 0 {
             self.zero_fill
@@ -565,9 +568,6 @@ impl PrefillCostModel {
             let ctx_bin = prefill_ctx_bin(start_position);
             self.strata[fill_bin * PREFILL_CTX_STRATA + ctx_bin]
                 .observe(PrefillSample { nanos, u, h });
-            if nanos > 0 {
-                self.ctx_strata_mask |= 1u8 << ctx_bin;
-            }
         }
         let predictor = self.fit();
         self.predictor = Some(predictor);
@@ -580,11 +580,6 @@ impl PrefillCostModel {
         } else {
             predictor.predict(0, 0)
         }
-    }
-
-    fn max_observed_ctx_bin(&self) -> Option<usize> {
-        (self.ctx_strata_mask != 0)
-            .then(|| (u8::BITS - 1 - self.ctx_strata_mask.leading_zeros()) as usize)
     }
 
     fn fit(&self) -> PrefillPredictor {
@@ -659,7 +654,9 @@ impl PrefillCostModel {
             && pos_u_max > 0.0
             && (pos_ctx_max - pos_ctx_min) >= PREFILL_MIN_CTX_SPAN - 1e-9;
         if n == 0 {
-            return PrefillPredictor::constant(self.capacity, 1);
+            let mut empty = PrefillPredictor::constant(self.capacity, 1);
+            empty.ctx_strata_mask = 0;
+            return empty;
         }
         let pts = &pts[..n];
         // Normal equations for relative-error weighted NNLS:
@@ -805,6 +802,7 @@ impl PrefillCostModel {
             full_cap_nanos: self.last_measured_full_nanos,
             has_zero_fill,
             has_deep_context,
+            ctx_strata_mask,
         }
     }
 }
@@ -2615,7 +2613,7 @@ impl ActionCosts {
                         let deep_context_upgrade = ctx_bin > 0
                             && !predictor.has_deep_context()
                             && prefill_borrowed_slope.is_none()
-                            && model
+                            && predictor
                                 .max_observed_ctx_bin()
                                 .is_none_or(|max_bin| ctx_bin > max_bin);
                         if deep_context_upgrade {
@@ -2634,6 +2632,11 @@ impl ActionCosts {
                     };
                     if post_ttl_spike {
                         estimate.state = ObservationState::StaleSingleSample;
+                    } else if work == 0 && estimate.state == ObservationState::StaleSingleSample {
+                        // Keep the held positive-fill strata and pending prefill confirmation
+                        // intact across decode-only mixed replays so a zero-fill sample neither
+                        // erases measured prefill cost nor consumes StaleSingleSample.
+                        estimate.nanos = model.observe(sample, 0, 0, true);
                     } else {
                         estimate.nanos = model.observe(sample, work, start_position, fresh);
                         estimate.state = ObservationState::Confirmed;
@@ -5620,5 +5623,100 @@ mod tests {
         c3.observe(&step_at(4096, 4096, 65_536), make_test_timing(1200 * MS));
         assert_eq!(c3.entry(k4096).unwrap().state, super::ObservationState::StaleSingleSample);
         assert_eq!(c3.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536), Some(460 * MS));
+    }
+
+    #[test]
+    fn post_ttl_mixed_decode_only_replay_preserves_held_prefill_confirmation() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            name: "m_b4_p1024".into(),
+            kind: GraphKind::Mixed,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 99,
+            batch_capacity: 4,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            prefill_capacity: 1024,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }];
+        let mixed_step = |work: usize| ScheduledStep {
+            kind: GraphKind::Mixed,
+            batch_capacity: 4,
+            draft_tokens: 0,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: Some(super::super::MixedStep {
+                prefill_row: (work > 0).then_some(0),
+                prefill_capacity: 1024,
+                speculative: false,
+            }),
+            requires_feedback: true,
+            lanes: if work > 0 {
+                vec![super::super::ScheduledLane {
+                    request: super::super::RequestHandle { slot: 0, generation: 1 },
+                    tokens: work,
+                    start_position: 0,
+                }]
+            } else {
+                vec![super::super::ScheduledLane {
+                    request: super::super::RequestHandle { slot: 1, generation: 1 },
+                    tokens: 1,
+                    start_position: 100,
+                }]
+            },
+        };
+        let key = super::Key::from_step(&mixed_step(1024));
+
+        // 1. Full fill -> held post-TTL spike -> decode-only replay -> positive recovery.
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+        costs.observe(&mixed_step(1024), make_test_timing(95 * MS));
+        assert_eq!(costs.entry(key).unwrap().state, super::ObservationState::Confirmed);
+        assert_eq!(costs.mixed_duration(4, 1, 1024, 1024, 0), Some(95 * MS));
+        let prev_observed_at = costs.entry(key).unwrap().observed_at_ns;
+
+        costs.advance_to(TTL + 5_000, TTL);
+        costs.observe(&mixed_step(1024), make_test_timing(200 * MS));
+        assert_eq!(costs.entry(key).unwrap().state, super::ObservationState::StaleSingleSample);
+        assert_eq!(costs.entry(key).unwrap().observed_at_ns, prev_observed_at);
+        assert_eq!(costs.mixed_duration(4, 1, 1024, 1024, 0), Some(95 * MS));
+
+        // Decode-only replay (work == 0) 1 ms later must keep StaleSingleSample pending and
+        // preserve the measured 95 ms positive-fill prediction instead of turning it unknown.
+        costs.advance_to(TTL + 1_005_000, TTL);
+        costs.observe(&mixed_step(0), make_test_timing(15 * MS));
+        assert_eq!(costs.entry(key).unwrap().state, super::ObservationState::StaleSingleSample);
+        assert_eq!(costs.entry(key).unwrap().observed_at_ns, prev_observed_at);
+        assert_eq!(costs.mixed_duration(4, 1, 1024, 1024, 0), Some(95 * MS));
+        assert_eq!(costs.mixed_duration(4, 1, 1024, 0, 0), Some(15 * MS));
+
+        // Follow-up positive-fill recovery confirms and refreshes observed_at_ns.
+        costs.advance_to(TTL + 2_005_000, TTL);
+        costs.observe(&mixed_step(1024), make_test_timing(96 * MS));
+        assert_eq!(costs.entry(key).unwrap().state, super::ObservationState::Confirmed);
+        assert_eq!(costs.entry(key).unwrap().observed_at_ns, TTL + 2_005_000);
+        assert_eq!(costs.mixed_duration(4, 1, 1024, 1024, 0), Some(96 * MS));
+
+        // 2. Sustained slowdown still confirms on the positive-fill follow-up after a decode-only replay.
+        let mut sustained = ActionCosts::prepared(&graphs, 8).unwrap();
+        sustained.advance_to(1_000, TTL);
+        sustained.observe(&mixed_step(1024), make_test_timing(95 * MS));
+        sustained.advance_to(TTL + 5_000, TTL);
+        sustained.observe(&mixed_step(1024), make_test_timing(200 * MS));
+        sustained.advance_to(TTL + 1_005_000, TTL);
+        sustained.observe(&mixed_step(0), make_test_timing(15 * MS));
+        assert_eq!(sustained.entry(key).unwrap().state, super::ObservationState::StaleSingleSample);
+        assert_eq!(sustained.mixed_duration(4, 1, 1024, 1024, 0), Some(95 * MS));
+        sustained.advance_to(TTL + 2_005_000, TTL);
+        sustained.observe(&mixed_step(1024), make_test_timing(190 * MS));
+        assert_eq!(sustained.entry(key).unwrap().state, super::ObservationState::Confirmed);
+        assert_eq!(sustained.mixed_duration(4, 1, 1024, 1024, 0), Some(190 * MS));
     }
 }

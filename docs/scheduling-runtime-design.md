@@ -395,11 +395,12 @@ a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
 replaces it on a follow-up replay within the freshness window, and a stale
 `Confirmed` solo prefill or `MIXED` cost model with a near-full baseline
 receiving an isolated `> 20%` spike (`work > 0`, `sample * 5 > prev_predicted * 6`,
-applying any fresh larger-peer borrowed context slope) outside an unobserved
-deeper context stratum (when lacking a multi-stratum fitted or borrowed context
-slope) likewise retains its prior model and `observed_at_ns` in
-`StaleSingleSample` until the next valid observation confirms recovery or a
-sustained slowdown into `Confirmed`. Packed
+applying any available larger-peer borrowed context slope, including restored
+peers) outside an unobserved deeper context stratum (when lacking a
+multi-stratum fitted or borrowed context slope) likewise retains its prior model
+and `observed_at_ns` in `StaleSingleSample` across any intervening decode-only
+(`work == 0`) `MIXED` replays until the next positive-work observation confirms
+recovery or a sustained slowdown into `Confirmed`. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
