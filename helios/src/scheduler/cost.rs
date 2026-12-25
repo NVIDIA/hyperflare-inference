@@ -386,9 +386,9 @@ impl PrefillPredictor {
         let cap = self.capacity.max(1);
         let u = work.clamp(1, cap) as f64 / cap as f64;
         let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
-        // Bounded constant-throughput upward guard when only a narrow positive-fill regime has
-        // been observed (`pos_u_max - pos_u_min < 0.15`), preventing partial fills from discounting
-        // full-chunk cost while avoiding uncapped post-TTL lockout on large capacities.
+        // `base_cost` applies the narrow-span (`< PREFILL_NARROW_FILL_SPAN`) unanchored
+        // lower-fill and bounded constant-throughput upward guards, plus any partial-fill
+        // prior-baseline cap.
         let base = self.base_cost(u);
         clamp_nanos(base + self.theta[2] * h)
     }
@@ -576,6 +576,9 @@ impl PrefillCostModel {
         let mut pos_u_max = 0.0f64;
         let mut pos_t_at_umax = 0.0f64;
         let mut pos_h_at_umax = f64::INFINITY;
+        let mut pos_ctx_min = f64::INFINITY;
+        let mut pos_u_at_min_ctx = 0.0f64;
+        let mut pos_h_at_min_ctx = 0.0f64;
         let mut has_zero_fill = false;
         let mut ctx_strata_mask = 0u8;
         let mut record_point = |t: f64, u: f64, h: f64| {
@@ -594,6 +597,14 @@ impl PrefillCostModel {
                     pos_u_max = u;
                     pos_t_at_umax = t;
                     pos_h_at_umax = h;
+                }
+                let ctx = h / u;
+                if ctx < pos_ctx_min - 1e-12
+                    || ((ctx - pos_ctx_min).abs() <= 1e-12 && u > pos_u_at_min_ctx)
+                {
+                    pos_ctx_min = ctx;
+                    pos_u_at_min_ctx = u;
+                    pos_h_at_min_ctx = h;
                 }
             }
         };
@@ -667,6 +678,17 @@ impl PrefillCostModel {
             }
             if theta[0] == 0.0 && theta[1] == 0.0 {
                 continue;
+            }
+            // Match `with_borrowed_context_slope`'s 75% context-share cap at the shallowest
+            // observed positive-fill context position (`base >= 25%` of fitted duration). Across
+            // closely spaced nonzero-position strata, timing jitter can otherwise yield a barely
+            // positive `mask == 5`/`6` base term that collapses `lower_extrapolation_floor`,
+            // `predict(_, 0)`, and retained `last_measured_full_nanos` toward nanoseconds.
+            if pos_u_max > 0.0 {
+                let base_at_min_ctx = theta[0] + theta[1] * pos_u_at_min_ctx;
+                if theta[2] * pos_h_at_min_ctx > 3.0 * base_at_min_ctx {
+                    continue;
+                }
             }
             let sse: f64 = pts
                 .iter()
@@ -5152,5 +5174,36 @@ mod tests {
             "persisted full-chunk baseline must not collapse to 1 ns, got {:?}",
             p16k_saved
         );
+
+        // Case 7: Same two nonzero-position context strata across both sides of the `mask == 5`
+        // zero-intercept threshold (`t_B_crit = 280 ms * h_B / h_A = 281_155_493.95 ns`). Without
+        // the 25% base-cost share floor at the shallowest observed context, `281_155_493 ns` and
+        // `281_155_000 ns` fit barely-positive `theta[0]` (`231 ns` / `120 us`) and collapse
+        // shallow predictions and persisted `last_measured_full_nanos`.
+        for (idx, t_b_ns) in [281_155_000u64, 281_155_493, 281_155_494].into_iter().enumerate() {
+            costs.advance_to((5 + idx as u64) * TTL + 10_000, TTL);
+            costs.observe(&step_at(GraphKind::Prefill, 16384, 16384, 31_000), make_test_timing(280 * MS));
+            costs.observe(&step_at(GraphKind::Prefill, 16384, 15000, 34_000), make_test_timing(t_b_ns));
+            let pred = costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+            assert!(pred.has_deep_context(), "t_b_ns={t_b_ns} should span two context strata");
+            let tail_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+            let tail_pos1481 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 1481).unwrap();
+            let full_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 16384, 0).unwrap();
+            assert!(
+                tail_pos0 >= 275 * MS && tail_pos1481 >= 275 * MS && full_pos0 >= 275 * MS,
+                "t_b_ns={t_b_ns} must not collapse shallow predictions: theta={:?}, tail_pos0={tail_pos0}, tail_pos1481={tail_pos1481}, full_pos0={full_pos0}",
+                pred.theta
+            );
+            let saved = costs
+                .retained_durations()
+                .into_iter()
+                .find(|r| r.key == "Prefill:1:0:16384:0:0")
+                .expect("p16384 baseline must be retained");
+            assert!(
+                saved.nanos >= 275 * MS,
+                "t_b_ns={t_b_ns} must not collapse persisted full-chunk baseline, got {:?}",
+                saved
+            );
+        }
     }
 }
