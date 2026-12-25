@@ -903,23 +903,38 @@ via NVML without creating a CUDA context:
   common ancestor downward; reading `/sys/bus/pci/devices/<bdf>/config` needs
   `CAP_SYS_ADMIN`, else `unverified` suggesting `sudo flare doctor`).
 - **Optional PCIe Relaxed Ordering.** When the NVIDIA parameters are readable,
-  `EnablePCIERelaxedOrderingMode` set to `1` can cause stale GPU-to-host reads
-  on some platforms. `flare doctor` warns and recommends setting it to `0`
-  and reloading the driver or rebooting. If enabled intentionally, set
-  `disable_pcie_relaxed_ordering_warning = true` under `[doctor]` in `config.toml`
-  (default `false`). This suppresses only the warning, not the observation.
-  `flare run` excludes the check from preflight failures and error messages;
-  it does not load NVML for this warning.
+  `EnablePCIERelaxedOrderingMode` set to `1`, any `RmSetPCIERelaxedOrdering=2` in
+  `RegistryDwords`, or conflicting duplicate `RmSetPCIERelaxedOrdering` entries,
+  forces the relaxed-ordering bit on every outbound memory write and can cause
+  stale GPU-to-host reads on some platforms. `flare doctor` warns and recommends
+  setting `EnablePCIERelaxedOrderingMode` to `0` and removing any
+  `RmSetPCIERelaxedOrdering=2` entry from `NVreg_RegistryDwords` (or setting it to
+  `0`), or replacing any `RmSetPCIERelaxedOrdering` entries with a single
+  `RmSetPCIERelaxedOrdering=1` (topology-aware, with
+  `EnablePCIERelaxedOrderingMode=0`), then reloading the driver or rebooting.
+  `RmSetPCIERelaxedOrdering=1` asks the driver to select relaxed ordering from the
+  PCIe topology instead of forcing it; stale GPU-to-host reads have still been
+  observed with topology-aware ordering on some platforms (#1169). If enabled
+  intentionally, set `disable_pcie_relaxed_ordering_warning = true` under
+  `[doctor]` in `config.toml` (default `false`). This suppresses only the warning,
+  not the observation. `flare run` excludes the check from preflight failures and
+  error messages; it does not load NVML for this warning.
 
   In `--json`, the `checks` entry with `id` `nvidia.enable_pcie_relaxed_ordering_mode`
   has `expected: null` and `actual` equal to the observed string (for example,
   `"1"`, `"0x1"`, or `"0"`), or `null` if the key is absent. A decimal or
-  hexadecimal value of 1 yields `status: "warn"` and a `remediation` string
-  unless suppressed. Otherwise, including 0, absence, and suppression, the
-  status is `"not_applicable"` and `remediation` is `null`. `detail` identifies
-  an absent key or a suppressed warning. With all required checks passing and
-  no other warnings, the human summary is `WARN` for the warning and `PASS`
-  otherwise. Both cases keep `ok` and `all_verified` true and exit 0.
+  hexadecimal value of 1, any `RmSetPCIERelaxedOrdering=2` entry, or conflicting
+  duplicate `RmSetPCIERelaxedOrdering` entries yields `status: "warn"` and a
+  `remediation` string unless suppressed. `RmSetPCIERelaxedOrdering=1` in
+  `RegistryDwords` (all entries decimal or hexadecimal `1`) without a forced
+  `EnablePCIERelaxedOrderingMode` yields `status: "pass"` with `remediation: null`.
+  Otherwise, including 0, absence, other `RmSetPCIERelaxedOrdering` values, and
+  suppression, the status is `"not_applicable"` and `remediation` is `null`.
+  `detail` identifies an absent key, a suppressed warning, forced or conflicting
+  `RegistryDwords` entries, and other `RmSetPCIERelaxedOrdering` values (hex
+  values included). With all required checks passing and no other warnings, the
+  human summary is `WARN` for the warning and `PASS` otherwise. Both cases keep
+  `ok` and `all_verified` true and exit 0.
 - **Linux GB10 / RTX Spark N1X ConnectX-7** (independent of `--gpus`;
   `not_applicable` without PF `15b3:1021`): checks driver, active links,
   RoCEv2 GIDs, IPv4 prefixes, and MTUs (warns on missing driver/link/GID,
