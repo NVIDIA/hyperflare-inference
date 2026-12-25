@@ -99,6 +99,11 @@ pub fn plan(
     if needs.rank_bytes.is_empty() {
         return Err("the core has no ranks".into());
     }
+    for (rank, &bytes) in needs.rank_bytes.iter().enumerate() {
+        if bytes.checked_add(needs.reserve_bytes).is_none() {
+            return Err(format!("rank {rank} device bytes plus reserve overflow u64").into());
+        }
+    }
     if nodes.len() != statuses.len() {
         return Err(format!(
             "{} node names were given with {} STATUS reports",
@@ -107,12 +112,33 @@ pub fn plan(
         )
         .into());
     }
+    for (position, name) in nodes.iter().enumerate() {
+        if nodes[..position].contains(name) {
+            return Err(format!("the pool names node {name} twice").into());
+        }
+    }
     for (position, index) in constraints.gpus.iter().enumerate() {
         if constraints.gpus[..position].contains(index) {
             return Err(format!("the GPU list names gpu {index} twice").into());
         }
     }
     let candidates = candidates(nodes, constraints)?;
+    for (position, &node) in candidates.iter().enumerate() {
+        let fingerprint = &statuses[node].fingerprint;
+        if fingerprint.is_empty() {
+            continue;
+        }
+        if let Some(&earlier) = candidates[..position]
+            .iter()
+            .find(|&&prior| statuses[prior].fingerprint == *fingerprint)
+        {
+            return Err(format!(
+                "nodes {} and {} report the same agent fingerprint {fingerprint}",
+                nodes[earlier], nodes[node]
+            )
+            .into());
+        }
+    }
     let pool = Pool {
         needs,
         nodes,
@@ -204,7 +230,9 @@ struct Pool<'a> {
 impl<'a> Pool<'a> {
     /// Free device bytes `rank` needs on its GPU.
     fn need(&self, rank: usize) -> u64 {
-        self.needs.rank_bytes[rank].saturating_add(self.needs.reserve_bytes)
+        self.needs.rank_bytes[rank]
+            .checked_add(self.needs.reserve_bytes)
+            .expect("plan validated rank_bytes + reserve_bytes fits in u64")
     }
 
     fn holds(&self, node: usize, directory: &str) -> bool {
@@ -262,6 +290,7 @@ impl<'a> Pool<'a> {
     fn gpu(&self, node: usize, rank: usize, index: Option<u32>) -> Result<&'a GpuStatus, String> {
         let statuses = self.statuses;
         let status = &statuses[node];
+        validate_node_gpus(status)?;
         let need = self.need(rank);
         if let Some(index) = index {
             let gpu = status
@@ -473,10 +502,22 @@ impl<'a> Pool<'a> {
             )
             .into());
         }
+        self.single_host_with(candidates, |node| self.node_gpus(node, indices))
+    }
+
+    fn single_host_with<F>(
+        &self,
+        candidates: &[usize],
+        mut select: F,
+    ) -> Result<Vec<Placement>, Failure>
+    where
+        F: FnMut(usize) -> Result<Vec<&'a GpuStatus>, NodeGpuError>,
+    {
+        let ranks = self.needs.rank_bytes.len();
         let mut best: Option<(usize, Vec<&'a GpuStatus>)> = None;
         let mut reasons = Vec::new();
         for &node in candidates {
-            match self.node_gpus(node, indices) {
+            match select(node) {
                 Ok(gpus) => {
                     let better = match &best {
                         None => true,
@@ -488,7 +529,8 @@ impl<'a> Pool<'a> {
                         best = Some((node, gpus));
                     }
                 }
-                Err(reason) => reasons.push((node, reason)),
+                Err(NodeGpuError::Unfit(reason)) => reasons.push((node, reason)),
+                Err(NodeGpuError::Workspace(error)) => return Err(error.into()),
             }
         }
         let Some((node, gpus)) = best else {
@@ -527,7 +569,8 @@ impl<'a> Pool<'a> {
         b: usize,
         b_gpus: &[&GpuStatus],
     ) -> Ordering {
-        let free = |gpus: &[&GpuStatus]| gpus.iter().map(|g| g.memory_free).sum::<u64>();
+        let free =
+            |gpus: &[&GpuStatus]| gpus.iter().map(|g| u128::from(g.memory_free)).sum::<u128>();
         self.holds_complete(b)
             .cmp(&self.holds_complete(a))
             .then(free(b_gpus).cmp(&free(a_gpus)))
@@ -538,9 +581,10 @@ impl<'a> Pool<'a> {
     /// `indices` when the operator names them, otherwise the free candidates with the most
     /// index-adjacent pairs (a contiguous run when one exists), lowest indices first among
     /// equals, each covering the need of the rank it serves.
-    fn node_gpus(&self, node: usize, indices: &[u32]) -> Result<Vec<&'a GpuStatus>, String> {
+    fn node_gpus(&self, node: usize, indices: &[u32]) -> Result<Vec<&'a GpuStatus>, NodeGpuError> {
         let statuses = self.statuses;
         let status = &statuses[node];
+        validate_node_gpus(status).map_err(NodeGpuError::Unfit)?;
         let revision = &self.needs.revision;
         let ranks = self.needs.rank_bytes.len();
         if !indices.is_empty() {
@@ -558,11 +602,11 @@ impl<'a> Pool<'a> {
             return if reasons.is_empty() {
                 Ok(gpus)
             } else {
-                Err(reasons.join(", "))
+                Err(NodeGpuError::Unfit(reasons.join(", ")))
             };
         }
         if status.gpus.is_empty() {
-            return Err(no_gpus(status));
+            return Err(NodeGpuError::Unfit(no_gpus(status)));
         }
         let mut free: Vec<&'a GpuStatus> = Vec::new();
         let mut reasons = Vec::new();
@@ -583,27 +627,36 @@ impl<'a> Pool<'a> {
             if !reasons.is_empty() {
                 text += &format!(" ({})", reasons.join(", "));
             }
-            return Err(text);
+            return Err(NodeGpuError::Unfit(text));
         }
         let needs: Vec<u64> = (0..ranks).map(|rank| self.need(rank)).collect();
-        best_set(&free, &needs).ok_or_else(|| {
-            let wanted = if needs.iter().all(|&n| n == needs[0]) {
-                format!("{} on each GPU", gib(needs[0]))
-            } else {
-                format!(
-                    "{} on their GPUs in rank order",
-                    needs.iter().map(|&n| gib(n)).collect::<Vec<_>>().join(", ")
-                )
-            };
-            let have = free
-                .iter()
-                .map(|g| format!("gpu {} {} has {} free", g.index, g.name, gib(g.memory_free)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "the ranks need {wanted}, and too few of its free {revision} GPUs have it: {have}"
-            )
-        })
+        best_set(&free, &needs)
+            .map_err(NodeGpuError::Workspace)?
+            .ok_or_else(|| {
+                let wanted = if needs.iter().all(|&n| n == needs[0]) {
+                    format!("{} on each GPU", gib(needs[0]))
+                } else {
+                    format!(
+                        "{} on their GPUs in rank order",
+                        needs.iter().map(|&n| gib(n)).collect::<Vec<_>>().join(", ")
+                    )
+                };
+                let have = free
+                    .iter()
+                    .map(|g| {
+                        format!(
+                            "gpu {} {} has {} free",
+                            g.index,
+                            g.name,
+                            gib(g.memory_free)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                NodeGpuError::Unfit(format!(
+                    "the ranks need {wanted}, and too few of its free {revision} GPUs have it: {have}"
+                ))
+            })
     }
 
     fn names(&self, nodes: impl Iterator<Item = usize>) -> String {
@@ -642,51 +695,133 @@ fn augment(
     false
 }
 
-/// The `needs.len()` GPUs of `free` (sorted by index) that cover `needs` position by position
-/// with the most index-adjacent pairs, the lexicographically lowest positions among equals.
-fn best_set<'g>(free: &[&'g GpuStatus], needs: &[u64]) -> Option<Vec<&'g GpuStatus>> {
-    let count = needs.len();
-    let mut best: Option<(usize, Vec<usize>)> = None;
-    for_each_combination(free.len(), count, |chosen| {
-        let fits = chosen
-            .iter()
-            .zip(needs)
-            .all(|(&position, &need)| free[position].memory_free >= need);
-        if !fits {
-            return false;
-        }
-        let adjacent = chosen
-            .windows(2)
-            .filter(|pair| free[pair[0]].index.checked_add(1) == Some(free[pair[1]].index))
-            .count();
-        if best.as_ref().is_none_or(|(score, _)| adjacent > *score) {
-            best = Some((adjacent, chosen.to_vec()));
-        }
-        // A fully contiguous set cannot be improved on, and later sets have higher indices.
-        adjacent + 1 == count
-    });
-    best.map(|(_, chosen)| chosen.into_iter().map(|position| free[position]).collect())
+enum NodeGpuError {
+    Unfit(String),
+    Workspace(String),
 }
 
-/// Call `visit` with every `count`-element subset of `0..items`, each sorted ascending, in
-/// lexicographic order, until `visit` returns true.
-fn for_each_combination(items: usize, count: usize, mut visit: impl FnMut(&[usize]) -> bool) {
-    if count > items {
-        return;
-    }
-    let mut chosen: Vec<usize> = (0..count).collect();
-    loop {
-        if visit(&chosen) {
-            return;
+/// Validate that a node's GPU inventory names distinct NVML indices and distinct non-empty UUIDs.
+fn validate_node_gpus(status: &NodeStatus) -> Result<(), String> {
+    for (position, gpu) in status.gpus.iter().enumerate() {
+        if gpu.uuid.is_empty() {
+            return Err(format!("reports gpu {} with an empty UUID", gpu.index));
         }
-        let Some(position) = (0..count).rev().find(|&p| chosen[p] < items - count + p) else {
-            return;
-        };
-        chosen[position] += 1;
-        for p in position + 1..count {
-            chosen[p] = chosen[p - 1] + 1;
+        if status.gpus[..position]
+            .iter()
+            .any(|prior| prior.index == gpu.index)
+        {
+            return Err(format!("reports duplicate gpu index {}", gpu.index));
+        }
+        if status.gpus[..position]
+            .iter()
+            .any(|prior| prior.uuid == gpu.uuid)
+        {
+            return Err(format!("reports duplicate gpu UUID {}", gpu.uuid));
         }
     }
+    Ok(())
+}
+
+fn allocate_dp_vec<T: Clone>(len: usize, fill: T) -> Result<Vec<T>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| "failed to allocate GPU placement workspace".to_string())?;
+    buf.resize(len, fill);
+    Ok(buf)
+}
+
+/// The `needs.len()` GPUs of `free` (sorted by index) that cover `needs` position by position
+/// with the most index-adjacent pairs, the lexicographically lowest positions among equals.
+fn best_set<'g>(
+    free: &[&'g GpuStatus],
+    needs: &[u64],
+) -> Result<Option<Vec<&'g GpuStatus>>, String> {
+    let count = needs.len();
+    let n = free.len();
+    if count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if n < count {
+        return Ok(None);
+    }
+    if n == count {
+        return Ok(free
+            .iter()
+            .zip(needs)
+            .all(|(gpu, &need)| gpu.memory_free >= need)
+            .then(|| free.to_vec()));
+    }
+    if count == 1 {
+        return Ok(free
+            .iter()
+            .copied()
+            .find(|gpu| gpu.memory_free >= needs[0])
+            .map(|gpu| vec![gpu]));
+    }
+    // Rank `rank` can only take position `rank + off` for `off in 0..slack`,
+    // where `slack = n - count + 1`.
+    let slack = n - count + 1;
+    let last_rank = count - 1;
+    let table_len = last_rank
+        .checked_mul(slack)
+        .ok_or_else(|| "failed to allocate GPU placement workspace".to_string())?;
+    let mut next_offset = allocate_dp_vec(table_len, 0usize)?;
+    let mut next_scores = allocate_dp_vec(slack, None::<usize>)?;
+    for (off, slot) in next_scores.iter_mut().enumerate() {
+        if free[last_rank + off].memory_free >= needs[last_rank] {
+            *slot = Some(0);
+        }
+    }
+    let mut curr_scores = allocate_dp_vec(slack, None::<usize>)?;
+
+    for rank in (0..last_rank).rev() {
+        curr_scores.fill(None);
+        let row = rank * slack;
+        for off in 0..slack {
+            let i = rank + off;
+            if free[i].memory_free < needs[rank] {
+                continue;
+            }
+            let mut best_choice: Option<(usize, usize)> = None;
+            for (off_j, &suffix_score) in next_scores.iter().enumerate().skip(off) {
+                let Some(suffix_score) = suffix_score else {
+                    continue;
+                };
+                let j = rank + 1 + off_j;
+                let adjacent = usize::from(free[i].index.checked_add(1) == Some(free[j].index));
+                let score = suffix_score + adjacent;
+                if best_choice.is_none_or(|(best_score, _)| score > best_score) {
+                    best_choice = Some((score, off_j));
+                }
+            }
+            if let Some((score, off_j)) = best_choice {
+                curr_scores[off] = Some(score);
+                next_offset[row + off] = off_j;
+            }
+        }
+        std::mem::swap(&mut next_scores, &mut curr_scores);
+    }
+
+    let mut start: Option<(usize, usize)> = None;
+    for (off, &score) in next_scores.iter().enumerate() {
+        if let Some(score) = score {
+            if start.is_none_or(|(best_score, _)| score > best_score) {
+                start = Some((score, off));
+            }
+        }
+    }
+
+    let Some((_, mut off)) = start else {
+        return Ok(None);
+    };
+    let mut chosen = Vec::with_capacity(count);
+    for rank in 0..count {
+        chosen.push(free[rank + off]);
+        if rank + 1 < count {
+            off = next_offset[rank * slack + off];
+        }
+    }
+    Ok(Some(chosen))
 }
 
 /// Why `gpu` cannot serve a rank needing `need` free bytes, or None when it can.
@@ -1242,6 +1377,463 @@ mod tests {
             describe(&placement, &nodes, &statuses),
             "rank 0 on maxwell: gpu 0 NVIDIA GB10 (cached)\n\
              rank 1 on hertz: gpu 0 NVIDIA GB10 (not cached)"
+        );
+    }
+
+    #[test]
+    fn duplicate_pool_names_and_agent_fingerprints_are_rejected() {
+        let (nodes, statuses) = pool(vec![
+            node("alpha", vec![gpu(0, "gb10", 100, None)], &[]),
+            node("alpha", vec![gpu(0, "gb10", 100, None)], &[]),
+        ]);
+        assert_eq!(
+            error(plan(
+                &needs("gb10", true, 2),
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )),
+            "the pool names node alpha twice"
+        );
+        assert_eq!(
+            error(plan(
+                &needs("gb10", false, 1),
+                &nodes,
+                &statuses,
+                &on(&["alpha"])
+            )),
+            "the pool names node alpha twice"
+        );
+
+        let (mut alpha_name, mut alpha_status) =
+            node("alpha", vec![gpu(0, "gb10", 100, None)], &[]);
+        alpha_status.fingerprint = "fp-shared".into();
+        let (alias_name, mut alias_status) =
+            node("alpha-alias", vec![gpu(0, "gb10", 100, None)], &[]);
+        alias_status.fingerprint = "fp-shared".into();
+        let (nodes, statuses) = pool(vec![
+            (std::mem::take(&mut alpha_name), alpha_status),
+            (alias_name, alias_status),
+        ]);
+        assert_eq!(
+            error(plan(
+                &needs("gb10", true, 2),
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )),
+            "nodes alpha and alpha-alias report the same agent fingerprint fp-shared"
+        );
+        assert_eq!(
+            plan(&needs("gb10", false, 1), &nodes, &statuses, &on(&["alpha"])).unwrap(),
+            vec![member(0, 0, &["alpha-0"], false)]
+        );
+    }
+
+    #[test]
+    fn duplicate_or_empty_gpu_identities_reject_only_the_malformed_node() {
+        let (bad_uuid_name, mut bad_uuid_status) = node(
+            "bad-uuid",
+            vec![gpu(0, "gb300", 100, None), gpu(1, "gb300", 100, None)],
+            &[],
+        );
+        bad_uuid_status.gpus[1].uuid = bad_uuid_status.gpus[0].uuid.clone();
+        let (nodes, statuses) = pool(vec![(bad_uuid_name.clone(), bad_uuid_status.clone())]);
+        assert_eq!(
+            error(plan(
+                &needs("gb300", false, 2),
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )),
+            "the core's 2 ranks cannot run on bad-uuid: reports duplicate gpu UUID bad-uuid-0"
+        );
+        assert_eq!(
+            error(plan(
+                &needs("gb300", false, 2),
+                &nodes,
+                &statuses,
+                &indices(&[0, 1])
+            )),
+            "the core's 2 ranks cannot run on bad-uuid: reports duplicate gpu UUID bad-uuid-0"
+        );
+        assert_eq!(
+            error(plan(
+                &needs("gb300", true, 1),
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )),
+            "rank 0 needs a free gb300 GPU with 22.0 GiB free and no node has one: \
+             bad-uuid: reports duplicate gpu UUID bad-uuid-0"
+        );
+
+        let (bad_idx_name, mut bad_idx_status) = node(
+            "bad-idx",
+            vec![gpu(0, "gb300", 100, None), gpu(1, "gb300", 100, None)],
+            &[],
+        );
+        bad_idx_status.gpus[1].index = 0;
+        let (empty_uuid_name, mut empty_uuid_status) =
+            node("empty-uuid", vec![gpu(0, "gb300", 100, None)], &[]);
+        empty_uuid_status.gpus[0].uuid.clear();
+        let healthy = node(
+            "healthy",
+            vec![gpu(0, "gb300", 100, None), gpu(1, "gb300", 100, None)],
+            &[],
+        );
+        let (nodes, statuses) = pool(vec![
+            (bad_uuid_name, bad_uuid_status),
+            (bad_idx_name, bad_idx_status),
+            (empty_uuid_name, empty_uuid_status),
+            healthy,
+        ]);
+        assert_eq!(
+            plan(
+                &needs("gb300", false, 2),
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )
+            .unwrap(),
+            vec![member(0, 3, &["healthy-0", "healthy-1"], false)]
+        );
+        assert_eq!(
+            plan(
+                &needs("gb300", false, 2),
+                &nodes,
+                &statuses,
+                &indices(&[0, 1])
+            )
+            .unwrap(),
+            vec![member(0, 3, &["healthy-0", "healthy-1"], false)]
+        );
+        assert_eq!(
+            plan(
+                &needs("gb300", true, 1),
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )
+            .unwrap(),
+            vec![member(0, 3, &["healthy-0"], false)]
+        );
+        assert_eq!(
+            error(plan(
+                &needs("gb300", true, 1),
+                &nodes,
+                &statuses,
+                &on(&["bad-idx"])
+            )),
+            "rank 0 cannot run on bad-idx: reports duplicate gpu index 0"
+        );
+        assert_eq!(
+            error(plan(
+                &needs("gb300", true, 1),
+                &nodes,
+                &statuses,
+                &on(&["empty-uuid"])
+            )),
+            "rank 0 cannot run on empty-uuid: reports gpu 0 with an empty UUID"
+        );
+    }
+
+    #[test]
+    fn free_memory_tie_breaking_uses_u128_without_overflow() {
+        let mut high_a = gpu(0, "gb300", 0, None);
+        high_a.memory_free = u64::MAX;
+        let mut high_b = gpu(1, "gb300", 0, None);
+        high_b.memory_free = 1;
+        let mut low_a = gpu(0, "gb300", 0, None);
+        low_a.memory_free = 100;
+        let mut low_b = gpu(1, "gb300", 0, None);
+        low_b.memory_free = 100;
+
+        let (nodes, statuses) = pool(vec![
+            node("node-a", vec![high_a, high_b], &[]),
+            node("node-b", vec![low_a, low_b], &[]),
+        ]);
+        let mut core = needs("gb300", false, 2);
+        core.rank_bytes = vec![1, 1];
+        core.reserve_bytes = 0;
+        assert_eq!(
+            plan(&core, &nodes, &statuses, &Constraints::default()).unwrap(),
+            vec![member(0, 0, &["node-a-0", "node-a-1"], false)]
+        );
+    }
+
+    #[test]
+    fn overflowing_rank_plus_reserve_bytes_is_rejected() {
+        let mut max_gpu = gpu(0, "gb300", 0, None);
+        max_gpu.memory_free = u64::MAX;
+        let mut max_gpu_1 = gpu(1, "gb300", 0, None);
+        max_gpu_1.memory_free = u64::MAX;
+        let (nodes, statuses) = pool(vec![node("gracie", vec![max_gpu, max_gpu_1], &[])]);
+        for multi_host in [false, true] {
+            let mut core = needs("gb300", multi_host, 1);
+            core.rank_bytes = vec![u64::MAX];
+            core.reserve_bytes = 1;
+            assert_eq!(
+                error(plan(&core, &nodes, &statuses, &Constraints::default())),
+                "rank 0 device bytes plus reserve overflow u64"
+            );
+
+            // Exact u64::MAX sum is valid and accepted when the GPU has u64::MAX free.
+            core.rank_bytes = vec![u64::MAX - 1];
+            core.reserve_bytes = 1;
+            assert_eq!(
+                plan(&core, &nodes, &statuses, &Constraints::default()).unwrap(),
+                vec![member(0, 0, &["gracie-0"], false)]
+            );
+        }
+
+        // Overflow on a later rank is rejected with that rank's index.
+        let mut later_rank = needs("gb300", false, 2);
+        later_rank.rank_bytes = vec![1, u64::MAX];
+        later_rank.reserve_bytes = 1;
+        assert_eq!(
+            error(plan(
+                &later_rank,
+                &nodes,
+                &statuses,
+                &Constraints::default()
+            )),
+            "rank 1 device bytes plus reserve overflow u64"
+        );
+    }
+
+    fn brute_force_best_set<'g>(
+        free: &[&'g GpuStatus],
+        needs: &[u64],
+    ) -> Option<Vec<&'g GpuStatus>> {
+        let count = needs.len();
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if free.len() < count {
+            return None;
+        }
+        let mut chosen: Vec<usize> = (0..count).collect();
+        let mut best: Option<(usize, Vec<usize>)> = None;
+        loop {
+            let fits = chosen
+                .iter()
+                .zip(needs)
+                .all(|(&pos, &need)| free[pos].memory_free >= need);
+            if fits {
+                let adjacent = chosen
+                    .windows(2)
+                    .filter(|pair| free[pair[0]].index.checked_add(1) == Some(free[pair[1]].index))
+                    .count();
+                if best.as_ref().is_none_or(|(score, _)| adjacent > *score) {
+                    best = Some((adjacent, chosen.clone()));
+                }
+            }
+            let Some(pos) = (0..count)
+                .rev()
+                .find(|&p| chosen[p] < free.len() - count + p)
+            else {
+                break;
+            };
+            chosen[pos] += 1;
+            for p in pos + 1..count {
+                chosen[p] = chosen[p - 1] + 1;
+            }
+        }
+        best.map(|(_, idxs)| idxs.into_iter().map(|pos| free[pos]).collect())
+    }
+
+    #[test]
+    fn best_set_dp_matches_brute_force_and_handles_large_inventories() {
+        // Workspace allocation errors are distinct from infeasible GPU placements.
+        assert_eq!(
+            allocate_dp_vec(usize::MAX, 0usize).unwrap_err(),
+            "failed to allocate GPU placement workspace"
+        );
+        assert_eq!(allocate_dp_vec(4, 0usize).unwrap(), vec![0; 4]);
+
+        // Explicit boundary cases: empty needs, insufficient GPUs, exact-count fit/unfit, and single rank.
+        assert!(best_set(&[], &[]).unwrap().unwrap().is_empty());
+        let two_gpus = vec![
+            {
+                let mut g = gpu(0, "gb300", 10, None);
+                g.uuid = "b-0".into();
+                g
+            },
+            {
+                let mut g = gpu(u32::MAX, "gb300", 20, None);
+                g.uuid = "b-max".into();
+                g
+            },
+        ];
+        let two_refs: Vec<&GpuStatus> = two_gpus.iter().collect();
+        assert!(best_set(&two_refs, &[1, 1, 1]).unwrap().is_none());
+        assert!(
+            best_set(&two_refs, &[10 * GIBIBYTE, 21 * GIBIBYTE])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            best_set(&two_refs, &[10 * GIBIBYTE, 20 * GIBIBYTE])
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|g| g.index)
+                .collect::<Vec<_>>(),
+            vec![0, u32::MAX]
+        );
+        assert_eq!(
+            best_set(&two_refs, &[15 * GIBIBYTE])
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|g| g.index)
+                .collect::<Vec<_>>(),
+            vec![u32::MAX]
+        );
+
+        // Deterministic PRNG over diverse index gaps, u32::MAX boundaries, and asymmetric needs.
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+
+        for case in 0..256 {
+            let n = (next_u64() as usize % 8) + 1;
+            let k = (next_u64() as usize % n.min(5)) + 1;
+            let mut raw = Vec::with_capacity(n);
+            let mut idx: u32 = if case % 17 == 0 {
+                u32::MAX - (n as u32 - 1)
+            } else {
+                (next_u64() % 3) as u32
+            };
+            for slot in 0..n {
+                let mut g = gpu(idx, "gb300", 0, None);
+                g.uuid = format!("gpu-{slot}");
+                g.memory_free = (next_u64() % 6) * 10;
+                raw.push(g);
+                let step = if case % 17 == 0 {
+                    1
+                } else {
+                    1 + (next_u64() % 3) as u32
+                };
+                idx = idx.saturating_add(step);
+            }
+            raw.dedup_by_key(|g| g.index);
+            let refs: Vec<&GpuStatus> = raw.iter().collect();
+            let reqs: Vec<u64> = (0..k).map(|_| (next_u64() % 6) * 10).collect();
+
+            let got: Option<Vec<(u32, &str)>> = best_set(&refs, &reqs)
+                .unwrap()
+                .map(|v| v.iter().map(|g| (g.index, g.uuid.as_str())).collect());
+            let want: Option<Vec<(u32, &str)>> = brute_force_best_set(&refs, &reqs)
+                .map(|v| v.iter().map(|g| (g.index, g.uuid.as_str())).collect());
+            assert_eq!(
+                got, want,
+                "mismatch on case {case}: refs={refs:?} reqs={reqs:?}"
+            );
+        }
+
+        // Large inventory where exhaustive C(64, 16) = 488T combinations would hang:
+        // 1) Uniform insufficient memory.
+        let infeasible_gpus: Vec<GpuStatus> = (0..64)
+            .map(|i| {
+                let mut g = gpu(i, "gb300", 16, None);
+                g.uuid = format!("large-{i}");
+                g
+            })
+            .collect();
+        let infeasible_refs: Vec<&GpuStatus> = infeasible_gpus.iter().collect();
+        let reqs = vec![20 * GIBIBYTE; 16];
+        assert!(best_set(&infeasible_refs, &reqs).unwrap().is_none());
+
+        // 2) Late-rank failure with many feasible prefixes (every GPU fits ranks 0..15, none fits rank 15).
+        let late_fail_gpus: Vec<GpuStatus> = (0..64)
+            .map(|i| {
+                let mut g = gpu(i, "gb300", 32, None);
+                g.uuid = format!("late-{i}");
+                g
+            })
+            .collect();
+        let late_fail_refs: Vec<&GpuStatus> = late_fail_gpus.iter().collect();
+        let mut late_fail_reqs = vec![20 * GIBIBYTE; 16];
+        late_fail_reqs[15] = 40 * GIBIBYTE;
+        assert!(
+            best_set(&late_fail_refs, &late_fail_reqs)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3) Feasible 64-GPU inventory with a sole contiguous 16-GPU window at 30..46.
+        let mut feasible_gpus = infeasible_gpus;
+        for i in 30..46 {
+            feasible_gpus[i].memory_free = 32 * GIBIBYTE;
+        }
+        feasible_gpus[0].memory_free = 32 * GIBIBYTE;
+        feasible_gpus[10].memory_free = 32 * GIBIBYTE;
+        let feasible_refs: Vec<&GpuStatus> = feasible_gpus.iter().collect();
+        let chosen = best_set(&feasible_refs, &reqs).unwrap().unwrap();
+        let chosen_indices: Vec<u32> = chosen.iter().map(|g| g.index).collect();
+        assert_eq!(chosen_indices, (30..46).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn single_host_propagates_workspace_error_without_falling_back_to_other_nodes() {
+        let (nodes, statuses) = pool(vec![
+            node(
+                "preferred-cached",
+                vec![gpu(0, "gb300", 100, None), gpu(1, "gb300", 100, None)],
+                &[("e-8", true)],
+            ),
+            node(
+                "fallback-healthy",
+                vec![gpu(0, "gb300", 100, None), gpu(1, "gb300", 100, None)],
+                &[],
+            ),
+        ]);
+        let core = needs("gb300", false, 2);
+        let pool_ctx = Pool {
+            needs: &core,
+            nodes: &nodes,
+            statuses: &statuses,
+        };
+        let mut visited = Vec::new();
+        let err = pool_ctx
+            .single_host_with(&[0, 1], |node| {
+                visited.push(node);
+                if node == 0 {
+                    Err(NodeGpuError::Workspace(
+                        "failed to allocate GPU placement workspace".into(),
+                    ))
+                } else {
+                    pool_ctx.node_gpus(node, &[])
+                }
+            })
+            .expect_err("workspace allocation error must fail placement immediately");
+        assert_eq!(
+            err.to_string(),
+            "failed to allocate GPU placement workspace"
+        );
+        assert_eq!(visited, vec![0]);
+
+        let placed = pool_ctx
+            .single_host_with(&[0, 1], |node| {
+                if node == 0 {
+                    Err(NodeGpuError::Unfit("insufficient memory".into()))
+                } else {
+                    pool_ctx.node_gpus(node, &[])
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            placed,
+            vec![member(
+                0,
+                1,
+                &["fallback-healthy-0", "fallback-healthy-1"],
+                false
+            )]
         );
     }
 }
