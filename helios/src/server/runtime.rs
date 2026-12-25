@@ -4987,11 +4987,18 @@ impl<'a> Worker<'a> {
                     }
                     Err(error) => {
                         self.preparing_image = None;
-                        self.scheduler.cancel(handle)?;
-                        let active = self.clear_active_slot(slot).unwrap();
-                        active
-                            .incoming
-                            .fail(classify_image_preparation_error(error));
+                        let error = classify_image_preparation_error(error);
+                        let _transition = self.metrics.transition();
+                        let cancel_result = self.scheduler.cancel(handle);
+                        let active = self.clear_active_slot_without_publication(slot).unwrap();
+                        active.incoming.fail(error);
+                        drop(_transition);
+                        if cancel_result.is_ok() {
+                            self.update_metrics();
+                        } else {
+                            self.metrics.queue_reconcile_started();
+                        }
+                        cancel_result?;
                     }
                 }
             } else if let Some(active_diff) = self
@@ -7062,37 +7069,9 @@ impl<'a> Worker<'a> {
                                 continue;
                             }
                             let remaining = cut.after.saturating_sub(injected.len() as u32);
-                            // The production decoder remains untouched by telemetry.
-                            // Reset only the independent phase parser at a cut; recreate
-                            // it as content only after an actual reasoning close. An
-                            // unforced continuation retains its existing decoder.
-                            if forced {
-                                request.phase_decoder = None;
-                                if remaining > 0 {
-                                    let output = cut
-                                        .output
-                                        .clone()
-                                        .or_else(|| request.incoming.prompt.output.clone());
-                                    let eos_ids: &[u32] = if request.incoming.prompt.ignore_eos {
-                                        &[]
-                                    } else {
-                                        &self.config.eos_token_ids
-                                    };
-                                    request.phase_decoder = output.map(|mut output| {
-                                        if output.content.start
-                                            == crate::output::tagged::OutputStart::Reasoning
-                                        {
-                                            output.content.start =
-                                                crate::output::tagged::OutputStart::Content;
-                                        }
-                                        super::output::Decoder::new(
-                                            self.frontend,
-                                            eos_ids,
-                                            Some(output),
-                                        )
-                                    });
-                                }
-                            }
+                            // close_reasoning already advanced the independent phase
+                            // decoder through cut.close. Retain it across the park so
+                            // forced close tokens are not replayed into a fresh decoder.
                             if remaining > 0 && !budget_stop {
                                 let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
@@ -7223,12 +7202,6 @@ impl<'a> Worker<'a> {
             trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
         }
         let generated = live.generated_tokens;
-        for &token in appended {
-            self.active[slot]
-                .as_mut()
-                .unwrap()
-                .push_phase_token(token);
-        }
         append_forced_tokens(
             &mut tokens,
             appended,

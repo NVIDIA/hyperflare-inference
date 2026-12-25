@@ -1039,6 +1039,10 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         assert_eq!(tokens, vec![model_tok, think_tok, 0, end_tok, model_tok, text_tok]);
         let (parked_in, parked) = worker.parked.front().unwrap();
         assert_eq!(
+            parked.phase_decoder.as_ref().unwrap().output_phase(),
+            crate::output::OutputPhase::Writing
+        );
+        assert_eq!(
             parked_in.prompt.tokens,
             vec![0, model_tok, think_tok, 0, end_tok, model_tok, text_tok]
         );
@@ -7207,6 +7211,10 @@ fn image_materialization_failure_retires_only_its_request() {
         GenerationEvent::Error(_)
     ));
     assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), 1);
+    let snapshot = worker.metrics.snapshot(false);
+    assert!(snapshot.queue_stable);
+    assert_eq!(snapshot.active, 1);
+    assert_eq!(snapshot.failed, 1);
 }
 
 #[test]
