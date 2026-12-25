@@ -771,7 +771,7 @@ fn apply_revision(entry: &mut CatalogEntry, revision: &str, remote: &HubEntry) {
     entry.revision_commit = remote.sha.clone();
     entry.revision_updated_at = bounded(remote.last_modified.clone());
     if entry.downloads.is_none() {
-        entry.downloads = normalized_downloads(remote);
+        entry.downloads = remote.entry.downloads.filter(|&count| count > 0);
     }
     apply_config(entry, &remote.config);
 }
@@ -1705,6 +1705,21 @@ mod tests {
             value["lastModified"] = json!(format!("2026-01-01T00:{minute:02}:00Z"));
         }
         item(value)
+    }
+
+    #[test]
+    fn platform_revisions_only_supply_positive_download_counts() {
+        let mut remote = revision(&["config.json"]);
+        for (count, expected) in [(0, None), (42, Some(42))] {
+            remote.entry.downloads = Some(count);
+            let untracked = ranked_core("core", None, None);
+            let entries = candidates([untracked], "", Some("a/recommended"));
+            assert_eq!(entries.len(), 2);
+            for mut item in entries {
+                apply_revision(&mut item.entry, "gb202", &remote);
+                assert_eq!(item.entry.downloads, expected, "{}", item.entry.id);
+            }
+        }
     }
 
     #[test]
