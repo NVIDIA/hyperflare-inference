@@ -26,11 +26,27 @@
 //! `NODE:PATH` launch names holds the complete core.
 
 use std::cmp::Ordering;
+use std::fmt;
 
 use super::Failure;
 use super::controller::{GpuStatus, NodeStatus};
 
 const GIB: f64 = (1u64 << 30) as f64;
+
+/// Fatal host-memory allocation failure while building a single-host GPU placement workspace.
+///
+/// The controller propagates this error directly rather than treating it as an infeasible
+/// candidate or falling through to another deployment.
+#[derive(Debug)]
+pub struct WorkspaceAllocationError(pub String);
+
+impl fmt::Display for WorkspaceAllocationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceAllocationError {}
 
 /// What a core needs from the pool.
 #[derive(Clone, Debug)]
@@ -139,11 +155,7 @@ pub fn plan(
             .into());
         }
     }
-    let pool = Pool {
-        needs,
-        nodes,
-        statuses,
-    };
+    let pool = Pool::new(needs, nodes, statuses);
     if !needs.multi_host {
         return pool.single_host(&candidates, &constraints.gpus);
     }
@@ -225,9 +237,19 @@ struct Pool<'a> {
     needs: &'a Needs,
     nodes: &'a [String],
     statuses: &'a [NodeStatus],
+    gpu_validity: Vec<Result<(), String>>,
 }
 
 impl<'a> Pool<'a> {
+    fn new(needs: &'a Needs, nodes: &'a [String], statuses: &'a [NodeStatus]) -> Self {
+        let gpu_validity = statuses.iter().map(validate_node_gpus).collect();
+        Self {
+            needs,
+            nodes,
+            statuses,
+            gpu_validity,
+        }
+    }
     /// Free device bytes `rank` needs on its GPU.
     fn need(&self, rank: usize) -> u64 {
         self.needs.rank_bytes[rank]
@@ -290,7 +312,9 @@ impl<'a> Pool<'a> {
     fn gpu(&self, node: usize, rank: usize, index: Option<u32>) -> Result<&'a GpuStatus, String> {
         let statuses = self.statuses;
         let status = &statuses[node];
-        validate_node_gpus(status)?;
+        if let Err(reason) = &self.gpu_validity[node] {
+            return Err(reason.clone());
+        }
         let need = self.need(rank);
         if let Some(index) = index {
             let gpu = status
@@ -530,7 +554,9 @@ impl<'a> Pool<'a> {
                     }
                 }
                 Err(NodeGpuError::Unfit(reason)) => reasons.push((node, reason)),
-                Err(NodeGpuError::Workspace(error)) => return Err(error.into()),
+                Err(NodeGpuError::Workspace(error)) => {
+                    return Err(Box::new(WorkspaceAllocationError(error)));
+                }
             }
         }
         let Some((node, gpus)) = best else {
@@ -584,7 +610,9 @@ impl<'a> Pool<'a> {
     fn node_gpus(&self, node: usize, indices: &[u32]) -> Result<Vec<&'a GpuStatus>, NodeGpuError> {
         let statuses = self.statuses;
         let status = &statuses[node];
-        validate_node_gpus(status).map_err(NodeGpuError::Unfit)?;
+        if let Err(reason) = &self.gpu_validity[node] {
+            return Err(NodeGpuError::Unfit(reason.clone()));
+        }
         let revision = &self.needs.revision;
         let ranks = self.needs.rank_bytes.len();
         if !indices.is_empty() {
@@ -1776,6 +1804,22 @@ mod tests {
         let chosen = best_set(&feasible_refs, &reqs).unwrap().unwrap();
         let chosen_indices: Vec<u32> = chosen.iter().map(|g| g.index).collect();
         assert_eq!(chosen_indices, (30..46).collect::<Vec<u32>>());
+
+        // Exercise non-zero DP backpointer row indexing (`rank * slack + off` for `rank >= 1`):
+        // rank 0 stays at offset 0 (gpu 0 -> gpu 1), then rank 1 must jump to offset 1 (gpu 3)
+        // around an undersized gpu 2.
+        let gap_gpus = vec![
+            gpu(0, "gb300", 100, None),
+            gpu(1, "gb300", 100, None),
+            gpu(2, "gb300", 10, None),
+            gpu(3, "gb300", 100, None),
+            gpu(4, "gb300", 100, None),
+        ];
+        let gap_refs: Vec<&GpuStatus> = gap_gpus.iter().collect();
+        let gap_reqs = [100 * GIBIBYTE, 100 * GIBIBYTE, 100 * GIBIBYTE];
+        let gap_chosen = best_set(&gap_refs, &gap_reqs).unwrap().unwrap();
+        let gap_indices: Vec<u32> = gap_chosen.iter().map(|g| g.index).collect();
+        assert_eq!(gap_indices, vec![0, 1, 3]);
     }
 
     #[test]
@@ -1793,11 +1837,7 @@ mod tests {
             ),
         ]);
         let core = needs("gb300", false, 2);
-        let pool_ctx = Pool {
-            needs: &core,
-            nodes: &nodes,
-            statuses: &statuses,
-        };
+        let pool_ctx = Pool::new(&core, &nodes, &statuses);
         let mut visited = Vec::new();
         let err = pool_ctx
             .single_host_with(&[0, 1], |node| {
@@ -1811,6 +1851,10 @@ mod tests {
                 }
             })
             .expect_err("workspace allocation error must fail placement immediately");
+        assert!(
+            err.is::<WorkspaceAllocationError>(),
+            "expected WorkspaceAllocationError"
+        );
         assert_eq!(
             err.to_string(),
             "failed to allocate GPU placement workspace"

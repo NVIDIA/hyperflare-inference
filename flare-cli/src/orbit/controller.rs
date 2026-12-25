@@ -906,19 +906,7 @@ impl Controller {
         let banner = super::banner::Banner::start();
 
         // The pool: the candidates in order, or every node of the orbit that answers.
-        let pool: Vec<Node> = if candidates.is_empty() {
-            self.orbit.node.clone()
-        } else {
-            candidates
-                .iter()
-                .map(|name| {
-                    self.orbit
-                        .node(name)
-                        .cloned()
-                        .ok_or_else(|| format!("the orbit file has no node named {name}").into())
-                })
-                .collect::<Result<_, Failure>>()?
-        };
+        let pool = resolve_launch_pool(&self.orbit, &candidates)?;
         if pool.is_empty() {
             return Err("the orbit file lists no nodes; pair some first".into());
         }
@@ -5718,6 +5706,31 @@ fn verify_placement_feasibility(
     Ok(Ok(()))
 }
 
+/// Resolve the launch pool from `orbit` after verifying configured node names are unique.
+fn resolve_launch_pool(orbit: &Orbit, candidates: &[String]) -> Result<Vec<Node>, Failure> {
+    for (position, node) in orbit.node.iter().enumerate() {
+        if orbit.node[..position]
+            .iter()
+            .any(|prior| prior.name == node.name)
+        {
+            return Err(format!("the orbit file names node {} twice", node.name).into());
+        }
+    }
+    if candidates.is_empty() {
+        Ok(orbit.node.clone())
+    } else {
+        candidates
+            .iter()
+            .map(|name| {
+                orbit
+                    .node(name)
+                    .cloned()
+                    .ok_or_else(|| format!("the orbit file has no node named {name}").into())
+            })
+            .collect()
+    }
+}
+
 /// Plan `cand` on `(names, statuses)` under `constraints` and `options`, verifying pre-context
 /// feasibility (host RAM, unified DRAM, async-transfer reserves, and `--pool-vram` minimums) and
 /// retrying around excluded nodes or GPUs.
@@ -5733,6 +5746,41 @@ fn plan_deployment_on_pool(
     rank_directories: Vec<String>,
     source_node: Option<String>,
 ) -> Result<Vec<plan::Placement>, Failure> {
+    plan_deployment_on_pool_with(
+        cand,
+        names,
+        statuses,
+        adjusted_statuses,
+        constraints,
+        options,
+        complete_directory,
+        rank_directories,
+        source_node,
+        plan::plan,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_deployment_on_pool_with<F>(
+    cand: &runtime_core::DeploymentCapabilities,
+    names: &[String],
+    statuses: &[NodeStatus],
+    adjusted_statuses: &[NodeStatus],
+    constraints: &plan::Constraints,
+    options: &runtime_core::LoadOptions,
+    complete_directory: String,
+    rank_directories: Vec<String>,
+    source_node: Option<String>,
+    mut planner: F,
+) -> Result<Vec<plan::Placement>, Failure>
+where
+    F: FnMut(
+        &plan::Needs,
+        &[String],
+        &[NodeStatus],
+        &plan::Constraints,
+    ) -> Result<Vec<plan::Placement>, Failure>,
+{
     let revision = super::gpu::core_revision(
         &cand.hardware_identity,
         cand.architecture[0],
@@ -5813,7 +5861,7 @@ fn plan_deployment_on_pool(
     let mut cand_statuses = adjusted_statuses.to_vec();
     let mut last_feasibility_err = None;
     loop {
-        match plan::plan(&needs, names, &cand_statuses, constraints) {
+        match planner(&needs, names, &cand_statuses, constraints) {
             Ok(placements) => {
                 match verify_placement_feasibility(cand, &placements, statuses, options)? {
                     Ok(()) => return Ok(placements),
@@ -5833,6 +5881,9 @@ fn plan_deployment_on_pool(
                 }
             }
             Err(err) => {
+                if err.is::<plan::WorkspaceAllocationError>() {
+                    return Err(err);
+                }
                 return Err(last_feasibility_err.map(Failure::from).unwrap_or(err));
             }
         }
@@ -5884,12 +5935,44 @@ fn plan_resolved_core(
 }
 
 fn choose_pool_deployment(
-    mut candidates: Vec<runtime_core::DeploymentCapabilities>,
+    candidates: Vec<runtime_core::DeploymentCapabilities>,
     requested_tp: Option<u32>,
     options: &runtime_core::LoadOptions,
     pool: Option<&PoolPlacementContext<'_>>,
     preferred_multi_host_tp: Option<u32>,
 ) -> Result<Option<String>, Failure> {
+    choose_pool_deployment_with(
+        candidates,
+        requested_tp,
+        options,
+        pool,
+        preferred_multi_host_tp,
+        plan_deployment_on_pool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_pool_deployment_with<F>(
+    mut candidates: Vec<runtime_core::DeploymentCapabilities>,
+    requested_tp: Option<u32>,
+    options: &runtime_core::LoadOptions,
+    pool: Option<&PoolPlacementContext<'_>>,
+    preferred_multi_host_tp: Option<u32>,
+    mut plan_candidate: F,
+) -> Result<Option<String>, Failure>
+where
+    F: FnMut(
+        &runtime_core::DeploymentCapabilities,
+        &[String],
+        &[NodeStatus],
+        &[NodeStatus],
+        &plan::Constraints,
+        &runtime_core::LoadOptions,
+        String,
+        Vec<String>,
+        Option<String>,
+    ) -> Result<Vec<plan::Placement>, Failure>,
+{
     if let Some(tp) = requested_tp {
         candidates.retain(|c| c.tensor_parallel == tp);
     }
@@ -5971,7 +6054,7 @@ fn choose_pool_deployment(
     let adjusted_statuses = apply_memory_limit_to_statuses(pool.statuses, options.memory_limit);
     let mut failures = Vec::new();
     for cand in &capable {
-        match plan_deployment_on_pool(
+        match plan_candidate(
             cand,
             &names,
             pool.statuses,
@@ -5983,6 +6066,7 @@ fn choose_pool_deployment(
             None,
         ) {
             Ok(_) => return Ok(Some(cand.deployment_id.clone())),
+            Err(err) if err.is::<plan::WorkspaceAllocationError>() => return Err(err),
             Err(err) => failures.push(format!("{}: {err}", cand.deployment_id)),
         }
     }
@@ -17126,5 +17210,237 @@ mod tests {
         stop_http.store(true, Ordering::Relaxed);
         agent_handle.join().unwrap();
         http_handle.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_launch_pool_rejects_duplicate_configured_node_names_even_for_explicit_node() {
+        let mut orbit = Orbit::default();
+        orbit.node.push(Node {
+            name: "alpha".into(),
+            address: "10.0.0.1:7433".into(),
+            fingerprint: "fp-a".into(),
+            public_key: "pk-a".into(),
+        });
+        orbit.node.push(Node {
+            name: "alpha".into(),
+            address: "10.0.0.2:7433".into(),
+            fingerprint: "fp-b".into(),
+            public_key: "pk-b".into(),
+        });
+        let err = resolve_launch_pool(&orbit, &[String::from("alpha")]).unwrap_err();
+        assert_eq!(err.to_string(), "the orbit file names node alpha twice");
+        let err = resolve_launch_pool(&orbit, &[]).unwrap_err();
+        assert_eq!(err.to_string(), "the orbit file names node alpha twice");
+
+        let mut unique = Orbit::default();
+        unique.node.push(Node {
+            name: "alpha".into(),
+            address: "10.0.0.1:7433".into(),
+            fingerprint: "fp-a".into(),
+            public_key: "pk-a".into(),
+        });
+        unique.node.push(Node {
+            name: "beta".into(),
+            address: "10.0.0.2:7433".into(),
+            fingerprint: "fp-b".into(),
+            public_key: "pk-b".into(),
+        });
+        let single = resolve_launch_pool(&unique, &[String::from("beta")]).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].name, "beta");
+        let all = resolve_launch_pool(&unique, &[]).unwrap();
+        assert_eq!(all.len(), 2);
+        let missing = resolve_launch_pool(&unique, &[String::from("gamma")]).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "the orbit file has no node named gamma"
+        );
+    }
+
+    #[test]
+    fn controller_preserves_workspace_allocation_errors_through_deployment_selection_and_retries() {
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+
+        let preferred = test_deployment_capabilities(
+            0,
+            "dep-a-preferred",
+            "gb300",
+            [10, 0],
+            1,
+            None,
+            10 * GIB_U64,
+            64 * MIB_U64,
+            false,
+            false,
+            128 * 1024,
+            128 * MIB_U64,
+        );
+        let fallback = test_deployment_capabilities(
+            1,
+            "dep-b-fallback",
+            "gb300",
+            [10, 0],
+            1,
+            None,
+            10 * GIB_U64,
+            64 * MIB_U64,
+            false,
+            false,
+            128 * 1024,
+            128 * MIB_U64,
+        );
+        let nodes = vec![Node {
+            name: "gracie".into(),
+            address: "10.0.0.1:7433".into(),
+            fingerprint: "fp0".into(),
+            public_key: String::new(),
+        }];
+        let statuses = vec![NodeStatus {
+            fingerprint: "fp0".into(),
+            free_bytes: 500 * GIB_U64,
+            controllers_revision: 1,
+            group: None,
+            groups: Vec::new(),
+            gpus: vec![GpuStatus {
+                index: 0,
+                uuid: "GPU-0".into(),
+                name: "NVIDIA GB300".into(),
+                revision: "gb300".into(),
+                memory_total: 256 * GIB_U64,
+                memory_free: 200 * GIB_U64,
+                integrated: Some(false),
+                group: None,
+                sleeping_groups: Vec::new(),
+            }],
+            gpus_error: None,
+            cores: Vec::new(),
+            address_toward: None,
+            host_memory_total: Some(128 * GIB_U64),
+            host_memory_free: Some(100 * GIB_U64),
+            supports_spec_digest: true,
+        }];
+        let pool_ctx = PoolPlacementContext {
+            nodes: &nodes,
+            statuses: &statuses,
+            candidates: &[],
+            gpus: &[],
+        };
+        let options = runtime_core::LoadOptions::default();
+
+        // Preferred deployment hits WorkspaceAllocationError while fallback would succeed:
+        // choose_pool_deployment_with must propagate WorkspaceAllocationError immediately.
+        let mut tried = Vec::new();
+        let err = choose_pool_deployment_with(
+            vec![preferred.clone(), fallback.clone()],
+            None,
+            &options,
+            Some(&pool_ctx),
+            None,
+            |cand, _, _, _, _, _, _, _, _| {
+                tried.push(cand.deployment_id.clone());
+                if cand.deployment_id == "dep-a-preferred" {
+                    Err(Box::new(plan::WorkspaceAllocationError(
+                        "failed to allocate GPU placement workspace".into(),
+                    )))
+                } else {
+                    Ok(vec![plan::Placement {
+                        rank: 0,
+                        node: 0,
+                        gpus: vec!["GPU-0".into()],
+                        cached: false,
+                    }])
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.is::<plan::WorkspaceAllocationError>());
+        assert_eq!(
+            err.to_string(),
+            "failed to allocate GPU placement workspace"
+        );
+        assert_eq!(tried, vec!["dep-a-preferred".to_string()]);
+
+        // Non-workspace failure on preferred deployment still falls through to fallback.
+        let mut fallback_tried = Vec::new();
+        let chosen = choose_pool_deployment_with(
+            vec![preferred, fallback],
+            None,
+            &options,
+            Some(&pool_ctx),
+            None,
+            |cand, _, _, _, _, _, _, _, _| {
+                fallback_tried.push(cand.deployment_id.clone());
+                if cand.deployment_id == "dep-a-preferred" {
+                    Err("no free GPU on preferred deployment".into())
+                } else {
+                    Ok(vec![plan::Placement {
+                        rank: 0,
+                        node: 0,
+                        gpus: vec!["GPU-0".into()],
+                        cached: false,
+                    }])
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen.as_deref(), Some("dep-b-fallback"));
+        assert_eq!(
+            fallback_tried,
+            vec!["dep-a-preferred".to_string(), "dep-b-fallback".to_string()]
+        );
+
+        // Feasibility retry loop must preserve WorkspaceAllocationError even after an earlier
+        // host-RAM feasibility rejection populated `last_feasibility_err`.
+        let cap = test_deployment_capabilities(
+            0,
+            "dep-host-heavy",
+            "gb300",
+            [10, 0],
+            1,
+            None,
+            10 * GIB_U64,
+            200 * GIB_U64,
+            false,
+            false,
+            128 * 1024,
+            128 * MIB_U64,
+        );
+        let names = vec!["gracie".to_string()];
+        let constraints = plan::Constraints::default();
+        let mut call = 0usize;
+        let retry_err = plan_deployment_on_pool_with(
+            &cap,
+            &names,
+            &statuses,
+            &statuses,
+            &constraints,
+            &options,
+            String::new(),
+            vec![String::new()],
+            None,
+            |_, _, _, _| {
+                call += 1;
+                if call == 1 {
+                    Ok(vec![plan::Placement {
+                        rank: 0,
+                        node: 0,
+                        gpus: vec!["GPU-0".into()],
+                        cached: false,
+                    }])
+                } else {
+                    Err(Box::new(plan::WorkspaceAllocationError(
+                        "failed to allocate GPU placement workspace".into(),
+                    )))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(call, 2);
+        assert!(retry_err.is::<plan::WorkspaceAllocationError>());
+        assert_eq!(
+            retry_err.to_string(),
+            "failed to allocate GPU placement workspace"
+        );
     }
 }
