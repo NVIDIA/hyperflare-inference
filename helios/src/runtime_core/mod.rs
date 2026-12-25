@@ -1168,7 +1168,7 @@ fn validate_kernel_sm_bounds(
     avail_sms: u32,
     scope: &str,
     effective_hint: &str,
-) -> Result<u32> {
+) -> Result<()> {
     let required_sms = node_required_compute_sms(reserve_sms, min_compute_sms)?;
     if required_sms > avail_sms {
         let detail = if reserve_sms > 0 {
@@ -1182,7 +1182,7 @@ fn validate_kernel_sm_bounds(
             "graph {graph_name} node {node_index} kernel {symbol} requires at least {required_sms} compute SMs ({detail}), but {scope} has {avail_sms} SMs{effective_hint}",
         )));
     }
-    Ok(avail_sms - reserve_sms)
+    Ok(())
 }
 
 fn validate_graph_sm_bounds(
@@ -2346,9 +2346,10 @@ impl NativeResources {
     /// Preflight initial Green Context SM partitioning before allocating model memory or loading
     /// weights, without creating green contexts or reserving virtual addresses.
     ///
-    /// Scans non-worker graph node records whenever a graph leaves `max_cluster_size == 0`
-    /// (covering legacy cores exported before graph SM metadata was recorded) and caches the
-    /// resolved `(min_compute_sms, max_cluster_size)` for `prepare_kernels` once preflight passes.
+    /// Scans non-worker graph node records whenever a graph leaves `max_cluster_size == 0` or
+    /// `min_compute_sms == 0` (folding per-node SM requirements and covering legacy cores exported
+    /// before graph SM metadata was recorded) and caches the resolved
+    /// `(min_compute_sms, max_cluster_size)` for `prepare_kernels` once preflight passes.
     unsafe fn preflight_green_partition<F: payload::Files>(
         &mut self,
         files: &F,
@@ -6744,10 +6745,12 @@ fn apply_count_split_kernel_node_attributes(
 
 /// Resolve `(min_compute_sms, max_cluster_size)` across all non-worker graphs.
 ///
-/// Any non-worker graph whose manifest leaves `max_cluster_size == 0` (which includes all legacy
-/// cores exported before graph SM-budget metadata was recorded) has its node records scanned for
-/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` so Green Context SM partitioning knows the maximum
-/// explicitly recorded regular cluster size upfront.
+/// Any non-worker graph whose manifest leaves `max_cluster_size == 0` or `min_compute_sms == 0`
+/// (including legacy cores exported before graph SM-budget metadata was recorded) has its kernel
+/// node records scanned to fold per-node `node_required_compute_sms(reserve_sms, min_compute_sms)`
+/// into `min_compute_sms` and (when `max_cluster_size == 0`) extract
+/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` so Green Context SM partitioning knows the required SM
+/// floor and maximum explicitly recorded regular cluster size upfront.
 fn resolve_compute_graph_bounds<F: payload::Files>(
     files: &F,
     core: &Core,

@@ -253,8 +253,9 @@ use `@declare_cooperative_grid_policy("clamp_largest_axis", min_compute_sms=...)
 attributes on kernel objects or metadata) for Triton kernels launched through
 Inductor's static launcher, or call
 `record_cooperative_kernel_capture(function, policy=..., reserve_sms=..., stream=...)`
-from custom-op launchers to record per-`CUgraphNode` SM bindings instead of
-reading private tracker thread-locals. Undeclared
+from custom-op launchers immediately after launching the kernel on `stream` (so
+the stream's capture frontier holds that kernel's `CUgraphNode`) to record
+per-`CUgraphNode` SM bindings instead of reading private tracker thread-locals. Undeclared
 cooperative Triton kernels (such as Inductor reductions with compiled-in
 `RSPLIT`) default to `"fixed"` and occupancy-derived full-grid
 `min_compute_sms` so non-clampable kernels fail closed.

@@ -76,13 +76,16 @@ persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
 non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
 both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
-explicit structured compute group. Before reserving virtual addresses for a
-partitioned load, Helios resolves the maximum `min_compute_sms` and
-`max_cluster_size` across non-worker graphs. For each graph with zero
-`max_cluster_size`, it scans recorded regular cluster dimensions (attribute 4).
-Structured partitions must also satisfy the required co-scheduled alignment;
-both bounds and per-node cluster dimensions are also enforced against the
-physical device's SM count when no green context partition is active.
+explicit structured compute group. Before reserving virtual addresses for a partitioned load, Helios resolves the
+maximum `min_compute_sms` and `max_cluster_size` across non-worker graphs. For
+each graph with zero `max_cluster_size` or zero `min_compute_sms`, it scans
+recorded kernel node records, folding per-node `reserve_sms` and
+`min_compute_sms` requirements into `min_compute_sms` and (when
+`max_cluster_size` is zero) scanning recorded regular cluster dimensions
+(attribute 4). Structured partitions must also satisfy the required co-scheduled
+alignment; graph bounds, per-node SM bounds, and per-node cluster dimensions are
+also enforced against the physical device's SM count when no green context
+partition is active.
 
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context. Modules load on the primary

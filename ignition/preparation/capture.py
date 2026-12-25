@@ -1327,12 +1327,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         extra_launches = sm_tracker.get("kernel_launches")
                         if extra_launches:
                             all_sm_bindings.extend(extra_launches)
-                        for binding in all_sm_bindings:
-                            res_sms = int(binding.get("reserve_sms", 0))
-                            node_min_sms = int(binding.get("min_compute_sms", 0))
-                            req_sms = (res_sms + max(1, node_min_sms)) if res_sms > 0 else node_min_sms
-                            if req_sms > min_compute_sms:
-                                min_compute_sms = req_sms
+                        if all_sm_bindings:
+                            from ignition.runtime_patches.static_triton import (
+                                kernel_required_compute_sms,
+                            )
+
+                            for binding in all_sm_bindings:
+                                req_sms = kernel_required_compute_sms(
+                                    int(binding.get("reserve_sms", 0)),
+                                    int(binding.get("min_compute_sms", 0)),
+                                )
+                                if req_sms > min_compute_sms:
+                                    min_compute_sms = req_sms
                         if exporting:
                             graph = record_export_graph(graph, warmup_storage, owners=(function,))
                             if seal_low:

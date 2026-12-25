@@ -55,6 +55,20 @@ _CAPTURE_COOPERATIVE_POLICIES_LOCAL = threading.local()
 _CAPTURE_KERNEL_SM_BINDINGS_LOCAL = threading.local()
 
 
+def validate_nonnegative_int(value: object, label: str) -> int:
+    """Return ``value`` if it is a nonnegative plain ``int``, otherwise raise ``ValueError``."""
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{label} must be a nonnegative integer, got {value!r}")
+    return value
+
+
+def kernel_required_compute_sms(reserve_sms: int, min_compute_sms: int) -> int:
+    """Return the minimum compute-partition SMs required by a kernel launch."""
+    validate_nonnegative_int(reserve_sms, "reserve_sms")
+    validate_nonnegative_int(min_compute_sms, "min_compute_sms")
+    return (reserve_sms + max(1, min_compute_sms)) if reserve_sms > 0 else min_compute_sms
+
+
 def _validate_cooperative_policy_args(
     policy: str,
     min_compute_sms: int | None,
@@ -62,15 +76,9 @@ def _validate_cooperative_policy_args(
 ) -> None:
     if policy not in COOPERATIVE_GRID_POLICIES:
         raise ValueError(f"unsupported cooperative_grid_policy {policy!r}")
-    if type(reserve_sms) is not int or reserve_sms < 0:
-        raise ValueError(
-            f"cooperative reserve_sms must be a nonnegative integer, got {reserve_sms!r}"
-        )
+    validate_nonnegative_int(reserve_sms, "cooperative reserve_sms")
     if min_compute_sms is not None:
-        if type(min_compute_sms) is not int or min_compute_sms < 0:
-            raise ValueError(
-                f"cooperative min_compute_sms must be a nonnegative integer, got {min_compute_sms!r}"
-            )
+        validate_nonnegative_int(min_compute_sms, "cooperative min_compute_sms")
         if policy == "fixed" and min_compute_sms == 0:
             raise ValueError(
                 "fixed cooperative_grid_policy requires a positive min_compute_sms or None"
@@ -84,6 +92,32 @@ def _check_cooperative_policy_conflict(entry: dict[int, str], function: int, pol
             f"conflicting cooperative_grid_policy for function {function:#x}: "
             f"{previous!r} vs {policy!r}"
         )
+
+
+def _check_kernel_sm_binding_conflict(
+    entries: list[dict[str, object]],
+    *,
+    node: int,
+    function: int,
+    policy: str | None,
+) -> None:
+    if policy is None:
+        return
+    for existing in entries:
+        existing_policy = existing.get("policy")
+        if existing_policy is None or existing_policy == policy:
+            continue
+        if node > 0:
+            if existing.get("node", 0) == node:
+                raise ValueError(
+                    f"conflicting cooperative_grid_policy for node {node:#x}: "
+                    f"{existing_policy!r} vs {policy!r}"
+                )
+        elif existing.get("node", 0) == 0 and existing.get("function", 0) == function:
+            raise ValueError(
+                f"conflicting cooperative_grid_policy for function {function:#x}: "
+                f"{existing_policy!r} vs {policy!r}"
+            )
 
 
 def declare_cooperative_grid_policy(policy: str, *, min_compute_sms: int | None = None):
@@ -196,7 +230,15 @@ def track_capture_kernel_sm_bindings():
     finally:
         stack.pop()
     if succeeded and stack:
-        stack[-1].extend(entry)
+        parent = stack[-1]
+        for item in entry:
+            _check_kernel_sm_binding_conflict(
+                parent,
+                node=int(item.get("node", 0)),
+                function=int(item.get("function", 0)),
+                policy=item.get("policy"),
+            )
+        parent.extend(entry)
 
 
 def _captured_frontier_kernel_node(stream: object | None, *, function: int | None = None) -> int:
@@ -211,41 +253,62 @@ def _captured_frontier_kernel_node(stream: object | None, *, function: int | Non
     # Reject null and small synthetic handles used in CPU unit tests before calling libcuda.
     if stream_int < 0x10000:
         return 0
-    try:
-        import torch
+    import torch
 
-        if not torch.cuda.is_available() or not torch.cuda.is_initialized():
-            return 0
-        from cuda.bindings import driver as cuda
-
-        ctx_err, ctx = cuda.cuCtxGetCurrent()
-        if ctx_err != cuda.CUresult.CUDA_SUCCESS or ctx is None or int(ctx) == 0:
-            return 0
-        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream_int))
-        err, status = info[0], info[1]
-        if (
-            err != cuda.CUresult.CUDA_SUCCESS
-            or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
-        ):
-            return 0
-        deps = info[4] if len(info) > 4 else ()
-        matches: list[int] = []
-        for dep in deps:
-            err_t, ntype = cuda.cuGraphNodeGetType(dep)
-            if (
-                err_t != cuda.CUresult.CUDA_SUCCESS
-                or ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-            ):
-                continue
-            if function is not None and function > 0:
-                err_p, params = cuda.cuGraphKernelNodeGetParams(dep)
-                if err_p != cuda.CUresult.CUDA_SUCCESS or int(params.func) != int(function):
-                    continue
-            matches.append(int(dep))
-        if len(matches) == 1:
-            return matches[0]
-    except Exception:
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
         return 0
+    from cuda.bindings import driver as cuda
+
+    ctx_err, ctx = cuda.cuCtxGetCurrent()
+    if ctx_err == cuda.CUresult.CUDA_ERROR_NOT_INITIALIZED:
+        return 0
+    if ctx_err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            f"cuCtxGetCurrent failed while attributing captured kernel node (status={ctx_err})"
+        )
+    if ctx is None or int(ctx) == 0:
+        return 0
+    info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream_int))
+    err, status = info[0], info[1]
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            f"cuStreamGetCaptureInfo failed while attributing captured kernel node (status={err})"
+        )
+    if status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+        return 0
+    deps = info[4] if len(info) > 4 else ()
+    matches: list[int] = []
+    for dep in deps:
+        err_t, ntype = cuda.cuGraphNodeGetType(dep)
+        if err_t != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(
+                f"cuGraphNodeGetType failed while attributing captured kernel node (status={err_t})"
+            )
+        if ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            continue
+        if function is not None and function > 0:
+            err_p, params = cuda.cuGraphKernelNodeGetParams(dep)
+            if err_p != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(
+                    "cuGraphKernelNodeGetParams failed while attributing captured kernel node "
+                    f"(status={err_p})"
+                )
+            node_func = int(params.func) if params.func else 0
+            if node_func == 0:
+                kern = getattr(params, "kern", None)
+                if kern is not None and int(kern) != 0:
+                    err_k, resolved_fn = cuda.cuKernelGetFunction(kern)
+                    if err_k != cuda.CUresult.CUDA_SUCCESS:
+                        raise RuntimeError(
+                            "cuKernelGetFunction failed while attributing captured kernel node "
+                            f"(status={err_k})"
+                        )
+                    node_func = int(resolved_fn) if resolved_fn else 0
+            if node_func != int(function):
+                continue
+        matches.append(int(dep))
+    if len(matches) == 1:
+        return matches[0]
     return 0
 
 
@@ -260,19 +323,21 @@ def record_kernel_sm_binding(
     """Record a per-node (or function-keyed fallback) kernel SM binding on any active tracker."""
     if policy is not None and policy not in COOPERATIVE_GRID_POLICIES:
         raise ValueError(f"unsupported cooperative_grid_policy {policy!r}")
-    if type(node) is not int or node < 0:
-        raise ValueError(f"kernel node handle must be a nonnegative integer, got {node!r}")
-    if type(function) is not int or function < 0:
-        raise ValueError(f"kernel function handle must be a nonnegative integer, got {function!r}")
+    validate_nonnegative_int(node, "kernel node handle")
+    validate_nonnegative_int(function, "kernel function handle")
     if node == 0 and function == 0:
         raise ValueError("kernel SM binding requires a positive node or function handle")
-    if type(reserve_sms) is not int or reserve_sms < 0:
-        raise ValueError(f"reserve_sms must be a nonnegative integer, got {reserve_sms!r}")
-    if type(min_compute_sms) is not int or min_compute_sms < 0:
-        raise ValueError(f"min_compute_sms must be a nonnegative integer, got {min_compute_sms!r}")
+    validate_nonnegative_int(reserve_sms, "reserve_sms")
+    validate_nonnegative_int(min_compute_sms, "min_compute_sms")
     stack = getattr(_CAPTURE_KERNEL_SM_BINDINGS_LOCAL, "stack", None)
     if not stack:
         return
+    _check_kernel_sm_binding_conflict(
+        stack[-1],
+        node=node,
+        function=function,
+        policy=policy,
+    )
     record: dict[str, object] = {
         "reserve_sms": reserve_sms,
         "min_compute_sms": min_compute_sms,
@@ -331,15 +396,18 @@ def record_cooperative_kernel_capture(
     never pins the graph to the export GPU's full SM count. When
     ``policy == "fixed"``, ``min_compute_sms`` must be a positive integer or
     ``None`` (in which case the floor defaults to
-    ``ceil(total_ctas / blocks_per_sm)``).
+    ``ceil(total_ctas / blocks_per_sm)``). Callers passing ``stream=`` without
+    an explicit ``node=`` must invoke this helper immediately after launching
+    the kernel on ``stream`` so the stream's capture frontier holds that
+    kernel's ``CUgraphNode``.
     """
     _validate_cooperative_policy_args(policy, min_compute_sms, reserve_sms=reserve_sms)
     if type(function) is not int or function <= 0:
         raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
     if total_ctas is not None and (type(total_ctas) is not int or total_ctas <= 0):
         raise ValueError(f"cooperative total_ctas must be a positive integer, got {total_ctas!r}")
-    if node is not None and (type(node) is not int or node < 0):
-        raise ValueError(f"cooperative node handle must be a nonnegative integer, got {node!r}")
+    if node is not None:
+        validate_nonnegative_int(node, "cooperative node handle")
     policy_active = _has_active_cooperative_policy_tracker()
     min_sms_active = _has_active_min_compute_sms_tracker()
     binding_active = _has_active_kernel_sm_binding_tracker()
@@ -351,6 +419,13 @@ def record_cooperative_kernel_capture(
     if policy_active and resolved_node == 0:
         _check_cooperative_policy_conflict(
             _CAPTURE_COOPERATIVE_POLICIES_LOCAL.stack[-1], function, policy
+        )
+    if binding_active:
+        _check_kernel_sm_binding_conflict(
+            _CAPTURE_KERNEL_SM_BINDINGS_LOCAL.stack[-1],
+            node=resolved_node,
+            function=0 if resolved_node > 0 else function,
+            policy=policy,
         )
     required_sms: int | None = None
     if min_sms_active or binding_active:
@@ -368,10 +443,13 @@ def record_cooperative_kernel_capture(
                     raise ValueError(
                         f"fixed cooperative capture occupancy query requires positive integer block_threads, got {block_threads!r}"
                     )
-                if shared_bytes is None or type(shared_bytes) is not int or shared_bytes < 0:
+                try:
+                    validate_nonnegative_int(shared_bytes, "shared_bytes")
+                except ValueError:
                     raise ValueError(
-                        f"fixed cooperative capture occupancy query requires nonnegative integer shared_bytes, got {shared_bytes!r}"
-                    )
+                        "fixed cooperative capture occupancy query requires nonnegative integer "
+                        f"shared_bytes, got {shared_bytes!r}"
+                    ) from None
                 resolved_bps = _query_cooperative_blocks_per_sm(
                     function,
                     block_threads,
@@ -393,11 +471,7 @@ def record_cooperative_kernel_capture(
     elif policy_active:
         record_cooperative_grid_policy(function, policy)
     if min_sms_active:
-        effective_floor = (
-            reserve_sms + max(1, required_sms or 0)
-            if reserve_sms > 0
-            else (required_sms or 0)
-        )
+        effective_floor = kernel_required_compute_sms(reserve_sms, required_sms or 0)
         if effective_floor > 0:
             from b12x._lib.utils.device import record_min_compute_sms
 
