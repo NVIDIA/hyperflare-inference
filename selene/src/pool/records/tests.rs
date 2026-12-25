@@ -773,3 +773,101 @@ fn open_cached_rejects_each_single_header_mismatch_field() {
     assert!(records.read(fp_mismatch, 0, 1, false, &mut dst).is_err());
     assert!(records.read(geom_mismatch, 0, 1, false, &mut dst).is_err());
 }
+
+fn write_sparse_raw_record(
+    directory: &Path,
+    geom: &[CacheGeometry],
+    tail_pages: u32,
+    tag: u8,
+) -> Header {
+    let record_key = PrefixKey {
+        consumed_tokens: u64::from(tail_pages) * 64,
+        digest: [tag; 16],
+    };
+    let header = Header::new(
+        geom,
+        [1; 32],
+        [2; 16],
+        record_key,
+        None,
+        [0; 16],
+        tail_pages,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let path = directory.join(record::file_name(&header.key));
+    let mut file = std::fs::File::create(&path).unwrap();
+    use std::io::Write;
+    file.write_all(&header.encode().unwrap()).unwrap();
+    file.set_len(header.length_with_row()).unwrap();
+    header
+}
+
+#[test]
+fn packed_offer_returns_none_past_max_units_for_large_raw_records() {
+    let dir = TempDirGuard::new("selene-rank-records-max-units");
+    let geom = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let exact = write_sparse_raw_record(&dir.0, &geom, 16_384, 0xE1);
+    let over = write_sparse_raw_record(&dir.0, &geom, 16_385, 0xE2);
+
+    let mut records = DeferredRecords::default();
+    records
+        .bind(
+            dir.0.clone(),
+            [1; 32],
+            [2; 16],
+            geom,
+            crate::testing::directory_lock(&dir.0).unwrap(),
+        )
+        .unwrap();
+
+    // A partial raw slice (end < tail_pages) succeeds and returns the exact sub-offer.
+    let (is_v4, partial) = records.packed_offer(exact.key, 0, 1, false).unwrap();
+    assert!(!is_v4);
+    let partial = partial.expect("single-page raw slice fits within MAX_UNITS");
+    assert_eq!(partial.first_page, 0);
+    assert_eq!(partial.units.len(), 1);
+
+    // Exactly MAX_UNITS (16,384 pages, row = false) returns a literal offer.
+    let (is_v4, offer) = records.packed_offer(exact.key, 0, 16_384, false).unwrap();
+    assert!(!is_v4);
+    let offer = offer.expect("16,384 page units fit within MAX_UNITS");
+    assert_eq!(offer.first_page, 0);
+    assert_eq!(offer.units.len(), 16_384);
+
+    // 16,384 pages + row (16,385 units) exceeds MAX_UNITS and returns Ok((false, None)).
+    let (is_v4, offer) = records.packed_offer(exact.key, 0, 16_384, true).unwrap();
+    assert!(!is_v4);
+    assert!(offer.is_none());
+
+    // 16,385 pages (row = false) also returns Ok((false, None)) without allocating.
+    let (is_v4, offer) = records.packed_offer(over.key, 0, 16_385, false).unwrap();
+    assert!(!is_v4);
+    assert!(offer.is_none());
+
+    // A truncated >MAX_UNITS raw record still fails closed with an error.
+    let over_path = dir.0.join(record::file_name(&over.key));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&over_path)
+        .unwrap()
+        .set_len(over.page_segment)
+        .unwrap();
+    assert!(records.packed_offer(over.key, 0, 16_385, false).is_err());
+
+    // Packed v4 boundary checks: partial page slice succeeds, out-of-bounds page slice
+    // fails even with row = false, and requesting a row on a row-less v4 record fails.
+    let v4_rowless = write_packed(
+        &dir.0,
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        128,
+        None,
+        &[b"p0-packed".as_slice(), b"p1-packed".as_slice()],
+        None,
+    );
+    let (is_v4, v4_partial) = records.packed_offer(v4_rowless.key, 0, 1, false).unwrap();
+    assert!(is_v4);
+    assert_eq!(v4_partial.unwrap().units.len(), 1);
+    assert!(records.packed_offer(v4_rowless.key, 0, 3, false).is_err());
+    assert!(records.packed_offer(v4_rowless.key, 0, 2, true).is_err());
+}

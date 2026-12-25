@@ -178,20 +178,17 @@ impl Records {
             self.evict_cached(key);
             return Err(invalid("a pool rank record path is not a regular file"));
         }
-        let file_len = meta.len();
         #[cfg(unix)]
         let hit = {
             use std::os::unix::fs::MetadataExt;
+            let file_len = meta.len();
             let file_id = (meta.dev(), meta.ino());
             self.cache
                 .get(&key)
                 .is_some_and(|cached| cached.file_id == file_id && cached.file_len == file_len)
         };
         #[cfg(not(unix))]
-        let hit = {
-            let _ = file_len;
-            false
-        };
+        let hit = false;
         if !hit {
             self.evict_cached(key);
             let mut file = record::open_read_nofollow_nonblock(&path)
@@ -252,7 +249,7 @@ impl Records {
         first: u32,
         pages: u32,
         row: bool,
-    ) -> Result<(bool, wire::PackedOffer)> {
+    ) -> Result<(bool, Option<wire::PackedOffer>)> {
         let page_bytes = self.layout.page_record_bytes;
         let row_bytes = self.layout.row_record_bytes;
         let cached = self.open_cached(key)?;
@@ -295,10 +292,10 @@ impl Records {
                 .ok_or_else(|| invalid("packed rank record first page overflow"))?;
             return Ok((
                 true,
-                wire::PackedOffer {
+                Some(wire::PackedOffer {
                     first_page: offer_first,
                     units,
-                },
+                }),
             ));
         }
         let end = first
@@ -306,9 +303,6 @@ impl Records {
             .ok_or_else(|| invalid("rank record slice overflow"))?;
         if end > header.tail_pages || (row && end != header.tail_pages) {
             return Err(invalid("a pool rank record slice exceeds its record"));
-        }
-        if !crate::shared::packed::fits_units(pages as usize, row, 1) {
-            return Err(invalid("packed rank record offer exceeds MAX_UNITS"));
         }
         let required_end = if row {
             header.length_with_row()
@@ -328,16 +322,19 @@ impl Records {
         if offer_first.checked_add(u64::from(pages)).is_none() {
             return Err(invalid("rank record offer page range overflow"));
         }
+        if !crate::shared::packed::fits_units(pages as usize, row, 1) {
+            return Ok((false, None));
+        }
         let page_checksums = read_page_checksums(file, header, first, pages)?;
         Ok((
             false,
-            crate::shared::packed::literal_offer(
+            Some(crate::shared::packed::literal_offer(
                 offer_first,
                 page_bytes,
                 row_bytes,
                 &page_checksums,
                 row.then_some(header.row_checksum),
-            ),
+            )),
         ))
     }
 
@@ -455,9 +452,6 @@ impl Records {
             Some(header) => record_first_page(header)?,
             None => 0,
         };
-        if pages > 0 && u64::from(first) < start_base {
-            return Err(invalid("a packed pool rank spill precedes its chain"));
-        }
         let (mut base, mut offset) = (start_base, 0usize);
         for header in &chain {
             let next_base = base
@@ -625,9 +619,6 @@ impl Records {
             Some(header) => record_first_page(header)?,
             None => 0,
         };
-        if pages > 0 && u64::from(first) < start_base {
-            return Err(invalid("a pool rank spill precedes its chain"));
-        }
         let (_, expected_dst_len) = checked_raw_slice_bytes(
             pages,
             self.layout.page_record_bytes,
@@ -734,14 +725,12 @@ impl RankRecords for DeferredRecords {
         pages: u32,
         row: bool,
     ) -> Result<(bool, Option<wire::PackedOffer>)> {
-        let (is_v4, offer) = self
-            .0
+        self.0
             .lock()
             .unwrap()
             .as_mut()
             .ok_or_else(|| invalid("pool rank records are not initialized"))?
-            .packed_offer(key, first, pages, row)?;
-        Ok((is_v4, Some(offer)))
+            .packed_offer(key, first, pages, row)
     }
 
     fn read_packed(
