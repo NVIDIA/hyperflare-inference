@@ -925,3 +925,67 @@ def test_wedged_compiler_worker_fails_when_no_progress_exceeds_timeout(tmp_path)
         assert not any(message.startswith("Compile model forwards complete in") for message in messages)
     assert not list(root.rglob("*.forward"))
     assert not list(root.rglob("*.tmp"))
+
+
+def test_equivalent_workstation_and_maxq_gpu_names_share_aot_compatibility(monkeypatch):
+    import torch
+    from torch._dynamo.package import SystemInfo
+
+    from ignition.preparation.aot import _install_equivalent_gpu_compat
+    from ignition.preparation.compilation import canonical_equivalent_gpu_name
+
+    workstation = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+    maxq = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
+    assert canonical_equivalent_gpu_name(workstation) == workstation
+    assert canonical_equivalent_gpu_name(maxq) == workstation
+    # Unrelated SKU families and laptop Max-Q parts remain distinct.
+    assert canonical_equivalent_gpu_name("NVIDIA GeForce RTX 5090") == "NVIDIA GeForce RTX 5090"
+    assert canonical_equivalent_gpu_name("NVIDIA GeForce RTX 2080 with Max-Q Design") == (
+        "NVIDIA GeForce RTX 2080 with Max-Q Design"
+    )
+    assert canonical_equivalent_gpu_name("NVIDIA RTX PRO 6000 Blackwell Server Edition") == (
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    _install_equivalent_gpu_compat()
+    _install_equivalent_gpu_compat()  # Idempotent installation.
+
+    cached = SystemInfo(
+        python_version="3.12.0",
+        torch_version="2.14.0",
+        toolkit_version="13.2",
+        triton_version=(3, 8),
+        gpu_name=workstation,
+    )
+    peer_maxq = SystemInfo(
+        python_version="3.12.0",
+        torch_version="2.14.0",
+        toolkit_version="13.2",
+        triton_version=(3, 8),
+        gpu_name=maxq,
+    )
+    # Bidirectional compatibility between Workstation and Max-Q Workstation editions.
+    cached.check_compatibility(peer_maxq, device_type="cuda")
+    peer_maxq.check_compatibility(cached, device_type="cuda")
+
+    # Different GPUs and toolkit mismatches still fail closed.
+    other_gpu = SystemInfo(
+        python_version="3.12.0",
+        torch_version="2.14.0",
+        toolkit_version="13.2",
+        triton_version=(3, 8),
+        gpu_name="NVIDIA GeForce RTX 5090",
+    )
+    with pytest.raises(RuntimeError, match="different GPU"):
+        cached.check_compatibility(other_gpu, device_type="cuda")
+
+    other_toolkit = SystemInfo(
+        python_version="3.12.0",
+        torch_version="2.14.0",
+        toolkit_version="12.8",
+        triton_version=(3, 8),
+        gpu_name=maxq,
+    )
+    with pytest.raises(RuntimeError, match="different toolkit version"):
+        cached.check_compatibility(other_toolkit, device_type="cuda")

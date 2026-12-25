@@ -269,6 +269,11 @@ class CompiledForward:
             _INVOCATIONS.reset(token)
 
 
+def canonical_equivalent_gpu_name(name: str) -> str:
+    """Collapse TDP-only Workstation and Max-Q Workstation branding on identical silicon."""
+    return name.replace(" Max-Q Workstation Edition", " Workstation Edition")
+
+
 def _compile_module(module, calls, owner, output_tree):
     import copy
 
@@ -312,7 +317,7 @@ def _compile_module(module, calls, owner, output_tree):
     cache_code = torch.fx.GraphModule({}, cache_graph).code
     key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
         runtime_patches.identity(),
-        torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
+        torch.cuda.get_device_capability(), canonical_equivalent_gpu_name(torch.cuda.get_device_name())))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
     cache_hit = path.is_file()
     if cache_hit:
