@@ -12,7 +12,7 @@ use crate::{
     fabric::Failure,
     orbit::{
         self, frame,
-        grant::{Core, Grant, Member, Signed},
+        grant::{Core, Grant, Member, RendezvousAddress, Signed, parse_rendezvous_address},
         session::Session,
         store::Node,
     },
@@ -22,7 +22,7 @@ use flare_helios::runtime_core::{self, AuthorizedCore, Publisher};
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -46,58 +46,12 @@ fn resolve_rendezvous(local: SocketAddr, address: Option<&str>) -> Result<String
         addr.set_port(29800);
         return Ok(addr.to_string());
     };
-    let (host, port) = address
-        .rsplit_once(':')
-        .ok_or("rendezvous requires HOST:PORT")?;
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("rendezvous port must be a valid TCP port".into());
-    }
-    let port: u16 = port
-        .parse()
-        .map_err(|_| "rendezvous port must be a valid TCP port")?;
-    if port == 0 {
-        return Err("rendezvous port must be nonzero".into());
-    }
-    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("rendezvous host must not be empty or contain whitespace".into());
-    }
-    let unspecified = if host.starts_with('[') || host.ends_with(']') {
-        let inner = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .filter(|s| !s.is_empty())
-            .ok_or("invalid bracketed rendezvous host")?;
-        let (ip, has_zone) = match inner.split_once('%') {
-            Some((_, zone))
-                if zone.is_empty()
-                    || !zone.bytes().all(|b| b.is_ascii_digit())
-                    || zone.parse::<u32>().is_err() =>
-            {
-                return Err("invalid bracketed rendezvous host".into());
-            }
-            Some((ip, _)) => (ip, true),
-            None => (inner, false),
-        };
-        let v6: Ipv6Addr = ip
-            .parse()
-            .map_err(|_| "invalid bracketed rendezvous host")?;
-        let wildcard =
-            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified());
-        if wildcard && has_zone {
-            return Err("wildcard rendezvous host must not include a zone".into());
+    match parse_rendezvous_address(address)? {
+        RendezvousAddress::Wildcard { port } => {
+            addr.set_port(port);
+            Ok(addr.to_string())
         }
-        wildcard
-    } else {
-        if host.contains(['[', ']', ':']) {
-            return Err("invalid rendezvous host; IPv6 addresses must be bracketed".into());
-        }
-        host.parse::<Ipv4Addr>().is_ok_and(|v4| v4.is_unspecified())
-    };
-    if unspecified {
-        addr.set_port(port);
-        Ok(addr.to_string())
-    } else {
-        Ok(address.to_owned())
+        RendezvousAddress::Concrete => Ok(address.to_owned()),
     }
 }
 
@@ -439,6 +393,8 @@ mod tests {
             "node0:65536",
             "node0:0",
             "0.0.0.0:0",
+            "-flag:29800",
+            "-:29800",
             ":29800",
             " :29800",
             "node0 :29800",
