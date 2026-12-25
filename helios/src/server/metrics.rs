@@ -52,8 +52,9 @@ use serde::{Deserialize, Serialize};
 use flare_selene::StoreStats;
 
 use crate::{
-    execution::{CompletionRecord, GraphKind},
-    scheduler::SchedulerStats,
+    execution::{CompletionRecord, GraphKind, REQUEST_LANES},
+    output::OutputPhase,
+    scheduler::{RequestPhase, SchedulerStats},
 };
 
 /// A text generation has one terminal outcome, even when its reader and worker race.
@@ -100,11 +101,14 @@ impl From<crate::output::Termination> for FinishReason {
 /// automatically on readmission, cancellation, or drop.
 pub(super) struct GaugeGuard<'a> {
     counter: &'a AtomicU64,
+    metrics: &'a Metrics,
     delta: u64,
 }
 
 impl Drop for GaugeGuard<'_> {
     fn drop(&mut self) {
+        let _transition = self.metrics.transition();
+        let _guard = self.metrics.lock_queue();
         self.counter.fetch_sub(self.delta, Ordering::Relaxed);
     }
 }
@@ -118,6 +122,127 @@ struct RoundMetrics {
     accepted: AtomicU64,
 }
 
+/// One anonymous phase sample for a reusable physical request slot.
+///
+/// Phase codes are 0=inactive, 1=unknown, 2=prefill, 3=decode/thinking,
+/// 4=decode/writing, and 5=decode/tool_use. The slot is an opaque array index;
+/// no request identifier or request content is exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestPhaseRow {
+    pub slot: u32,
+    pub phase: u8,
+    /// Visible model-generated tokens for the current request. `None` means
+    /// unknown or inactive; it is never inferred from aggregate counters.
+    pub generated: Option<u32>,
+    /// Opaque per-admission generation used only to invalidate rate baselines.
+    pub request_generation: Option<u64>,
+}
+
+impl Default for RequestPhaseRow {
+    fn default() -> Self {
+        // Missing phase data is unknown, not evidence of an inactive slot.
+        Self { slot: 0, phase: 1, generated: None, request_generation: None }
+    }
+}
+
+impl RequestPhaseRow {
+    pub(crate) fn new(
+        slot: u32,
+        scheduler: Option<RequestPhase>,
+        output: OutputPhase,
+    ) -> Self {
+        let phase = match scheduler {
+            None => 0,
+            Some(RequestPhase::Prefill) => 2,
+            Some(RequestPhase::Decode) => match output {
+                OutputPhase::Thinking => 3,
+                OutputPhase::Writing => 4,
+                OutputPhase::ToolUse => 5,
+                OutputPhase::Unknown => 1,
+            },
+            // Other scheduler lifecycle states do not have a display phase.
+            Some(_) => 1,
+        };
+        Self { slot, phase, generated: None, request_generation: None }
+    }
+
+    pub(crate) fn set_generated(&mut self, generated: Option<u32>) {
+        self.generated = if matches!(self.phase, 2..=5) {
+            generated
+        } else {
+            None
+        };
+    }
+}
+
+/// Fixed-capacity phase rows keep snapshots copyable and make incomplete slot
+/// updates visible instead of allowing a stale row to be reused silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestPhaseRows(pub [RequestPhaseRow; REQUEST_LANES]);
+
+impl Serialize for RequestPhaseRows {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestPhaseRows {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let rows = Vec::<RequestPhaseRow>::deserialize(deserializer)?;
+        let rows: [RequestPhaseRow; REQUEST_LANES] = rows.try_into().map_err(|_| {
+            serde::de::Error::custom("request_phase must contain exactly 64 slot rows")
+        })?;
+        Ok(Self(rows))
+    }
+}
+
+impl RequestPhaseRows {
+    /// Explicitly inactive rows used by a live scheduler snapshot.
+    #[cfg(test)]
+    pub(crate) fn inactive() -> Self {
+        Self(std::array::from_fn(|slot| RequestPhaseRow {
+            slot: slot as u32,
+            phase: 0,
+            generated: None,
+            request_generation: None,
+        }))
+    }
+}
+
+impl Default for RequestPhaseRows {
+    fn default() -> Self {
+        // A missing request_phase field is incomplete data, so every row is
+        // unknown until the worker publishes a real snapshot.
+        Self(std::array::from_fn(|slot| RequestPhaseRow {
+            slot: slot as u32,
+            phase: 1,
+            generated: None,
+            request_generation: None,
+        }))
+    }
+}
+
+fn normalized_request_phases(mut rows: RequestPhaseRows) -> RequestPhaseRows {
+    for (slot, row) in rows.0.iter_mut().enumerate() {
+        row.slot = slot as u32;
+    }
+    rows
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LiveTelemetry {
+    phases: RequestPhaseRows,
+    prefill_tokens: u64,
+    decode_tokens: u64,
+}
+
 /// Point-in-time serving counters and gauges for dashboards.
 ///
 /// `GET /metrics?format=json` serializes this structure with its field names as
@@ -129,8 +254,20 @@ struct RoundMetrics {
 pub struct Snapshot {
     /// Prompt tokens consumed by completed prefill work, excluding padding and prefix reuse.
     pub prefill_tokens: u64,
+    /// Process-start epoch in nanoseconds, used only for telemetry baselines.
+    pub instance_epoch_ns: u64,
     /// Committed generated tokens, including EOS and tokens withheld by text stops.
     pub generated_tokens: u64,
+    /// Sum of first-generated-token latencies in nanoseconds. Zero when no samples exist.
+    pub time_to_first_token_ns_sum: u64,
+    /// Number of first-generated-token latency samples. Zero means TTFT is unknown.
+    pub time_to_first_token_count: u64,
+    /// Anonymous current phase for each reusable physical request slot.
+    pub request_phase: RequestPhaseRows,
+    /// Tokens committed by validated live prefill scheduler steps since server start.
+    pub live_prefill_tokens: u64,
+    /// Tokens committed by validated live decode scheduler steps since server start.
+    pub live_decode_tokens: u64,
     /// Draft positions run by the learned drafter; zero for models without one.
     pub draft_steps: u64,
     /// Completed speculative generation graphs, including terminal no-op rounds.
@@ -147,8 +284,18 @@ pub struct Snapshot {
     pub active: u64,
     /// Requests waiting inside the model scheduler for their first admission, excluding its ingress channel.
     pub pending: u64,
+    /// Requests waiting for readmission in the parked queue.
+    pub parked: u64,
+    /// Requests waiting in the worker's receiver ingress queue.
+    pub ingress_pending: u64,
+    /// Whether queue state is stable for derived flying/queued/total values.
+    pub queue_stable: bool,
+    /// Requests admitted into a physical model slot.
+    pub admitted: u64,
     /// Served HTTP and Decisions requests whose generation and output validation completed successfully, plus direct `ModelRuntime::generate*` requests whose model generation completed successfully.
     pub completed: u64,
+    /// Requests cancelled or disconnected before output validation completes.
+    pub cancelled: u64,
     /// Requests whose reasoning was closed by their hard token budget.
     pub reasoning_budget_cuts: u64,
     /// Requests failed by admission, execution, grammar, or output processing.
@@ -349,6 +496,8 @@ const HOST_TOKEN_COUNTS: Buckets<8> = Buckets {
 struct Histogram<const N: usize> {
     counts: [AtomicU64; N],
     sum: AtomicU64,
+    // Observations and scrapes must not observe a new count with an old sum.
+    lock: std::sync::Mutex<()>,
 }
 
 impl<const N: usize> Default for Histogram<N> {
@@ -356,20 +505,23 @@ impl<const N: usize> Default for Histogram<N> {
         Self {
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             sum: AtomicU64::new(0),
+            lock: std::sync::Mutex::new(()),
         }
     }
 }
 
 impl<const N: usize> Histogram<N> {
     fn observe(&self, buckets: &Buckets<N>, value: u64) {
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         let index = buckets.index(value);
-        self.counts[index].fetch_add(1, Ordering::Relaxed);
         self.sum.fetch_add(value, Ordering::Relaxed);
+        self.counts[index].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Adds a plain store of bucket counts and their sum, which shares this
     /// histogram's buckets.
     fn absorb(&self, counts: &[u32; N], sum: u64) {
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         for (count, added) in self.counts.iter().zip(counts) {
             if *added != 0 {
                 count.fetch_add(u64::from(*added), Ordering::Relaxed);
@@ -378,7 +530,16 @@ impl<const N: usize> Histogram<N> {
         self.sum.fetch_add(sum, Ordering::Relaxed);
     }
 
+    fn sum_and_count(&self) -> (u64, u64) {
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let count = self.counts.iter().fold(0u64, |total, count| {
+            total.saturating_add(count.load(Ordering::Relaxed))
+        });
+        (self.sum.load(Ordering::Relaxed), count)
+    }
+
     fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         let _ = writeln!(
             text,
             "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
@@ -492,11 +653,72 @@ impl AdmissionLimit {
     }
 }
 
+/// Serializes the final producer health check/send with worker teardown.
+pub(super) struct ProducerGate {
+    pub(super) accepting: bool,
+    pub(super) sleep_paused: bool,
+    active: usize,
+}
+
+impl Default for ProducerGate {
+    fn default() -> Self {
+        Self { accepting: true, sleep_paused: false, active: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ProducerGateSnapshot {
+    pub(super) accepting: bool,
+    pub(super) sleep_paused: bool,
+}
+
+/// Registered for the complete producer operation, including validation and
+/// any rejection settlement. Drop releases the teardown barrier.
+pub(super) struct ProducerGuard<'a> {
+    metrics: &'a Metrics,
+    registered: bool,
+    snapshot: ProducerGateSnapshot,
+}
+
+impl ProducerGuard<'_> {
+    pub(super) fn is_registered(&self) -> bool {
+        self.registered
+    }
+
+    /// Immutable registration snapshot used for unregistered late rejections.
+    pub(super) fn snapshot(&self) -> ProducerGateSnapshot {
+        self.snapshot
+    }
+
+    /// Consistent final snapshot for a registered producer's send decision.
+    pub(super) fn current_snapshot(&self) -> ProducerGateSnapshot {
+        let gate = self.metrics.lock_producer_gate();
+        ProducerGateSnapshot {
+            accepting: gate.accepting,
+            sleep_paused: gate.sleep_paused,
+        }
+    }
+}
+
+impl Drop for ProducerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut gate = self.metrics.lock_producer_gate();
+        gate.active = gate.active.saturating_sub(1);
+        if gate.active == 0 {
+            self.metrics.producer_idle.notify_all();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
     pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
     total_pages: u64,
+    instance_epoch_ns: u64,
     device_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
@@ -508,6 +730,7 @@ pub(super) struct Metrics {
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
+    live: std::sync::Mutex<LiveTelemetry>,
     accepted_drafts: AtomicU64,
     draft_rounds: AtomicU64,
     verification_drafts: AtomicU64,
@@ -564,6 +787,16 @@ pub(super) struct Metrics {
     checkpoint_anchor_guards: AtomicU64,
     pub(super) copyout_headroom_deferrals: AtomicU64,
     active_requests: AtomicU64,
+    // Tracks complete producer operations and serializes their final send checks.
+    producer_gate: std::sync::Mutex<ProducerGate>,
+    producer_idle: std::sync::Condvar,
+    // Serializes all request-queue gauge writers and snapshot/render readers.
+    queue_lock: std::sync::Mutex<()>,
+    queue_dirty: AtomicBool,
+    queue_reconcile_pending: AtomicBool,
+    queue_transitions: AtomicU64,
+    pub(super) queue_terminal_pending: AtomicU64,
+    pub(super) output_pending: AtomicU64,
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
     free_pages: AtomicU64,
@@ -583,6 +816,9 @@ pub(super) struct Metrics {
     /// always read consistently in one load.
     request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
+    /// Requests waiting in the worker receiver ingress queue, counted per request
+    /// rather than per batch message.
+    pub ingress_pending: AtomicU64,
     /// Packed `(parked_requests << 32) | swapped_requests` so both queue gauges
     /// are always read consistently in one load and
     /// `flare_swapped_requests <= flare_parked_requests` holds on every scrape.
@@ -647,10 +883,51 @@ pub(super) struct Metrics {
     pub sampling_clamps: super::request::clamps::SamplingClampCounts,
 }
 
+/// Marks a logical request-queue transition. Derived queue values remain
+/// unknown until the transition has ended and metrics have been republished.
+pub(super) struct QueueTransitionGuard<'a> {
+    metrics: &'a Metrics,
+    armed: bool,
+}
+
+impl QueueTransitionGuard<'_> {
+    /// Finishes a transition while `queue_lock` is already held. `publish`
+    /// permits clearing the dirty mark only when no other transition remains.
+    pub(super) fn complete_unlocked(&mut self, publish: bool) {
+        if !self.armed {
+            return;
+        }
+        self.metrics
+            .queue_transitions
+            .fetch_sub(1, Ordering::AcqRel);
+        self.armed = false;
+        if publish
+            && !self.metrics.queue_reconcile_pending.load(Ordering::Acquire)
+            && self.metrics.queue_transitions.load(Ordering::Acquire) == 0
+            && self.metrics.queue_terminal_pending.load(Ordering::Acquire) == 0
+        {
+            self.metrics.queue_dirty.store(false, Ordering::Release);
+        } else {
+            self.metrics.queue_dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for QueueTransitionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _guard = self.metrics.lock_queue();
+        self.complete_unlocked(false);
+    }
+}
+
 impl Metrics {
     pub fn new(total_pages: u32, page_tokens: usize, decode_weight_bytes: u64, token_capacity: usize) -> Self {
         Self {
             total_pages: total_pages as u64,
+            instance_epoch_ns: super::process::start_time_ns(),
             device_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
@@ -684,16 +961,190 @@ impl Metrics {
         self
     }
 
+    pub(super) fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn lock_producer_gate(&self) -> std::sync::MutexGuard<'_, ProducerGate> {
+        self.producer_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Registers a producer before validation or request construction. If the
+    /// gate is already closed, the returned guard is unregistered and callers
+    /// reject immediately without creating requests or changing metrics.
+    pub(super) fn begin_producer(&self) -> ProducerGuard<'_> {
+        let mut gate = self.lock_producer_gate();
+        let snapshot = ProducerGateSnapshot {
+            accepting: gate.accepting,
+            sleep_paused: gate.sleep_paused,
+        };
+        let registered = snapshot.accepting;
+        if registered {
+            gate.active += 1;
+        }
+        ProducerGuard { metrics: self, registered, snapshot }
+    }
+
+    /// Pauses admission for a sleep drain and waits for all registered producers.
+    pub(super) fn pause_producer_gate(&self) {
+        {
+            let mut gate = self.lock_producer_gate();
+            gate.accepting = false;
+            gate.sleep_paused = true;
+        }
+        self.wait_for_producers();
+    }
+
+    /// Reopens admission after a successful wake or recoverable sleep rollback.
+    pub(super) fn reopen_producer_gate(&self) {
+        let mut gate = self.lock_producer_gate();
+        gate.accepting = true;
+        gate.sleep_paused = false;
+    }
+
+    /// Closes admission for teardown and waits for every registered producer,
+    /// including its rejection settlement, before final queue reconciliation.
+    pub(super) fn close_producer_gate(&self) {
+        {
+            let mut gate = self.lock_producer_gate();
+            gate.accepting = false;
+            gate.sleep_paused = false;
+        }
+        self.wait_for_producers();
+    }
+
+    fn wait_for_producers(&self) {
+        let mut gate = self.lock_producer_gate();
+        while gate.active != 0 {
+            gate = self
+                .producer_idle
+                .wait(gate)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    /// Starts a transition while `queue_lock` is already held.
+    pub(super) fn transition_unlocked(&self) -> QueueTransitionGuard<'_> {
+        self.queue_dirty.store(true, Ordering::Release);
+        self.queue_transitions.fetch_add(1, Ordering::AcqRel);
+        QueueTransitionGuard { metrics: self, armed: true }
+    }
+
+    pub(super) fn transition(&self) -> QueueTransitionGuard<'_> {
+        let _guard = self.lock_queue();
+        self.transition_unlocked()
+    }
+
+    /// Whether queue gauges and phases have a complete published snapshot,
+    /// ignoring deferred-output stability (which is tracked separately).
+    pub(super) fn queue_publication_clean(&self) -> bool {
+        !self.queue_reconcile_pending.load(Ordering::Acquire)
+            && self.queue_transitions.load(Ordering::Acquire) == 0
+            && self.queue_terminal_pending.load(Ordering::Acquire) == 0
+            && !self.queue_dirty.load(Ordering::Acquire)
+    }
+
+    pub(super) fn queue_is_stable(&self) -> bool {
+        !self.queue_reconcile_pending.load(Ordering::Acquire)
+            && self.queue_transitions.load(Ordering::Acquire) == 0
+            && self.queue_terminal_pending.load(Ordering::Acquire) == 0
+            && self.output_pending.load(Ordering::Acquire) == 0
+            && !self.queue_dirty.load(Ordering::Acquire)
+    }
+
+    /// Called with `queue_lock` held after queue gauges and request phases have
+    /// been published together. Active transitions keep the dirty mark until a
+    /// later complete publication; deferred output is tracked separately.
+    pub(super) fn queue_update_complete_unlocked(&self) {
+        if !self.queue_reconcile_pending.load(Ordering::Acquire)
+            && self.queue_transitions.load(Ordering::Acquire) == 0
+            && self.queue_terminal_pending.load(Ordering::Acquire) == 0
+        {
+            self.queue_dirty.store(false, Ordering::Release);
+        }
+    }
+
+    /// Marks worker teardown until scheduler resources are released and the
+    /// final queue/phase snapshot has been published.
+    pub(super) fn queue_reconcile_started(&self) {
+        let _guard = self.lock_queue();
+        self.queue_reconcile_pending.store(true, Ordering::Release);
+        self.queue_dirty.store(true, Ordering::Release);
+    }
+
+    /// Allows the next complete publication to clear the teardown dirty mark.
+    pub(super) fn queue_reconcile_completed(&self) {
+        let _guard = self.lock_queue();
+        self.queue_reconcile_pending.store(false, Ordering::Release);
+        self.queue_dirty.store(true, Ordering::Release);
+    }
+
+    /// Records a final queue/slot removal while `queue_lock` is held. The
+    /// dirty mark remains until the next complete publication.
+    pub(super) fn queue_removal_unlocked(&self, release_terminal: bool) {
+        self.queue_dirty.store(true, Ordering::Release);
+        if release_terminal {
+            self.queue_terminal_pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     pub(super) fn park_request(&self, swapped: bool) -> GaugeGuard<'_> {
+        let _transition = self.transition();
+        let _guard = self.lock_queue();
+        self.park_request_unlocked(swapped)
+    }
+
+    pub(super) fn park_request_unlocked(&self, swapped: bool) -> GaugeGuard<'_> {
         let delta = (1u64 << 32) | u64::from(swapped);
         self.parked_and_swapped.fetch_add(delta, Ordering::Relaxed);
         GaugeGuard {
             counter: &self.parked_and_swapped,
+            metrics: self,
             delta,
         }
     }
 
     pub(super) fn finish_request(&self, reason: FinishReason) {
+        let _transition = self.transition();
+        let _guard = self.lock_queue();
+        self.finish_request_unlocked(reason);
+    }
+
+    pub(super) fn increment_completed(&self) {
+        let _transition = self.transition();
+        let _guard = self.lock_queue();
+        self.increment_completed_unlocked();
+    }
+
+    pub(super) fn increment_completed_unlocked(&self) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn increment_cancelled(&self) {
+        let _transition = self.transition();
+        let _guard = self.lock_queue();
+        self.increment_cancelled_unlocked();
+    }
+
+    pub(super) fn increment_cancelled_unlocked(&self) {
+        self.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn increment_failed(&self) {
+        let _transition = self.transition();
+        let _guard = self.lock_queue();
+        self.increment_failed_unlocked();
+    }
+
+    pub(super) fn increment_failed_unlocked(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn finish_request_unlocked(&self, reason: FinishReason) {
         let total = match reason {
             FinishReason::Abort => &self.cancelled,
             FinishReason::Error => &self.failed,
@@ -817,6 +1268,34 @@ impl Metrics {
             .observe(&REQUEST_SECONDS, elapsed_ns);
     }
 
+    /// Publishes one coherent phase snapshot. Slot numbers are normalized to
+    /// the fixed array indices so callers cannot introduce request identities.
+    pub fn update_request_phases(&self, rows: RequestPhaseRows) {
+        self.live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .phases = normalized_request_phases(rows);
+    }
+
+    fn live_snapshot(&self) -> LiveTelemetry {
+        *self
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Publishes validated step-level work and its phase snapshot together.
+    /// Completed-request counters and host-forced output remain separate.
+    pub fn live_progress(&self, prefill: u64, decode: u64, rows: RequestPhaseRows) {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        live.prefill_tokens = live.prefill_tokens.saturating_add(prefill);
+        live.decode_tokens = live.decode_tokens.saturating_add(decode);
+        live.phases = normalized_request_phases(rows);
+    }
+
     pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
         self.persistent_worker
             .as_ref()
@@ -836,19 +1315,36 @@ impl Metrics {
     }
 
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
+        let _queue_guard = self.lock_queue();
         let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
         let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();
+        let (time_to_first_token_ns_sum, time_to_first_token_count) =
+            self.time_to_first_token.sum_and_count();
+        let parked = self.parked_and_swapped.load(Ordering::Relaxed) >> 32;
+        let ingress_pending = self.ingress_pending.load(Ordering::Relaxed);
+        let live = self.live_snapshot();
         let mut snapshot = Snapshot {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
+            instance_epoch_ns: self.instance_epoch_ns,
             generated_tokens: self.generated_tokens.load(Ordering::Relaxed),
+            time_to_first_token_ns_sum,
+            time_to_first_token_count,
+            request_phase: live.phases,
+            live_prefill_tokens: live.prefill_tokens,
+            live_decode_tokens: live.decode_tokens,
             accepted_drafts: self.accepted_drafts.load(Ordering::Relaxed),
             draft_rounds: self.draft_rounds.load(Ordering::Relaxed),
             verification_drafts: self.verification_drafts.load(Ordering::Relaxed),
             verification_rounds: self.verification_rounds.load(Ordering::Relaxed),
             active: self.active_requests.load(Ordering::Relaxed),
             pending: self.pending.load(Ordering::Relaxed),
+            parked,
+            ingress_pending,
+            queue_stable: self.queue_is_stable(),
+            admitted: self.admitted.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
             reasoning_budget_cuts: self.reasoning_budget_cuts.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
             replay_gpu_ns: self.replay_gpu_ns.load(Ordering::Relaxed),
@@ -991,13 +1487,30 @@ impl Metrics {
         }
     }
 
-    pub fn diffusion_scheduler(&self, active: usize, free: usize, retiring: usize) {
+    fn diffusion_scheduler_inner(&self, active: usize, free: usize, retiring: usize) {
         self.active_requests.store(active as u64, Ordering::Relaxed);
         self.free_slots.store(free as u64, Ordering::Relaxed);
         self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
     }
 
-    pub fn scheduler(&self, stats: SchedulerStats) {
+    #[cfg(test)]
+    pub fn diffusion_scheduler(&self, active: usize, free: usize, retiring: usize) {
+        let _guard = self.lock_queue();
+        self.diffusion_scheduler_inner(active, free, retiring);
+    }
+
+    pub(super) fn diffusion_scheduler_with_pending_unlocked(
+        &self,
+        active: usize,
+        free: usize,
+        retiring: usize,
+        pending: usize,
+    ) {
+        self.diffusion_scheduler_inner(active, free, retiring);
+        self.pending.store(pending as u64, Ordering::Relaxed);
+    }
+
+    fn scheduler_inner(&self, stats: SchedulerStats) {
         if stats.host_lookups != 0 || stats.host_hits != 0 {
             for (target, value) in [
                 (&self.host_lookups, stats.host_lookups),
@@ -1069,6 +1582,17 @@ impl Metrics {
         ] {
             target.store(value, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(test)]
+    pub fn scheduler(&self, stats: SchedulerStats) {
+        let _guard = self.lock_queue();
+        self.scheduler_inner(stats);
+    }
+
+    pub(super) fn scheduler_with_pending_unlocked(&self, stats: SchedulerStats, pending: usize) {
+        self.scheduler_inner(stats);
+        self.pending.store(pending as u64, Ordering::Relaxed);
     }
 
     pub(super) fn host_lookup_outcome(&self, outcome: crate::offload::LookupOutcome) {
@@ -1226,6 +1750,7 @@ impl Metrics {
     }
 
     pub fn render(&self) -> String {
+        let _queue_guard = self.lock_queue();
         let mut text = String::with_capacity(4096);
         use crate::offload::KvCompression;
         let placement = self.codec_state.get().copied().unwrap_or_default();
@@ -2150,6 +2675,20 @@ impl Metrics {
             "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, a TML frame guard transition, or a host-store restore that failed or was retried. Includes flare_swapped_requests as its KV-page preemption subset.",
             parked,
         );
+        metric(
+            &mut text,
+            "ingress_pending_requests",
+            "gauge",
+            "Requests waiting in the worker receiver ingress queue.",
+            self.ingress_pending.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut text,
+            "queue_stable",
+            "gauge",
+            "Whether request queue state is stable for derived flying, queued, and total values.",
+            u64::from(self.queue_is_stable()),
+        );
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
                 text,
@@ -2267,6 +2806,50 @@ impl Metrics {
             "Fraction of total KV pool pages held or reserved by active requests ((flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages).",
             kv_usage_ratio,
         );
+        let live = self.live_snapshot();
+        metric(
+            &mut text,
+            "live_prefill_tokens_total",
+            "counter",
+            "Tokens committed by validated live prefill scheduler steps since server start.",
+            live.prefill_tokens,
+        );
+        metric(
+            &mut text,
+            "live_decode_tokens_total",
+            "counter",
+            "Tokens committed by validated live decode scheduler steps since server start.",
+            live.decode_tokens,
+        );
+        text.push_str(
+            "# HELP flare_request_phase Anonymous current phase by reusable physical slot: 0=inactive, 1=unknown, 2=prefill, 3=decode/thinking, 4=decode/writing, 5=decode/tool_use.\n\
+             # TYPE flare_request_phase gauge\n\
+             # HELP flare_request_live_generated_tokens Visible model-generated tokens for the current request in each slot.\n\
+             # TYPE flare_request_live_generated_tokens gauge\n\
+             # HELP flare_request_slot_generation Opaque per-admission generation used only for telemetry baseline invalidation.\n\
+             # TYPE flare_request_slot_generation gauge\n",
+        );
+        for row in live.phases.0 {
+            let _ = writeln!(
+                text,
+                "flare_request_phase{{slot=\"{}\"}} {}",
+                row.slot, row.phase
+            );
+            if let Some(generated) = row.generated {
+                let _ = writeln!(
+                    text,
+                    "flare_request_live_generated_tokens{{slot=\"{}\"}} {}",
+                    row.slot, generated
+                );
+            }
+            if let Some(generation) = row.request_generation {
+                let _ = writeln!(
+                    text,
+                    "flare_request_slot_generation{{slot=\"{}\"}} {}",
+                    row.slot, generation
+                );
+            }
+        }
         text
     }
 }
@@ -2564,6 +3147,33 @@ mod tests {
     }
 
     #[test]
+    fn queue_transition_marks_derived_state_unstable_until_publication() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        assert!(metrics.snapshot(false).queue_stable);
+        {
+            let _transition = metrics.transition();
+            assert!(!metrics.snapshot(false).queue_stable);
+            assert!(metrics.render().contains("flare_queue_stable 0\n"));
+        }
+        assert!(!metrics.snapshot(false).queue_stable);
+        {
+            let _guard = metrics.lock_queue();
+            metrics.queue_update_complete_unlocked();
+        }
+        assert!(metrics.snapshot(false).queue_stable);
+        assert!(metrics.render().contains("flare_queue_stable 1\n"));
+
+        metrics.output_pending.store(1, Ordering::Relaxed);
+        assert!(!metrics.snapshot(false).queue_stable);
+        metrics.output_pending.store(0, Ordering::Relaxed);
+        {
+            let _guard = metrics.lock_queue();
+            metrics.queue_update_complete_unlocked();
+        }
+        assert!(metrics.snapshot(false).queue_stable);
+    }
+
+    #[test]
     fn parked_and_swapped_gauges_stay_consistent_across_guard_drops() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let gauges = |text: &str| {
@@ -2813,6 +3423,25 @@ mod tests {
             }
         }
         assert!(histogram_count >= 17, "expected all histograms, got {histogram_count}");
+    }
+
+    #[test]
+    fn live_generated_gauge_does_not_conflict_with_completion_histogram() {
+        let text = Metrics::new(0, 0, 0, 16).render();
+        let types: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.starts_with("# TYPE flare_request_generated_tokens ")
+                    || line.starts_with("# TYPE flare_request_live_generated_tokens ")
+            })
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "# TYPE flare_request_generated_tokens histogram",
+                "# TYPE flare_request_live_generated_tokens gauge",
+            ]
+        );
     }
 
     #[test]
@@ -3668,4 +4297,182 @@ fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
     let rendered = metrics.render();
     assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
     assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn missing_phase_defaults_to_unknown_and_lifecycle_counters_are_exported() {
+        let snapshot: Snapshot = serde_json::from_str(r#"{"active":1}"#).unwrap();
+        assert!(snapshot.request_phase.0.iter().all(|row| row.phase == 1));
+
+        let metrics = Metrics::new(100, 128, 0, 16);
+        metrics.admitted.fetch_add(4, Ordering::Relaxed);
+        metrics.completed.fetch_add(3, Ordering::Relaxed);
+        metrics.cancelled.fetch_add(2, Ordering::Relaxed);
+        metrics.failed.fetch_add(1, Ordering::Relaxed);
+        metrics.ingress_pending.store(3, Ordering::Relaxed);
+        metrics.parked_and_swapped.store((2 << 32) | 1, Ordering::Relaxed);
+        metrics.time_to_first_token.observe(&REQUEST_SECONDS, 2_000_000_000);
+        let snapshot = metrics.snapshot(false);
+        assert_eq!(snapshot.admitted, 4);
+        assert_eq!(snapshot.completed, 3);
+        assert_eq!(snapshot.cancelled, 2);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.time_to_first_token_ns_sum, 2_000_000_000);
+        assert_eq!(snapshot.time_to_first_token_count, 1);
+        assert_eq!(snapshot.parked, 2);
+        assert_eq!(snapshot.ingress_pending, 3);
+        let json = snapshot.json(false);
+        assert_eq!(json["admitted"], 4);
+        assert_eq!(json["completed"], 3);
+        assert_eq!(json["cancelled"], 2);
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["time_to_first_token_ns_sum"], 2_000_000_000);
+        assert_eq!(json["time_to_first_token_count"], 1);
+        assert_eq!(json["parked"], 2);
+        assert_eq!(json["ingress_pending"], 3);
+        assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn phase_codes_require_explicit_scheduler_and_parser_state() {
+        assert_eq!(RequestPhaseRow::new(0, None, OutputPhase::Unknown).phase, 0);
+        assert_eq!(
+            RequestPhaseRow::new(0, Some(RequestPhase::Prefill), OutputPhase::Unknown).phase,
+            2
+        );
+        for (output, code) in [
+            (OutputPhase::Thinking, 3),
+            (OutputPhase::Writing, 4),
+            (OutputPhase::ToolUse, 5),
+            (OutputPhase::Unknown, 1),
+        ] {
+            assert_eq!(
+                RequestPhaseRow::new(0, Some(RequestPhase::Decode), output).phase,
+                code
+            );
+        }
+        for phase in [
+            RequestPhase::Initialize,
+            RequestPhase::Inbound,
+            RequestPhase::Restore,
+            RequestPhase::Vision,
+            RequestPhase::AudioEncode,
+            RequestPhase::Resume,
+            RequestPhase::Snapshot,
+            RequestPhase::Finishing,
+        ] {
+            assert_eq!(
+                RequestPhaseRow::new(0, Some(phase), OutputPhase::Writing).phase,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn phase_rows_are_fixed_normalized_and_rendered_with_live_counters() {
+        let metrics = Metrics::new(100, 128, 0, 16);
+        let mut rows = RequestPhaseRows::inactive();
+        rows.0[0] = RequestPhaseRow::new(99, Some(RequestPhase::Decode), OutputPhase::Writing);
+        rows.0[1] = RequestPhaseRow::new(98, Some(RequestPhase::Prefill), OutputPhase::Unknown);
+        rows.0[0].generated = Some(7);
+        rows.0[1].generated = Some(2);
+        rows.0[0].request_generation = Some(11);
+        rows.0[1].request_generation = Some(12);
+        metrics.update_request_phases(rows);
+        metrics.live_progress(40, 3, rows);
+        metrics.live_progress(5, 2, rows);
+        metrics.progress(40, 3, 2, 1, 5, 2);
+
+        let snapshot = metrics.snapshot(false);
+        assert_eq!(snapshot.request_phase.0[0].slot, 0);
+        assert_eq!(snapshot.request_phase.0[0].phase, 4);
+        assert_eq!(snapshot.request_phase.0[1].phase, 2);
+        assert_eq!(snapshot.request_phase.0[2].phase, 0);
+        assert_eq!(snapshot.request_phase.0[0].generated, Some(7));
+        assert_eq!(snapshot.request_phase.0[1].generated, Some(2));
+        assert_eq!(snapshot.request_phase.0[2].generated, None);
+        assert_eq!(snapshot.request_phase.0[0].request_generation, Some(11));
+        assert_eq!(snapshot.request_phase.0[1].request_generation, Some(12));
+        assert_eq!(snapshot.request_phase.0[2].request_generation, None);
+        assert_eq!(snapshot.live_prefill_tokens, 45);
+        assert_eq!(snapshot.live_decode_tokens, 5);
+        assert_eq!(snapshot.prefill_tokens, 40);
+        assert_eq!(snapshot.generated_tokens, 3);
+
+        let json = snapshot.json(false);
+        assert_eq!(json["request_phase"].as_array().unwrap().len(), REQUEST_LANES);
+        assert_eq!(json["live_prefill_tokens"], 45);
+        assert_eq!(json["live_decode_tokens"], 5);
+        assert_eq!(json["request_phase"][0]["generated"], 7);
+        assert_eq!(json["request_phase"][1]["generated"], 2);
+        assert_eq!(json["request_phase"][0]["request_generation"], 11);
+        assert_eq!(json["request_phase"][1]["request_generation"], 12);
+        assert!(json.get("request_id").is_none());
+        assert!(json.get("prompt").is_none());
+        assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snapshot);
+
+        let text = metrics.render();
+        assert!(text.contains("flare_request_phase{slot=\"0\"} 4\n"));
+        assert!(text.contains("flare_request_phase{slot=\"1\"} 2\n"));
+        assert!(text.contains("flare_request_live_generated_tokens{slot=\"0\"} 7\n"));
+        assert!(text.contains("flare_request_live_generated_tokens{slot=\"1\"} 2\n"));
+        assert!(text.contains("flare_request_slot_generation{slot=\"0\"} 11\n"));
+        assert!(text.contains("flare_request_slot_generation{slot=\"1\"} 12\n"));
+        assert!(text.contains("flare_live_prefill_tokens_total 45\n"));
+        assert!(text.contains("flare_live_decode_tokens_total 5\n"));
+    }
+
+    #[test]
+    fn unknown_phase_rows_never_export_generated_counts() {
+        let mut unknown = RequestPhaseRow::new(
+            0,
+            Some(RequestPhase::Decode),
+            OutputPhase::Unknown,
+        );
+        unknown.set_generated(Some(9));
+        assert_eq!(unknown.phase, 1);
+        assert_eq!(unknown.generated, None);
+
+        let mut inactive = RequestPhaseRow::new(1, None, OutputPhase::Unknown);
+        inactive.set_generated(Some(9));
+        assert_eq!(inactive.phase, 0);
+        assert_eq!(inactive.generated, None);
+
+        let mut writing = RequestPhaseRow::new(
+            2,
+            Some(RequestPhase::Decode),
+            OutputPhase::Writing,
+        );
+        writing.set_generated(Some(9));
+        assert_eq!(writing.generated, Some(9));
+    }
+
+    #[test]
+    fn phase_updates_keep_concurrent_slots_and_clear_reused_slots() {
+        let metrics = Metrics::new(100, 128, 0, 16);
+        let mut rows = RequestPhaseRows::inactive();
+        rows.0[0] = RequestPhaseRow::new(0, Some(RequestPhase::Decode), OutputPhase::Thinking);
+        rows.0[1] = RequestPhaseRow::new(1, Some(RequestPhase::Decode), OutputPhase::Writing);
+        metrics.update_request_phases(rows);
+        assert_eq!(metrics.live_snapshot().phases.0[0].phase, 3);
+        assert_eq!(metrics.live_snapshot().phases.0[1].phase, 4);
+
+        rows.0[0] = RequestPhaseRow::new(0, Some(RequestPhase::Decode), OutputPhase::ToolUse);
+        metrics.update_request_phases(rows);
+        let current = metrics.live_snapshot().phases;
+        assert_eq!(current.0[0].phase, 5);
+        assert_eq!(current.0[1].phase, 4);
+
+        rows = RequestPhaseRows::inactive();
+        metrics.update_request_phases(rows);
+        let current = metrics.live_snapshot().phases;
+        assert!(current.0.iter().all(|row| row.phase == 0));
+        for (slot, row) in current.0.iter().enumerate() {
+            assert_eq!(row.slot as usize, slot);
+        }
+    }
 }

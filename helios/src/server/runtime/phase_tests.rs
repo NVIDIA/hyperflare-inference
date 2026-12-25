@@ -234,6 +234,7 @@ impl Fixture {
             core_parameters: Default::default(),
             max_new_tokens: limit,
             reasoning_cut: None,
+            output: None,
             stop_sequences: vec![],
             stop_strings: vec![],
             logprobs: false,
@@ -281,6 +282,7 @@ impl Fixture {
                 observation: Some(false),
                 timings: Default::default(),
                 record: Default::default(),
+                flying_tokens: 0,
                 host_lookup: true,
                 readmitted: false,
                 prompt_score_end: 0,
@@ -1086,7 +1088,10 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         let (parked_in, parked) = worker.parked.front().unwrap();
         assert_eq!(parked_in.prompt.max_new_tokens, 5);
         assert_eq!(parked.carried.generated_tokens, 3);
+        assert!(parked.phase_decoder.is_some(), "unforced continuation must retain its phase decoder");
         assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, cuts_before);
+        let _ = worker.admit().unwrap();
+        assert!(worker.active[0].as_ref().unwrap().phase_decoder.is_some());
     }
 }
 
@@ -1958,6 +1963,7 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
     advance(&mut worker, GraphKind::Prefill, 2, Some(5));
     advance(&mut worker, GraphKind::Snapshot, 3, None);
     advance(&mut worker, GraphKind::Decode, 4, Some(5));
+    assert_eq!(worker.active[0].as_ref().unwrap().incoming.flying_tokens, 2);
     assert!(worker.publish().unwrap());
     let mut finished = Vec::new();
     while let Ok(event) = generation.events.try_recv() {
@@ -8175,6 +8181,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         core_parameters: Default::default(),
         max_new_tokens: 4,
         reasoning_cut: None,
+        output: None,
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -10203,6 +10210,8 @@ fn grammar_with_reasoning_stays_device_constrained_and_integrates_with_thinking_
     worker.complete(GraphKind::Speculative, frame).unwrap();
     assert!(worker.publish().unwrap());
     assert_eq!(worker.parked.len(), 1);
+    assert!(worker.parked.front().unwrap().1.phase_decoder.is_some());
+    assert!(worker.parked.front().unwrap().1.reasoning.is_none());
     let (parked_in, _) = worker.parked.front().unwrap();
     assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, 0, 1, think_end]);
     assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2)); // "c" allowed after </think>
@@ -15865,6 +15874,25 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
         // Budget pass has max_new_tokens = 2: token 1 is MODEL (remaining=1), token 2 is illegal
         // THINK -> InjectToken(TEXT) must transition into cut.after = 6 answer tokens!
         let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 2);
+        let mut syntax = fixture.config.contract.frontend.clone();
+        syntax.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        incoming.prompt.output = Some(crate::output::OutputConfig {
+            syntax,
+            control_tokens: ids.controls.clone(),
+            content: crate::output::tagged::OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::RecipientFrame,
+                tools: vec![serde_json::json!({"type":"function","function":{"name":"lookup"}})],
+            },
+        });
         incoming.prompt.tml_guard = Some(guard);
         incoming.prompt.reasoning_cut = Some(ReasoningCut {
             close: vec![ids.end, ids.model, ids.text],
@@ -15881,6 +15909,7 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
         advance(&mut worker, GraphKind::Decode, 4, Some(ids.think));
 
         assert_eq!(worker.parked.len(), 1, "must park into cut.after answer budget");
+        assert!(worker.parked.front().unwrap().1.phase_decoder.is_some());
         let (parked_in, _) = worker.parked.front().unwrap();
         assert_eq!(parked_in.prompt.tokens, vec![0, ids.end, ids.model, ids.text]);
         assert_eq!(parked_in.prompt.max_new_tokens, 6);
@@ -22212,6 +22241,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         core_parameters: Default::default(),
         max_new_tokens: max_new,
         reasoning_cut: None,
+        output: None,
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -22729,4 +22759,37 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
     assert_eq!(report.evicted_pages, 1);
     assert_eq!(report.remaining_checkpoints, 1);
     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+}
+
+#[test]
+fn ordinary_requests_retain_output_decoder_for_phase_telemetry() {
+    let fixture = Fixture::reasoning();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0], 4);
+    let mut output = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Content);
+    output.content.structured = false;
+    incoming.prompt.output = Some(output);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.active[0].as_ref().unwrap().phase_decoder.is_some());
+    assert!(worker.active[0].as_ref().unwrap().reasoning.is_none());
+}
+
+#[test]
+fn rejected_only_request_clears_queue_gauges() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![1, 2], 4);
+    incoming.prompt.stop_sequences = vec![vec![fixture.config.contract.vocabulary as u32]];
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let _ = worker.admit().unwrap();
+    let snapshot = worker.metrics.snapshot(false);
+    assert_eq!(snapshot.pending, 0);
+    assert_eq!(snapshot.ingress_pending, 0);
+    assert!(snapshot.queue_stable);
+    assert!(worker.active.iter().all(Option::is_none));
 }

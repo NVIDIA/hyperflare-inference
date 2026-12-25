@@ -1162,6 +1162,34 @@ impl RequestScheduler {
             .is_some_and(Submission::is_diffusion)
     }
 
+    /// Whether a validated diffusion completion will remove a live slot.
+    /// Runtime telemetry takes its transition guard before calling the scheduler.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn diffusion_completion_removes_slots(
+        &self,
+        fence: Fence,
+        records: &[CompletionRecord],
+    ) -> bool {
+        let Some(submission) = self
+            .submissions
+            .get(&fence)
+            .and_then(Submission::as_diffusion)
+        else {
+            return false;
+        };
+        submission.step.lanes.iter().any(|lane| {
+            let status = records.get(lane.slot).map_or(0, |record| record.status);
+            status != 0
+                && (submission.step.kind == GraphKind::DiffusionDecode
+                    || (matches!(
+                        submission.step.kind,
+                        GraphKind::Vision
+                            | GraphKind::DiffusionEncode
+                            | GraphKind::DiffusionDenoise
+                    ) && status == 3))
+        })
+    }
+
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn diffusion_awaits_vision(&self, handle: RequestHandle) -> bool {
         self.live_diffusion_request(handle).is_ok_and(|req| {
@@ -2863,6 +2891,11 @@ pub struct DiffusionScheduler(RequestScheduler);
 impl DiffusionScheduler {
     pub fn new(catalog: DiffusionCatalog, policy: DiffusionPolicyConfig) -> Result<Self> {
         Ok(Self(RequestScheduler::new_diffusion(catalog, policy)?))
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn as_request_scheduler(&self) -> &RequestScheduler {
+        &self.0
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]

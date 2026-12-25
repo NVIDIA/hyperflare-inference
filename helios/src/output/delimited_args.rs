@@ -194,6 +194,23 @@ impl DelimitedArgsOutput {
         self.state == State::Reasoning
     }
 
+    pub fn output_phase(&self) -> super::OutputPhase {
+        if !self.pending_controls.is_empty() || !self.pending_text.is_empty() {
+            return super::OutputPhase::Unknown;
+        }
+        match self.state {
+            State::Reasoning if self.buffer.is_empty() => super::OutputPhase::Thinking,
+            State::ToolName { .. } | State::ToolCallId { .. } | State::ToolArgs { .. } => {
+                super::OutputPhase::ToolUse
+            }
+            State::Verbatim => super::OutputPhase::Writing,
+            State::Content { .. } | State::BetweenCalls { .. } if self.buffer.is_empty() => {
+                super::OutputPhase::Writing
+            }
+            _ => super::OutputPhase::Unknown,
+        }
+    }
+
     pub fn content_spans(&self) -> Vec<Option<std::ops::Range<usize>>> {
         self.spans.clone()
     }
@@ -1487,5 +1504,17 @@ mod tests {
         assert_eq!(p.consumed_bytes(), total_bytes);
         p.finish(Termination::Eos).unwrap();
         assert_eq!(p.consumed_bytes(), total_bytes);
+    }
+
+    #[test]
+    fn pending_delimited_args_input_is_unknown() {
+        let mut parser = parser(OutputStart::Content, true);
+        parser.pending_text.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        parser.pending_text.clear();
+        parser.buffer.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        parser.buffer.clear();
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Writing);
     }
 }

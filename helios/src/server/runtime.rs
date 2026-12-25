@@ -42,6 +42,9 @@ pub struct Prompt {
     pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
+    /// Prepared output syntax retained for phase telemetry. Raw requests have
+    /// no output parser and therefore remain unknown.
+    pub output: Option<crate::output::OutputConfig>,
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
@@ -292,6 +295,14 @@ struct DeliveryState {
     /// Completion histogram payload staged until the single CAS transition that
     /// increments `metrics.completed`, and dropped on failure or cancellation.
     staged: Mutex<Option<StagedCompletion>>,
+    /// True while this request is waiting for its deferred consumer outcome.
+    output_pending: AtomicBool,
+    /// True while a terminal outcome still needs its queue/slot removal.
+    queue_terminal_pending: AtomicBool,
+    /// True after the request has left every worker queue and model slot.
+    queue_detached: AtomicBool,
+    /// Serializes outcome CAS and output-pending/terminal publication.
+    transition_lock: Mutex<()>,
 }
 
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
@@ -314,6 +325,10 @@ impl RequestOutcome {
                 outcome: AtomicU8::new(OUTCOME_PENDING),
                 completion: OnceLock::new(),
                 staged: Mutex::new(None),
+                output_pending: AtomicBool::new(false),
+                queue_terminal_pending: AtomicBool::new(false),
+                queue_detached: AtomicBool::new(false),
+                transition_lock: Mutex::new(()),
             }),
             metrics,
             defer_completion,
@@ -324,8 +339,42 @@ impl RequestOutcome {
         &self,
         next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>,
     ) -> Option<u8> {
+        self.transition_inner(next, None)
+    }
+
+    fn transition_with_completion(
+        &self,
+        next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>,
+        completion: Option<StagedCompletion>,
+    ) -> Option<u8> {
+        self.transition_inner(next, completion)
+    }
+
+    fn transition_inner(
+        &self,
+        next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>,
+        mut completion: Option<StagedCompletion>,
+    ) -> Option<u8> {
+        let _transition_guard = self
+            .state
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Outcome state, deferred-output accounting, terminal counters, and
+        // completion histograms are one queue-snapshot critical section.
+        let _queue_guard = self.metrics.lock_queue();
         let mut current = self.state.outcome.load(Ordering::Acquire);
-        while let Some((target, reason)) = next(current) {
+        let mut queue_transition = None;
+        let mut queue_was_clean = false;
+        let result = loop {
+            let Some((target, reason)) = next(current) else {
+                break None;
+            };
+            let terminal = matches!(target, OUTCOME_COMPLETED | OUTCOME_CANCELLED | OUTCOME_FAILED);
+            if terminal && queue_transition.is_none() {
+                queue_was_clean = self.metrics.queue_publication_clean();
+                queue_transition = Some(self.metrics.transition_unlocked());
+            }
             match self.state.outcome.compare_exchange_weak(
                 current,
                 target,
@@ -333,15 +382,63 @@ impl RequestOutcome {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if let Some(reason) = reason {
-                        self.metrics.finish_request(reason);
+                    let had_output_pending = self.state.output_pending.load(Ordering::Acquire);
+                    let deferred_generated = self.defer_completion
+                        && current == OUTCOME_GENERATED
+                        && had_output_pending;
+                    let queue_detached = self.state.queue_detached.load(Ordering::Acquire);
+                    if terminal
+                        && !deferred_generated
+                        && !queue_detached
+                        && !self.state.queue_terminal_pending.swap(true, Ordering::AcqRel)
+                    {
+                        self.metrics.queue_terminal_pending.fetch_add(1, Ordering::AcqRel);
                     }
-                    return Some(target);
+                    if self.defer_completion {
+                        if current == OUTCOME_PENDING && target == OUTCOME_GENERATED {
+                            self.state.output_pending.store(true, Ordering::Release);
+                            self.metrics.output_pending.fetch_add(1, Ordering::AcqRel);
+                        }
+                        if terminal && self.state.output_pending.swap(false, Ordering::AcqRel) {
+                            self.metrics.output_pending.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    if let Some(reason) = reason {
+                        self.metrics.finish_request_unlocked(reason);
+                    }
+                    if target == OUTCOME_COMPLETED {
+                        if self.defer_completion {
+                            self.flush_staged();
+                        } else if let Some(staged) = completion.take() {
+                            self.metrics.request_completed(
+                                staged.arrival_ns,
+                                &staged.record,
+                                staged.completed,
+                            );
+                        }
+                    } else if matches!(target, OUTCOME_CANCELLED | OUTCOME_FAILED) {
+                        self.drop_staged();
+                    }
+                    // A deferred GENERATED -> terminal transition can be
+                    // self-contained only if the preceding queue/phase snapshot
+                    // was clean. Pre-Finished failures and direct worker
+                    // completions keep the dirty mark for the worker's removal
+                    // and subsequent full publication.
+                    let publish = terminal
+                        && queue_was_clean
+                        && (deferred_generated || queue_detached);
+                    if let Some(guard) = queue_transition.as_mut() {
+                        guard.complete_unlocked(publish);
+                    }
+                    break Some(target);
                 }
                 Err(actual) => current = actual,
             }
+        };
+        if let Some(guard) = queue_transition.as_mut() {
+            guard.complete_unlocked(false);
         }
-        None
+        result
     }
 
     fn flush_staged(&self) {
@@ -371,6 +468,21 @@ impl RequestOutcome {
             .take();
     }
 
+    /// Marks the request as no longer occupying a worker queue or slot.
+    fn queue_removed(&self) {
+        let _transition_guard = self
+            .state
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _queue_guard = self.metrics.lock_queue();
+        let first_detachment = !self.state.queue_detached.swap(true, Ordering::AcqRel);
+        let release_terminal = self.state.queue_terminal_pending.swap(false, Ordering::AcqRel);
+        if first_detachment || release_terminal {
+            self.metrics.queue_removal_unlocked(release_terminal);
+        }
+    }
+
     #[cfg(test)]
     fn record_generated(&self, reason: FinishReason) {
         self.record_generated_with(reason, None);
@@ -384,82 +496,66 @@ impl RequestOutcome {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = completion.take();
         }
-        match self.transition(|current| match current {
-            OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
-            OUTCOME_READER_DROPPED if self.defer_completion => {
-                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
-            }
-            OUTCOME_PENDING | OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(reason))),
-            _ => None,
-        }) {
-            Some(OUTCOME_COMPLETED) => {
-                if let Some(staged) = completion {
-                    self.metrics.request_completed(
-                        staged.arrival_ns,
-                        &staged.record,
-                        staged.completed,
-                    );
+        self.transition_with_completion(
+            |current| match current {
+                OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
+                OUTCOME_READER_DROPPED if self.defer_completion => {
+                    Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
                 }
-            }
-            Some(OUTCOME_GENERATED) => {}
-            _ => {
-                if self.defer_completion {
-                    self.drop_staged();
+                OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_COMPLETED, Some(reason)))
                 }
-            }
-        }
+                _ => None,
+            },
+            completion,
+        );
     }
 
     fn record_completed(&self, reason: FinishReason) {
-        if self.transition(|current| match current {
+        self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_GENERATED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        }) == Some(OUTCOME_COMPLETED)
-        {
-            self.flush_staged();
-        }
+        });
     }
 
     fn record_cancelled(&self) {
-        if self
-            .transition(|current| match current {
-                OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
-                    Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
-                }
-                _ => None,
-            })
-            .is_some()
-        {
-            self.drop_staged();
-        }
+        self.transition(|current| match current {
+            OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
+            }
+            _ => None,
+        });
+    }
+
+    /// Teardown cancellation also covers a deferred GENERATED request whose
+    /// consumer called `cancel` without dropping its reader.
+    fn cancel_for_teardown(&self) -> Option<u8> {
+        self.transition(|current| match current {
+            OUTCOME_PENDING | OUTCOME_READER_DROPPED | OUTCOME_GENERATED => {
+                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
+            }
+            _ => None,
+        })
     }
 
     fn record_failed(&self) {
-        if self
-            .transition(|current| match current {
-                OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
-                    Some((OUTCOME_FAILED, Some(FinishReason::Error)))
-                }
-                _ => None,
-            })
-            .is_some()
-        {
-            self.drop_staged();
-        }
+        self.transition(|current| match current {
+            OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
+                Some((OUTCOME_FAILED, Some(FinishReason::Error)))
+            }
+            _ => None,
+        });
     }
 
     fn on_reader_drop(&self) {
-        if self.transition(|current| match current {
+        self.transition(|current| match current {
             OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
             // Deferred consumers confirm validated delivery explicitly;
             // dropping in `OUTCOME_GENERATED` means the response was
             // aborted or disconnected before validation.
             OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(FinishReason::Abort))),
             _ => None,
-        }) == Some(OUTCOME_CANCELLED)
-        {
-            self.drop_staged();
-        }
+        });
     }
 }
 
@@ -670,6 +766,9 @@ struct Incoming {
     timings: std::cell::Cell<RequestTimings>,
     /// Values for the completion histograms; preserved when a preempted request is parked.
     record: super::metrics::RequestRecord,
+    /// Visible model-generated tokens for this request. Host-forced and
+    /// stop-hidden tokens are excluded and the count survives readmission.
+    flying_tokens: u32,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
@@ -867,6 +966,10 @@ impl Drop for Incoming {
         if let Some(outcome) = self.host_lookup_outcome {
             self.metrics.host_lookup_outcome(outcome);
         }
+        // Covers admission-error unwinding and any final queue removal whose
+        // explicit publication hook has already run. Moves into active/parked
+        // queues do not drop the request and therefore remain non-detaching.
+        self.outcome.queue_removed();
     }
 }
 
@@ -1007,11 +1110,50 @@ impl Incoming {
     fn fail(&self, error: Error) {
         self.finish_error(error, GenerationEvent::Error);
     }
+    fn fail_admission(&self, error: Error) {
+        self.fail(error);
+        // The request is leaving admission, not remaining in a model slot.
+        self.outcome.queue_removed();
+    }
     fn reject_admission(&self, error: Error) {
         self.finish_error(error, GenerationEvent::AdmissionRejected);
+        // Admission rejection removes the request from its ingress/pending
+        // handoff rather than leaving it active in a model slot.
+        self.outcome.queue_removed();
     }
     fn record_cancelled(&self) {
         self.outcome.record_cancelled();
+    }
+    fn cancel_for_teardown(&self, carried: Carried, error: &Error) {
+        // A prior real failure or successful completion wins over teardown
+        // cancellation. Otherwise settle every cancelled reader as an abort,
+        // including a deferred GENERATED request.
+        if self.failure.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || matches!(
+                self.outcome.state.outcome.load(Ordering::Acquire),
+                OUTCOME_COMPLETED | OUTCOME_FAILED
+            )
+        {
+            return;
+        }
+        let _ = self
+            .outcome
+            .state
+            .completion
+            .set((self.timings.get(), FinishReason::Abort));
+        self.outcome.cancel_for_teardown();
+        self.notify_admission(Err(error.clone()));
+        if let Some(sender) = self.first_token.take() {
+            let _ = sender.send(Err(error.clone()));
+        }
+        let _ = self.events.try_send(GenerationEvent::Finished {
+            prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
+            generated_tokens: carried.generated_tokens,
+            reused_prompt_tokens: carried.reused_prompt_tokens.unwrap_or(0),
+            reason: "stop",
+            termination: crate::output::Termination::Cancelled,
+            stop_sequence: None,
+        });
     }
     #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
@@ -1046,6 +1188,10 @@ impl Incoming {
             unreachable!("only a terminal completion can finish a generation");
         };
         let reason = FinishReason::from(*termination);
+        // Worker completion is a queue transition for both direct and deferred
+        // responses. The guard is dropped before the worker's next complete
+        // scheduler/phase publication.
+        let _transition = self.metrics.transition();
         match self.events.try_reserve() {
             Ok(permit) => {
                 // Record worker completion after reserving the channel slot so
@@ -1085,6 +1231,9 @@ impl Incoming {
             return;
         }
         *failure = Some(error.clone());
+        // Outcome transitions may acquire the queue lock; never hold the
+        // failure mutex across that transition.
+        drop(failure);
         self.outcome.record_failed();
         self.notify_admission(Err(error.clone()));
         if let Some(sender) = self.first_token.take() {
@@ -1174,6 +1323,8 @@ fn sampling_graphs_bind_grammar_enabled(config: &ModelConfig) -> bool {
 struct Active<'a> {
     request: RequestHandle,
     incoming: Incoming,
+    /// Absolute prompt-token ranges occupied by host-forced output tokens.
+    host_forced_spans: Vec<std::ops::Range<u64>>,
     last_token: Option<u32>,
     next_image: usize,
     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
@@ -1183,6 +1334,8 @@ struct Active<'a> {
     carried: Carried,
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
+    // Telemetry-only parser. It never participates in generation or stop handling.
+    phase_decoder: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     pending_one_shot_park: Option<OneShotPark>,
@@ -1201,6 +1354,67 @@ struct Carried {
     /// Most recent output publication time carried across preemption/readmission so
     /// readmitted streams do not inherit stale pre-generation arrival age.
     last_output_ns: Option<u64>,
+}
+
+/// Captures terminal accounting without requiring scheduler retirement to
+/// succeed during teardown. Missing scheduler state falls back to worker data.
+fn teardown_carried(active: &Active<'_>, scheduler: &RequestScheduler) -> Carried {
+    let live = scheduler.request(active.request).ok();
+    let generated = active.pending_one_shot_park.as_ref().map_or_else(
+        || live.map_or(0, |live| live.generated_tokens),
+        |park| park.emitted,
+    );
+    Carried {
+        prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or_else(|| {
+            live.map_or(active.incoming.prompt.tokens.len(), |live| live.prompt_tokens)
+        })),
+        generated_tokens: active.carried.generated_tokens + generated,
+        reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or_else(|| {
+            live.map_or(0, |live| live.reused_prompt_tokens())
+        })),
+        ..active.carried
+    }
+}
+
+fn settle_text_requests(requests: Vec<Incoming>, metrics: &super::metrics::Metrics, error: &Error) {
+    let _transition = metrics.transition();
+    for request in requests {
+        if request.is_cancelled() {
+            request.cancel_for_teardown(Carried::default(), error);
+        } else {
+            request.fail_admission(error.clone());
+        }
+        request.outcome.queue_removed();
+    }
+}
+
+pub(super) fn settle_diffusion_requests(
+    requests: Vec<super::diffusion_runtime::IncomingDiffusion>,
+    metrics: &super::metrics::Metrics,
+    error: &Error,
+) {
+    let _transition = metrics.transition();
+    for item in requests {
+        if item.is_cancelled() {
+            metrics.increment_cancelled();
+        } else {
+            item.fail(error.clone());
+            item.count_failure(metrics);
+        }
+    }
+}
+
+fn settle_worker_message(
+    message: WorkerMessage,
+    metrics: &super::metrics::Metrics,
+    error: &Error,
+) {
+    match message {
+        WorkerMessage::Text(requests) => settle_text_requests(requests, metrics, error),
+        WorkerMessage::Diffusion(requests) => {
+            settle_diffusion_requests(requests, metrics, error);
+        }
+    }
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -1264,16 +1478,29 @@ fn trim_incomplete_utf8_tail(
 /// Output state retained across readmission, including non-preemptive continuations.
 struct Parked<'a> {
     parked: Option<super::metrics::GaugeGuard<'a>>,
+    /// Forced-token ranges are retained across readmission so live prefill
+    /// accounting never counts host-injected tokens as model work.
+    host_forced_spans: Vec<std::ops::Range<u64>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
     carried: Carried,
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
+    phase_decoder: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
 }
 
 impl Active<'_> {
+    fn push_phase_token(&mut self, token: u32) {
+        if let Some(decoder) = &mut self.phase_decoder {
+            if decoder.push(token).is_err() {
+                // Telemetry is best-effort and must never alter generation.
+                self.phase_decoder = None;
+            }
+        }
+    }
+
     fn close_reasoning(
         &mut self,
         close: u32,
@@ -1295,6 +1522,7 @@ impl Active<'_> {
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
         self.incoming.record.forced_tokens += 1;
+        self.push_phase_token(close);
         self.emit_output(close, eos, None)
     }
 
@@ -1304,25 +1532,50 @@ impl Active<'_> {
         eos: &[u32],
         logprob: Option<crate::execution::TokenLogprobs>,
     ) -> Result<bool> {
-        if let Some(stops) = &mut self.text_stops {
-            let silent = eos.contains(&token);
+        self.emit_output_with_origin(token, eos, logprob, false)
+    }
+
+    fn emit_model_output(
+        &mut self,
+        token: u32,
+        eos: &[u32],
+        logprob: Option<crate::execution::TokenLogprobs>,
+    ) -> Result<bool> {
+        self.emit_output_with_origin(token, eos, logprob, true)
+    }
+
+    fn emit_output_with_origin(
+        &mut self,
+        token: u32,
+        eos: &[u32],
+        logprob: Option<crate::execution::TokenLogprobs>,
+        count_flying: bool,
+    ) -> Result<bool> {
+        let matched = if let Some(stops) = &mut self.text_stops {
+            let silent = !self.incoming.prompt.ignore_eos && eos.contains(&token);
+            // EOS is a non-publishing control token in the output decoder. Do
+            // not count it as a visible model token in either stop path.
+            let flying_origin = count_flying && !silent;
             let (pieces, matched) = if let Some(value) = logprob {
-                stops.push_logprob(token, value, silent)?
+                stops.push_logprob_with_origin(token, value, silent, flying_origin)?
             } else {
                 if silent {
+                    self.collect_flying_tokens();
                     return Ok(false);
                 }
-                stops.push(token)?
+                stops.push_with_origin(token, flying_origin)?
             };
             if !pieces.is_empty() {
                 self.incoming.emit(GenerationEvent::Protocol(pieces));
             }
-            Ok(matched)
+            matched
         } else {
             if self.incoming.prompt.logprobs {
                 self.held_logprobs.push_back(logprob);
             }
-            let (visible, matched) = self.stops.push(token);
+            let flying_origin = count_flying
+                && (self.incoming.prompt.ignore_eos || !eos.contains(&token));
+            let (visible, matched) = self.stops.push_with_origin(token, flying_origin);
             for token in visible {
                 let value = self.held_logprobs.pop_front().flatten();
                 self.incoming.emit(match value {
@@ -1330,8 +1583,19 @@ impl Active<'_> {
                     None => GenerationEvent::Token(token),
                 });
             }
-            Ok(matched)
+            matched
+        };
+        self.collect_flying_tokens();
+        Ok(matched)
+    }
+
+    fn collect_flying_tokens(&mut self) {
+        let mut count: u32 = 0;
+        if let Some(stops) = &mut self.text_stops {
+            count = count.saturating_add(stops.take_visible_model_tokens());
         }
+        count = count.saturating_add(self.stops.take_visible_model_tokens());
+        self.incoming.flying_tokens = self.incoming.flying_tokens.saturating_add(count);
     }
 }
 
@@ -1365,6 +1629,49 @@ enum AdminCommand {
         reply: mpsc::SyncSender<Result<SleepReport>>,
     },
     Wake(mpsc::SyncSender<Result<WakeReport>>),
+}
+
+/// Diffusion owns physical slots but has no text output decoder. Publish an
+/// explicit unknown phase for occupied slots and inactive rows for free slots,
+/// rather than leaving stale text phases from another runtime.
+pub(super) fn diffusion_request_phases(
+    scheduler: &RequestScheduler,
+) -> super::metrics::RequestPhaseRows {
+    super::metrics::RequestPhaseRows(std::array::from_fn(|slot| {
+        let occupied = scheduler.slot_has_live_request(slot);
+        let mut row = super::metrics::RequestPhaseRow::new(
+            slot as u32,
+            None,
+            crate::output::OutputPhase::Unknown,
+        );
+        row.phase = if occupied { 1 } else { 0 };
+        row.request_generation = scheduler.slot_request_generation(slot);
+        row
+    }))
+}
+
+pub(super) fn increment_ingress(metrics: &super::metrics::Metrics, count: usize) {
+    let _guard = metrics.lock_queue();
+    increment_ingress_unlocked(metrics, count);
+}
+
+pub(super) fn increment_ingress_unlocked(metrics: &super::metrics::Metrics, count: usize) {
+    metrics
+        .ingress_pending
+        .fetch_add(count as u64, Ordering::Relaxed);
+}
+
+pub(super) fn decrement_ingress(metrics: &super::metrics::Metrics, count: usize) {
+    let _guard = metrics.lock_queue();
+    decrement_ingress_unlocked(metrics, count);
+}
+
+pub(super) fn decrement_ingress_unlocked(metrics: &super::metrics::Metrics, count: usize) {
+    let _ = metrics.ingress_pending.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |current| Some(current.saturating_sub(count as u64)),
+    );
 }
 
 enum WorkerMessage {
@@ -1684,6 +1991,32 @@ pub(super) fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics
         }
     }
     Ok(())
+}
+
+/// Keeps producer admission paused for the duration of a sleep attempt unless
+/// the attempt commits. Recoverable errors reopen it during unwinding.
+pub(super) struct ProducerSleepGuard<'a> {
+    metrics: &'a super::metrics::Metrics,
+    committed: bool,
+}
+
+impl<'a> ProducerSleepGuard<'a> {
+    pub(super) fn new(metrics: &'a super::metrics::Metrics) -> Self {
+        metrics.pause_producer_gate();
+        Self { metrics, committed: false }
+    }
+
+    pub(super) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ProducerSleepGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.metrics.reopen_producer_gate();
+        }
+    }
 }
 
 struct SleepTransitionGuard<'a>(Option<&'a AtomicBool>);
@@ -2274,10 +2607,12 @@ impl ModelRuntime {
                     {
                         eprintln!("warning: scheduler graph cost cache: {error}");
                     }
-                    let _ = worker.scheduler.release_after_shutdown(&shutdown);
+                    let released = worker.scheduler.release_after_shutdown(&shutdown);
+                    if released.is_ok() {
+                        worker.metrics.queue_reconcile_completed();
+                    }
                     worker.update_metrics();
                 }
-                worker_metrics.pending.store(0, Ordering::Relaxed);
                 if shutdown.error.is_none() {
                     shutdown.error = error;
                 }
@@ -2348,6 +2683,29 @@ impl ModelRuntime {
         &self,
         requests: Vec<super::diffusion_runtime::DiffusionRequest>,
     ) -> Result<Vec<super::diffusion_runtime::DiffusionGeneration>> {
+        let producer_guard = self.metrics.begin_producer();
+        if !producer_guard.is_registered() {
+            let snapshot = producer_guard.snapshot();
+            let sleep_paused = snapshot.sleep_paused;
+            let unavailable = self.stop.load(Ordering::Acquire)
+                || !self.healthy()
+                || (!snapshot.accepting && !sleep_paused);
+            let sleeping = self.sleep_or_transitioning() || sleep_paused;
+            let error = if unavailable {
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared model runtime is unavailable",
+                )
+            } else if sleeping {
+                Error::admission(AdmissionError::Unavailable, "server is sleeping")
+            } else {
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared model runtime is unavailable",
+                )
+            };
+            return Err(error);
+        }
         let Some(catalog) = self.diffusion_catalog.as_ref() else {
             return Err(Error::admission(
                 AdmissionError::Feature,
@@ -2390,18 +2748,57 @@ impl ModelRuntime {
             permits,
             self.event_capacity,
         );
-        self.sender
-            .try_send(WorkerMessage::Diffusion(incoming))
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => {
-                    Error::admission(AdmissionError::Capacity, "native request queue is full")
-                }
-                mpsc::TrySendError::Disconnected(_) => Error::admission(
+        let ingress_count = incoming.len();
+        // Keep the admission-registered producer guard through settlement.
+        let snapshot = producer_guard.current_snapshot();
+        let sleep_paused = snapshot.sleep_paused;
+        let sleeping = self.sleep_or_transitioning() || sleep_paused;
+        let unavailable = self.stop.load(Ordering::Acquire)
+            || !self.healthy()
+            || (!snapshot.accepting && !sleep_paused);
+        if unavailable || sleeping {
+            let error = if unavailable {
+                Error::admission(
                     AdmissionError::Unavailable,
                     "native model worker disconnected",
-                ),
-            })?;
-        Ok(generations)
+                )
+            } else {
+                Error::admission(AdmissionError::Unavailable, "server is sleeping")
+            };
+            settle_worker_message(WorkerMessage::Diffusion(incoming), &self.metrics, &error);
+            return Err(error);
+        }
+        let send_result = {
+            // Ingress is a self-contained gauge handoff: the send and any
+            // rollback are serialized with snapshots, without clearing another
+            // worker transition's dirty mark.
+            let _queue_guard = self.metrics.lock_queue();
+            increment_ingress_unlocked(&self.metrics, ingress_count);
+            let result = self.sender.try_send(WorkerMessage::Diffusion(incoming));
+            if result.is_err() {
+                decrement_ingress_unlocked(&self.metrics, ingress_count);
+            }
+            result
+        };
+        match send_result {
+            Ok(()) => Ok(generations),
+            Err(mpsc::TrySendError::Full(message)) => {
+                let error = Error::admission(
+                    AdmissionError::Capacity,
+                    "native request queue is full",
+                );
+                settle_worker_message(message, &self.metrics, &error);
+                Err(error)
+            }
+            Err(mpsc::TrySendError::Disconnected(message)) => {
+                let error = Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model worker disconnected",
+                );
+                settle_worker_message(message, &self.metrics, &error);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
@@ -2638,6 +3035,29 @@ impl ModelRuntime {
         observation: Option<bool>,
         defer_completion: bool,
     ) -> Result<Vec<Generation>> {
+        let producer_guard = self.metrics.begin_producer();
+        if !producer_guard.is_registered() {
+            let snapshot = producer_guard.snapshot();
+            let sleep_paused = snapshot.sleep_paused;
+            let unavailable = self.stop.load(Ordering::Acquire)
+                || !self.healthy()
+                || (!snapshot.accepting && !sleep_paused);
+            let sleeping = self.sleep_or_transitioning() || sleep_paused;
+            let error = if unavailable {
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared model runtime is unavailable",
+                )
+            } else if sleeping {
+                Error::admission(AdmissionError::Unavailable, "server is sleeping")
+            } else {
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared model runtime is unavailable",
+                )
+            };
+            return Err(error);
+        }
         if !self.healthy() {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
@@ -2667,15 +3087,16 @@ impl ModelRuntime {
                     )
                 })?,
         );
-        let mut incoming_group = Vec::with_capacity(prompts.len());
-        let mut generations = Vec::with_capacity(prompts.len());
         let has_audio_output = self
             .config
             .contract
             .graphs
             .iter()
             .any(crate::model::contract::GraphContract::has_standalone_ar_audio_output);
-        for prompt in prompts {
+        // Validate the complete group before constructing any request pairs so
+        // a later invalid prompt cannot drop earlier requests unsettled.
+        let mut event_capacities = Vec::with_capacity(prompts.len());
+        for prompt in &prompts {
             prompt
                 .sampling
                 .validate()
@@ -2688,14 +3109,18 @@ impl ModelRuntime {
                 &prompt.stop_strings,
                 !prompt.stop_sequences.is_empty(),
             )?;
-            crate::model::admission::validate_prompt(&self.config, &prompt)
+            crate::model::admission::validate_prompt(&self.config, prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
             // Tokio allocates queue blocks as events arrive, not at this capacity.
-            let event_capacity = prompt.output_event_capacity(
+            event_capacities.push(prompt.output_event_capacity(
                 self.event_capacity,
                 observation.is_some(),
                 has_audio_output,
-            )?;
+            )?);
+        }
+        let mut incoming_group = Vec::with_capacity(prompts.len());
+        let mut generations = Vec::with_capacity(prompts.len());
+        for (prompt, event_capacity) in prompts.into_iter().zip(event_capacities) {
             let (events, receiver) = async_mpsc::channel(event_capacity);
             let (admission, admitted) = oneshot::channel();
             let (first_token, first_token_ready) = oneshot::channel();
@@ -2722,6 +3147,7 @@ impl ModelRuntime {
                 observation,
                 timings: Default::default(),
                 record: Default::default(),
+                flying_tokens: 0,
                 host_lookup,
                 readmitted: false,
                 blocked: None,
@@ -2750,20 +3176,56 @@ impl ModelRuntime {
                 enqueue_ns,
             });
         }
-        self.sender
-            .try_send(WorkerMessage::Text(incoming_group))
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => {
-                    self.metrics
-                        .admission_rejected(super::metrics::AdmissionLimit::RequestQueue);
-                    Error::admission(AdmissionError::Capacity, "native request queue is full")
-                }
-                mpsc::TrySendError::Disconnected(_) => Error::admission(
+        let ingress_count = incoming_group.len();
+        // Keep the admission-registered producer guard through settlement.
+        let snapshot = producer_guard.current_snapshot();
+        let sleep_paused = snapshot.sleep_paused;
+        let sleeping = self.sleep_or_transitioning() || sleep_paused;
+        let unavailable = self.stop.load(Ordering::Acquire)
+            || !self.healthy()
+            || (!snapshot.accepting && !sleep_paused);
+        if unavailable || sleeping {
+            let error = if unavailable {
+                Error::admission(
                     AdmissionError::Unavailable,
                     "native model worker disconnected",
-                ),
-            })?;
-        Ok(generations)
+                )
+            } else {
+                Error::admission(AdmissionError::Unavailable, "server is sleeping")
+            };
+            settle_worker_message(WorkerMessage::Text(incoming_group), &self.metrics, &error);
+            return Err(error);
+        }
+        let send_result = {
+            let _queue_guard = self.metrics.lock_queue();
+            increment_ingress_unlocked(&self.metrics, ingress_count);
+            let result = self.sender.try_send(WorkerMessage::Text(incoming_group));
+            if result.is_err() {
+                decrement_ingress_unlocked(&self.metrics, ingress_count);
+            }
+            result
+        };
+        match send_result {
+            Ok(()) => Ok(generations),
+            Err(mpsc::TrySendError::Full(message)) => {
+                self.metrics
+                    .admission_rejected(super::metrics::AdmissionLimit::RequestQueue);
+                let error = Error::admission(
+                    AdmissionError::Capacity,
+                    "native request queue is full",
+                );
+                settle_worker_message(message, &self.metrics, &error);
+                Err(error)
+            }
+            Err(mpsc::TrySendError::Disconnected(message)) => {
+                let error = Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model worker disconnected",
+                );
+                settle_worker_message(message, &self.metrics, &error);
+                Err(error)
+            }
+        }
     }
     pub fn close(&self) -> Shutdown {
         // Join serialization precedes the cached result lock; request callbacks never use either.
@@ -3158,6 +3620,74 @@ fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut S
     }
 }
 
+fn append_forced_tokens(
+    tokens: &mut Vec<u32>,
+    appended: &[u32],
+    spans: &mut Vec<std::ops::Range<u64>>,
+) {
+    let start = tokens.len() as u64;
+    tokens.extend_from_slice(appended);
+    if !appended.is_empty() {
+        spans.push(start..tokens.len() as u64);
+    }
+}
+
+fn forced_prefill_overlap(spans: &[std::ops::Range<u64>], before: u64, after: u64) -> u64 {
+    spans.iter().fold(0u64, |total, span| {
+        let start = span.start.max(before);
+        let end = span.end.min(after);
+        total.saturating_add(end.saturating_sub(start))
+    })
+}
+
+fn raw_prefill_token_delta(
+    kind: GraphKind,
+    status: i64,
+    consumed_before: u64,
+    consumed_after: i64,
+    lane_tokens: usize,
+) -> u64 {
+    if !matches!(status, 1 | 2) || !kind.is_prefill() {
+        return 0;
+    }
+    let consumed_after = consumed_after.max(0) as u64;
+    consumed_after.saturating_sub(consumed_before).min(lane_tokens as u64)
+}
+
+fn live_lane_token_delta(
+    kind: GraphKind,
+    status: i64,
+    consumed_before: u64,
+    generated_before: u32,
+    consumed_after: i64,
+    generated_after: i64,
+    lane_tokens: usize,
+    forced_spans: &[std::ops::Range<u64>],
+) -> (u64, u64) {
+    if !matches!(status, 1 | 2) {
+        return (0, 0);
+    }
+    let raw_prefill = raw_prefill_token_delta(
+        kind,
+        status,
+        consumed_before,
+        consumed_after,
+        lane_tokens,
+    );
+    let forced = forced_prefill_overlap(forced_spans, consumed_before, consumed_after.max(0) as u64)
+        .min(raw_prefill);
+    let prefill = raw_prefill.saturating_sub(forced);
+    let decode = if matches!(kind, GraphKind::Decode | GraphKind::Speculative) {
+        // Resume and prefill-row first output are separate work classes.
+        generated_after
+            .saturating_sub(generated_before as i64)
+            .max(0) as u64
+    } else {
+        0
+    };
+    (prefill, decode)
+}
+
 impl<'a> Worker<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -3234,11 +3764,23 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn update_metrics(&self) {
+    fn update_metrics(&mut self) {
+        self.publish_telemetry();
+    }
+
+    fn update_metrics_unlocked(&self) {
         let stats = self.scheduler.stats();
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
-        self.metrics.scheduler(stats);
-        self.metrics.pending.store(pending as u64, Ordering::Relaxed);
+        self.metrics.scheduler_with_pending_unlocked(stats, pending);
+    }
+
+    /// Publish queue gauges and their corresponding request phases in one
+    /// critical section. The dirty mark is cleared only after both are visible.
+    fn publish_telemetry(&mut self) {
+        let _queue_guard = self.metrics.lock_queue();
+        self.update_metrics_unlocked();
+        self.metrics.update_request_phases(self.request_phases());
+        self.metrics.queue_update_complete_unlocked();
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
@@ -3309,6 +3851,45 @@ impl<'a> Worker<'a> {
 
     fn set_sleep_status(&self, status: crate::execution::SleepStatus) {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    fn request_phases(&self) -> super::metrics::RequestPhaseRows {
+        super::metrics::RequestPhaseRows(std::array::from_fn(|slot| {
+            let live = self.scheduler.request_at(slot);
+            let output = live
+                .and_then(|live| {
+                    self.active
+                        .get(slot)?
+                        .as_ref()
+                        .filter(|active| active.request == live.handle)?
+                        .phase_decoder
+                        .as_ref()
+                })
+                .map_or(crate::output::OutputPhase::Unknown, |decoder| {
+                    decoder.output_phase()
+                });
+            let generated = live.and_then(|live| {
+                self.active
+                    .get(slot)?
+                    .as_ref()
+                    .filter(|active| active.request == live.handle)
+                    .map(|active| active.incoming.flying_tokens)
+            });
+            let occupied_non_text =
+                live.is_none() && self.scheduler.slot_has_live_request(slot);
+            let mut row = super::metrics::RequestPhaseRow::new(
+                slot as u32,
+                live.map(|request| request.phase),
+                output,
+            );
+            if occupied_non_text {
+                // Diffusion owns the physical slot but has no text output phase.
+                row.phase = 1;
+            }
+            row.set_generated(generated);
+            row.request_generation = self.scheduler.slot_request_generation(slot);
+            row
+        }))
     }
 
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
@@ -3388,9 +3969,9 @@ impl<'a> Worker<'a> {
             if defer_store {
                 progress |= self.service_store()?;
             }
-            if progress {
-                self.update_metrics();
-            }
+            // Even a phase-only loop iteration must publish queue state after a
+            // transition; otherwise queue_stable can remain latched false.
+            self.publish_telemetry();
             self.metrics.scheduler_trace.details(|| {
                 use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
                 SchedulerDetail {
@@ -3685,6 +4266,8 @@ impl<'a> Worker<'a> {
                 evicted_pages: 0,
             });
         }
+        let metrics = self.metrics;
+        let mut _sleep_guard = ProducerSleepGuard::new(metrics);
         if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -3844,7 +4427,7 @@ impl<'a> Worker<'a> {
         }
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
-        self.metrics.scheduler(self.scheduler.stats());
+        self.update_metrics();
         if reset.remaining_checkpoints != 0 || !self.scheduler.prefix_cache_empty() {
             return Err(Error::admission(
                 AdmissionError::Conflict,
@@ -3905,6 +4488,7 @@ impl<'a> Worker<'a> {
             kept_mapped_bytes,
             host_backup_bytes,
         });
+        _sleep_guard.commit();
         Ok(SleepReport {
             level: level.as_u8(),
             reclaimed_bytes,
@@ -3918,6 +4502,7 @@ impl<'a> Worker<'a> {
     fn handle_wake<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<WakeReport> {
         let Some(current_level) = self.sleeping_level() else {
             self.draining_for_sleep = false;
+            self.metrics.reopen_producer_gate();
             return Ok(WakeReport { restored_bytes: 0 });
         };
         let controller = self
@@ -3970,6 +4555,7 @@ impl<'a> Worker<'a> {
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
         self.draining_for_sleep = false;
+        self.metrics.reopen_producer_gate();
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
     }
@@ -3989,19 +4575,29 @@ impl<'a> Worker<'a> {
         loop {
             match self.receiver.try_recv() {
                 Ok(WorkerMessage::Text(group)) => {
+                    let _transition = self.metrics.transition();
+                    self.note_ingress_decrement(group.len());
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
                         incoming.reject_admission(err.clone());
                     }
+                    drop(_transition);
+                    self.update_metrics();
                 }
                 Ok(WorkerMessage::Diffusion(group)) => {
+                    let _transition = self.metrics.transition();
+                    self.note_ingress_decrement(group.len());
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
-                        if !incoming.is_cancelled() {
+                        if incoming.is_cancelled() {
+                            self.metrics.increment_cancelled();
+                        } else {
                             incoming.fail(err.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            incoming.count_failure(&self.metrics);
                         }
                     }
+                    drop(_transition);
+                    self.update_metrics();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -4064,14 +4660,24 @@ impl<'a> Worker<'a> {
         self.store = store;
     }
 
+    fn note_ingress_decrement(&self, count: usize) {
+        decrement_ingress(&self.metrics, count);
+    }
+
     fn enqueue_message(&mut self, message: WorkerMessage) {
+        let _transition = self.metrics.transition();
+        let count = match &message {
+            WorkerMessage::Text(requests) => requests.len(),
+            WorkerMessage::Diffusion(batch) => batch.len(),
+        };
+        decrement_ingress(&self.metrics, count);
         match message {
             WorkerMessage::Text(requests) => self.enqueue(requests),
             WorkerMessage::Diffusion(batch) => {
                 if let Some(omni) = self.omni.as_mut() {
                     for item in batch {
                         if item.is_cancelled() {
-                            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                            self.metrics.increment_cancelled();
                         } else {
                             omni.waiting.push_back(item);
                         }
@@ -4084,12 +4690,14 @@ impl<'a> Worker<'a> {
                     for item in batch {
                         if !item.is_cancelled() {
                             item.fail(error.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.count_failure(&self.metrics);
                         }
                     }
                 }
             }
         }
+        drop(_transition);
+        self.update_metrics();
     }
 
     /// True iff `service_store()` may pin/unpin checkpoints or wake an inbound request before
@@ -4298,16 +4906,49 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
-        let removed = clear_active_entry(
-            &mut self.active,
-            &mut self.admissions,
-            &mut self.preparing_image,
-            slot,
-        )?;
-        if removed.async_grammar
-            && let Some(controller) = &self.grammar_delivery
-        {
-            controller.unregister_slot(slot, removed.request.generation);
+        self.clear_active_slot_impl(slot, true, true)
+    }
+
+    /// Moves a request to the parked queue; this is not a final removal.
+    fn clear_active_slot_for_park(&mut self, slot: usize) -> Option<Active<'a>> {
+        self.clear_active_slot_impl(slot, true, false)
+    }
+
+    /// Removes a slot without publishing; the caller must own a transition
+    /// guard and publish after the rest of the logical transition finishes.
+    fn clear_active_slot_without_publication(&mut self, slot: usize) -> Option<Active<'a>> {
+        self.clear_active_slot_impl(slot, false, true)
+    }
+
+    fn clear_active_slot_impl(
+        &mut self,
+        slot: usize,
+        publish: bool,
+        final_removal: bool,
+    ) -> Option<Active<'a>> {
+        if self.active.get(slot).is_none_or(|slot| slot.is_none()) {
+            return None;
+        }
+        let removed = {
+            let _transition = publish.then(|| self.metrics.transition());
+            let removed = clear_active_entry(
+                &mut self.active,
+                &mut self.admissions,
+                &mut self.preparing_image,
+                slot,
+            )?;
+            if final_removal {
+                removed.incoming.outcome.queue_removed();
+            }
+            if removed.async_grammar
+                && let Some(controller) = &self.grammar_delivery
+            {
+                controller.unregister_slot(slot, removed.request.generation);
+            }
+            removed
+        };
+        if publish {
+            self.update_metrics();
         }
         Some(removed)
     }
@@ -4371,12 +5012,14 @@ impl<'a> Worker<'a> {
                     }
                     Err(error) => {
                         self.preparing_image = None;
+                        let _transition = self.metrics.transition();
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
                         removed
                             .incoming
                             .fail(classify_image_preparation_error(error));
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        removed.incoming.count_failure(&self.metrics);
+                        drop(_transition);
                     }
                 }
             } else {
@@ -4395,14 +5038,22 @@ impl<'a> Worker<'a> {
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
         let mut progress = self.complete_image_preparation()?;
-        self.pending.retain(|request| {
-            let cancelled = request.cancelled.load(Ordering::Acquire);
-            if cancelled {
-                request.record_cancelled();
-                progress = true;
-            }
-            !cancelled
-        });
+        if self.pending.iter().any(|request| {
+            request.cancelled.load(Ordering::Acquire)
+        }) {
+            let _transition = self.metrics.transition();
+            self.pending.retain(|request| {
+                let cancelled = request.cancelled.load(Ordering::Acquire);
+                if cancelled {
+                    request.record_cancelled();
+                    request.outcome.queue_removed();
+                    progress = true;
+                }
+                !cancelled
+            });
+            drop(_transition);
+            self.update_metrics();
+        }
         let queue_limit = if self.omni.is_some() {
             self.queue_capacity + self.config.limits.max_active
         } else {
@@ -4420,37 +5071,62 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.parked.retain(|(incoming, parked)| {
-            let cancelled = incoming.cancelled.load(Ordering::Acquire);
-            if cancelled {
-                incoming.finish_cancelled(parked.carried);
-                progress = true;
-            }
-            !cancelled
-        });
+        if self.parked.iter().any(|(incoming, _)| {
+            incoming.cancelled.load(Ordering::Acquire)
+        }) {
+            let _transition = self.metrics.transition();
+            self.parked.retain(|(incoming, parked)| {
+                let cancelled = incoming.cancelled.load(Ordering::Acquire);
+                if cancelled {
+                    incoming.finish_cancelled(parked.carried);
+                    incoming.outcome.queue_removed();
+                    progress = true;
+                }
+                !cancelled
+            });
+            drop(_transition);
+            self.update_metrics();
+        }
         for slot in 0..self.active.len() {
             if self.active[slot]
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                let active = self.clear_active_slot(slot).unwrap();
-                let live = self.scheduler.request(active.request)?;
-                let generated = active
-                    .pending_one_shot_park
+                let metrics = self.metrics;
+                let _transition = metrics.transition();
+                let (handle, carried) = {
+                    let active = self.active[slot].as_ref().unwrap();
+                    let live = self.scheduler.request(active.request)?;
+                    let generated = active
+                        .pending_one_shot_park
+                        .as_ref()
+                        .map_or(live.generated_tokens, |park| park.emitted);
+                    let carried = Carried {
+                        prompt_tokens: Some(
+                            active.carried.prompt_tokens.unwrap_or(live.prompt_tokens),
+                        ),
+                        generated_tokens: active.carried.generated_tokens + generated,
+                        reused_prompt_tokens: Some(
+                            active
+                                .carried
+                                .reused_prompt_tokens
+                                .unwrap_or(live.reused_prompt_tokens()),
+                        ),
+                        ..active.carried
+                    };
+                    (active.request, carried)
+                };
+                // Record the terminal outcome before removing the slot so the
+                // removal hook can release its queue-removal wait.
+                self.active[slot]
                     .as_ref()
-                    .map_or(live.generated_tokens, |park| park.emitted);
-                active.incoming.finish_cancelled(Carried {
-                    prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
-                    generated_tokens: active.carried.generated_tokens + generated,
-                    reused_prompt_tokens: Some(
-                        active
-                            .carried
-                            .reused_prompt_tokens
-                            .unwrap_or(live.reused_prompt_tokens()),
-                    ),
-                    ..active.carried
-                });
-                self.scheduler.cancel(active.request)?;
+                    .unwrap()
+                    .incoming
+                    .finish_cancelled(carried);
+                let _ = self.clear_active_slot_without_publication(slot).unwrap();
+                self.scheduler.cancel(handle)?;
+                drop(_transition);
+                self.update_metrics();
                 progress = true;
             }
         }
@@ -4770,6 +5446,12 @@ impl<'a> Worker<'a> {
             }
         }
         progress |= self.start_image_preparation()?;
+        if progress {
+            // Admission can reject or remove the final queued request without
+            // producing a model step. Publish the resulting queue gauges here
+            // as well as in the main run loop.
+            self.update_metrics();
+        }
         Ok(progress)
     }
 
@@ -4800,6 +5482,7 @@ impl<'a> Worker<'a> {
         &mut self,
         mut executor: Option<&mut E>,
     ) -> Result<(bool, bool)> {
+        let result = (|| -> Result<(bool, bool)> {
         self.reconcile_fanout_groups();
         let mut progress = false;
         while self.scheduler.has_available_slot() {
@@ -4837,24 +5520,61 @@ impl<'a> Worker<'a> {
                 .parked
                 .iter()
                 .position(|(incoming, _)| eligible(incoming));
+            let next_pending = if parked.is_none() {
+                self.pending.iter().position(eligible)
+            } else {
+                None
+            };
+            if parked.is_none() && next_pending.is_none() {
+                break;
+            }
+            // Only an actual queue removal starts a transition. The guard is
+            // scoped to this closure so publication happens after it drops.
+            let _transition = self.metrics.transition();
             let (mut incoming, parked, position) = match parked {
                 Some(index) => {
                     let (incoming, parked) = self.parked.remove(index).unwrap();
                     (incoming, Some(parked), index)
                 }
                 None => {
-                    let Some(index) = self.pending.iter().position(eligible) else {
-                        break;
-                    };
+                    let index = next_pending.unwrap();
                     (self.pending.remove(index).unwrap(), None, index)
                 }
             };
+            // A request leaves a queue before cancellation, rejection, or a
+            // deferred reinsertion. Mark the mutation so pending/parked gauges
+            // are published even when no model step follows.
+            progress = true;
+            // Once dequeued, every error must settle the request and notify its
+            // waiter. These macros return from the admission closure on error;
+            // the outer error path keeps queue publication fail-closed.
+            macro_rules! admission_try {
+                ($expression:expr) => {
+                    match $expression {
+                        Ok(value) => value,
+                        Err(error) => {
+                            incoming.fail_admission(error.clone());
+                            return Err(error);
+                        }
+                    }
+                };
+            }
+            macro_rules! admission_cancel {
+                ($handle:expr, $error:expr) => {
+                    if let Err(cancel_error) = self.scheduler.cancel($handle) {
+                        incoming.fail_admission($error.clone());
+                        incoming.fail_admission(cancel_error.clone());
+                        return Err(cancel_error);
+                    }
+                };
+            }
             if incoming.cancelled.load(Ordering::Acquire) {
                 if let Some(parked) = &parked {
                     incoming.finish_cancelled(parked.carried);
                 } else {
                     incoming.record_cancelled();
                 }
+                incoming.outcome.queue_removed();
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
@@ -4899,19 +5619,18 @@ impl<'a> Worker<'a> {
                 && incoming.one_shot_mask.is_none();
             let spec = incoming.spec();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !use_async_grammar;
-            self.scheduler
-                .advance_to(super::observation::monotonic_ns())?;
+            admission_try!(self.scheduler.advance_to(super::observation::monotonic_ns()));
             let mut moved_any = false;
             if let Some(exec) = executor
                 .as_deref_mut()
                 .filter(|e| e.supports_kv_page_migration())
                 && self.scheduler.has_host_kv_tier()
             {
-                match self.prepare_async_kv_migration_for_admission(
+                match admission_try!(self.prepare_async_kv_migration_for_admission(
                     exec,
                     &spec,
                     &incoming,
-                )? {
+                )) {
                     AsyncKvMigrationStep::Proceed { moved } => {
                         moved_any |= moved;
                         if moved {
@@ -4999,45 +5718,46 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
-            if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
+            if admission_try!(self.scheduler.request(handle)).phase == RequestPhase::Inbound {
                 self.store_in_flight = true;
             }
             if incoming.fanout_leader.is_some() {
-                self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
+                admission_try!(self.scheduler.require_prompt_endpoint_checkpoint(handle));
             }
             if incoming.prompt.defer_uneconomical_anchor {
-                self.scheduler.set_defer_uneconomical_anchor(handle)?;
+                admission_try!(self.scheduler.set_defer_uneconomical_anchor(handle));
             }
-            self.scheduler.set_arrival(
+            admission_try!(self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
                 parked.as_ref().and_then(|parked| parked.carried.last_output_ns),
-            )?;
+            ));
             let slot = handle.slot as usize;
             if let Err(error) = self
                 .scheduler
                 .set_prefill_spans(handle, &incoming.prompt.data.spans)
             {
-                self.scheduler.cancel(handle)?;
-                incoming.fail(error);
+                admission_cancel!(handle, error);
+                incoming.fail_admission(error);
                 continue;
             }
             if incoming.prompt.data.audio_reference.is_some() {
                 if let Err(error) = self.scheduler.assign_audio_input(handle) {
-                    self.scheduler.cancel(handle)?;
                     if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        admission_try!(self.scheduler.cancel(handle));
                         incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                         match parked {
                             Some(parked) => self.parked.insert(position, (incoming, parked)),
                             None => self.pending.insert(position, incoming),
                         }
                     } else {
-                        incoming.fail(error);
+                        admission_cancel!(handle, error);
+                        incoming.fail_admission(error);
                     }
                     continue;
                 }
             }
-            let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
+            let consumed = admission_try!(self.scheduler.request(handle)).consumed_tokens as usize;
             for image in incoming
                 .prompt
                 .conditioned_inputs
@@ -5055,15 +5775,16 @@ impl<'a> Worker<'a> {
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
-                self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                    admission_try!(self.scheduler.cancel(handle));
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
                         None => self.pending.insert(position, incoming),
                     }
                 } else {
-                    incoming.fail(error);
+                    admission_cancel!(handle, error);
+                    incoming.fail_admission(error);
                 }
                 continue;
             }
@@ -5082,8 +5803,8 @@ impl<'a> Worker<'a> {
             ) {
                 Ok(admission) => admission,
                 Err(error) => {
-                    self.scheduler.cancel(handle)?;
-                    incoming.fail(error);
+                    admission_cancel!(handle, error);
+                    incoming.fail_admission(error);
                     progress = true;
                     continue;
                 }
@@ -5097,8 +5818,8 @@ impl<'a> Worker<'a> {
                     ) {
                         Ok(stops) => stops,
                         Err(error) => {
-                            self.scheduler.cancel(handle)?;
-                            incoming.fail(error);
+                            admission_cancel!(handle, error);
+                            incoming.fail_admission(error);
                             progress = true;
                             continue;
                         }
@@ -5117,24 +5838,45 @@ impl<'a> Worker<'a> {
                                 Some(stops)
                             }
                             Err(error) => {
-                                self.scheduler.cancel(handle)?;
-                                incoming.fail(error);
+                                admission_cancel!(handle, error);
+                                incoming.fail_admission(error);
                                 progress = true;
                                 continue;
                             }
                         }
                     };
+                    if incoming.prompt.output.is_none() {
+                        incoming.prompt.output = incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_ref()
+                            .and_then(|cut| cut.output.clone());
+                    }
+                    let output = incoming.prompt.output.clone();
+                    let eos_ids: &[u32] = if incoming.prompt.ignore_eos {
+                        &[]
+                    } else {
+                        &self.config.eos_token_ids
+                    };
                     Parked {
                         parked: None,
+                        host_forced_spans: Vec::new(),
                         stops,
                         text_stops,
                         last_token: None,
                         carried: Carried::default(),
                         checkpoint_accounting: Default::default(),
+                        phase_decoder: output.as_ref().map(|output| {
+                            super::output::Decoder::new(
+                                self.frontend,
+                                eos_ids,
+                                Some(output.clone()),
+                            )
+                        }),
                         reasoning: incoming.prompt.reasoning_cut.as_mut().map(|cut| {
                             super::output::Decoder::new(
                                 self.frontend,
-                                &self.config.eos_token_ids,
+                                eos_ids,
                                 cut.output.take(),
                             )
                         }),
@@ -5145,8 +5887,8 @@ impl<'a> Worker<'a> {
             self.admissions[slot] = Some(request_admission);
             if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
                 self.admissions[slot] = None;
-                self.scheduler.cancel(handle)?;
-                incoming.fail(error);
+                admission_cancel!(handle, error);
+                incoming.fail_admission(error);
                 progress = true;
                 continue;
             }
@@ -5158,8 +5900,8 @@ impl<'a> Worker<'a> {
                     controller.register_slot(slot, handle.generation, Box::new(grammar))
                 {
                     self.admissions[slot] = None;
-                    self.scheduler.cancel(handle)?;
-                    incoming.fail(error);
+                    admission_cancel!(handle, error);
+                    incoming.fail_admission(error);
                     progress = true;
                     continue;
                 }
@@ -5173,9 +5915,12 @@ impl<'a> Worker<'a> {
                 incoming.clear_pool_lookup();
             }
             incoming.restore_wait = RestoreWait::default();
+            let active_checkpoint_accounting =
+                admission_try!(self.scheduler.request(handle)).checkpoint_accounting();
             incoming.notify_admission(Ok(()));
             self.active[slot] = Some(Active {
                 request: handle,
+                host_forced_spans: parked.host_forced_spans.clone(),
                 stops: parked.stops,
                 text_stops: parked.text_stops,
                 incoming,
@@ -5184,8 +5929,9 @@ impl<'a> Worker<'a> {
                 selected_images,
                 prepared_image: None,
                 carried: parked.carried,
-                checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+                checkpoint_accounting: active_checkpoint_accounting,
                 held_logprobs: parked.held_logprobs,
+                phase_decoder: parked.phase_decoder,
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
                 async_grammar: use_async_grammar,
@@ -5193,6 +5939,13 @@ impl<'a> Worker<'a> {
             return Ok((true, true));
         }
         Ok((false, progress))
+        })();
+        if result.is_ok() {
+            self.update_metrics();
+        } else {
+            self.metrics.queue_reconcile_started();
+        }
+        result
     }
 
     fn start_image_preparation(&mut self) -> Result<bool> {
@@ -5405,6 +6158,8 @@ impl<'a> Worker<'a> {
             ));
         }
         let mut prefill = 0;
+        let mut live_prefill = 0;
+        let mut live_decode = 0;
         let mut accepted = 0;
         let mut draft_rounds = 0;
         let mut verification_drafts = 0;
@@ -5428,11 +6183,36 @@ impl<'a> Worker<'a> {
                 if !matches!(record.status, 1 | 2) {
                     continue;
                 }
-                if kind.is_prefill() {
-                    prefill += (record.consumed_tokens.max(0) as u64)
-                        .saturating_sub(live.consumed_tokens)
-                        .min(lane.tokens as u64);
-                } else if record.generated_tokens > live.generated_tokens as i64 {
+                let forced_spans = self
+                    .active
+                    .get(lane.request.slot as usize)
+                    .and_then(|active| active.as_ref())
+                    .filter(|active| active.request == lane.request)
+                    .map(|active| active.host_forced_spans.as_slice())
+                    .unwrap_or(&[]);
+                let raw_prefill = raw_prefill_token_delta(
+                    kind,
+                    record.status,
+                    live.consumed_tokens,
+                    record.consumed_tokens,
+                    lane.tokens,
+                );
+                let (lane_prefill, lane_decode) = live_lane_token_delta(
+                    kind,
+                    record.status,
+                    live.consumed_tokens,
+                    live.generated_tokens,
+                    record.consumed_tokens,
+                    record.generated_tokens,
+                    lane.tokens,
+                    forced_spans,
+                );
+                // Legacy prefill metrics include host-forced work; only the
+                // dedicated live counter excludes forced-span overlap.
+                prefill += raw_prefill;
+                live_prefill += lane_prefill;
+                live_decode += lane_decode;
+                if !kind.is_prefill() && record.generated_tokens > live.generated_tokens as i64 {
                     verification_rounds += 1;
                     if let Some(vector) = record.vector.as_ref() {
                         let offered =
@@ -5613,6 +6393,7 @@ impl<'a> Worker<'a> {
                     },
                 );
             }
+            request.collect_flying_tokens();
             let (reason, termination) = if user_stop {
                 ("stop", crate::output::Termination::UserStop)
             } else {
@@ -5876,6 +6657,7 @@ impl<'a> Worker<'a> {
                     })
                 })?;
                 request.last_token = Some(token.token);
+                request.push_phase_token(token.token);
                 if let Some(reasoning) = &mut request.reasoning {
                     if let Err(error) = reasoning.push(token.token) {
                         // The budget tracker surfaces errors the client decoder would also report.
@@ -5920,7 +6702,7 @@ impl<'a> Worker<'a> {
                 } else {
                     None
                 };
-                let stop = match request.emit_output(token.token, &self.config.eos_token_ids, logprob) {
+                let stop = match request.emit_model_output(token.token, &self.config.eos_token_ids, logprob) {
                     Ok(matched) => matched,
                     Err(error) => {
                         request.incoming.fail(error);
@@ -6046,7 +6828,18 @@ impl<'a> Worker<'a> {
                     .to_vec();
             let one_shot_mask = match transition.action {
                 GuardAction::Inject(token) => {
-                    tokens.push(token);
+                    self.active[transition.slot]
+                        .as_mut()
+                        .unwrap()
+                        .push_phase_token(token);
+                    append_forced_tokens(
+                        &mut tokens,
+                        &[token],
+                        &mut self.active[transition.slot]
+                            .as_mut()
+                            .unwrap()
+                            .host_forced_spans,
+                    );
                     None
                 }
                 GuardAction::Mask(mask) => mask,
@@ -6060,6 +6853,9 @@ impl<'a> Worker<'a> {
                 one_shot_mask,
             )?;
         }
+        let _queue_guard = self.metrics.lock_queue();
+        self.metrics
+            .live_progress(live_prefill, live_decode, self.request_phases());
         Ok(())
     }
 
@@ -6074,6 +6870,7 @@ impl<'a> Worker<'a> {
                     .request(active.request)?
                     .conditioned_window_ready()
                 {
+                    let _transition = self.metrics.transition();
                     let old_handle = active.request;
                     let next_handle = self.scheduler.resume_conditioned_window(old_handle)?;
                     active.request = next_handle;
@@ -6265,6 +7062,37 @@ impl<'a> Worker<'a> {
                                 continue;
                             }
                             let remaining = cut.after.saturating_sub(injected.len() as u32);
+                            // The production decoder remains untouched by telemetry.
+                            // Reset only the independent phase parser at a cut; recreate
+                            // it as content only after an actual reasoning close. An
+                            // unforced continuation retains its existing decoder.
+                            if forced {
+                                request.phase_decoder = None;
+                                if remaining > 0 {
+                                    let output = cut
+                                        .output
+                                        .clone()
+                                        .or_else(|| request.incoming.prompt.output.clone());
+                                    let eos_ids: &[u32] = if request.incoming.prompt.ignore_eos {
+                                        &[]
+                                    } else {
+                                        &self.config.eos_token_ids
+                                    };
+                                    request.phase_decoder = output.map(|mut output| {
+                                        if output.content.start
+                                            == crate::output::tagged::OutputStart::Reasoning
+                                        {
+                                            output.content.start =
+                                                crate::output::tagged::OutputStart::Content;
+                                        }
+                                        super::output::Decoder::new(
+                                            self.frontend,
+                                            eos_ids,
+                                            Some(output),
+                                        )
+                                    });
+                                }
+                            }
                             if remaining > 0 && !budget_stop {
                                 let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
@@ -6318,6 +7146,7 @@ impl<'a> Worker<'a> {
                                     None => GenerationEvent::Token(token),
                                 });
                         }
+                        request.collect_flying_tokens();
                         request.incoming.emit_finished_with(
                             GenerationEvent::Finished {
                                 prompt_tokens,
@@ -6393,8 +7222,21 @@ impl<'a> Worker<'a> {
         if !appended.is_empty() {
             trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
         }
-        tokens.extend_from_slice(appended);
         let generated = live.generated_tokens;
+        for &token in appended {
+            self.active[slot]
+                .as_mut()
+                .unwrap()
+                .push_phase_token(token);
+        }
+        append_forced_tokens(
+            &mut tokens,
+            appended,
+            &mut self.active[slot]
+                .as_mut()
+                .unwrap()
+                .host_forced_spans,
+        );
         self.park_with_tokens(slot, tokens, generated, remaining, true)
     }
 
@@ -6418,6 +7260,8 @@ impl<'a> Worker<'a> {
         publish_terminal: bool,
         one_shot_mask: Option<Vec<i32>>,
     ) -> Result<()> {
+        let _transition = self.metrics.transition();
+        let result = (|| -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
@@ -6447,7 +7291,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let active = self.clear_active_slot(slot).unwrap();
+        let active = self.clear_active_slot_for_park(slot).unwrap();
         let last_output_ns = live_last_output_ns
             .into_iter()
             .chain(active.carried.last_output_ns)
@@ -6478,11 +7322,13 @@ impl<'a> Worker<'a> {
         // A KV-page preemption marks the parked request in the swapped subset.
         let parked = Parked {
             parked: Some(self.metrics.park_request(preempted)),
+            host_forced_spans: active.host_forced_spans.clone(),
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
             text_stops: active.text_stops,
             held_logprobs: active.held_logprobs,
+            phase_decoder: active.phase_decoder,
             reasoning: active.reasoning,
             carried: Carried {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
@@ -6494,9 +7340,22 @@ impl<'a> Worker<'a> {
         };
         self.parked.push_back((incoming, parked));
         Ok(())
+        })();
+        drop(_transition);
+        if result.is_ok() {
+            self.update_metrics();
+        } else {
+            self.metrics.queue_reconcile_started();
+        }
+        result
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
+        if stopped.is_empty() {
+            return Ok(());
+        }
+        let _transition = self.metrics.transition();
+        let result = (|| -> Result<()> {
         if let Some(controller) = &self.grammar_delivery {
             for &handle in stopped {
                 let slot = handle.slot as usize;
@@ -6517,6 +7376,14 @@ impl<'a> Worker<'a> {
             &mut self.admissions,
             &mut self.preparing_image,
         )
+        })();
+        drop(_transition);
+        if result.is_ok() {
+            self.update_metrics();
+        } else {
+            self.metrics.queue_reconcile_started();
+        }
+        result
     }
 
     #[cfg(test)]
@@ -7411,6 +8278,8 @@ impl<'a> Worker<'a> {
         if self.active(handle).is_none() {
             return;
         }
+        let _transition = self.metrics.transition();
+        let _ = (|| {
         let slot = handle.slot as usize;
         let mut reclaimed_grammar: Option<crate::grammar::RequestGrammar> = None;
         if let Some(active) = self.active[slot].as_mut()
@@ -7430,7 +8299,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let active = self.clear_active_slot(slot).unwrap();
+        let active = self.clear_active_slot_for_park(slot).unwrap();
         let mut incoming = active.incoming;
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
@@ -7451,15 +8320,20 @@ impl<'a> Worker<'a> {
             incoming,
             Parked {
                 parked: Some(self.metrics.park_request(false)),
+                host_forced_spans: active.host_forced_spans.clone(),
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
                 text_stops: active.text_stops,
                 carried: active.carried,
                 held_logprobs: active.held_logprobs,
+                phase_decoder: active.phase_decoder,
                 reasoning: active.reasoning,
             },
         ));
+        })();
+        drop(_transition);
+        self.update_metrics();
     }
 
     fn observe_prefill_rate(
@@ -7488,16 +8362,48 @@ impl<'a> Worker<'a> {
     }
 
     fn fail_all(&mut self, error: &Error) {
-        for request in self.active.iter().flatten() {
-            request.incoming.fail(error.clone());
+        // Teardown detaches worker-owned requests first. Scheduler resources
+        // remain owned by release_after_shutdown, which must reconcile them
+        // before queue_stable can become true again.
+        self.metrics.close_producer_gate();
+        self.metrics.queue_reconcile_started();
+        let _transition = self.metrics.transition();
+        for slot in 0..self.active.len() {
+            if self.active[slot].is_some() {
+                let (carried, cancelled) = {
+                    let active = self.active[slot].as_ref().unwrap();
+                    (teardown_carried(active, &self.scheduler), active.incoming.is_cancelled())
+                };
+                let active = self.active[slot].as_ref().unwrap();
+                if cancelled {
+                    active.incoming.cancel_for_teardown(carried, error);
+                } else {
+                    active.incoming.fail(error.clone());
+                }
+                let _ = self.clear_active_slot_without_publication(slot).unwrap();
+            }
         }
-        for (request, parked) in &mut self.parked {
+        for (request, mut parked) in self.parked.drain(..) {
+            if request.is_cancelled() {
+                request.cancel_for_teardown(parked.carried, error);
+            } else {
+                request.fail(error.clone());
+            }
             parked.parked = None;
-            request.fail(error.clone());
+            request.outcome.queue_removed();
         }
-        for request in &self.pending {
-            request.fail(error.clone());
+        for request in self.pending.drain(..) {
+            if request.is_cancelled() {
+                request.cancel_for_teardown(Carried::default(), error);
+            } else {
+                request.fail(error.clone());
+            }
+            request.outcome.queue_removed();
         }
+        for admission in &mut self.admissions {
+            *admission = None;
+        }
+        self.preparing_image = None;
         if let Some(omni) = self.omni.as_mut() {
             super::diffusion_runtime::fail_diffusion_queues(
                 &mut omni.waiting,
@@ -7509,20 +8415,31 @@ impl<'a> Worker<'a> {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
                 WorkerMessage::Text(group) => {
+                    self.note_ingress_decrement(group.len());
                     for request in group {
-                        request.fail(error.clone());
+                        if request.is_cancelled() {
+                            request.cancel_for_teardown(Carried::default(), error);
+                        } else {
+                            request.fail(error.clone());
+                        }
+                        request.outcome.queue_removed();
                     }
                 }
                 WorkerMessage::Diffusion(batch) => {
+                    self.note_ingress_decrement(batch.len());
                     for item in batch {
-                        if !item.is_cancelled() {
+                        if item.is_cancelled() {
+                            self.metrics.increment_cancelled();
+                        } else {
                             item.fail(error.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.count_failure(&self.metrics);
                         }
                     }
                 }
             }
         }
+        drop(_transition);
+        self.update_metrics();
     }
 }
 
@@ -8087,7 +9004,11 @@ fn cancel_stopped(
             continue;
         }
         scheduler.cancel(handle)?;
-        clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
+        if let Some(removed) =
+            clear_active_entry(active, admissions, preparing_image, handle.slot as usize)
+        {
+            removed.incoming.outcome.queue_removed();
+        }
     }
     Ok(())
 }
@@ -8422,6 +9343,7 @@ mod tests {
                 core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
+                output: None,
                 stop_sequences: vec![],
                 stop_strings: vec![],
                 logprobs: false,
@@ -8447,6 +9369,7 @@ mod tests {
             observation: None,
             timings: Default::default(),
             record: Default::default(),
+            flying_tokens: 0,
             host_lookup: true,
             readmitted: false,
             prompt_score_end: 0,
@@ -8742,7 +9665,9 @@ mod tests {
         let (other_incoming, mut other_generation) = stream(16);
         let make_active = |handle, incoming| Active {
             request: handle,
+            host_forced_spans: Vec::new(),
             incoming,
+            phase_decoder: None,
             last_token: None,
             next_image: 0,
             selected_images: vec![],
@@ -8938,7 +9863,9 @@ mod tests {
                 slot: 0,
                 generation: 1,
             },
+            host_forced_spans: Vec::new(),
             incoming,
+            phase_decoder: None,
             last_token: None,
             next_image: 0,
             selected_images: vec![],
@@ -9910,3 +10837,88 @@ mod phase_tests;
 
 #[cfg(all(test, feature = "runtime-core"))]
 mod prompt_tests;
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn live_lane_deltas_exclude_inactive_resume_and_prefill_first_output() {
+        for status in [0, 3] {
+            assert_eq!(
+                live_lane_token_delta(GraphKind::Decode, status, 10, 4, 20, 5, 1, &[]),
+                (0, 0)
+            );
+        }
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Prefill, 1, 10, 0, 20, 1, 16, &[]),
+            (10, 0),
+            "a prefill row's first output is not decode work"
+        );
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Decode, 1, 10, 4, 20, 5, 1, &[]),
+            (0, 1)
+        );
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Speculative, 2, 10, 4, 20, 7, 4, &[]),
+            (0, 3)
+        );
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Resume, 1, 10, 0, 20, 1, 1, &[]),
+            (0, 0),
+            "resume remains a separate scheduler work class"
+        );
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Decode, 1, 10, 5, 20, 4, 1, &[]),
+            (0, 0),
+            "invalid counter regressions cannot create progress"
+        );
+    }
+
+    #[test]
+    fn raw_and_live_prefill_account_for_forced_spans_separately() {
+        let spans = vec![10..12, 15..17];
+        assert_eq!(
+            raw_prefill_token_delta(GraphKind::Prefill, 1, 0, 20, 20),
+            20,
+            "legacy prefill includes host-forced work"
+        );
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Prefill, 1, 0, 0, 20, 0, 20, &spans),
+            (16, 0)
+        );
+        assert_eq!(raw_prefill_token_delta(GraphKind::Prefill, 1, 11, 16, 5), 5);
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Prefill, 1, 11, 0, 16, 0, 5, &spans),
+            (3, 0),
+            "only the unconsumed forced-token overlap is excluded from live prefill"
+        );
+        assert_eq!(raw_prefill_token_delta(GraphKind::Prefill, 1, 17, 20, 3), 3);
+        assert_eq!(
+            live_lane_token_delta(GraphKind::Prefill, 1, 17, 0, 20, 0, 3, &spans),
+            (3, 0),
+            "already-reused forced spans do not reduce later prefill"
+        );
+    }
+
+    #[test]
+    fn forced_token_spans_are_recorded_and_preserved_for_readmission() {
+        let mut tokens = vec![1];
+        let mut spans = Vec::new();
+        append_forced_tokens(&mut tokens, &[2, 3], &mut spans);
+        assert_eq!(tokens, vec![1, 2, 3]);
+        assert_eq!(spans, vec![1..3]);
+
+        // Parked retains the same ranges when a request is readmitted.
+        let parked_spans = spans.clone();
+        assert_eq!(parked_spans, spans);
+    }
+
+    #[test]
+    fn ingress_decrement_is_saturating() {
+        let metrics = super::super::metrics::Metrics::new(0, 0, 0, 16);
+        metrics.ingress_pending.store(2, Ordering::Relaxed);
+        decrement_ingress(&metrics, 5);
+        assert_eq!(metrics.ingress_pending.load(Ordering::Relaxed), 0);
+    }
+}

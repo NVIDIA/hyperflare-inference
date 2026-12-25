@@ -9,6 +9,31 @@
 #[cfg(any(test, target_os = "linux"))]
 use {flare_eos::ProcessMetrics, std::fmt::Write};
 
+/// Process-start epoch in nanoseconds, captured once for telemetry baselines.
+/// Zero means the process-start source is unavailable and TPS must stay unknown.
+#[cfg(target_os = "linux")]
+pub(super) fn start_time_ns() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        flare_eos::process_metrics()
+            .start_time_seconds
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .map(|seconds| (seconds * 1e9) as u64)
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn start_time_ns() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0)
+    })
+}
+
 pub(super) async fn append(text: &mut String) {
     #[cfg(target_os = "linux")]
     {

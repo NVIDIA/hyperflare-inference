@@ -62,6 +62,19 @@ pub enum Termination {
     ExecutionError,
 }
 
+/// The explicit output-parser region used for aggregate telemetry.
+///
+/// This is deliberately separate from the scheduler lifecycle phase. Parsers
+/// without an unambiguous region report `Unknown` rather than inferring one
+/// from generated text or token counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputPhase {
+    Unknown,
+    Thinking,
+    Writing,
+    ToolUse,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     #[cfg(feature = "server")]
