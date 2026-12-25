@@ -11987,6 +11987,35 @@ unsafe fn reserve_mapped_host_vmas(
     }
 }
 
+/// Order coalesced `MappedHost` spans by each span's earliest matching `core.allocations` index
+/// so multi-span adaptive PMD allocation follows package layout priority while keeping each
+/// coalesced span a single contiguous VMA.
+#[cfg(any(target_os = "linux", test))]
+fn adaptive_span_order(
+    mapped_spans: &[(u64, usize, u32)],
+    allocations: &[(u64, usize)],
+) -> Vec<(usize, usize)> {
+    let mut ranked: Vec<(usize, usize, usize, usize)> = mapped_spans
+        .iter()
+        .enumerate()
+        .map(|(va_idx, &(span_addr, span_bytes, _))| {
+            let span_end = span_addr.saturating_add(span_bytes as u64);
+            let pkg_idx = allocations
+                .iter()
+                .position(|&(addr, len)| {
+                    len > 0 && addr >= span_addr && addr.saturating_add(len as u64) <= span_end
+                })
+                .unwrap_or(usize::MAX);
+            (pkg_idx, va_idx, span_addr as usize, span_bytes)
+        })
+        .collect();
+    ranked.sort_by_key(|&(pkg_idx, va_idx, _, _)| (pkg_idx, va_idx));
+    ranked
+        .into_iter()
+        .map(|(_, _, addr, bytes)| (addr, bytes))
+        .collect()
+}
+
 /// Pre-fault, optionally `mlock`, zero unstored allocations, and slice registration chunks
 /// (`512 MiB`-aligned, extending cuts to the page-aligned end of any straddling `MappedHost`
 /// allocation) on VMAs previously reserved by [`reserve_mapped_host_vmas`].
@@ -12008,7 +12037,7 @@ unsafe fn finalize_mapped_host_vmas(
             ranks,
             cancel,
             #[cfg(target_os = "linux")]
-            crate::os::thp_prefault_is_nonblocking(),
+            crate::os::mapped_host_prefault_mode(),
             |scope, worker_idx, work| {
                 std::thread::Builder::new()
                     .name(format!("flare-prefault-{worker_idx}"))
@@ -12028,7 +12057,7 @@ unsafe fn finalize_mapped_host_vmas_with_spawner<F>(
     core: &Core,
     ranks: usize,
     cancel: &std::sync::atomic::AtomicBool,
-    #[cfg(target_os = "linux")] prefault_enabled: bool,
+    #[cfg(target_os = "linux")] prefault_mode: crate::os::MappedHostPrefaultMode,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     spawn_worker: F,
 ) -> Result<(MappedHostAllocation, PendingHostRegistration)>
@@ -12051,15 +12080,42 @@ where
     // cancellation, or unwind until `reserved.guard.into_inner()` transfers them to the caller.
     unsafe {
         #[cfg(target_os = "linux")]
-        if prefault_enabled {
-            // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
-            // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
-            // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
-            // zero-page faulting without holding any CUDA locks. Only run when Linux THP
-            // faulting is non-blocking so fragmented `defrag=madvise`/`always` hosts never
-            // stall in synchronous direct reclaim or compaction.
-            let slices = prefault_slices(
-                core.allocations
+        match prefault_mode {
+            crate::os::MappedHostPrefaultMode::ParallelNonblocking => {
+                // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
+                // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
+                // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
+                // zero-page faulting without holding any CUDA locks.
+                let slices = prefault_slices(
+                    core.allocations
+                        .iter()
+                        .filter(|a| {
+                            a.sizing.is_none()
+                                && matches!(a.memory, Memory::MappedHost)
+                                && a.nbytes > 0
+                                && !existing_allocations
+                                    .get(&a.name)
+                                    .is_some_and(|s| s.nbytes > 0)
+                        })
+                        .filter_map(|a| a.address.map(|addr| (addr as usize, a.nbytes))),
+                );
+                let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+                let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
+                prefault_mapped_slices(&slices, workers, cancel, spawn_worker)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok((
+                        MappedHostAllocation::default(),
+                        PendingHostRegistration::default(),
+                    ));
+                }
+            }
+            crate::os::MappedHostPrefaultMode::Adaptive => {
+                // Under synchronous THP defrag policies (such as Linux default `defrag=madvise`),
+                // populate coalesced spans in package allocation order with buddy-gated adaptive
+                // `MADV_HUGEPAGE` so available PMDs are claimed without synchronous compaction
+                // stalls while keeping each span a single merged VMA before `cuMemHostRegister_v2`.
+                let package_allocs: Vec<(u64, usize)> = core
+                    .allocations
                     .iter()
                     .filter(|a| {
                         a.sizing.is_none()
@@ -12069,17 +12125,20 @@ where
                                 .get(&a.name)
                                 .is_some_and(|s| s.nbytes > 0)
                     })
-                    .filter_map(|a| a.address.map(|addr| (addr as usize, a.nbytes))),
-            );
-            let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-            let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
-            prefault_mapped_slices(&slices, workers, cancel, spawn_worker)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Ok((
-                    MappedHostAllocation::default(),
-                    PendingHostRegistration::default(),
-                ));
+                    .filter_map(|a| a.address.map(|addr| (addr, a.nbytes)))
+                    .collect();
+                let ordered_spans = adaptive_span_order(mapped_spans, &package_allocs);
+                crate::os::populate_mapped_host_adaptive(&ordered_spans, cancel).map_err(
+                    |error| invalid(format!("adaptive mapped host population failed: {error}")),
+                )?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok((
+                        MappedHostAllocation::default(),
+                        PendingHostRegistration::default(),
+                    ));
+                }
             }
+            crate::os::MappedHostPrefaultMode::Disabled => {}
         }
         let mapped_allocations: Vec<(u64, u64)> = core
             .allocations
@@ -12154,9 +12213,10 @@ where
     }
 }
 
-/// Map, hint THP, and parallel-pre-fault coalesced fixed `MappedHost` VMAs without touching any
-/// CUDA context or driver locks, returning registration chunks (`512 MiB`-aligned, extending cuts
-/// to the page-aligned end of any straddling `MappedHost` allocation) for subsequent GPU pinning.
+/// Map, hint THP, and pre-fault (parallel non-blocking or buddy-gated adaptive) coalesced fixed
+/// `MappedHost` VMAs without touching any CUDA context or driver locks, returning registration
+/// chunks (`512 MiB`-aligned, extending cuts to the page-aligned end of any straddling
+/// `MappedHost` allocation) for subsequent GPU pinning.
 #[cfg(unix)]
 unsafe fn prepare_mapped_host_vmas(
     integrated: bool,
@@ -12175,7 +12235,7 @@ unsafe fn prepare_mapped_host_vmas(
             ranks,
             cancel,
             #[cfg(target_os = "linux")]
-            crate::os::thp_prefault_is_nonblocking(),
+            crate::os::mapped_host_prefault_mode(),
             |scope, worker_idx, work| {
                 std::thread::Builder::new()
                     .name(format!("flare-prefault-{worker_idx}"))
@@ -12195,7 +12255,7 @@ unsafe fn prepare_mapped_host_vmas_with_spawner<F>(
     core: &Core,
     ranks: usize,
     cancel: &std::sync::atomic::AtomicBool,
-    #[cfg(target_os = "linux")] prefault_enabled: bool,
+    #[cfg(target_os = "linux")] prefault_mode: crate::os::MappedHostPrefaultMode,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     spawn_worker: F,
 ) -> Result<(MappedHostAllocation, PendingHostRegistration)>
@@ -12217,7 +12277,7 @@ where
             ranks,
             cancel,
             #[cfg(target_os = "linux")]
-            prefault_enabled,
+            prefault_mode,
             spawn_worker,
         )
     }
@@ -12374,6 +12434,9 @@ fn registration_chunks_preserving_allocations(
 fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
     registration_chunks_preserving_allocations(span_addr, span_bytes, &[], 4096)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+static FIXED_VMA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod startup_overlap_tests {
@@ -12620,18 +12683,33 @@ mod startup_overlap_tests {
         );
     }
 
+    #[test]
+    fn adaptive_span_order_follows_package_allocation_priority() {
+        let spans = vec![(0x1000_0000, 0x2000_0000, 2), (0x4000_0000, 0x1000_0000, 2)];
+        // Package lists the higher-VA span first; adaptive population must follow package order.
+        let allocs = vec![(0x4000_0000, 0x1000_0000), (0x1000_0000, 0x2000_0000)];
+        assert_eq!(
+            adaptive_span_order(&spans, &allocs),
+            vec![(0x4000_0000, 0x1000_0000), (0x1000_0000, 0x2000_0000)]
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn prefault_worker_spawn_failure_releases_fixed_vmas_for_retry() {
+        let _lock = FIXED_VMA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use super::format::{Allocation, Context, Graph};
 
         // Reserve a free 2 MiB-aligned virtual address range spanning 2 slices (> PREFAULT_SLICE)
         // so `prepare_mapped_host_vmas_with_spawner` spawns >= 2 pre-fault workers, then release
         // it so the address is unoccupied for `MAP_FIXED_NOREPLACE`.
         let span_bytes = 2 * PREFAULT_SLICE; // 64 MiB -> 2 pre-fault slices
+        let hint = 0x0000_0040_0000_0000usize as *mut libc::c_void;
         let probe = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                hint,
                 span_bytes + PREFAULT_STRIDE,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
@@ -12691,7 +12769,7 @@ mod startup_overlap_tests {
                 &core,
                 1,
                 &cancel,
-                true,
+                crate::os::MappedHostPrefaultMode::ParallelNonblocking,
                 |scope, idx, work| {
                     if idx == 1 {
                         return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
@@ -12719,7 +12797,7 @@ mod startup_overlap_tests {
                 &core,
                 1,
                 &cancel,
-                true,
+                crate::os::MappedHostPrefaultMode::ParallelNonblocking,
                 |scope, idx, work| {
                     std::thread::Builder::new()
                         .name(format!("flare-prefault-retry-{idx}"))
@@ -12733,6 +12811,106 @@ mod startup_overlap_tests {
         assert!(!pending.chunks.is_empty());
         // Release the retry mapping via the same owning guard.
         drop(MappedHostGuard { outcome: mapped });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adaptive_mapped_host_prefault_populates_and_honors_cancel() {
+        let _lock = FIXED_VMA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use super::format::{Allocation, Context, Graph};
+
+        // Hint below the top-down mmap region so concurrent test thread stacks and allocator
+        // mappings do not reclaim the address between the cancelled and retried reservations.
+        let span_bytes = 2 * PREFAULT_STRIDE; // 4 MiB
+        let hint = 0x0000_0040_0000_0000usize as *mut libc::c_void;
+        let probe = unsafe {
+            libc::mmap(
+                hint,
+                span_bytes + PREFAULT_STRIDE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(probe, libc::MAP_FAILED);
+        let aligned_addr = ((probe as usize) + PREFAULT_STRIDE - 1) & !(PREFAULT_STRIDE - 1);
+        unsafe {
+            libc::munmap(probe, span_bytes + PREFAULT_STRIDE);
+        }
+
+        let core = Core {
+            resources: HashMap::new(),
+            events: vec![],
+            architecture: [10, 3],
+            allocations: vec![Allocation {
+                name: "adaptive_host_buf".into(),
+                nbytes: span_bytes,
+                alignment: PREFAULT_STRIDE,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(aligned_addr as u64),
+                memory: Memory::MappedHost,
+                sizing: None,
+            }],
+            strided_initializers: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: Vec::<Graph>::new(),
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let peer_readers = HashMap::new();
+        let existing = HashMap::new();
+
+        // Cancelled adaptive finalization unmaps cleanly without publishing storage.
+        let cancel_on = std::sync::atomic::AtomicBool::new(false);
+        let reserved =
+            unsafe { reserve_mapped_host_vmas(&peer_readers, &existing, &core, &cancel_on).unwrap() };
+        cancel_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (cancelled_outcome, cancelled_pending) = unsafe {
+            finalize_mapped_host_vmas_with_spawner(
+                reserved,
+                false,
+                &existing,
+                &core,
+                1,
+                &cancel_on,
+                crate::os::MappedHostPrefaultMode::Adaptive,
+                |_, _, _| panic!("adaptive mode must not spawn parallel prefault workers"),
+            )
+            .unwrap()
+        };
+        assert!(cancelled_outcome.storages.is_empty());
+        assert!(cancelled_pending.chunks.is_empty());
+
+        // Non-cancelled adaptive finalization re-acquires the same fixed address and succeeds.
+        let cancel_off = std::sync::atomic::AtomicBool::new(false);
+        let reserved = unsafe {
+            reserve_mapped_host_vmas(&peer_readers, &existing, &core, &cancel_off).unwrap()
+        };
+        let (outcome, pending) = unsafe {
+            finalize_mapped_host_vmas_with_spawner(
+                reserved,
+                false,
+                &existing,
+                &core,
+                1,
+                &cancel_off,
+                crate::os::MappedHostPrefaultMode::Adaptive,
+                |_, _, _| panic!("adaptive mode must not spawn parallel prefault workers"),
+            )
+            .unwrap()
+        };
+        assert_eq!(outcome.storages.len(), 1);
+        assert!(!pending.chunks.is_empty());
+        drop(MappedHostGuard { outcome });
     }
 }
 
@@ -12815,6 +12993,9 @@ mod persisting_l2_limit_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reserve_mapped_host_vmas_claims_fixed_va_before_finalize() {
+        let _lock = super::FIXED_VMA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use super::{
             Core, Handle, HashMap, Memory, PREFAULT_STRIDE, finalize_mapped_host_vmas,
             format::{Allocation, Context, Graph},
@@ -12822,9 +13003,10 @@ mod persisting_l2_limit_tests {
         };
 
         let span_bytes = 2 * PREFAULT_STRIDE; // 4 MiB
+        let hint = 0x0000_0040_0000_0000usize as *mut libc::c_void;
         let probe = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                hint,
                 span_bytes + PREFAULT_STRIDE,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,

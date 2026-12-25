@@ -185,9 +185,32 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Select the `MappedHost` pre-faulting strategy; always [`MappedHostPrefaultMode::Disabled`]
+/// on Windows.
+pub fn mapped_host_prefault_mode() -> crate::MappedHostPrefaultMode {
+    crate::MappedHostPrefaultMode::Disabled
+}
+
 /// Reports whether Linux transparent huge page faults are non-blocking; always `false` on Windows.
 pub fn thp_prefault_is_nonblocking() -> bool {
     false
+}
+
+/// Populate already-mapped Linux anonymous spans using buddy-gated adaptive THP; no-op on Windows.
+///
+/// When `cancel` becomes `true` before completion on Linux, early return skips the final unifying
+/// `madvise` pass, so cancelled callers must unmap the spans rather than registering them.
+///
+/// # Safety
+///
+/// For every `(address, bytes)` in `spans` with `address != 0 && bytes > 0`,
+/// `[address, address + bytes)` must be a live, writable, page-aligned private anonymous
+/// mapping owned by the caller.
+pub unsafe fn populate_mapped_host_adaptive(
+    _spans: &[(usize, usize)],
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    Ok(())
 }
 
 /// Windows does not support Linux transparent huge page advice.

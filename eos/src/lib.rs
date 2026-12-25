@@ -36,6 +36,21 @@ pub enum ThpAdvice {
     NoHuge,
 }
 
+/// Host pre-faulting strategy for coalesced fixed `MappedHost` VMAs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappedHostPrefaultMode {
+    /// Non-blocking THP (`defrag=never` or `defer`) or opportunistic `enabled=always`:
+    /// parallel 2 MiB-strided pre-faulting in package allocation order.
+    ParallelNonblocking,
+    /// Synchronous-compaction THP (`defrag=madvise`, `always`, or `defer+madvise` with
+    /// known `enabled` in `{always, madvise}`): buddy-gated adaptive `MADV_HUGEPAGE` +
+    /// `MADV_POPULATE_WRITE` preserving one contiguous VMA per coalesced span.
+    Adaptive,
+    /// THP disabled, unavailable, or unrecognized: skip eager pre-faulting and let host
+    /// registration fault base pages.
+    Disabled,
+}
+
 pub trait FileReadAt {
     fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize>;
     fn read_exact_at(&self, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
