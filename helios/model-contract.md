@@ -217,7 +217,12 @@ Voice conditioning uses reference audio via
 `ModelContract.audio_input` (`AudioInputCapacity`) and an exclusive
 `AUDIO_ENCODE` (`18`) graph binding `AUDIO_TENSOR` (`50`), `AUDIO_LENGTH`
 (`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via
-`AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
+`AUDIO_FEATURE_SLOT` (`51`). Because `PREFILL` reads `AUDIO_FEATURE_SLOT`
+without mutating it, Helios caches completed `AUDIO_ENCODE` slots by reference
+audio content digest (sharing warm slots across concurrent requests, evicting
+idle slots LRU, and invalidating the cache on prefix-cache reset / VMM GPU
+sleep), skipping redundant `AUDIO_ENCODE` launches for repeated voices.
+Reference voices are passed inline via `ref_audio`
 or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
 ### Iterative diffusion and omni graphs

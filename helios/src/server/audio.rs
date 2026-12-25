@@ -3109,6 +3109,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_reuses_cached_audio_feature_slot_for_identical_reference_audio() {
+        let wav_a = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
+        let wav_b = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.25));
+        let srv = AudioTestServer::start(true, vec![], false, true, 64, 16 * 1024, 2).await;
+        let audio_encode_count = |metrics_text: &str| -> u64 {
+            metrics_text
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("flare_graph_launches_total{kind=\"audio_encode\"} ")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+
+        for (input, wav, expected_encodes) in [
+            ("first clause", &wav_a, 1u64),
+            ("second clause", &wav_a, 1u64),
+            ("different voice", &wav_b, 2u64),
+            ("back to first voice", &wav_a, 2u64),
+        ] {
+            let req = json!({
+                "input": input,
+                "ref_audio": wav,
+                "response_format": "pcm",
+            });
+            let (status, _, body) = http_call(
+                srv.addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&req).unwrap(),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let (m_status, _, m_body) = http_call(srv.addr, "GET", "/metrics", &[], &[]).await;
+            assert_eq!(m_status, 200);
+            let rendered = String::from_utf8_lossy(&m_body);
+            assert_eq!(
+                audio_encode_count(&rendered),
+                expected_encodes,
+                "unexpected audio_encode launch count after '{input}'"
+            );
+        }
+        srv.shutdown();
+    }
+
+    #[tokio::test]
     async fn speech_without_eos_stops_at_the_spoken_input_bound_or_explicit_limit() {
         let wav = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
         for (rate, offset, mut request, expected) in [

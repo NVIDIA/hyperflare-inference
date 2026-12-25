@@ -811,6 +811,24 @@ pub struct GeneratedToken {
     pub finished: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioSlotState {
+    Free,
+    Encoding {
+        digest: Option<[u8; 32]>,
+        owner: RequestHandle,
+        failed: bool,
+    },
+    Owned {
+        active_refs: usize,
+    },
+    Ready {
+        digest: [u8; 32],
+        active_refs: usize,
+        last_used: u64,
+    },
+}
+
 struct RetiredRequest {
     image_slot: Option<usize>,
     audio_slot: Option<usize>,
@@ -925,7 +943,8 @@ pub struct RequestScheduler {
     /// `0..device_pages`; host-tier pages are written exclusively by rank-0 demotion copies.
     shared_host_kv: bool,
     free_image_slots: BTreeSet<usize>,
-    free_audio_slots: BTreeSet<usize>,
+    audio_slots: Vec<AudioSlotState>,
+    audio_slot_clock: u64,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
@@ -1036,7 +1055,8 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots: (0..capabilities.vision.feature_slots).collect(),
-            free_audio_slots: BTreeSet::new(),
+            audio_slots: Vec::new(),
+            audio_slot_clock: 0,
             capabilities,
             identity,
             cache,
@@ -1594,11 +1614,34 @@ impl RequestScheduler {
         Ok(())
     }
 
-    /// Evict every unpinned ready GPU prefix-cache checkpoint, reclaim storage whose last-use
-    /// fence has already completed, and queue eviction notices for any attached host store.
+    /// Evict every unpinned ready GPU prefix-cache checkpoint, invalidate cached
+    /// `AUDIO_FEATURE_SLOT` entries (so VMM sleep and explicit cache resets never serve stale
+    /// device buffers), reclaim storage whose last-use fence has already completed, and queue
+    /// eviction notices for any attached host store.
     pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
+        self.invalidate_audio_feature_cache();
         let report = self.cache.evict_all_unpinned();
         self.finish_eviction(report)
+    }
+
+    /// Invalidate cached `AUDIO_FEATURE_SLOT` entries so subsequent requests re-run
+    /// `GraphKind::AudioEncode` instead of reusing device buffers across cache reset or VMM sleep.
+    /// Idle `Ready` slots return to `Free` immediately; active `Ready` or in-flight `Encoding`
+    /// slots downgrade to uncached `Owned` so live readers finish safely and release the slot on
+    /// retirement without repopulating the cache.
+    pub fn invalidate_audio_feature_cache(&mut self) {
+        for state in &mut self.audio_slots {
+            match *state {
+                AudioSlotState::Ready { active_refs: 0, .. } => *state = AudioSlotState::Free,
+                AudioSlotState::Ready { active_refs, .. } => {
+                    *state = AudioSlotState::Owned { active_refs };
+                }
+                AudioSlotState::Encoding { .. } => {
+                    *state = AudioSlotState::Owned { active_refs: 1 };
+                }
+                AudioSlotState::Free | AudioSlotState::Owned { .. } => {}
+            }
+        }
     }
 
     /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es)
@@ -2693,15 +2736,37 @@ impl RequestScheduler {
     }
 
     pub fn set_audio_input_slots(&mut self, slots: usize) {
-        self.free_audio_slots = (0..slots).collect();
+        self.audio_slots = vec![AudioSlotState::Free; slots];
+        self.audio_slot_clock = 0;
     }
 
     pub fn has_available_audio_slot(&self) -> bool {
-        !self.free_audio_slots.is_empty()
+        self.free_audio_slot_count() > 0
+    }
+
+    /// Whether a request with optional reference-audio `digest` can acquire an audio feature slot
+    /// immediately (either by sharing a warm `Ready` slot for `digest` or taking an idle slot).
+    pub fn has_available_audio_slot_for(&self, digest: Option<[u8; 32]>) -> bool {
+        if let Some(target) = digest
+            && self.audio_slots.iter().any(|slot| {
+                matches!(slot, AudioSlotState::Ready { digest: d, .. } if *d == target)
+            })
+        {
+            return true;
+        }
+        self.free_audio_slot_count() > 0
     }
 
     pub fn free_audio_slot_count(&self) -> usize {
-        self.free_audio_slots.len()
+        self.audio_slots
+            .iter()
+            .filter(|slot| {
+                matches!(
+                    slot,
+                    AudioSlotState::Free | AudioSlotState::Ready { active_refs: 0, .. }
+                )
+            })
+            .count()
     }
     pub fn request(&self, handle: RequestHandle) -> Result<&LiveRequest> {
         self.slots
@@ -4021,6 +4086,17 @@ impl RequestScheduler {
     }
 
     pub fn assign_audio_input(&mut self, handle: RequestHandle) -> Result<usize> {
+        self.assign_audio_input_cached(handle, None)
+    }
+
+    /// Assign an audio feature slot to `handle`, reusing a warm GPU-encoded `Ready` slot when
+    /// `digest` matches an already encoded reference audio clip and otherwise allocating a free
+    /// or least-recently-used idle slot for `GraphKind::AudioEncode`.
+    pub fn assign_audio_input_cached(
+        &mut self,
+        handle: RequestHandle,
+        digest: Option<[u8; 32]>,
+    ) -> Result<usize> {
         let request = self.request_mut(handle)?;
         if request.last_use != Fence(0)
             || request.audio_encode_pending
@@ -4028,16 +4104,55 @@ impl RequestScheduler {
         {
             return Err("audio reference must be assigned once before request initialization".into());
         }
-        let slot = self.free_audio_slots.pop_first().ok_or_else(|| {
-            crate::Error::admission(
-                crate::AdmissionError::Capacity,
-                "audio feature slots are occupied or awaiting GPU retirement",
-            )
-        })?;
+        if let Some(target) = digest
+            && let Some((slot, AudioSlotState::Ready { active_refs, last_used, .. })) = self
+                .audio_slots
+                .iter_mut()
+                .enumerate()
+                .find(|(_, state)| matches!(state, AudioSlotState::Ready { digest: d, .. } if *d == target))
+        {
+            self.audio_slot_clock = self.audio_slot_clock.saturating_add(1);
+            *active_refs += 1;
+            *last_used = self.audio_slot_clock;
+            let request = self.request_mut(handle)?;
+            request.audio_slot = Some(slot);
+            request.audio_encode_pending = false;
+            return Ok(slot);
+        }
+        let victim = self
+            .audio_slots
+            .iter()
+            .position(|state| matches!(state, AudioSlotState::Free))
+            .or_else(|| {
+                self.audio_slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, state)| match *state {
+                        AudioSlotState::Ready {
+                            active_refs: 0,
+                            last_used,
+                            ..
+                        } => Some((last_used, idx)),
+                        _ => None,
+                    })
+                    .min()
+                    .map(|(_, idx)| idx)
+            })
+            .ok_or_else(|| {
+                crate::Error::admission(
+                    crate::AdmissionError::Capacity,
+                    "audio feature slots are occupied or awaiting GPU retirement",
+                )
+            })?;
+        self.audio_slots[victim] = AudioSlotState::Encoding {
+            digest,
+            owner: handle,
+            failed: false,
+        };
         let request = self.request_mut(handle)?;
-        request.audio_slot = Some(slot);
+        request.audio_slot = Some(victim);
         request.audio_encode_pending = true;
-        Ok(slot)
+        Ok(victim)
     }
 
     /// Rebalance a full-chunk solo non-terminal `Prefill` plan when it would strand a tiny
@@ -4841,10 +4956,20 @@ impl RequestScheduler {
                     if record.status == 3 {
                         request.error_code.get_or_insert(record.error_code);
                     }
+                    let failed_audio_slot = (kind == GraphKind::AudioEncode)
+                        .then_some(request.audio_slot)
+                        .flatten();
                     request.terminal_snapshot_ready = false;
                     request.phase = RequestPhase::Finishing;
                     if self.snapshot_discovery == Some(lane.request) {
                         self.snapshot_discovery = None;
+                    }
+                    if let Some(slot) = failed_audio_slot
+                        && let Some(AudioSlotState::Encoding { owner, failed, .. }) =
+                            self.audio_slots.get_mut(slot)
+                        && *owner == lane.request
+                    {
+                        *failed = true;
                     }
                 } else if kind == GraphKind::Snapshot {
                     let is_boundary = request.boundary_capture.is_some();
@@ -4864,6 +4989,37 @@ impl RequestScheduler {
                     }
                     if kind == GraphKind::AudioEncode {
                         request.audio_encode_pending = false;
+                        let encoded_slot = request.audio_slot;
+                        request.phase = request.prompt_phase();
+                        if let Some(slot) = encoded_slot
+                            && let Some(state) = self.audio_slots.get(slot).copied()
+                            && let AudioSlotState::Encoding {
+                                digest,
+                                owner,
+                                failed: false,
+                            } = state
+                            && owner == lane.request
+                        {
+                            self.audio_slots[slot] = match digest {
+                                Some(target)
+                                    if !self.audio_slots.iter().any(|existing| {
+                                        matches!(existing, AudioSlotState::Ready { digest: d, .. } if *d == target)
+                                    }) =>
+                                {
+                                    self.audio_slot_clock = self.audio_slot_clock.saturating_add(1);
+                                    AudioSlotState::Ready {
+                                        digest: target,
+                                        active_refs: 1,
+                                        last_used: self.audio_slot_clock,
+                                    }
+                                }
+                                _ => AudioSlotState::Owned { active_refs: 1 },
+                            };
+                        }
+                        if was_terminal_cleanup {
+                            self.costs.clear_cold_seed_backoff();
+                        }
+                        continue;
                     }
                     if kind == GraphKind::Restore && request.window_restore {
                         request.window_restore = false;
@@ -5257,8 +5413,23 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
-                if let Some(slot) = retired.audio_slot {
-                    self.free_audio_slots.insert(slot);
+                if let Some(slot) = retired.audio_slot
+                    && let Some(state) = self.audio_slots.get_mut(slot)
+                {
+                    match state {
+                        AudioSlotState::Ready { active_refs, .. } => {
+                            *active_refs = active_refs.saturating_sub(1);
+                        }
+                        AudioSlotState::Owned { active_refs } => {
+                            *active_refs = active_refs.saturating_sub(1);
+                            if *active_refs == 0 {
+                                *state = AudioSlotState::Free;
+                            }
+                        }
+                        AudioSlotState::Encoding { .. } | AudioSlotState::Free => {
+                            *state = AudioSlotState::Free;
+                        }
+                    }
                 }
                 self.extend_free_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
