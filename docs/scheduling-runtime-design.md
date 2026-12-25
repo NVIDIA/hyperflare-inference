@@ -382,7 +382,29 @@ and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 on the next valid sample (time never turns a measured graph unknown), except that
 a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
 (`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
-replaces it on a follow-up replay within the freshness window. Packed
+replaces it on a follow-up replay within the freshness window (bypassed on
+occupancy upgrades from out-of-domain to in-domain estimates or on `> 25%`
+increases in active lanes or active tokens, `active * 4 > prev * 5`). For
+`SPECULATIVE` graphs, each context bin records `(nanos, lanes, tokens)` and
+guards full-batch costs by prepared batch domain
+(`active_lanes > prev_speculative_batch(batch)`, derived from prepared core
+metadata): out-of-domain executions never overwrite an existing in-domain or
+restored estimate, never trigger sibling clamping or stale-marking, never
+trigger funded `RefreshStart`, and never persist; per-lane token-under-filled
+tails (`active_tokens < min(active_lanes * min(width, drafts + 1), target_tokens)`)
+never pull down a fuller-token estimate or restored prior and never trigger
+funded `RefreshStart` (`RefreshStart` requires both
+`active_lanes > prev_speculative_batch(batch)` and
+`active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`);
+persistence across all
+speculative batches (including `batch == 1` and catalogs whose minimum batch
+exceeds `1`) requires an in-domain, near-full (`>= 80%` active lanes and full
+active-cohort tokens `active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`)
+rolling median and otherwise falls back to the last near-full baseline; and both
+`mark_cold_siblings_stale` and `enforce_monotonic_durations` enforce full
+`(tokens, packed, prefill, drafts)` and occupancy dominance while preventing
+wider priors that undercut a strictly smaller-batch peer from backward-clamping
+narrower siblings. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
@@ -771,7 +793,11 @@ local-TP deployments persist measured graph duration priors (including separate
 shallow/deep speculative context bins and prefill/mixed context slopes; solo
 prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`)
 persist their retained zero-context near-full baseline `last_measured_full_nanos`,
-or `0` when none exists, rather than an extrapolated partial-fill prediction) under
+or `0` when none exists, rather than an extrapolated partial-fill prediction, and
+`SPECULATIVE` context bins without an in-domain near-full rolling median
+(`active_lanes > prev_speculative_batch(batch)`, `>= 80%` active lanes, and full
+active-cohort tokens) persist their retained near-full baseline `last_full_nanos`,
+or `0` when none exists) under
 `~/.cache/flare/scheduler-costs`, scoped by core digest, GPU topology, executable,
 driver, resolved embedding-table storage, and graph catalog (disable explicitly via
 `--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
