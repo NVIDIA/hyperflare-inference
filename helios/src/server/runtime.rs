@@ -205,6 +205,26 @@ pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::C
     }
 }
 
+fn audio_reference_digest(audio: &crate::model::PreparedAudioInput) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"flare.audio_ref.v1\0");
+    hasher.update(audio.sample_rate.to_le_bytes());
+    hasher.update([audio.channels]);
+    hasher.update((audio.samples_per_channel as u64).to_le_bytes());
+    hasher.update((audio.planar.len() as u64).to_le_bytes());
+    let mut chunk = [0u8; 4096];
+    for samples in audio.planar.chunks(chunk.len() / 4) {
+        let mut offset = 0usize;
+        for &sample in samples {
+            chunk[offset..offset + 4].copy_from_slice(&sample.to_bits().to_le_bytes());
+            offset += 4;
+        }
+        hasher.update(&chunk[..offset]);
+    }
+    hasher.finalize().into()
+}
+
 impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
@@ -766,6 +786,9 @@ struct Incoming {
     /// Precomputed speech or namespace-escaped prefix-cache salt derived off the
     /// worker thread in `enqueue_many`. `None` falls back to `prompt.cache_salt()`.
     derived_cache_salt: Option<String>,
+    /// Precomputed content digest of `prompt.data.audio_reference` for reusing warm
+    /// GPU-encoded `AudioFeatureSlot` entries across requests.
+    audio_digest: Option<[u8; 32]>,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
@@ -3331,6 +3354,11 @@ impl ModelRuntime {
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let derived_cache_salt = prompt.derive_cache_salt();
+            let audio_digest = prompt
+                .data
+                .audio_reference
+                .as_ref()
+                .map(audio_reference_digest);
             let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
@@ -3340,6 +3368,7 @@ impl ModelRuntime {
                 prompt_scored: 0,
                 prompt,
                 derived_cache_salt,
+                audio_digest,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -7154,7 +7183,9 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if incoming.prompt.data.audio_reference.is_some()
-                && !self.scheduler.has_available_audio_slot()
+                && !self
+                    .scheduler
+                    .has_available_audio_slot_for(incoming.audio_digest)
             {
                 incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                 match parked {
@@ -7360,7 +7391,10 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if incoming.prompt.data.audio_reference.is_some() {
-                if let Err(error) = self.scheduler.assign_audio_input(handle) {
+                if let Err(error) = self
+                    .scheduler
+                    .assign_audio_input_cached(handle, incoming.audio_digest)
+                {
                     self.scheduler.cancel(handle)?;
                     if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
                         incoming.blocked = Some(AdmissionBlock::Capacity(resources));
@@ -11534,6 +11568,7 @@ mod tests {
                 prederived_cache_salt: None,
             },
             derived_cache_salt: None,
+            audio_digest: None,
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),

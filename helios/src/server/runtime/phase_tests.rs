@@ -274,6 +274,11 @@ impl Fixture {
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
         let prompt = Self::prompt_for(tokens, limit, data);
         let derived_cache_salt = prompt.derive_cache_salt();
+        let audio_digest = prompt
+            .data
+            .audio_reference
+            .as_ref()
+            .map(super::audio_reference_digest);
         (
             Incoming {
                 _capacity: None,
@@ -281,6 +286,7 @@ impl Fixture {
                 publications: Default::default(),
                 prompt,
                 derived_cache_salt,
+                audio_digest,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
