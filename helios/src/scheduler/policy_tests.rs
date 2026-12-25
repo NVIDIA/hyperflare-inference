@@ -15986,6 +15986,7 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
             consumed_tokens: 64,
             resume: RequestPhase::Prefill,
             role: RetentionRole::Anchor,
+            repaid: false,
         });
     }
     let interior_snap = Candidate {

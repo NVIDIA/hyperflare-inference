@@ -26,6 +26,8 @@ pub struct CheckpointAccounting {
     pub extra_spent_ns: u64,
     baseline_interval: Option<(usize, usize)>,
     budgeted_anchor: Option<(usize, usize, usize)>,
+    /// Token count this prompt shared with an earlier admitted prompt at admission.
+    shared_prefix: Option<usize>,
     window_ends: Vec<usize>,
     reserved_ns: u64,
     fallback_spent_work: u64,
@@ -44,6 +46,10 @@ impl CheckpointAccounting {
         self.window_ends.extend(ends);
         self.window_ends.sort_unstable();
         self.window_ends.dedup();
+    }
+
+    pub(super) fn set_shared_prefix(&mut self, tokens: usize) {
+        self.shared_prefix = (tokens > 0).then_some(tokens);
     }
 
     pub(super) fn clear_reservations(&mut self) {
@@ -67,6 +73,9 @@ struct Cut {
     split_ns: u64,
     copy_ns: u64,
     fallback_split_work: u64,
+    /// Kept because a later prompt that restores it skips at least its cost, not
+    /// charged to the request-local allowance.
+    repaid: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +85,8 @@ pub(super) struct ArmedCapture {
     pub role: RetentionRole,
     pub copy_ns: u64,
     pub fence: Fence,
+    /// The cut was kept by repayment; see [`Cut::repaid`].
+    pub repaid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -789,18 +800,20 @@ impl<'a> IntervalPrefillPricer<'a> {
         Some(total)
     }
 
+    /// Prefill added by cutting `(left, right)` at `endpoint`, and the prefill of
+    /// `(endpoint, right)`.
     fn split_overhead_ns(
         &mut self,
         left: usize,
         whole: u64,
         endpoint: usize,
         right: usize,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let before =
             self.interval_prefill_ns_with_hint(left, endpoint, TailCacheHint::ForwardBand)?;
         let after =
             self.interval_prefill_ns_with_hint(endpoint, right, TailCacheHint::SuffixLimit)?;
-        Some(before.saturating_add(after).saturating_sub(whole))
+        Some((before.saturating_add(after).saturating_sub(whole), after))
     }
 
     fn anchor_split_ns(&mut self, start: usize, end: usize, anchor: usize) -> Option<(u64, u64)> {
@@ -1412,6 +1425,7 @@ impl RequestScheduler {
                 split_ns: anchor_split_ns,
                 copy_ns: 0,
                 fallback_split_work: 0,
+                repaid: false,
             });
         }
         if request.capture_prompt_endpoint
@@ -1424,6 +1438,7 @@ impl RequestScheduler {
                 split_ns: 0,
                 copy_ns: 0,
                 fallback_split_work: 0,
+                repaid: false,
             });
         }
         if fraction == 0.0 {
@@ -1450,31 +1465,60 @@ impl RequestScheduler {
             .initial_prefill_ns
             .map(|prefill| allowance(prefill, fraction));
         let mut fallback_used_work = accounting.fallback_spent_work;
-        let mut candidates: Vec<_> = request
-            .message_boundaries
-            .iter()
-            .rev()
-            .copied()
-            .filter(|&end| start < end && end < raw_anchor && request.checkpoint_endpoint_eligible(end))
-            .map(|end| (end, RetentionRole::Message))
+        // The endpoint where this prompt stops matching an earlier admitted prompt competes
+        // first. A later prompt with the same prefix restores it instead of the checkpoint
+        // below it, so it is funded by that saving instead of the request-local allowance.
+        // When the saving does not cover it, a message boundary at the same endpoint still
+        // competes for the allowance in its own place below.
+        let shared = accounting.shared_prefix.filter(|&end| {
+            start < end
+                && end < request.prompt_tokens
+                && end != anchor
+                && request.checkpoint_endpoint_eligible(end)
+        });
+        let mut candidates: Vec<_> = shared
+            .map(|end| (end, RetentionRole::Message, true))
+            .into_iter()
+            .chain(
+                request
+                    .message_boundaries
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&end| {
+                        start < end && end < raw_anchor && request.checkpoint_endpoint_eligible(end)
+                    })
+                    .map(|end| (end, RetentionRole::Message, false)),
+            )
             .collect();
         if start < request.prompt_tokens
             && request.prompt_tokens != anchor
             && !request.capture_prompt_endpoint
             && self.budget_interior_anchor(request)
         {
-            candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+            candidates.push((request.prompt_tokens, RetentionRole::Endpoint, false));
         }
         // The interval between accepted cuts is shared by every candidate inside it.
         let mut between: Option<((usize, usize), Option<u64>)> = None;
-        for (endpoint, role) in candidates {
+        // A repaid candidate the saving does not cover is a budget skip unless a message
+        // boundary at the same endpoint is then kept by the allowance.
+        let mut unrepaid = None;
+        for (endpoint, role, repaid) in candidates {
+            if accounting.cuts.iter().any(|cut| cut.endpoint == endpoint) {
+                // The message boundary at the shared-prefix endpoint was kept by repayment.
+                continue;
+            }
             let left = accounting
                 .cuts
                 .iter()
                 .map(|cut| cut.endpoint)
                 .filter(|&cut| cut < endpoint)
-                .max()
-                .unwrap_or(start);
+                .max();
+            // A later prompt that shares this prefix restores the latest checkpoint below
+            // `endpoint`: a kept cut or the last one this request retained, not the prefill
+            // cursor, which earlier chunks may have advanced without leaving a checkpoint.
+            let restored = left.unwrap_or(request.prefix_tokens as usize);
+            let left = left.unwrap_or(start);
             let right = accounting
                 .cuts
                 .iter()
@@ -1482,9 +1526,11 @@ impl RequestScheduler {
                 .filter(|&cut| endpoint < cut)
                 .min()
                 .unwrap_or(request.prompt_tokens);
-            let measured_split = if available.is_some() {
-                if endpoint == right {
-                    Some(0)
+            // Split overhead and, for a repaid candidate, the prefill a later prompt skips by
+            // restoring `endpoint` instead of `restored`.
+            let measured = if available.is_some() {
+                let split = if endpoint == right {
+                    Some((0, 0, 0))
                 } else {
                     let whole = match between {
                         Some((interval, nanos)) if interval == (left, right) => nanos,
@@ -1494,31 +1540,63 @@ impl RequestScheduler {
                             nanos
                         }
                     };
-                    whole.and_then(|whole| pricer.split_overhead_ns(left, whole, endpoint, right))
-                }
+                    whole.and_then(|whole| {
+                        pricer
+                            .split_overhead_ns(left, whole, endpoint, right)
+                            .map(|(split, after)| (split, whole, after))
+                    })
+                };
+                split.and_then(|(split_ns, whole_ns, after_ns)| {
+                    if !repaid {
+                        return Some((split_ns, 0));
+                    }
+                    let restored_ns = if restored == left {
+                        whole_ns
+                    } else {
+                        pricer.interval_prefill_ns(restored, right)?
+                    };
+                    Some((split_ns, restored_ns.saturating_sub(after_ns)))
+                })
             } else {
                 None
             };
-            let (split_ns, fallback_split_work) = if let Some(avail) = available {
-                let Some(split_ns) = measured_split else {
+            // A repaid candidate whose split has no nanosecond price, because a prefill
+            // capacity it needs has no measured duration yet, is compared in padded capacity
+            // work below, as before any prefill duration is measured.
+            let (split_ns, fallback_split_work) = if let Some(avail) = available
+                && (measured.is_some() || !repaid)
+            {
+                let Some((split_ns, saved_ns)) = measured else {
                     unknown = true;
                     continue;
                 };
                 let charge = split_ns.saturating_add(copy_ns);
-                let new_ns = accounting
-                    .extra_spent_ns
-                    .saturating_add(accounting.reserved_ns)
-                    .saturating_add(charge);
-                let fits = if accounting.fallback_spent_work > 0
-                    && let Some(avail_work) = fallback_available_work
-                {
-                    fallback_budget_fits(accounting.fallback_spent_work, avail_work, new_ns, avail)
+                if repaid {
+                    if charge > saved_ns {
+                        unrepaid = Some(endpoint);
+                        continue;
+                    }
                 } else {
-                    new_ns <= avail
-                };
-                if !fits {
-                    budget = true;
-                    continue;
+                    let new_ns = accounting
+                        .extra_spent_ns
+                        .saturating_add(accounting.reserved_ns)
+                        .saturating_add(charge);
+                    let fits = if accounting.fallback_spent_work > 0
+                        && let Some(avail_work) = fallback_available_work
+                    {
+                        fallback_budget_fits(
+                            accounting.fallback_spent_work,
+                            avail_work,
+                            new_ns,
+                            avail,
+                        )
+                    } else {
+                        new_ns <= avail
+                    };
+                    if !fits {
+                        budget = true;
+                        continue;
+                    }
                 }
                 (split_ns, 0)
             } else {
@@ -1530,41 +1608,62 @@ impl RequestScheduler {
                     unknown = true;
                     continue;
                 };
-                let split_work = if endpoint == right {
-                    Some(0)
+                let work = if endpoint == right {
+                    Some((0, 0, 0))
                 } else {
                     match (
                         unmeasured_interval_work(&catalog, left, right),
                         unmeasured_interval_work(&catalog, left, endpoint),
                         unmeasured_interval_work(&catalog, endpoint, right),
                     ) {
-                        (Some(whole), Some(before), Some(after)) => {
-                            Some(before.saturating_add(after).saturating_sub(whole))
-                        }
+                        (Some(whole), Some(before), Some(after)) => Some((whole, before, after)),
                         _ => None,
                     }
                 };
-                let Some(split_work) = split_work else {
+                let Some((whole_work, before_work, after_work)) = work else {
                     unknown = true;
                     continue;
                 };
-                let new_work = fallback_used_work.saturating_add(split_work);
-                let new_ns = accounting
-                    .extra_spent_ns
-                    .saturating_add(accounting.reserved_ns)
-                    .saturating_add(copy_ns);
-                if new_ns > 0 {
-                    let Some(avail_ns) = fallback_available_ns else {
+                let split_work = before_work
+                    .saturating_add(after_work)
+                    .saturating_sub(whole_work);
+                if repaid {
+                    // Compare the split's padded capacity work with the work a later prompt skips
+                    // by restoring `endpoint` instead of `restored`. The snapshot copy is not
+                    // priced here; while it is unmeasured, `checkpoint_copy_allowed` admits a
+                    // single discovery copy at a time.
+                    let restored_work = if restored == left {
+                        Some(whole_work)
+                    } else {
+                        unmeasured_interval_work(&catalog, restored, right)
+                    };
+                    let Some(restored_work) = restored_work else {
                         unknown = true;
                         continue;
                     };
-                    if !fallback_budget_fits(new_work, avail_work, new_ns, avail_ns) {
+                    if split_work > restored_work.saturating_sub(after_work) {
+                        unrepaid = Some(endpoint);
+                        continue;
+                    }
+                } else {
+                    let new_work = fallback_used_work.saturating_add(split_work);
+                    let new_ns = accounting
+                        .extra_spent_ns
+                        .saturating_add(accounting.reserved_ns)
+                        .saturating_add(copy_ns);
+                    if new_ns > 0 {
+                        let Some(avail_ns) = fallback_available_ns else {
+                            unknown = true;
+                            continue;
+                        };
+                        if !fallback_budget_fits(new_work, avail_work, new_ns, avail_ns) {
+                            budget = true;
+                            continue;
+                        }
+                    } else if new_work > avail_work {
                         budget = true;
                         continue;
                     }
-                } else if new_work > avail_work {
-                    budget = true;
-                    continue;
                 }
                 (0, split_work)
             };
@@ -1601,6 +1700,13 @@ impl RequestScheduler {
             {
                 continue;
             }
+            // A repaid cut leaves the allowance to the request's other cuts and its
+            // terminal capture.
+            let (split_ns, copy_ns, charge, fallback_split_work) = if repaid {
+                (0, 0, 0, 0)
+            } else {
+                (split_ns, copy_ns, charge, fallback_split_work)
+            };
             fallback_used_work = fallback_used_work.saturating_add(fallback_split_work);
             accounting.reserved_ns = accounting.reserved_ns.saturating_add(charge);
             accounting.cuts.push(Cut {
@@ -1609,8 +1715,10 @@ impl RequestScheduler {
                 split_ns,
                 copy_ns,
                 fallback_split_work,
+                repaid,
             });
         }
+        budget |= unrepaid.is_some_and(|end| accounting.cuts.iter().all(|cut| cut.endpoint != end));
         accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
         (accounting, unknown, budget)
     }
@@ -1915,6 +2023,7 @@ impl RequestScheduler {
                     role: cut.role,
                     copy_ns: cut.copy_ns,
                     fence,
+                    repaid: cut.repaid,
                 };
                 self.request_mut(handle)?.checkpoint_capture = Some(capture);
             } else {
@@ -1949,8 +2058,14 @@ impl RequestScheduler {
         if fraction <= 0.0 {
             return Ok(false);
         }
-        let accounting = &request.checkpoints;
         let measured_copy_ns = self.costs.measured_duration(GraphKind::Snapshot, 1);
+        if capture.repaid {
+            // Checkpoint selection compared the prefill a later prompt skips by restoring
+            // this capture with its split and copy cost, so the copy is not charged to the
+            // request-local allowance.
+            return Ok(measured_copy_ns.is_some() || !self.snapshot_discovery_in_flight());
+        }
+        let accounting = &request.checkpoints;
         let unreserved_copy_ns = if capture.copy_ns == 0 {
             measured_copy_ns.unwrap_or(0)
         } else {
@@ -2987,6 +3102,7 @@ mod tests {
             role: RetentionRole::Message,
             copy_ns: 0,
             fence: Fence(1),
+            repaid: false,
         };
         assert!(cold_large.checkpoint_copy_allowed(h_large, armed_sys).unwrap());
     }
@@ -5691,6 +5807,695 @@ mod tests {
         scheduler.cancel(long).unwrap();
     }
 
+    /// Prefill and snapshot costs with the fixed per-launch floor of an SM120 catalog:
+    /// an unaligned cut adds one 18 ms launch whatever the prompt length.
+    const SHARED_PREFIX_PREFILL_NS: [(usize, u64); 7] = [
+        (128, 18_000_000),
+        (512, 29_000_000),
+        (1024, 39_000_000),
+        (2048, 52_000_000),
+        (4096, 83_000_000),
+        (8192, 135_000_000),
+        (16_384, 225_000_000),
+    ];
+
+    fn shared_prefix_scheduler() -> RequestScheduler {
+        shared_prefix_scheduler_with(None)
+    }
+
+    /// With `terminal_percent`, every capacity also has a terminal prefill graph, which
+    /// rebuilds the continuation state ordinary prefill skips and costs that percentage
+    /// of the ordinary launch.
+    fn shared_prefix_scheduler_with(terminal_percent: Option<u64>) -> RequestScheduler {
+        shared_prefix_scheduler_measured(terminal_percent, true)
+    }
+
+    fn shared_prefix_scheduler_measured(
+        terminal_percent: Option<u64>,
+        measured: bool,
+    ) -> RequestScheduler {
+        let template = super::super::tests::scheduler(2, 128, 16);
+        let mut scheduler = RequestScheduler::new(
+            [13; 32],
+            SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 65_536,
+                prefill_chunk_size: 16_384,
+                pages: 4096,
+                snapshots: 16,
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        let caps: Vec<_> = SHARED_PREFIX_PREFILL_NS
+            .iter()
+            .map(|&(cap, _)| cap)
+            .collect();
+        scheduler.prefill_graphs(&caps).unwrap();
+        let mut graphs = super::super::tests::duration_graphs(4);
+        graphs.retain(|g| g.kind != GraphKind::Prefill || caps.contains(&g.token_capacity));
+        graphs.push(crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            name: "prefill16384".into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: 16_384,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        });
+        if terminal_percent.is_some() {
+            scheduler.terminal_prefill_graphs(&caps).unwrap();
+            let terminal_graphs: Vec<_> = graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::Prefill)
+                .cloned()
+                .map(|mut g| {
+                    g.kind = GraphKind::TerminalPrefill;
+                    g.name = format!("terminal-{}", g.token_capacity);
+                    g
+                })
+                .collect();
+            graphs.extend(terminal_graphs);
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        if !measured {
+            // A zero duration marks a graph unmeasured.
+            for cap in caps.iter().copied().chain([16_384]) {
+                measure(&mut scheduler, GraphKind::Prefill, cap, 0);
+            }
+            clear_snapshot_costs(&mut scheduler);
+            return scheduler;
+        }
+        for (cap, nanos) in SHARED_PREFIX_PREFILL_NS {
+            measure(&mut scheduler, GraphKind::Prefill, cap, nanos);
+            if let Some(percent) = terminal_percent {
+                measure(
+                    &mut scheduler,
+                    GraphKind::TerminalPrefill,
+                    cap,
+                    nanos * percent / 100,
+                );
+            }
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 4_500_000);
+        assert_eq!(scheduler.policy.checkpoint_extra_work_fraction, 0.05);
+        scheduler
+    }
+
+    /// Runs `handle` until it has generated `tokens` tokens, completing each step with
+    /// the measured duration of its graph.
+    fn run_shared_prefix_request(
+        scheduler: &mut RequestScheduler,
+        handle: RequestHandle,
+        tokens: u32,
+        fence_id: &mut u64,
+    ) {
+        run_shared_prefix_request_with(scheduler, handle, tokens, fence_id, 100)
+    }
+
+    fn run_shared_prefix_request_with(
+        scheduler: &mut RequestScheduler,
+        handle: RequestHandle,
+        tokens: u32,
+        fence_id: &mut u64,
+        terminal_percent: u64,
+    ) {
+        while scheduler.request(handle).unwrap().generated_tokens < tokens {
+            let plan = scheduler.plan().unwrap();
+            *fence_id += 1;
+            let fence = Fence(*fence_id);
+            scheduler.commit(&plan, fence).unwrap();
+            let prefill_ns = SHARED_PREFIX_PREFILL_NS
+                .iter()
+                .find(|&&(cap, _)| cap == plan.token_capacity)
+                .map_or(18_000_000, |&(_, nanos)| nanos);
+            let dur = match plan.kind {
+                GraphKind::Prefill => prefill_ns,
+                GraphKind::TerminalPrefill => prefill_ns * terminal_percent / 100,
+                GraphKind::Snapshot => 4_500_000,
+                GraphKind::Decode => 30_000_000,
+                _ => 50_000,
+            };
+            complete_test_step(scheduler, &plan, fence, dur);
+        }
+    }
+
+    fn cuts(scheduler: &RequestScheduler, handle: RequestHandle) -> Vec<(usize, RetentionRole)> {
+        let (selection, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        selection
+            .cuts
+            .iter()
+            .map(|cut| (cut.endpoint, cut.role))
+            .collect()
+    }
+
+    /// One 32,990-token system message followed by a 60-token user message and a
+    /// 3-token generation header; `user` selects the user message tokens.
+    fn shared_system_spec(user: u32) -> RequestSpec {
+        let mut spec = super::super::tests::spec(33_053, 8);
+        spec.prompt = (0..32_990u32)
+            .chain(user * 100_000..user * 100_000 + 63)
+            .collect();
+        spec.message_boundaries = vec![32_990, 33_050];
+        spec
+    }
+
+    #[test]
+    fn prompt_parting_from_an_earlier_prompt_captures_the_shared_prefix_for_later_prompts() {
+        let mut scheduler = shared_prefix_scheduler();
+        let mut fence_id = 0u64;
+
+        // No earlier prompt: the last message boundary and the prompt end take the allowance
+        // (18 ms split and 4.5 ms copy of the 24 ms that 5% of prefill allows), so the
+        // system-message boundary is not captured.
+        let first = scheduler.admit(shared_system_spec(1)).unwrap();
+        assert_eq!(
+            cuts(&scheduler, first),
+            vec![
+                (33_050, RetentionRole::Anchor),
+                (33_053, RetentionRole::Endpoint)
+            ]
+        );
+        run_shared_prefix_request(&mut scheduler, first, 2, &mut fence_id);
+        assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 0);
+        scheduler.cancel(first).unwrap();
+
+        // Same system message, different user message: nothing is reusable, and the prompt
+        // matches the first one through hash block 515 (32,960 tokens). That endpoint is
+        // captured without drawing on the allowance the anchor still uses.
+        let second = scheduler.admit(shared_system_spec(2)).unwrap();
+        assert_eq!(
+            scheduler.request(second).unwrap().admission_reused_tokens,
+            0
+        );
+        let (selection, _, _) = scheduler.checkpoint_selection(scheduler.request(second).unwrap());
+        assert_eq!(
+            selection
+                .cuts
+                .iter()
+                .map(|cut| (cut.endpoint, cut.role, cut.copy_ns))
+                .collect::<Vec<_>>(),
+            vec![
+                (32_960, RetentionRole::Message, 0),
+                (33_050, RetentionRole::Anchor, 0),
+                (33_053, RetentionRole::Endpoint, 4_500_000)
+            ]
+        );
+        assert_eq!(selection.reserved_ns, 22_500_000);
+        run_shared_prefix_request(&mut scheduler, second, 2, &mut fence_id);
+        assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 1);
+        assert_eq!(scheduler.stats().checkpoint_message_captures, 1);
+        let history = scheduler.request(second).unwrap().history.clone();
+        assert!(
+            scheduler
+                .cache
+                .ready_by_prefix(&history.key_at(32_960).unwrap())
+                .is_some()
+        );
+        // The anchor and the prompt end keep their funding: only their split and copy
+        // are charged to the allowance.
+        assert!(
+            scheduler
+                .cache
+                .ready_by_prefix(&history.key_at(33_050).unwrap())
+                .is_some()
+        );
+        assert!(
+            scheduler
+                .cache
+                .ready_by_prefix(&history.key_at(33_053).unwrap())
+                .is_some()
+        );
+        assert_eq!(
+            scheduler
+                .request(second)
+                .unwrap()
+                .checkpoints
+                .extra_spent_ns,
+            22_500_000
+        );
+        scheduler.cancel(second).unwrap();
+
+        // A third user message restores the shared prefix and prefills only past it.
+        let third = scheduler.admit(shared_system_spec(3)).unwrap();
+        assert_eq!(
+            scheduler.request(third).unwrap().admission_reused_tokens,
+            32_960
+        );
+        assert!(
+            cuts(&scheduler, third)
+                .iter()
+                .all(|&(endpoint, _)| endpoint > 32_960)
+        );
+        run_shared_prefix_request(&mut scheduler, third, 2, &mut fence_id);
+        assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 1);
+        scheduler.cancel(third).unwrap();
+    }
+
+    #[test]
+    fn shared_prefix_capture_covers_prompts_without_message_boundaries() {
+        // Ordinary prefill graphs only, then terminal prefill graphs at 150% of their cost.
+        for terminal_percent in [None, Some(150)] {
+            let mut scheduler = shared_prefix_scheduler_with(terminal_percent);
+            let percent = terminal_percent.unwrap_or(100);
+            let mut fence_id = 0u64;
+            let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+            assert_eq!(
+                cuts(&scheduler, first),
+                vec![(33_000, RetentionRole::Anchor)]
+            );
+            run_shared_prefix_request_with(&mut scheduler, first, 2, &mut fence_id, percent);
+            scheduler.cancel(first).unwrap();
+
+            let second = scheduler.admit(raw_shared_spec(200_000)).unwrap();
+            assert_eq!(
+                scheduler.request(second).unwrap().admission_reused_tokens,
+                0
+            );
+            assert_eq!(
+                cuts(&scheduler, second),
+                vec![
+                    (29_952, RetentionRole::Message),
+                    (33_000, RetentionRole::Anchor)
+                ]
+            );
+            run_shared_prefix_request_with(&mut scheduler, second, 2, &mut fence_id, percent);
+            assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 1);
+            scheduler.cancel(second).unwrap();
+
+            let third = scheduler.admit(raw_shared_spec(300_000)).unwrap();
+            assert_eq!(
+                scheduler.request(third).unwrap().admission_reused_tokens,
+                29_952
+            );
+            run_shared_prefix_request_with(&mut scheduler, third, 2, &mut fence_id, percent);
+            assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 1);
+            scheduler.cancel(third).unwrap();
+        }
+    }
+
+    /// A 33,000-token prompt without message boundaries whose first 30,000 tokens are
+    /// common to every `tail`.
+    fn raw_shared_spec(tail: u32) -> RequestSpec {
+        let mut spec = super::super::tests::spec(33_000, 8);
+        spec.prompt = (0..30_000u32).chain(tail..tail + 3000).collect();
+        spec
+    }
+
+    #[test]
+    fn shared_prefix_capture_is_declined_when_terminal_prefill_costs_more_than_it_saves() {
+        // A cut at 29,952 ends a 13,568-token chunk that must rebuild continuation state.
+        // At four times the ordinary launch that chunk costs 900 ms, more than the 234 ms a
+        // later prompt saves by restoring the cut.
+        let mut scheduler = shared_prefix_scheduler_with(Some(400));
+        let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let second = scheduler.admit(raw_shared_spec(200_000)).unwrap();
+        assert_eq!(
+            scheduler.request(second).unwrap().checkpoints.shared_prefix,
+            Some(29_952)
+        );
+        let (selection, unknown, budget) =
+            scheduler.checkpoint_selection(scheduler.request(second).unwrap());
+        assert!(!unknown);
+        assert!(budget);
+        assert!(selection.cuts.iter().all(|cut| cut.endpoint != 29_952));
+        scheduler.cancel(second).unwrap();
+    }
+
+    #[test]
+    fn shared_prefix_capture_is_selected_before_prefill_and_snapshot_costs_are_measured() {
+        // No prefill or snapshot duration is measured yet, as on the first prompts after
+        // startup. The shared-prefix cut is priced in padded capacity work against the work
+        // a later prompt skips, and its copy is the single snapshot-cost discovery.
+        let mut scheduler = shared_prefix_scheduler_measured(None, false);
+        assert!(
+            scheduler
+                .costs
+                .measured_duration(GraphKind::Snapshot, 1)
+                .is_none()
+        );
+        let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let second = scheduler.admit(raw_shared_spec(200_000)).unwrap();
+        let request = scheduler.request(second).unwrap();
+        assert!(request.checkpoints.initial_prefill_ns.is_none());
+        assert_eq!(request.checkpoints.shared_prefix, Some(29_952));
+        let (selection, unknown, _) = scheduler.checkpoint_selection(request);
+        assert!(!unknown);
+        let shared = selection
+            .cuts
+            .iter()
+            .find(|cut| cut.endpoint == 29_952)
+            .expect("shared-prefix cut selected without measured costs");
+        assert_eq!(
+            (
+                shared.role,
+                shared.split_ns,
+                shared.copy_ns,
+                shared.fallback_split_work,
+                shared.repaid
+            ),
+            (RetentionRole::Message, 0, 0, 0, true)
+        );
+        let capture = ArmedCapture {
+            snapshot: SnapshotId(0),
+            endpoint: 29_952,
+            role: RetentionRole::Message,
+            copy_ns: 0,
+            fence: Fence(0),
+            repaid: true,
+        };
+        assert!(scheduler.checkpoint_copy_allowed(second, capture).unwrap());
+        scheduler.cancel(second).unwrap();
+    }
+
+    #[test]
+    fn shared_prefix_capture_requires_repayment_and_a_nonzero_fraction() {
+        let mut scheduler = shared_prefix_scheduler();
+        let mut fence_id = 0u64;
+        let spec = |tokens: usize, shared: u32, tail: u32| {
+            let mut spec = super::super::tests::spec(tokens, 8);
+            spec.prompt = (0..shared)
+                .chain(tail..tail + tokens as u32 - shared)
+                .collect();
+            spec
+        };
+        // A 2,000-token prompt leaves a checkpoint at its end.
+        let base = scheduler.admit(spec(2000, 2000, 0)).unwrap();
+        run_shared_prefix_request(&mut scheduler, base, 2, &mut fence_id);
+        scheduler.cancel(base).unwrap();
+        // Two prompts extend it identically through token 2,100 and then differ. The second
+        // restores 2,000 tokens and shares 2,048 with the first, but a cut 48 tokens past the
+        // restored checkpoint saves a later prompt less than its split and copy cost.
+        let left = scheduler.admit(spec(6000, 2100, 100_000)).unwrap();
+        assert_eq!(
+            scheduler.request(left).unwrap().admission_reused_tokens,
+            2000
+        );
+        scheduler.cancel(left).unwrap();
+        let right = scheduler.admit(spec(6000, 2100, 200_000)).unwrap();
+        assert_eq!(
+            scheduler.request(right).unwrap().admission_reused_tokens,
+            2000
+        );
+        assert_eq!(
+            scheduler.request(right).unwrap().checkpoints.shared_prefix,
+            Some(2048)
+        );
+        let (selection, _, budget) =
+            scheduler.checkpoint_selection(scheduler.request(right).unwrap());
+        assert!(budget);
+        assert_eq!(
+            selection
+                .cuts
+                .iter()
+                .map(|cut| cut.endpoint)
+                .collect::<Vec<_>>(),
+            vec![6000]
+        );
+        scheduler.cancel(right).unwrap();
+
+        // A zero fraction forbids every optional split and copy, including this one.
+        let mut scheduler = shared_prefix_scheduler();
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let first = scheduler.admit(spec(33_000, 30_000, 300_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let second = scheduler.admit(spec(33_000, 30_000, 400_000)).unwrap();
+        assert_eq!(
+            scheduler.request(second).unwrap().checkpoints.shared_prefix,
+            Some(29_952)
+        );
+        assert_eq!(
+            cuts(&scheduler, second),
+            vec![(33_000, RetentionRole::Anchor)]
+        );
+        scheduler.cancel(second).unwrap();
+    }
+
+    /// A 33,000-token prompt without message boundaries whose first `shared` tokens are
+    /// common to every `tail`.
+    fn shared_spec(shared: u32, tail: u32) -> RequestSpec {
+        let mut spec = super::super::tests::spec(33_000, 8);
+        spec.prompt = (0..shared).chain(tail..tail + 33_000 - shared).collect();
+        spec
+    }
+
+    #[test]
+    fn shared_prefix_captures_count_only_cuts_kept_by_repayment() {
+        // The last message boundary ends where the prompt parts from the earlier one, two
+        // whole chunks in, so the shared-prefix endpoint is a free anchor: an ordinary
+        // capture under every fraction.
+        for fraction in [0.0, 0.05] {
+            let mut scheduler = shared_prefix_scheduler();
+            scheduler
+                .configure_policy(PolicyConfig {
+                    checkpoint_extra_work_fraction: fraction,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut fence_id = 0u64;
+            let first = scheduler.admit(shared_spec(32_800, 100_000)).unwrap();
+            scheduler.cancel(first).unwrap();
+            let mut spec = shared_spec(32_800, 200_000);
+            spec.message_boundaries = vec![32_768];
+            let second = scheduler.admit(spec).unwrap();
+            assert_eq!(
+                scheduler.request(second).unwrap().checkpoints.shared_prefix,
+                Some(32_768)
+            );
+            assert_eq!(cuts(&scheduler, second)[0], (32_768, RetentionRole::Anchor));
+            run_shared_prefix_request(&mut scheduler, second, 2, &mut fence_id);
+            let history = scheduler.request(second).unwrap().history.clone();
+            assert!(
+                scheduler
+                    .cache
+                    .ready_by_prefix(&history.key_at(32_768).unwrap())
+                    .is_some()
+            );
+            assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 0);
+            scheduler.cancel(second).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_prefix_saving_is_measured_from_the_last_checkpoint_after_earlier_chunks() {
+        // Unmeasured costs re-select cuts before every chunk. After the first 16,384-token
+        // chunk, a later prompt still restores nothing below the 16,448-token shared prefix,
+        // so the cut keeps its full saving rather than the 64 tokens past the chunk.
+        let mut scheduler = shared_prefix_scheduler_measured(None, false);
+        let mut fence_id = 0u64;
+        let first = scheduler.admit(shared_spec(16_500, 100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let second = scheduler.admit(shared_spec(16_500, 200_000)).unwrap();
+        assert_eq!(
+            scheduler.request(second).unwrap().checkpoints.shared_prefix,
+            Some(16_448)
+        );
+        // Zero durations keep every graph unmeasured.
+        while scheduler.request(second).unwrap().consumed_tokens < 16_384 {
+            let plan = scheduler.plan().unwrap();
+            fence_id += 1;
+            scheduler.commit(&plan, Fence(fence_id)).unwrap();
+            complete_test_step(&mut scheduler, &plan, Fence(fence_id), 0);
+        }
+        let request = scheduler.request(second).unwrap();
+        assert!(request.checkpoints.initial_prefill_ns.is_none());
+        assert_eq!(request.consumed_tokens, 16_384);
+        assert_eq!(request.prefix_tokens, 0);
+        let (selection, _, _) = scheduler.checkpoint_selection(request);
+        assert!(
+            selection
+                .cuts
+                .iter()
+                .any(|cut| cut.endpoint == 16_448 && cut.repaid)
+        );
+        run_shared_prefix_request(&mut scheduler, second, 2, &mut fence_id);
+        assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 1);
+        scheduler.cancel(second).unwrap();
+        let third = scheduler.admit(shared_spec(16_500, 300_000)).unwrap();
+        assert_eq!(
+            scheduler.request(third).unwrap().admission_reused_tokens,
+            16_448
+        );
+        scheduler.cancel(third).unwrap();
+    }
+
+    #[test]
+    fn message_boundary_at_an_unrepaid_shared_prefix_keeps_the_allowance() {
+        // The prompts share one 64-token block that ends a message. Splitting there adds an
+        // 18 ms launch and saves a later prompt no padded prefill, so repayment declines it,
+        // but the boundary still fits the 24 ms allowance like any other message boundary.
+        let mut scheduler = shared_prefix_scheduler();
+        let first = scheduler.admit(shared_spec(100, 100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let mut spec = shared_spec(100, 200_000);
+        spec.message_boundaries = vec![64, 33_000];
+        let second = scheduler.admit(spec).unwrap();
+        assert_eq!(
+            scheduler.request(second).unwrap().checkpoints.shared_prefix,
+            Some(64)
+        );
+        let (selection, _, budget) =
+            scheduler.checkpoint_selection(scheduler.request(second).unwrap());
+        // The declined repaid candidate is not a budget skip: its endpoint was kept.
+        assert!(!budget);
+        let boundary = selection
+            .cuts
+            .iter()
+            .find(|cut| cut.endpoint == 64)
+            .expect("message boundary kept by the allowance");
+        assert_eq!(
+            (
+                boundary.role,
+                boundary.split_ns,
+                boundary.copy_ns,
+                boundary.repaid
+            ),
+            (RetentionRole::Message, 18_000_000, 4_500_000, false)
+        );
+        assert_eq!(selection.reserved_ns, 22_500_000);
+        scheduler.cancel(second).unwrap();
+    }
+
+    #[test]
+    fn shared_prefix_cut_with_an_unpriced_split_is_compared_in_capacity_work() {
+        // Every prefill capacity is measured except 128 tokens. The whole 33,000-token prompt
+        // ends in a 232-token chunk and is priced, but the 104 tokens after the 32,896-token
+        // shared prefix need the unmeasured capacity, so the split has no nanosecond price.
+        // The cut is compared in padded capacity work instead of being skipped as unknown.
+        let mut scheduler = shared_prefix_scheduler();
+        measure(&mut scheduler, GraphKind::Prefill, 128, 0);
+        let mut fence_id = 0u64;
+        let first = scheduler.admit(shared_spec(32_900, 100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let second = scheduler.admit(shared_spec(32_900, 200_000)).unwrap();
+        let request = scheduler.request(second).unwrap();
+        assert_eq!(request.checkpoints.shared_prefix, Some(32_896));
+        let (selection, unknown, _) = scheduler.checkpoint_selection(request);
+        assert!(selection.initial_prefill_ns.is_some());
+        assert!(!unknown);
+        let shared = selection
+            .cuts
+            .iter()
+            .find(|cut| cut.endpoint == 32_896)
+            .expect("shared-prefix cut kept by capacity work");
+        assert_eq!(
+            (shared.role, shared.split_ns, shared.copy_ns, shared.repaid),
+            (RetentionRole::Message, 0, 0, true)
+        );
+        run_shared_prefix_request(&mut scheduler, second, 2, &mut fence_id);
+        assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 1);
+        scheduler.cancel(second).unwrap();
+        let third = scheduler.admit(shared_spec(32_900, 300_000)).unwrap();
+        assert_eq!(
+            scheduler.request(third).unwrap().admission_reused_tokens,
+            32_896
+        );
+        scheduler.cancel(third).unwrap();
+    }
+
+    #[test]
+    fn shared_prefix_captures_count_only_published_captures() {
+        // The second prompt arms the shared-prefix capture, then is cancelled before the copy
+        // completes: neither the message capture nor the shared-prefix capture is counted.
+        let mut scheduler = shared_prefix_scheduler();
+        let mut fence_id = 0u64;
+        let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let second = scheduler.admit(raw_shared_spec(200_000)).unwrap();
+        loop {
+            let plan = scheduler.plan().unwrap();
+            fence_id += 1;
+            let fence = Fence(fence_id);
+            scheduler.commit(&plan, fence).unwrap();
+            if scheduler
+                .request(second)
+                .unwrap()
+                .boundary_capture
+                .as_ref()
+                .is_some_and(|capture| capture.repaid)
+            {
+                break;
+            }
+            complete_test_step(&mut scheduler, &plan, fence, 18_000_000);
+        }
+        scheduler.cancel(second).unwrap();
+        assert_eq!(scheduler.stats().checkpoint_message_captures, 0);
+        assert_eq!(scheduler.stats().checkpoint_shared_prefix_captures, 0);
+    }
+
+    #[test]
+    fn a_request_requeued_after_admission_does_not_match_its_own_prompt() {
+        let mut scheduler = shared_prefix_scheduler();
+        let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        scheduler.cancel_for_readmission(first).unwrap();
+        let again = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        assert_eq!(
+            scheduler.request(again).unwrap().checkpoints.shared_prefix,
+            None
+        );
+        // An ordinary cancellation keeps the prompt as an earlier prompt.
+        scheduler.cancel(again).unwrap();
+        let other = scheduler.admit(raw_shared_spec(200_000)).unwrap();
+        assert_eq!(
+            scheduler.request(other).unwrap().checkpoints.shared_prefix,
+            Some(29_952)
+        );
+        scheduler.cancel(other).unwrap();
+    }
+
+    #[test]
+    fn a_no_store_prompt_neither_matches_nor_is_matched() {
+        let mut scheduler = shared_prefix_scheduler();
+        let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        let mut spec = raw_shared_spec(200_000);
+        spec.cache_write_policy = crate::cache::PrefixCacheWritePolicy::NoStore;
+        let no_store = scheduler.admit(spec).unwrap();
+        let request = scheduler.request(no_store).unwrap();
+        assert_eq!(request.checkpoints.shared_prefix, None);
+        scheduler.cancel(no_store).unwrap();
+        // Only the first prompt is recorded, so a prompt sharing a longer prefix with the
+        // `no-store` prompt matches the first one.
+        let mut later = raw_shared_spec(200_000);
+        later.prompt[32_000] = 1;
+        let later = scheduler.admit(later).unwrap();
+        assert_eq!(
+            scheduler.request(later).unwrap().checkpoints.shared_prefix,
+            Some(29_952)
+        );
+        scheduler.cancel(later).unwrap();
+    }
+
+    #[test]
+    fn a_prefix_cache_reset_forgets_recorded_prompts() {
+        let mut scheduler = shared_prefix_scheduler();
+        let first = scheduler.admit(raw_shared_spec(100_000)).unwrap();
+        scheduler.cancel(first).unwrap();
+        scheduler.reset_prefix_cache().unwrap();
+        let after = scheduler.admit(raw_shared_spec(200_000)).unwrap();
+        assert_eq!(
+            scheduler.request(after).unwrap().checkpoints.shared_prefix,
+            None
+        );
+        scheduler.cancel(after).unwrap();
+    }
+
     #[test]
     fn default_fraction_anchor_guard_revocation_preserves_charged_anchor_split() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
@@ -6589,6 +7394,7 @@ mod tests {
             role: RetentionRole::Message,
             copy_ns: 20_000_000,
             fence: Fence(1),
+            repaid: false,
         };
         let req = scheduler.request_mut(handle).unwrap();
         req.checkpoints.extra_spent_ns = 120_000_000;
@@ -6767,6 +7573,7 @@ mod tests {
             role: RetentionRole::Message,
             copy_ns: 0,
             fence: Fence(1),
+            repaid: false,
         };
         let anchor_capture = ArmedCapture {
             role: RetentionRole::Anchor,
@@ -7309,6 +8116,7 @@ mod tests {
                 role: RetentionRole::Message,
                 copy_ns,
                 fence: Fence(2),
+                repaid: false,
             });
         }
         let lane = &prefill.lanes[0];
@@ -8025,7 +8833,7 @@ mod tests {
                         after_cached, after_uncached,
                         "{label} after {ep}..{right}"
                     );
-                    let split = pricer.split_overhead_ns(0, whole, ep, right).unwrap();
+                    let (split, _) = pricer.split_overhead_ns(0, whole, ep, right).unwrap();
                     assert_eq!(
                         split,
                         before_uncached
@@ -8369,6 +9177,7 @@ mod tests {
             role: RetentionRole::Endpoint,
             copy_ns: 0,
             fence: Fence(1),
+            repaid: false,
         };
         assert!(zero_frac.checkpoint_copy_allowed(h_zero, forced_capture).unwrap());
         let non_endpoint_capture = ArmedCapture {

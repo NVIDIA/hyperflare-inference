@@ -573,7 +573,11 @@ terminal captures, deferring uneconomical ephemeral-tail interior anchors via
 `defer_uneconomical_anchor` per [gpu-prefix-cache.md](gpu-prefix-cache.md),
 adding an uncharged prompt-end capture for an intra-batch shared-prompt fan-out
 leader when snapshot capacity is nonzero, and earning terminal budget from
-productive completed decode). For
+productive completed decode). Under a nonzero fraction, the endpoint where a
+prompt stops matching an earlier admitted prompt is instead kept when its split
+and copy cost does not exceed the prefill a later prompt skips by restoring it
+(compared in padded capacity tokens when its split is unmeasured), and charges nothing against the allowance (`scheduler/shared_prefix.rs`, per
+[gpu-prefix-cache.md](gpu-prefix-cache.md)). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
 snapshot pool simulation (`SnapshotQuotePool`) sequentially across lanes so
 each lane quotes disjoint destinations against preceding lanes' simulated
@@ -754,7 +758,7 @@ Correctness relies on read-side KV masking:
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
-| `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
+| `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors, intra-batch fan-out leader prompt-end captures, and shared-prefix cuts funded by the prefill a later prompt skips are uncharged; `0` also disables shared-prefix cuts) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |

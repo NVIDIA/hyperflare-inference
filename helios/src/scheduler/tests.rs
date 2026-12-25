@@ -6285,6 +6285,7 @@ fn cache_write_policy_gpu_only_suppresses_reoffer_on_default_boundary_and_anchor
             consumed_tokens: 64,
             resume: RequestPhase::Decode,
             role: RetentionRole::Message,
+            repaid: false,
         });
     }
     s.publish_boundary(h_go_b).unwrap();

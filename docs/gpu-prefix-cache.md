@@ -1,8 +1,9 @@
 # GPU prefix cache
 
 Helios retains immutable, content-addressed GPU checkpoints at exact consumed
-token endpoints: complete message boundaries, the final prompt boundary, and the
-terminal consumed boundary. Equal endpoints share one checkpoint through
+token endpoints: complete message boundaries, the endpoint where a prompt stops
+matching an earlier prompt, the final prompt boundary, and the terminal consumed
+boundary. Equal endpoints share one checkpoint through
 parent-linked complete-page chains, ancestor pinning, and fenced retirement.
 [Prefix-cache offload](prefix-cache-offload.md) extends this cache into host
 RAM, local disk, and shared pool tiers; live output page growth and preemption
@@ -113,6 +114,45 @@ the same fraction of measured decode time for a distinct terminal endpoint; a
 coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption
 preserves earned and spent allowance.
+
+A prompt that matches an earlier prompt for a long prefix and then differs finds
+no checkpoint at the point where they part, because the earlier request captured
+only its own endpoints. The scheduler therefore retains the aligned 64-token
+block digests of the most recently admitted prompts, at most one prompt per
+snapshot and no more tokens than the KV pages hold, replacing a retained prompt
+when a later prompt extends it. At
+fresh admission it finds the longest whole-block prefix the prompt shares with a
+retained prompt (`scheduler/shared_prefix.rs`); block digests chain every
+earlier token and conditioning identity, so no prompt tokens are retained. When
+that shared-prefix endpoint lies beyond the prefill start, before the prompt
+end, outside atomic spans, and off the selected anchor, it competes ahead of the
+message boundaries as a `Message`-role cut. It is funded by repayment instead of
+the request-local allowance: the cut is kept when its predicted split overhead
+plus snapshot-copy time does not exceed the prefill a later prompt skips by
+restoring the cut instead of the latest checkpoint below it (the preceding cut,
+or the last checkpoint the request retained, whatever earlier chunks
+prefilled), and it charges nothing against the allowance used by the anchor, the other extras, and the
+terminal capture. The split estimate includes terminal prefill for the chunk
+ending at the cut, so cores whose terminal prefill costs more than the skipped
+prefill decline the cut. The copy-time allowance check does not charge this
+capture either. When the saving does not cover the cut and the endpoint is also
+a message boundary, the boundary competes for the allowance like any other.
+While prefill durations are unmeasured, or a prefill capacity the split needs
+has no measured duration yet, the cut is kept when its padded capacity-token
+split work does not exceed the capacity work a later prompt skips, and a
+measured snapshot-copy duration is not priced against it; while the snapshot-copy duration is unmeasured, the capture may
+be the single in-flight snapshot-cost discovery. A zero
+`scheduler_checkpoint_extra_work_fraction` excludes it. A request readmitted
+after preemption keeps the endpoint found at its first admission, and a request
+the runtime requeues after admission because no vision or audio slot is free
+removes the prompt it recorded, so its readmission does not match itself. Prompt
+logprob and `no-store` requests neither record nor capture, and a
+prefix-cache reset forgets every recorded prompt. The first prompt after a prefix is
+first seen prefills it without a reusable cut, the second captures the cut, and
+later prompts restore it; prompts admitted before that capture publishes each
+prefill and capture independently, and duplicate publications release their
+snapshot. `flare_checkpoint_shared_prefix_captures_total` counts completed captures
+kept by repayment, alongside `flare_checkpoint_captures_total{role="message"}`.
 
 Snapshot rows come from the global allocator, which tracks physical KV-page
 aliases. Selection checks a conservative feasible set of rows for future cuts
