@@ -15612,14 +15612,14 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
 
     // assign_audio_input succeeds once, consumes slot 0 while slot 1 remains free, and rejects a
     // second call on the same request via the once-only guard (not Capacity).
-    assert!(scheduler.has_available_audio_slot());
+    assert!(scheduler.has_available_audio_slot(None));
     assert_eq!(scheduler.free_audio_slot_count(), 2);
-    let slot = scheduler.assign_audio_input(audio_req).unwrap();
+    let slot = scheduler.assign_audio_input(audio_req, None).unwrap();
     assert_eq!(slot, 0);
-    assert!(scheduler.has_available_audio_slot());
+    assert!(scheduler.has_available_audio_slot(None));
     assert_eq!(scheduler.free_audio_slot_count(), 1);
     let dup_err = scheduler
-        .assign_audio_input(audio_req)
+        .assign_audio_input(audio_req, None)
         .expect_err("assign_audio_input must enforce its once-only guard");
     assert!(
         dup_err
@@ -15627,12 +15627,12 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
             .contains("audio reference must be assigned once"),
         "unexpected error: {dup_err}"
     );
-    assert_eq!(scheduler.assign_audio_input(audio_req2).unwrap(), 1);
-    assert!(!scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.assign_audio_input(audio_req2, None).unwrap(), 1);
+    assert!(!scheduler.has_available_audio_slot(None));
     assert_eq!(scheduler.free_audio_slot_count(), 0);
     assert!(
         matches!(
-            scheduler.assign_audio_input(text_req),
+            scheduler.assign_audio_input(text_req, None),
             Err(crate::Error::Admission(crate::AdmissionError::Capacity(_)))
         ),
         "third request must fail with Capacity when audio slots are exhausted"
@@ -15715,7 +15715,7 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
     let fence = scheduler.completed();
     scheduler.cancel(audio_req).unwrap();
     assert_eq!(scheduler.free_audio_slot_count(), 2);
-    assert!(scheduler.has_available_audio_slot());
+    assert!(scheduler.has_available_audio_slot(None));
     let _ = fence;
 }
 
@@ -16106,7 +16106,7 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
 
     // 1. Cold miss encodes d1 into slot 0 and promotes it to Ready on AudioEncode completion.
     let r1 = admit_req(&mut s, 10);
-    let slot1 = s.assign_audio_input_cached(r1, Some(d1)).unwrap();
+    let slot1 = s.assign_audio_input(r1, Some(d1)).unwrap();
     assert_eq!(slot1, 0);
     assert!(s.request(r1).unwrap().audio_encode_pending);
     assert_eq!(step(&mut s, 0).step.kind, GraphKind::Init);
@@ -16116,8 +16116,8 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
 
     // 2. Concurrent request for d1 shares slot 0 without AudioEncode while r1 is still active.
     let r2 = admit_req(&mut s, 11);
-    assert!(s.has_available_audio_slot_for(Some(d1)));
-    let slot2 = s.assign_audio_input_cached(r2, Some(d1)).unwrap();
+    assert!(s.has_available_audio_slot(Some(d1)));
+    let slot2 = s.assign_audio_input(r2, Some(d1)).unwrap();
     assert_eq!(slot2, slot1);
     assert!(!s.request(r2).unwrap().audio_encode_pending);
     while s.request(r2).unwrap().phase == RequestPhase::Initialize {
@@ -16132,11 +16132,11 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
 
     // 3. Failed AudioEncode for d2 must NEVER be cached and returns slot 1 to Free on retirement.
     let r_fail = admit_req(&mut s, 12);
-    let slot_fail = s.assign_audio_input_cached(r_fail, Some(d2)).unwrap();
+    let slot_fail = s.assign_audio_input(r_fail, Some(d2)).unwrap();
     assert_eq!(slot_fail, 1);
     // In-flight Encoding slot for d2 must NOT be shared before completion, and d3 has no slot.
-    assert!(!s.has_available_audio_slot_for(Some(d2)));
-    assert!(!s.has_available_audio_slot_for(Some(d3)));
+    assert!(!s.has_available_audio_slot(Some(d2)));
+    assert!(!s.has_available_audio_slot(Some(d3)));
     while s.request(r_fail).unwrap().phase == RequestPhase::Initialize {
         let _ = step(&mut s, 0);
     }
@@ -16161,7 +16161,7 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
 
     // Slot 1 is Free again; d2 was not cached, so a new request for d2 must encode again.
     let r_d2 = admit_req(&mut s, 13);
-    assert_eq!(s.assign_audio_input_cached(r_d2, Some(d2)).unwrap(), 1);
+    assert_eq!(s.assign_audio_input(r_d2, Some(d2)).unwrap(), 1);
     assert!(s.request(r_d2).unwrap().audio_encode_pending);
     let mut saw_d2_encode = false;
     while s.request(r_d2).unwrap().audio_encode_pending {
@@ -16172,28 +16172,41 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
     }
     assert!(saw_d2_encode, "d2 after failed AudioEncode must re-encode");
 
-    // 4. While r1 & r2 hold slot 0 (d1) and r_d2 holds slot 1 (d2), a new digest d3 cannot admit,
-    //    but a concurrent hit for d1 CAN admit!
+    // 4. While r1 & r2 hold slot 0 (d1) and r_d2 holds slot 1 (d2), a new digest d3 cannot admit
+    //    or evict active Ready slots, while a concurrent hit for d1 CAN admit!
     assert!(s.request(r1).is_ok(), "r1 must still be active");
     assert!(s.request(r2).is_ok(), "r2 must still be active");
     assert!(s.request(r_d2).is_ok(), "r_d2 must still be active");
-    assert!(!s.has_available_audio_slot_for(Some(d3)));
-    assert!(s.has_available_audio_slot_for(Some(d1)));
+    assert!(!s.has_available_audio_slot(Some(d3)));
+    assert!(s.has_available_audio_slot(Some(d1)));
+    let r_blocked = admit_req(&mut s, 19);
+    assert!(
+        matches!(
+            s.assign_audio_input(r_blocked, Some(d3)),
+            Err(crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+        ),
+        "LRU eviction must never reclaim Ready slots with active_refs > 0"
+    );
+    s.cancel(r_blocked).unwrap();
 
     // 5. Retire r1, r2, r_d2 -> both slots stay Ready with active_refs=0. Touch d1 via r3 so
     //    d2 (slot 1) becomes LRU, then admit d3 -> must evict slot 1 and keep slot 0 warm.
     s.cancel(r1).unwrap();
     s.cancel(r2).unwrap();
     s.cancel(r_d2).unwrap();
-    assert_eq!(s.free_audio_slot_count(), 2);
+    assert_eq!(
+        s.free_audio_slot_count(),
+        2,
+        "retiring active Ready readers must release active_refs"
+    );
 
     let r3 = admit_req(&mut s, 14);
-    assert_eq!(s.assign_audio_input_cached(r3, Some(d1)).unwrap(), 0);
+    assert_eq!(s.assign_audio_input(r3, Some(d1)).unwrap(), 0);
     assert!(!s.request(r3).unwrap().audio_encode_pending);
     s.cancel(r3).unwrap();
 
     let r_d3 = admit_req(&mut s, 15);
-    let slot_d3 = s.assign_audio_input_cached(r_d3, Some(d3)).unwrap();
+    let slot_d3 = s.assign_audio_input(r_d3, Some(d3)).unwrap();
     assert_eq!(
         slot_d3, 1,
         "LRU eviction must reclaim slot 1 (d2) and preserve warmer slot 0 (d1)"
@@ -16202,18 +16215,22 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
 
     // 6. Warm slot 0 (d1) remains immediately reusable while slot 1 is encoding d3.
     let r4 = admit_req(&mut s, 16);
-    assert_eq!(s.assign_audio_input_cached(r4, Some(d1)).unwrap(), 0);
+    assert_eq!(s.assign_audio_input(r4, Some(d1)).unwrap(), 0);
     assert!(!s.request(r4).unwrap().audio_encode_pending);
 
     // 7. Cache reset / VMM sleep invalidation downgrades active slots safely without freeing them
     //    early, and forces fresh AudioEncode once all active readers retire.
     let r5 = admit_req(&mut s, 17);
-    assert_eq!(s.assign_audio_input_cached(r5, Some(d1)).unwrap(), 0);
+    assert_eq!(s.assign_audio_input(r5, Some(d1)).unwrap(), 0);
     assert!(!s.request(r5).unwrap().audio_encode_pending);
     s.reset_prefix_cache().unwrap();
     // Both slots are still held by active requests (r4+r5 on slot 0, r_d3 on slot 1).
-    assert_eq!(s.free_audio_slot_count(), 0);
-    assert!(!s.has_available_audio_slot_for(Some(d1)));
+    assert_eq!(
+        s.free_audio_slot_count(),
+        0,
+        "active Ready and in-flight Encoding slots must downgrade to Owned on cache invalidation"
+    );
+    assert!(!s.has_available_audio_slot(Some(d1)));
     // Retiring only r4 keeps slot 0 owned by r5; retiring r5 finally frees slot 0.
     s.cancel(r4).unwrap();
     assert_eq!(s.free_audio_slot_count(), 0);
@@ -16224,7 +16241,7 @@ fn audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures() {
 
     // After invalidation, d1 must miss cache and schedule AudioEncode again.
     let r6 = admit_req(&mut s, 18);
-    assert_eq!(s.assign_audio_input_cached(r6, Some(d1)).unwrap(), 0);
+    assert_eq!(s.assign_audio_input(r6, Some(d1)).unwrap(), 0);
     assert!(
         s.request(r6).unwrap().audio_encode_pending,
         "reset_prefix_cache / sleep must invalidate cached audio feature slots"

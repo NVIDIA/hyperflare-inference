@@ -263,12 +263,7 @@ impl Fixture {
         let failure = Arc::new(Mutex::new(None));
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
         let prompt = Self::prompt_for(tokens, limit, data);
-        let derived_cache_salt = prompt.derive_cache_salt();
-        let audio_digest = prompt
-            .data
-            .audio_reference
-            .as_ref()
-            .map(super::audio_reference_digest);
+        let (derived_cache_salt, audio_digest) = prompt.derive_cache_salt_and_audio_digest();
         (
             Incoming {
                 _capacity: None,

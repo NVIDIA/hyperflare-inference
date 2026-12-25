@@ -1888,9 +1888,14 @@ mod tests {
         let speech_a = base_prompt(None, Some(mk_audio(pcm_a)));
         let speech_neg = base_prompt(None, Some(mk_audio(pcm_neg_zero)));
         let speech_b = base_prompt(None, Some(mk_audio(pcm_b)));
-        let salt_a = speech_a.derive_cache_salt().unwrap();
-        assert_eq!(salt_a, speech_neg.derive_cache_salt().unwrap());
-        assert_ne!(salt_a, speech_b.derive_cache_salt().unwrap());
+        let (salt_a, digest_a) = speech_a.derive_cache_salt_and_audio_digest();
+        let (salt_neg, digest_neg) = speech_neg.derive_cache_salt_and_audio_digest();
+        let (salt_b, digest_b) = speech_b.derive_cache_salt_and_audio_digest();
+        let salt_a = salt_a.unwrap();
+        assert_eq!(salt_a, salt_neg.unwrap());
+        assert_ne!(salt_a, salt_b.unwrap());
+        assert_eq!(digest_a.unwrap(), digest_neg.unwrap());
+        assert_ne!(digest_a.unwrap(), digest_b.unwrap());
 
         // Non-speech prompt passing the literal speech salt cannot collide with speech_a.
         let spoofed = base_prompt(Some(&salt_a), None);

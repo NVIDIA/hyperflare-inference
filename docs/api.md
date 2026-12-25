@@ -470,7 +470,9 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
   awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
-  notifies any attached host store, and returns
+  invalidates warm cached `AUDIO_FEATURE_SLOT` entries (downgrading active
+  readers to uncached ownership until retirement), notifies any attached host
+  store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
 
 ## mDNS advertisement
@@ -1151,7 +1153,10 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `"speed"` core parameter) return HTTP 400 when unsupported. Sampling
   parameters are clamped to core-declared ranges; `max_tokens: 0` is rejected.
   Prefix-cache keys isolate requests by `language_index` and a SHA-256 digest
-  of the prepared `audio_reference` PCM.
+  of the prepared `audio_reference` PCM, and Helios caches encoded
+  `AUDIO_FEATURE_SLOT` entries across requests by that reference audio digest
+  (sharing warm slots concurrently, evicting idle slots LRU, and invalidating
+  on `POST /v1/cache/reset` or VMM sleep).
 - **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
   `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
   (stored under `--audio-voices-dir`), `languages`, `default_language`,

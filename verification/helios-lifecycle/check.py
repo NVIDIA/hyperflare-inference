@@ -1625,6 +1625,46 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::policy_tests::audio_feature_slot_cache_reuses_shares_evicts_lru_and_drops_failures",
+                [
+                    ("audio slot LRU active_refs==0 guard bypass",
+                     "                        AudioSlotState::Ready {\n"
+                     "                            active_refs: 0,\n"
+                     "                            last_used,\n"
+                     "                            ..\n"
+                     "                        } => Some((last_used, idx)),",
+                     "                        AudioSlotState::Ready {\n"
+                     "                            last_used,\n"
+                     "                            ..\n"
+                     "                        } => Some((last_used, idx)),",
+                     "LRU eviction must never reclaim Ready slots with active_refs > 0"),
+                    ("audio slot invalidation active Ready downgrade bypass",
+                     "                AudioSlotState::Ready { active_refs, .. } => {\n"
+                     "                    *state = AudioSlotState::Owned { active_refs };\n"
+                     "                }",
+                     "                AudioSlotState::Ready { .. } => {\n"
+                     "                    *state = AudioSlotState::Free;\n"
+                     "                }",
+                     "active Ready and in-flight Encoding slots must downgrade to Owned on cache invalidation"),
+                    ("audio slot invalidation in-flight Encoding downgrade bypass",
+                     "                AudioSlotState::Encoding { .. } => {\n"
+                     "                    *state = AudioSlotState::Owned { active_refs: 1 };\n"
+                     "                }",
+                     "                AudioSlotState::Encoding { .. } => {\n"
+                     "                    *state = AudioSlotState::Free;\n"
+                     "                }",
+                     "active Ready and in-flight Encoding slots must downgrade to Owned on cache invalidation"),
+                    ("audio slot retirement Ready refcount release bypass",
+                     "                        AudioSlotState::Ready { active_refs, .. } => {\n"
+                     "                            *active_refs = active_refs.saturating_sub(1);\n"
+                     "                        }",
+                     "                        AudioSlotState::Ready { .. } => {}",
+                     "retiring active Ready readers must release active_refs"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/scheduler/policy.rs",
                 "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
                 [
