@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// Default base URL for GitHub Release redirects and asset downloads.
-pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/NVIDIA/hyperflare-inference/releases";
+pub const DEFAULT_RELEASE_BASE_URL: &str =
+    "https://github.com/NVIDIA/hyperflare-inference/releases";
 
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_EXPANDED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 pub const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -152,8 +154,7 @@ impl<R: Read> Read for BoundedReader<R> {
 
 #[cfg(any(unix, test))]
 fn parse_pax_decimal(field: &[u8], what: &str) -> Result<u64, Failure> {
-    let text = std::str::from_utf8(field)
-        .map_err(|e| format!("invalid PAX {what} UTF-8: {e}"))?;
+    let text = std::str::from_utf8(field).map_err(|e| format!("invalid PAX {what} UTF-8: {e}"))?;
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid PAX {what} {text:?}").into());
     }
@@ -195,8 +196,8 @@ pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u
             if value.is_empty() {
                 return Err("invalid PAX path: empty value".into());
             }
-            let text = std::str::from_utf8(value)
-                .map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
+            let text =
+                std::str::from_utf8(value).map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
             path = Some(text.to_owned());
         } else if key == b"size" {
             size = Some(parse_pax_decimal(value, "size")?);
@@ -216,7 +217,10 @@ fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> 
 }
 
 #[cfg(any(unix, test))]
-pub(crate) fn read_full_block(reader: &mut impl Read, buf: &mut [u8; 512]) -> Result<bool, Failure> {
+pub(crate) fn read_full_block(
+    reader: &mut impl Read,
+    buf: &mut [u8; 512],
+) -> Result<bool, Failure> {
     let mut read = 0;
     while read < buf.len() {
         let n = read_retry(reader, &mut buf[read..])?;
@@ -256,10 +260,7 @@ pub(crate) fn parse_tar_octal(field: &[u8]) -> Result<u64, Failure> {
     if field.first().copied() == Some(0x80) {
         let mut value = 0u64;
         for &b in &field[1..] {
-            value = value
-                .checked_mul(256)
-                .ok_or("tar binary size overflow")?
-                | u64::from(b);
+            value = value.checked_mul(256).ok_or("tar binary size overflow")? | u64::from(b);
         }
         return Ok(value);
     }
@@ -394,8 +395,32 @@ fn recv_pipe_output(
     }
 }
 
+fn drain_probe_outputs(
+    stdout_rx: Option<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    stderr_rx: Option<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    deadline: Instant,
+    drain_grace: Duration,
+    label: &str,
+    binary: &Path,
+) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+    // The child has exited, but both readers may still need time to report EOF.
+    let drain_deadline = deadline.max(Instant::now() + drain_grace);
+    let stdout = recv_pipe_output(stdout_rx, drain_deadline, "stdout", label, binary)?;
+    let stderr = recv_pipe_output(stderr_rx, drain_deadline, "stderr", label, binary)?;
+    Ok((stdout, stderr))
+}
+
 /// Execute `binary --version` with bounded stdout/stderr draining and deadline enforcement.
 pub(crate) fn probe_binary_version(binary: &Path, label: &str) -> Result<String, Failure> {
+    probe_binary_version_with_timeout(binary, label, PROBE_TIMEOUT, PROBE_DRAIN_GRACE)
+}
+
+fn probe_binary_version_with_timeout(
+    binary: &Path,
+    label: &str,
+    timeout: Duration,
+    drain_grace: Duration,
+) -> Result<String, Failure> {
     let mut child = Command::new(binary)
         .arg("--version")
         .stdin(Stdio::null())
@@ -405,13 +430,17 @@ pub(crate) fn probe_binary_version(binary: &Path, label: &str) -> Result<String,
         .map_err(|e| format!("failed to execute {label} {}: {e}", binary.display()))?;
     let stdout_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
     let stderr_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -420,14 +449,14 @@ pub(crate) fn probe_binary_version(binary: &Path, label: &str) -> Result<String,
             return Err(format!(
                 "{label} {} --version timed out after {}s",
                 binary.display(),
-                PROBE_TIMEOUT.as_secs()
+                timeout.as_secs()
             )
             .into());
         }
         thread::sleep(Duration::from_millis(20).min(remaining));
     };
-    let stdout_bytes = recv_pipe_output(stdout_rx, deadline, "stdout", label, binary)?;
-    let stderr_bytes = recv_pipe_output(stderr_rx, deadline, "stderr", label, binary)?;
+    let (stdout_bytes, stderr_bytes) =
+        drain_probe_outputs(stdout_rx, stderr_rx, deadline, drain_grace, label, binary)?;
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !status.success() {
@@ -493,7 +522,9 @@ mod tests {
 
     #[test]
     fn normalize_tag_rejects_path_aliases_and_leading_punctuation() {
-        for bad in ["", " ", ".", " . ", "0.2.0.", ".hidden", "-x", "+x", "v0..2"] {
+        for bad in [
+            "", " ", ".", " . ", "0.2.0.", ".hidden", "-x", "+x", "v0..2",
+        ] {
             assert!(normalize_tag(bad).is_err(), "expected error for {bad:?}");
         }
         assert_eq!(normalize_tag("0.2.0").unwrap(), "v0.2.0");
@@ -572,6 +603,145 @@ mod tests {
     }
 
     #[test]
+    fn probe_drain_uses_remaining_time_or_post_exit_grace() {
+        let drain = |deadline, grace| {
+            let (stdout_tx, stdout_rx) = mpsc::channel();
+            let (stderr_tx, stderr_rx) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = stdout_tx.send(Ok(b"flare 0.2.0\n".to_vec()));
+                    let _ = stderr_tx.send(Ok(b"diagnostic".to_vec()));
+                });
+                drain_probe_outputs(
+                    Some(stdout_rx),
+                    Some(stderr_rx),
+                    deadline,
+                    grace,
+                    "test binary",
+                    Path::new("flare"),
+                )
+            })
+        };
+        let now = Instant::now();
+        let expired = now.checked_sub(Duration::from_millis(1)).unwrap_or(now);
+        for (deadline, grace) in [
+            (expired, PROBE_DRAIN_GRACE),
+            (Instant::now() + Duration::from_secs(5), Duration::ZERO),
+        ] {
+            let (stdout, stderr) = drain(deadline, grace).unwrap();
+            assert_eq!(stdout, b"flare 0.2.0\n");
+            assert_eq!(stderr, b"diagnostic");
+        }
+        // Hold both channels open with no sender activity so zero grace deterministically times out.
+        let (_stdout_tx, stdout_rx) = mpsc::channel();
+        let (_stderr_tx, stderr_rx) = mpsc::channel();
+        let err = drain_probe_outputs(
+            Some(stdout_rx),
+            Some(stderr_rx),
+            expired,
+            Duration::ZERO,
+            "test binary",
+            Path::new("flare"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out draining stdout"), "{err}");
+    }
+
+    #[test]
+    fn probe_drain_does_not_restart_grace_for_stderr() {
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (_stderr_tx, stderr_rx) = mpsc::channel();
+        let grace = Duration::from_millis(600);
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let sent = Instant::now();
+            stdout_tx.send(Ok(Vec::new())).unwrap();
+            sent
+        });
+        let start = Instant::now();
+        let expired = start.checked_sub(Duration::from_millis(1)).unwrap_or(start);
+        let result = drain_probe_outputs(
+            Some(stdout_rx),
+            Some(stderr_rx),
+            expired,
+            grace,
+            "test binary",
+            Path::new("flare"),
+        );
+        let end = Instant::now();
+        let sent = sender.join().unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("timed out draining stderr"), "{err}");
+        assert!(end >= start + grace);
+        assert!(end < sent + grace, "stderr received a fresh grace period");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_grants_drain_time_only_after_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+
+        // The child exits well before the probe deadline while a background sleeper holds both
+        // pipes open past the deadline, verifying post-exit drain grace applies after child exit.
+        let near = script("version", "sleep 0.8 &\nprintf 'flare 0.2.0\\n'");
+        let version = probe_binary_version_with_timeout(
+            &near,
+            "test binary",
+            Duration::from_millis(400),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(version, "0.2.0");
+
+        let no_grace_err = probe_binary_version_with_timeout(
+            &near,
+            "test binary",
+            Duration::from_millis(400),
+            Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            no_grace_err.contains("timed out draining stdout"),
+            "{no_grace_err}"
+        );
+
+        let hanging = script("hang", "exec sleep 30");
+        let timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        let err = probe_binary_version_with_timeout(
+            &hanging,
+            "test binary",
+            timeout,
+            Duration::from_secs(5),
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = start.elapsed();
+        assert_eq!(
+            err,
+            format!(
+                "test binary {} --version timed out after 0s",
+                hanging.display()
+            )
+        );
+        assert!(
+            (timeout..Duration::from_secs(5)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
     fn pipe_reader_retries_interrupted_propagates_errors_and_enforces_deadline() {
         // Interrupted read recovers and delivers complete payload.
         let rx = spawn_bounded_pipe_reader(InterruptOnce::new(&b"flare 0.2.0\n"[..]));
@@ -627,7 +797,10 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(timeout_err.contains("timed out draining stdout"), "got: {timeout_err}");
+        assert!(
+            timeout_err.contains("timed out draining stdout"),
+            "got: {timeout_err}"
+        );
 
         // Unexpected reader-thread disconnect fails closed instead of returning empty output.
         let (tx_drop, rx_drop) = mpsc::channel::<io::Result<Vec<u8>>>();
