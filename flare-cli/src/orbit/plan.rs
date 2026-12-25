@@ -139,22 +139,7 @@ pub fn plan(
         }
     }
     let candidates = candidates(nodes, constraints)?;
-    for (position, &node) in candidates.iter().enumerate() {
-        let fingerprint = &statuses[node].fingerprint;
-        if fingerprint.is_empty() {
-            continue;
-        }
-        if let Some(&earlier) = candidates[..position]
-            .iter()
-            .find(|&&prior| statuses[prior].fingerprint == *fingerprint)
-        {
-            return Err(format!(
-                "nodes {} and {} report the same agent fingerprint {fingerprint}",
-                nodes[earlier], nodes[node]
-            )
-            .into());
-        }
-    }
+    validate_candidate_fingerprints(nodes, statuses, &candidates)?;
     let pool = Pool::new(needs, nodes, statuses);
     if !needs.multi_host {
         return pool.single_host(&candidates, &constraints.gpus);
@@ -203,6 +188,31 @@ pub fn describe(plan: &[Placement], nodes: &[String], statuses: &[NodeStatus]) -
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Reject distinct candidate nodes that report the same non-empty agent fingerprint.
+pub(crate) fn validate_candidate_fingerprints(
+    nodes: &[String],
+    statuses: &[NodeStatus],
+    candidates: &[usize],
+) -> Result<(), Failure> {
+    for (position, &node) in candidates.iter().enumerate() {
+        let fingerprint = &statuses[node].fingerprint;
+        if fingerprint.is_empty() {
+            continue;
+        }
+        if let Some(&earlier) = candidates[..position]
+            .iter()
+            .find(|&&prior| statuses[prior].fingerprint == *fingerprint)
+        {
+            return Err(format!(
+                "nodes {} and {} report the same agent fingerprint {fingerprint}",
+                nodes[earlier], nodes[node]
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Pool indices of the candidate nodes: every node in pool order, or the listed nodes in list

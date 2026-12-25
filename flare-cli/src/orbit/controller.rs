@@ -4004,6 +4004,14 @@ impl Controller {
             );
         }
 
+        // Validate every affected saved group's effective relaunch candidates against the
+        // planner's identity rules before returning dry-run success or sending STOP.
+        for (name, saved) in &affected_saved {
+            filter_candidate_pool(&queried_nodes, &queried_statuses, &saved.spec.nodes).map_err(
+                |error| format!("cannot relaunch saved group {name:?} after update: {error}"),
+            )?;
+        }
+
         if options.dry_run {
             return Ok(());
         }
@@ -4727,25 +4735,34 @@ fn reserved_host_bytes_for_placement(
         .collect()
 }
 
-/// Restrict `(nodes, statuses)` to `candidates` in candidate order, rejecting duplicate or unknown node names.
+/// Restrict `(nodes, statuses)` to `candidates` in candidate order, rejecting duplicate or
+/// unknown node names and candidate aliases reporting the same non-empty agent fingerprint.
 fn filter_candidate_pool(
     nodes: &[Node],
     statuses: &[NodeStatus],
     candidates: &[String],
 ) -> Result<(Vec<Node>, Vec<NodeStatus>), Failure> {
     validate_unique_node_names(nodes)?;
-    if candidates.is_empty() {
-        return Ok((nodes.to_vec(), statuses.to_vec()));
-    }
-    let mut filtered_nodes = Vec::with_capacity(candidates.len());
-    let mut filtered_statuses = Vec::with_capacity(candidates.len());
-    for name in candidates {
-        let Some(index) = nodes.iter().position(|n| n.name == *name) else {
-            return Err(format!("the orbit file has no node named {name}").into());
-        };
-        filtered_nodes.push(nodes[index].clone());
-        filtered_statuses.push(statuses[index].clone());
-    }
+    let (filtered_nodes, filtered_statuses) = if candidates.is_empty() {
+        (nodes.to_vec(), statuses.to_vec())
+    } else {
+        let mut filtered_nodes = Vec::with_capacity(candidates.len());
+        let mut filtered_statuses = Vec::with_capacity(candidates.len());
+        for (position, name) in candidates.iter().enumerate() {
+            if candidates[..position].contains(name) {
+                return Err(format!("the node list names {name} twice").into());
+            }
+            let Some(index) = nodes.iter().position(|n| n.name == *name) else {
+                return Err(format!("the orbit file has no node named {name}").into());
+            };
+            filtered_nodes.push(nodes[index].clone());
+            filtered_statuses.push(statuses[index].clone());
+        }
+        (filtered_nodes, filtered_statuses)
+    };
+    let names: Vec<String> = filtered_nodes.iter().map(|n| n.name.clone()).collect();
+    let indices: Vec<usize> = (0..names.len()).collect();
+    plan::validate_candidate_fingerprints(&names, &filtered_statuses, &indices)?;
     Ok((filtered_nodes, filtered_statuses))
 }
 
@@ -14393,6 +14410,98 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(filter_err, "the orbit file names node alpha twice");
+
+        // Distinct configured names pointing to the same agent report the same fingerprint and
+        // must fail repository preview and live apply before any DOWNLOAD request.
+        let mut alias_node = first_node.clone();
+        alias_node.name = "alpha-alias".into();
+        controller.orbit.node = vec![first_node.clone(), alias_node.clone()];
+        controller.orbit.group.clear();
+        controller.orbit.save_group(GroupSpec {
+            name: "alias-repo-svc".into(),
+            core: "nvidia/nonexistent-offline-model".into(),
+            nodes: Vec::new(),
+            ..Default::default()
+        });
+        controller.save().unwrap();
+
+        let (_, alias_previews) = controller.apply_with_previews(true, &defaults).unwrap();
+        assert_eq!(alias_previews.len(), 1);
+        match &alias_previews[0].1 {
+            crate::orbit::phase2::PlacementPreview::Failed(msg) => {
+                assert!(
+                    msg.contains("report the same agent fingerprint"),
+                    "expected duplicate fingerprint preview failure, got: {msg}"
+                );
+            }
+            other => panic!("expected Failed preview for alias pair, got: {other:?}"),
+        }
+        assert_eq!(first_agent.download_request_count(), 0);
+
+        let alias_live_err = controller.apply(false, &defaults).unwrap_err().to_string();
+        assert!(
+            alias_live_err.contains("report the same agent fingerprint"),
+            "expected duplicate fingerprint live apply failure, got: {alias_live_err}"
+        );
+        assert_eq!(first_agent.download_request_count(), 0);
+
+        let alias_nodes = controller.orbit.node.clone();
+        let alias_statuses = vec![
+            controller.node_status(&first_node, None).unwrap(),
+            controller.node_status(&alias_node, None).unwrap(),
+        ];
+        let alias_filter_err = filter_candidate_pool(&alias_nodes, &alias_statuses, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            alias_filter_err.contains("report the same agent fingerprint"),
+            "got: {alias_filter_err}"
+        );
+
+        // A repeated saved candidate list (`nodes = ["alpha-1", "alpha-1"]`) on uniquely named
+        // distinct agents must also fail repository preview and live apply before DOWNLOAD.
+        controller.orbit.node = vec![first_node.clone(), second_node.clone()];
+        controller.orbit.group.clear();
+        controller.orbit.save_group(GroupSpec {
+            name: "repeat-cand-svc".into(),
+            core: "nvidia/nonexistent-offline-model".into(),
+            nodes: vec!["alpha-1".into(), "alpha-1".into()],
+            ..Default::default()
+        });
+        controller.save().unwrap();
+
+        let (_, repeat_previews) = controller.apply_with_previews(true, &defaults).unwrap();
+        assert_eq!(repeat_previews.len(), 1);
+        match &repeat_previews[0].1 {
+            crate::orbit::phase2::PlacementPreview::Failed(msg) => {
+                assert_eq!(msg, "the node list names alpha-1 twice");
+            }
+            other => panic!("expected Failed preview for repeated candidate, got: {other:?}"),
+        }
+        assert_eq!(first_agent.download_request_count(), 0);
+        assert_eq!(second_agent.download_request_count(), 0);
+
+        let repeat_live_err = controller.apply(false, &defaults).unwrap_err().to_string();
+        assert!(
+            repeat_live_err.contains("the node list names alpha-1 twice"),
+            "expected repeated candidate live apply failure, got: {repeat_live_err}"
+        );
+        assert_eq!(first_agent.download_request_count(), 0);
+        assert_eq!(second_agent.download_request_count(), 0);
+
+        let distinct_nodes = controller.orbit.node.clone();
+        let distinct_statuses = vec![
+            controller.node_status(&first_node, None).unwrap(),
+            controller.node_status(&second_node, None).unwrap(),
+        ];
+        let repeat_filter_err = filter_candidate_pool(
+            &distinct_nodes,
+            &distinct_statuses,
+            &["alpha-1".into(), "alpha-1".into()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(repeat_filter_err, "the node list names alpha-1 twice");
     }
 
     #[test]
@@ -15899,6 +16008,193 @@ mod tests {
                 .map(|g| g.id.as_str()),
             Some("saved-run-1")
         );
+        controller.orbit.node.truncate(2);
+        controller.save().unwrap();
+
+        // 2c. An affected single-host saved group with no node constraint (`nodes = []`) must
+        // abort update preflight BEFORE dry-run success or STOP when two distinct configured node
+        // aliases point to the same idle agent fingerprint; pinning the saved group explicitly to
+        // `spark-1` passes the same preflight check, while a repeated saved candidate name fails.
+        let mut spark2_alias = controller.orbit.node[1].clone();
+        spark2_alias.name = "spark-2-alias".into();
+        controller.orbit.node.push(spark2_alias);
+
+        let solo_unpinned = GroupSpec {
+            name: "solo-llm".into(),
+            core: core_primary.to_string_lossy().into_owned(),
+            serving: Vec::new(),
+            rank_zero: Vec::new(),
+            nodes: Vec::new(),
+            gpus: Vec::new(),
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: None,
+            publisher_keys: controller.orbit.group[0].publisher_keys.clone(),
+            trust_store: controller.orbit.group[0].trust_store.clone(),
+        };
+        let solo_unpinned_digest = solo_unpinned.digest();
+        controller.orbit.save_group(solo_unpinned.clone());
+        controller.save().unwrap();
+
+        *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
+            id: "solo-run-1".into(),
+            name: "solo-llm".into(),
+            rank: 0,
+            spec_digest: Some(solo_unpinned_digest),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(1),
+        });
+        *running_groups[1].lock().unwrap() = None;
+        for dry_run in [true, false] {
+            let err = controller
+                .update_from_api_with_timing(
+                    &api_base,
+                    UpdateOptions {
+                        cluster: None,
+                        nodes: vec!["spark-1".into()],
+                        version: None,
+                        stop: false,
+                        force: false,
+                        dry_run,
+                        config_memory_limit: None,
+                    },
+                    &defaults,
+                    fast,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("report the same agent fingerprint"),
+                "dry_run={dry_run}: expected duplicate fingerprint relaunch failure, got: {err}"
+            );
+        }
+        assert_eq!(updated_count.load(Ordering::SeqCst), 0);
+        assert!(stopped_groups.lock().unwrap().is_empty());
+        assert_eq!(
+            running_groups[0]
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|g| g.id.as_str()),
+            Some("solo-run-1")
+        );
+
+        // A saved group explicitly pinned to `spark-1` excludes the idle `spark-2` alias pair
+        // and passes the relaunch candidate check.
+        let mut solo_pinned = solo_unpinned.clone();
+        solo_pinned.nodes = vec!["spark-1".into()];
+        let solo_pinned_digest = solo_pinned.digest();
+        controller.orbit.save_group(solo_pinned);
+        controller.save().unwrap();
+        *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
+            id: "solo-run-1".into(),
+            name: "solo-llm".into(),
+            rank: 0,
+            spec_digest: Some(solo_pinned_digest),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(1),
+        });
+        controller
+            .update_from_api_with_timing(
+                &api_base,
+                UpdateOptions {
+                    cluster: None,
+                    nodes: vec!["spark-1".into()],
+                    version: None,
+                    stop: false,
+                    force: false,
+                    dry_run: true,
+                    config_memory_limit: None,
+                },
+                &defaults,
+                fast,
+            )
+            .unwrap();
+
+        // A saved group with a repeated candidate name fails before dry-run success or STOP.
+        let mut solo_repeat = solo_unpinned.clone();
+        solo_repeat.nodes = vec!["spark-1".into(), "spark-1".into()];
+        let solo_repeat_digest = solo_repeat.digest();
+        controller.orbit.save_group(solo_repeat);
+        controller.save().unwrap();
+        *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
+            id: "solo-run-1".into(),
+            name: "solo-llm".into(),
+            rank: 0,
+            spec_digest: Some(solo_repeat_digest),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(1),
+        });
+        for dry_run in [true, false] {
+            let err = controller
+                .update_from_api_with_timing(
+                    &api_base,
+                    UpdateOptions {
+                        cluster: None,
+                        nodes: vec!["spark-1".into()],
+                        version: None,
+                        stop: false,
+                        force: false,
+                        dry_run,
+                        config_memory_limit: None,
+                    },
+                    &defaults,
+                    fast,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("the node list names spark-1 twice"),
+                "dry_run={dry_run}: expected duplicate candidate name failure, got: {err}"
+            );
+        }
+        assert_eq!(updated_count.load(Ordering::SeqCst), 0);
+        assert!(stopped_groups.lock().unwrap().is_empty());
+
+        // A saved group naming a missing/unreachable explicit candidate fails before dry-run
+        // success or STOP so the running workload is not taken offline before a doomed relaunch.
+        let mut solo_missing = solo_unpinned;
+        solo_missing.nodes = vec!["spark-1".into(), "forgotten-node".into()];
+        let solo_missing_digest = solo_missing.digest();
+        controller.orbit.save_group(solo_missing);
+        controller.save().unwrap();
+        *running_groups[0].lock().unwrap() = Some(MockRunningGroup {
+            id: "solo-run-1".into(),
+            name: "solo-llm".into(),
+            rank: 0,
+            spec_digest: Some(solo_missing_digest),
+            owner: Some(owner_hex.clone()),
+            world_size: Some(1),
+        });
+        for dry_run in [true, false] {
+            let err = controller
+                .update_from_api_with_timing(
+                    &api_base,
+                    UpdateOptions {
+                        cluster: None,
+                        nodes: vec!["spark-1".into()],
+                        version: None,
+                        stop: false,
+                        force: false,
+                        dry_run,
+                        config_memory_limit: None,
+                    },
+                    &defaults,
+                    fast,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("the orbit file has no node named forgotten-node"),
+                "dry_run={dry_run}: expected missing explicit candidate failure, got: {err}"
+            );
+        }
+        assert_eq!(updated_count.load(Ordering::SeqCst), 0);
+        assert!(stopped_groups.lock().unwrap().is_empty());
+
+        controller.orbit.group.retain(|g| g.name != "solo-llm");
         controller.orbit.node.truncate(2);
         controller.save().unwrap();
 
