@@ -161,55 +161,6 @@ fn fraction_of(total: u64, fraction: f64) -> u64 {
     ((u128::from(total) * u128::from(mantissa)) >> shift) as u64
 }
 
-fn parse_memory_size(text: &str) -> Result<u64, ()> {
-    let end = text
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .ok_or(())?;
-    let (num, suffix) = text.split_at(end);
-    let (int_part, frac_part) = num.split_once('.').unwrap_or((num, ""));
-    if (int_part.is_empty() && frac_part.is_empty()) || frac_part.contains('.') {
-        return Err(());
-    }
-
-    let (&unit, tail) = suffix.trim().as_bytes().split_first().ok_or(())?;
-    if !tail.is_empty() && !tail.eq_ignore_ascii_case(b"B") && !tail.eq_ignore_ascii_case(b"iB") {
-        return Err(());
-    }
-    let shift = match unit.to_ascii_uppercase() {
-        b'B' if tail.is_empty() => 0,
-        b'K' => 10,
-        b'M' => 20,
-        b'G' => 30,
-        b'T' => 40,
-        _ => return Err(()),
-    };
-    if shift == 0 && num.contains('.') {
-        return Err(());
-    }
-    let int_val = if int_part.is_empty() {
-        0
-    } else {
-        int_part.parse::<u128>().map_err(|_| ())?
-    };
-    if int_val > u128::from(u64::MAX) >> shift {
-        return Err(());
-    }
-    let int_bytes = int_val << shift;
-
-    // Multiply from right to left. Only the carry reaches the whole-byte column.
-    let scale = 1u64 << shift;
-    let mut carry = 0u64;
-    for b in frac_part.bytes().rev() {
-        let v = u64::from(b - b'0') * scale + carry;
-        carry = v / 10;
-    }
-    let bytes = u64::try_from(int_bytes + u128::from(carry)).map_err(|_| ())?;
-    if bytes == 0 && num.bytes().any(|b| matches!(b, b'1'..=b'9')) {
-        return Err(());
-    }
-    Ok(bytes)
-}
-
 impl NumericMemoryLimit {
     fn validate_with(self, allow_zero: bool) -> crate::Result<()> {
         match self {
@@ -260,7 +211,10 @@ impl NumericMemoryLimit {
         };
         // Bare numbers are fractions. Byte sizes require a unit to avoid ambiguity at 1.
         if number.chars().any(|c| c.is_ascii_alphabetic()) {
-            let bytes = parse_memory_size(number).map_err(|_| invalid())?;
+            if number.starts_with(char::is_whitespace) {
+                return Err(invalid());
+            }
+            let bytes = crate::offload::parse_size_with_unit(number).map_err(|_| invalid())?;
             if bytes == 0 && !reserve && !allow_zero {
                 return Err(invalid());
             }
