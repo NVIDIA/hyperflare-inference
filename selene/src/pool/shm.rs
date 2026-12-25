@@ -82,12 +82,6 @@ fn validate_root_dir_mode(mode: u32, uid: u32, euid: u32) -> Result<()> {
             "{SHM_ROOT} is owned by uid {uid}, expected {euid}"
         )));
     }
-    if (mode & 0o022) != 0 && (mode & (libc::S_ISVTX as u32)) == 0 {
-        return Err(Error::new(format!(
-            "{SHM_ROOT} has unsafe mode {:o} (group/world writable without sticky bit)",
-            mode & 0o7777
-        )));
-    }
     Ok(())
 }
 
@@ -334,24 +328,25 @@ impl Region {
 
     /// The address of `[offset, offset + len)` if it lies inside the region.
     pub(crate) fn address(&self, offset: u64, len: u64) -> Option<usize> {
-        let end = offset.checked_add(len)?;
-        let offset = usize::try_from(offset).ok()?;
-        let len = usize::try_from(len).ok()?;
-        let end = usize::try_from(end).ok()?;
+        let end = usize::try_from(offset.checked_add(len)?).ok()?;
         if end > self.len {
             return None;
         }
-        let start = self.base.checked_add(offset)?;
-        let _ = start.checked_add(len)?;
-        Some(start)
+        self.base.checked_add(end)?;
+        Some(self.base + offset as usize)
     }
 
-    /// The bytes of a window the caller owns under the protocol.
-    pub(crate) fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
+    fn window(&self, offset: u64, len: u64) -> Option<(usize, usize)> {
         let len_usize = usize::try_from(len)
             .ok()
             .filter(|&n| n <= isize::MAX as usize)?;
         let address = self.address(offset, len)?;
+        Some((address, len_usize))
+    }
+
+    /// The bytes of a window the caller owns under the protocol.
+    pub(crate) fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        let (address, len_usize) = self.window(offset, len)?;
         Some(unsafe { std::slice::from_raw_parts(address as *const u8, len_usize) })
     }
 
@@ -359,10 +354,7 @@ impl Region {
     #[cfg(test)]
     #[allow(clippy::mut_from_ref)]
     pub(crate) fn bytes_mut(&self, offset: u64, len: u64) -> Option<&mut [u8]> {
-        let len_usize = usize::try_from(len)
-            .ok()
-            .filter(|&n| n <= isize::MAX as usize)?;
-        let address = self.address(offset, len)?;
+        let (address, len_usize) = self.window(offset, len)?;
         Some(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, len_usize) })
     }
 }
@@ -527,16 +519,18 @@ mod tests {
         let reg = libc::S_IFREG as u32;
         let euid = 1000u32;
 
-        // Root directory: euid non-group/world-writable or sticky root/euid allowed.
+        // Root directory: matches `selene-manager/src/local.rs` (euid-owned preserving
+        // existing mode such as 0o775/0o770 under umask 0002, or sticky root-owned 1777).
         assert!(validate_root_dir_mode(dir | 0o700, euid, euid).is_ok());
         assert!(validate_root_dir_mode(dir | 0o755, euid, euid).is_ok());
+        assert!(validate_root_dir_mode(dir | 0o775, euid, euid).is_ok());
+        assert!(validate_root_dir_mode(dir | 0o770, euid, euid).is_ok());
         assert!(validate_root_dir_mode(dir | 0o1777, euid, euid).is_ok());
         assert!(validate_root_dir_mode(dir | 0o1777, 0, euid).is_ok());
         assert!(validate_root_dir_mode(dir | 0o755, 0, euid).is_err());
+        assert!(validate_root_dir_mode(dir | 0o777, 0, euid).is_err());
         assert!(validate_root_dir_mode(dir | 0o1777, euid + 1, euid).is_err());
         assert!(validate_root_dir_mode(dir | 0o700, euid + 1, euid).is_err());
-        assert!(validate_root_dir_mode(dir | 0o770, euid, euid).is_err());
-        assert!(validate_root_dir_mode(dir | 0o702, euid, euid).is_err());
         assert!(validate_root_dir_mode(reg | 0o700, euid, euid).is_err());
 
         // Subdirectories: must be euid-owned directories without group/world write bits.
@@ -676,6 +670,11 @@ mod tests {
         );
         assert!(regions.get(wire::Region::Unspecified).is_none());
     }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
 
     #[test]
     fn region_anonymous_bounds_and_double_register_guards() {
