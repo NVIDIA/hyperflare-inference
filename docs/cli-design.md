@@ -1014,7 +1014,7 @@ fits the selected verification token capacity.
 
 ### 5.4 `flare doctor`
 
-Checks Linux TP readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
+Checks Linux host preflight readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
@@ -1034,6 +1034,21 @@ via NVML without creating a CUDA context:
   direct vs 1500 ring/switched). Applies the host's `[roce] devices` as serving
   does, naming the active devices it excludes and warning on a listed device
   serving cannot use, and states the `[roce] traffic_class` of the queue pairs.
+- **Linux Transparent Hugepages (`host.thp`)** (runs on all Linux hosts,
+  independent of GPU count or interconnect; omitted when
+  `/sys/kernel/mm/transparent_hugepage` is absent): reads `enabled`, `defrag`,
+  and `hpage_pmd_size` (validated against the kernel base page size with
+  2/32/512 MiB fallback for 4/16/64 KiB pages when `hpage_pmd_size` is absent)
+  and, on large-PMD hosts (`> 2 MiB`), `hugepages-2048kB/enabled` and
+  `hugepages-{pmd_kb}kB/enabled`. Reports `unverified` when `enabled`/`defrag`
+  cannot be read or `hpage_pmd_size` is invalid; `warn` (never `fail`) when
+  THP is disabled or unrecognized, when synchronous defrag prevents parallel
+  non-blocking `MappedHost` pre-faulting, when a large-PMD host uses `defer` or
+  `defer+madvise` (waking `kcompactd`), or when a large-PMD host with per-size
+  mTHP sysfs has `hugepages-2048kB` inactive for the active `MADV_HUGEPAGE`
+  policy; and `pass` otherwise. Warnings include a host-wide
+  `/etc/tmpfiles.d/flare-thp.conf` remediation (including `hugepages-2048kB`
+  only when per-size mTHP sysfs is present on a large-PMD host).
 - **Output.** JSON statuses `pass`, `fail`, `warn`, `unverified`,
   `not_applicable`; only `fail` exits nonzero. Non-Linux hosts report
   `not_applicable` and exit 0.

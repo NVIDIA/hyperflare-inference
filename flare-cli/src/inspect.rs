@@ -871,8 +871,21 @@ impl Canvas {
         self.out.push_str("\n\n");
     }
 
-    /// Lines of at most `width` characters, broken at spaces where there are any.
+    /// Lines of at most `width` characters, preserving explicit newlines and breaking at spaces
+    /// where there are any.
     fn wrap(value: &str, width: usize) -> Vec<String> {
+        if !value.contains('\n') {
+            return Self::wrap_line(value, width);
+        }
+        let mut lines = Vec::new();
+        for segment in value.split('\n') {
+            lines.extend(Self::wrap_line(segment, width));
+        }
+        lines
+    }
+
+    /// Wrap a single logical line (containing no `'\n'`) to at most `width` characters.
+    fn wrap_line(value: &str, width: usize) -> Vec<String> {
         let width = width.max(1);
         let leading = value.bytes().take_while(|&b| b == b' ').count();
         if leading == value.len() {

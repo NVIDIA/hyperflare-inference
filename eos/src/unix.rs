@@ -100,29 +100,17 @@ pub fn lower_priority(nice: i32) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const POPULATE_CHUNK_BYTES: usize = 64 << 20;
 
+use crate::thp::{
+    ThpDefrag, ThpEnabled, is_kernel_default_opportunistic, parse_active_sysfs_token,
+    parse_thp_defrag, parse_thp_enabled, read_hpage_pmd_size_under,
+    should_advise_hugepage_nonblocking, thp_defrag_nonblocking, validate_hpage_pmd_size,
+};
+#[cfg(test)]
+use crate::thp::{default_hpage_pmd_size, parse_hpage_pmd_size};
+
 /// Upper bound on adaptive hugepage chunk size (unless the kernel PMD size is larger).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ADAPTIVE_MAX_CHUNK_BYTES: usize = 16 << 20;
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThpEnabled {
-    Always,
-    Madvise,
-    Never,
-    Unknown,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThpDefrag {
-    Always,
-    Defer,
-    DeferPlusMadvise,
-    Madvise,
-    Never,
-    Unknown,
-}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,84 +182,13 @@ impl Drop for MappingGuard {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_active_sysfs_token(contents: &str) -> Option<&str> {
-    contents
-        .split_whitespace()
-        .find_map(|token| token.strip_prefix('[')?.strip_suffix(']'))
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_thp_enabled(contents: &str) -> ThpEnabled {
-    match parse_active_sysfs_token(contents) {
-        Some("always") => ThpEnabled::Always,
-        Some("madvise") => ThpEnabled::Madvise,
-        Some("never") => ThpEnabled::Never,
-        _ => ThpEnabled::Unknown,
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_thp_shmem_denied(contents: &str) -> bool {
     parse_active_sysfs_token(contents) == Some("deny")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn thp_defrag_nonblocking(defrag: ThpDefrag) -> bool {
-    matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn should_advise_hugepage_nonblocking(enabled: ThpEnabled, defrag: ThpDefrag) -> bool {
-    // Conservatively require known `always` or `madvise` (failing closed on `Unknown`),
-    // unlike `select_population_mode` which falls back eagerly when sysfs is unrecognized.
-    matches!(enabled, ThpEnabled::Always | ThpEnabled::Madvise) && thp_defrag_nonblocking(defrag)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn should_advise_shared_hugepage_nonblocking(shmem_denied: bool, defrag: ThpDefrag) -> bool {
     !shmem_denied && thp_defrag_nonblocking(defrag)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_thp_defrag(contents: &str) -> ThpDefrag {
-    match parse_active_sysfs_token(contents) {
-        Some("always") => ThpDefrag::Always,
-        Some("defer") => ThpDefrag::Defer,
-        Some("defer+madvise") => ThpDefrag::DeferPlusMadvise,
-        Some("madvise") => ThpDefrag::Madvise,
-        Some("never") => ThpDefrag::Never,
-        _ => ThpDefrag::Unknown,
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn validate_hpage_pmd_size(hpage_pmd_size: usize, base_page_size: usize) -> Option<usize> {
-    if base_page_size.is_power_of_two()
-        && hpage_pmd_size.is_power_of_two()
-        && hpage_pmd_size > base_page_size
-    {
-        Some(hpage_pmd_size)
-    } else {
-        None
-    }
-}
-
-/// Derive the default Linux PMD hugepage size from the base page size when
-/// `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` is unreadable:
-/// 2 MiB on 4 KiB kernels, 32 MiB on 16 KiB kernels, and 512 MiB on 64 KiB kernels.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn default_hpage_pmd_size(base_page_size: usize) -> Option<usize> {
-    if !base_page_size.is_power_of_two() || base_page_size < 8 {
-        return None;
-    }
-    let derived = (base_page_size / 8).checked_mul(base_page_size)?;
-    validate_hpage_pmd_size(derived, base_page_size)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_hpage_pmd_size(contents: &str, base_page_size: usize) -> Option<usize> {
-    let parsed = contents.trim().parse::<usize>().ok()?;
-    validate_hpage_pmd_size(parsed, base_page_size)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -286,9 +203,7 @@ fn select_population_mode(
     if thp_defrag_nonblocking(defrag) {
         return PopulationMode::EagerHugepage;
     }
-    if enabled == ThpEnabled::Always
-        && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise)
-    {
+    if is_kernel_default_opportunistic(enabled, defrag) {
         return PopulationMode::KernelDefaultOpportunistic;
     }
     let fallback_needs_nohugepage = matches!(enabled, ThpEnabled::Always | ThpEnabled::Unknown)
@@ -475,10 +390,10 @@ fn classify_chunk_elapsed(elapsed: Duration, chunk_bytes: usize) -> ChunkStallCh
 
 #[cfg(target_os = "linux")]
 fn read_hpage_pmd_size(base_page_size: usize) -> Option<usize> {
-    match std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") {
-        Ok(contents) => parse_hpage_pmd_size(&contents, base_page_size),
-        Err(_) => default_hpage_pmd_size(base_page_size),
-    }
+    read_hpage_pmd_size_under(
+        Path::new("/sys/kernel/mm/transparent_hugepage"),
+        base_page_size,
+    )
 }
 
 #[cfg(target_os = "linux")]

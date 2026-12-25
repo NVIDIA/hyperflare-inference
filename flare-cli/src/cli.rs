@@ -55,7 +55,7 @@ pub enum Command {
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
     Inspect(Inspect),
-    /// Check Linux host readiness for PCIe and DGX Spark tensor-parallel serving.
+    /// Check Linux host readiness for PCIe/Spark tensor-parallel and transparent hugepage serving.
     Doctor(Doctor),
     #[command(hide = true)]
     HardwareRevision {
