@@ -1191,6 +1191,895 @@ fn send_session_error(
     }));
 }
 
+mod worker_startup {
+    use super::*;
+    use Reply::*;
+    use tonic::Code;
+
+    const PREFIX_ERROR: &str = "exact continuation prefix violated";
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Refuse(&'static str),
+        WaitSignalThenRefuse(&'static str),
+        SignalAndRefuse(&'static str),
+        Grpc(Code),
+        StreamStatus(Code),
+        CloseStream,
+        FailAfterStart,
+        ReadThenFail,
+        Finish,
+        WriteThenFinish,
+        SteerBeforeStartThenRefuse,
+        SteerDrainStartedThenRefuse,
+        StartedSteerThenRefuse,
+        StartedLoopThenRefuse,
+    }
+
+    type Call = (&'static str, &'static str, Reply);
+
+    struct State {
+        store: BoundedMockStore,
+        trunk: Vec<String>,
+        workers: Vec<String>,
+    }
+
+    struct Service {
+        rounds: Vec<Vec<Call>>,
+        raw_calls: Vec<(&'static str, &'static str, &'static str)>,
+        state: Arc<Mutex<State>>,
+        steer: SteerChannel,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[tonic::async_trait]
+    impl ContinuationService for Service {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = self.state.lock().unwrap().store.put("root");
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            if !self.state.lock().unwrap().store.get(&id) {
+                return Err(Status::not_found(id));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: self.state.lock().unwrap().store.delete(&id),
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("no shell calls"))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let event = inbound.message().await?.and_then(|msg| msg.event);
+            let Some(session_client_event::Event::Start(start)) = event else {
+                return Err(Status::invalid_argument("expected StartTurn"));
+            };
+            let (tx, rx) = mpsc::channel(16);
+            let mut st = self.state.lock().unwrap();
+            if !st.store.get(&start.parent_continuation_id) {
+                return Err(Status::not_found("missing parent"));
+            }
+            if !start.ephemeral_prefix_cache {
+                st.trunk.push(extract_delta_text(&start));
+                let round_idx = st.trunk.len() - 1;
+                let id = st.store.put("trunk");
+                if let Some(round_calls) = self.rounds.get(round_idx) {
+                    let mut calls: Vec<(u32, &str, &str, String)> = round_calls
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(id, name, _))| {
+                            let args = if name == "modify" {
+                                json!({"task": id})
+                            } else {
+                                json!({"question": id})
+                            };
+                            (i as u32, id, name, args.to_string())
+                        })
+                        .collect();
+                    if round_idx == 0 {
+                        let base = calls.len() as u32;
+                        for (offset, &(id, name, raw_args)) in self.raw_calls.iter().enumerate() {
+                            calls.push((base + offset as u32, id, name, raw_args.to_owned()));
+                        }
+                    }
+                    send_tool_call_turn(&tx, &id, calls, 120);
+                } else {
+                    // Return a plain answer on follow-up trunk rounds so tests can observe recovery.
+                    send_text_turn(&tx, &id, "Recovered", 180);
+                }
+            } else {
+                let call_id = active_fork_call_id(&start);
+                let reply = if start.parent_continuation_id.starts_with("read-") {
+                    Refuse("failed_precondition")
+                } else if start.parent_continuation_id.starts_with("write-") {
+                    Finish
+                } else if let Some(id) = &call_id {
+                    self.rounds
+                        .iter()
+                        .flatten()
+                        .find(|call| call.0 == id)
+                        .unwrap()
+                        .2
+                } else {
+                    self.rounds[0][0].2 // A standalone probe or side question has no trunk tool call.
+                };
+                st.workers.push(call_id.unwrap_or_default());
+                let worker_attempt = st.workers.len();
+                match reply {
+                    Refuse(code) => send_session_error(&tx, code, PREFIX_ERROR.into()),
+                    WaitSignalThenRefuse(code) => {
+                        let tx = tx.clone();
+                        let notified = self.gate.clone().notified_owned();
+                        tokio::spawn(async move {
+                            notified.await;
+                            send_session_error(&tx, code, PREFIX_ERROR.into());
+                        });
+                    }
+                    SignalAndRefuse(code) => {
+                        send_session_error(&tx, code, PREFIX_ERROR.into());
+                        self.gate.notify_one();
+                    }
+                    Grpc(code) => return Err(Status::new(code, PREFIX_ERROR)),
+                    StreamStatus(code) => {
+                        tx.try_send(Err(Status::new(code, PREFIX_ERROR))).unwrap()
+                    }
+                    CloseStream => {}
+                    FailAfterStart => {
+                        tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(
+                                TurnStarted::default(),
+                            )),
+                        }))
+                        .unwrap();
+                        send_session_error(
+                            &tx,
+                            "invalid_argument",
+                            "required tool choice was not satisfied".into(),
+                        );
+                    }
+                    ReadThenFail => send_tool_call_turn(
+                        &tx,
+                        &st.store.put("read"),
+                        vec![(0, "r", "read", json!({"path": "lib.rs"}).to_string())],
+                        130,
+                    ),
+                    WriteThenFinish => send_tool_call_turn(
+                        &tx,
+                        &st.store.put("write"),
+                        vec![(
+                            0,
+                            "w",
+                            "write",
+                            json!({"path": "result.txt", "content": "accepted"}).to_string(),
+                        )],
+                        130,
+                    ),
+                    Finish => send_finish_turn(
+                        &tx,
+                        &st.store.put("worker"),
+                        json!({"success": true, "summary": "Worker finished", "pins": []}),
+                        140,
+                    ),
+                    SteerBeforeStartThenRefuse if worker_attempt == 1 => {
+                        self.steer.push("Check the error path".into());
+                        // Hold the stream open until the client sends CancelTurn for the steer.
+                        tokio::spawn(async move {
+                            let _keep_tx = tx;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                inbound.message(),
+                            )
+                            .await;
+                        });
+                    }
+                    SteerDrainStartedThenRefuse if worker_attempt == 1 => {
+                        self.steer.push("Check the error path".into());
+                        // Emit `Started` only after CancelTurn arrives so it lands in the steer drain.
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                inbound.message(),
+                            )
+                            .await;
+                            let _ = tx
+                                .send(Ok(SessionServerEvent {
+                                    sequence: 1,
+                                    event: Some(session_server_event::Event::Started(
+                                        TurnStarted::default(),
+                                    )),
+                                }))
+                                .await;
+                        });
+                    }
+                    StartedSteerThenRefuse if worker_attempt == 1 => {
+                        tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(
+                                TurnStarted::default(),
+                            )),
+                        }))
+                        .unwrap();
+                        tx.try_send(Ok(SessionServerEvent {
+                            sequence: 2,
+                            event: Some(session_server_event::Event::ReasoningDelta(
+                                ReasoningDelta {
+                                    text: "Inspecting files".into(),
+                                },
+                            )),
+                        }))
+                        .unwrap();
+                        tokio::spawn(async move {
+                            let _keep_tx = tx;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                inbound.message(),
+                            )
+                            .await;
+                        });
+                    }
+                    StartedLoopThenRefuse if worker_attempt == 1 => {
+                        tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(
+                                TurnStarted::default(),
+                            )),
+                        }))
+                        .unwrap();
+                        tx.try_send(Ok(SessionServerEvent {
+                            sequence: 2,
+                            event: Some(session_server_event::Event::ReasoningDelta(
+                                ReasoningDelta {
+                                    text: "Check the same continuation prefix for every worker. "
+                                        .repeat(5),
+                                },
+                            )),
+                        }))
+                        .unwrap();
+                        tokio::spawn(async move {
+                            let _keep_tx = tx;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                inbound.message(),
+                            )
+                            .await;
+                        });
+                    }
+                    SteerBeforeStartThenRefuse
+                    | SteerDrainStartedThenRefuse
+                    | StartedSteerThenRefuse
+                    | StartedLoopThenRefuse => {
+                        send_session_error(&tx, "failed_precondition", PREFIX_ERROR.into());
+                    }
+                }
+            }
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    struct Fixture {
+        session: AgentSession,
+        root: String,
+        state: Arc<Mutex<State>>,
+        events: Vec<AgentEvent>,
+        steer: SteerChannel,
+        server: tokio::task::JoinHandle<()>,
+        _dir: TempDir,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Fixture {
+        async fn new(calls: Vec<Call>) -> Self {
+            Self::with_rounds(vec![calls], Vec::new(), false).await
+        }
+
+        async fn with_rounds(
+            rounds: Vec<Vec<Call>>,
+            raw_calls: Vec<(&'static str, &'static str, &'static str)>,
+            init_git: bool,
+        ) -> Self {
+            let dir = TempDir::new().unwrap();
+            let repo = dir.path().join("repo");
+            fs::create_dir(&repo).unwrap();
+            fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+            if init_git {
+                let run_git = |args: &[&str]| {
+                    let status = std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(&repo)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "git {args:?} failed");
+                };
+                run_git(&["init", "-q"]);
+                run_git(&["config", "user.name", "Test"]);
+                run_git(&["config", "user.email", "test@example.com"]);
+                run_git(&["add", "lib.rs"]);
+                run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
+            }
+            let mut cfg = HarnessConfig::new(repo);
+            cfg.session_store_dir = Some(dir.path().join("sessions"));
+            cfg.allow_unsafe = true;
+            let state = Arc::new(Mutex::new(State {
+                store: BoundedMockStore::new(16),
+                trunk: Vec::new(),
+                workers: Vec::new(),
+            }));
+            let steer = SteerChannel::new();
+            let (_, client, server) = spawn_mock_service(Service {
+                rounds,
+                raw_calls,
+                state: state.clone(),
+                steer: steer.clone(),
+                gate: Arc::new(tokio::sync::Notify::new()),
+            })
+            .await;
+            let session = AgentSession::connect_with_client(cfg, client)
+                .await
+                .unwrap();
+            Self {
+                root: session.continuation_id().to_owned(),
+                session,
+                state,
+                events: Vec::new(),
+                steer,
+                server,
+                _dir: dir,
+            }
+        }
+
+        async fn turn(&mut self) -> Result<TurnResult, HarnessError> {
+            let (_tx, rx) = watch::channel(false);
+            self.session
+                .run_turn(
+                    "Inspect lib.rs",
+                    AnswerFormat::None,
+                    rx,
+                    |event| self.events.push(event),
+                    &AutoAllowApproval,
+                )
+                .await
+        }
+
+        fn assert_aborted(&self, kind: ForkKind, count: usize) {
+            let st = self.state.lock().unwrap();
+            assert_eq!(
+                st.trunk.len(),
+                1,
+                "refusal reached the model: {:?}",
+                st.trunk
+            );
+            assert_eq!(st.store.live_ids(), [self.root.clone()]);
+            assert_eq!(self.session.continuation_id(), self.root);
+            assert!(self.session.checkpoints().is_empty());
+            assert!(self.session.session_record().transcript_fallback.is_empty());
+            let live = self.session.live_trunk.lock().unwrap();
+            assert_eq!(live.anchor.continuation_id, self.root);
+            assert!(live.anchor.pending_tool_calls.is_empty());
+            assert!(live.pins.is_empty() && live.deferred_deletes.is_empty());
+
+            let mut ui = tui::TuiState::new(
+                self.session.capabilities(),
+                self.session.repo_root(),
+                self.session.session_id().to_owned(),
+                self.root.clone(),
+            );
+            let mut started = None;
+            let mut completed = 0;
+            for event in &self.events {
+                match event {
+                    AgentEvent::ForkStarted { fork_id, .. } => {
+                        assert!(started.replace(fork_id).is_none());
+                    }
+                    AgentEvent::ForkCompleted {
+                        fork_id,
+                        kind: actual,
+                        succeeded,
+                        total,
+                        summary,
+                        ..
+                    } => {
+                        assert_eq!(started, Some(fork_id));
+                        assert_eq!((*actual, *succeeded, *total), (kind, 0, count));
+                        assert!(summary.contains("refused"));
+                        completed += 1;
+                    }
+                    _ => {}
+                }
+                ui.apply_agent_event(event.clone());
+            }
+            assert_eq!(completed, 1);
+            assert!(!ui.has_running_worker_fork());
+            assert_eq!(ui.continuation_id, self.root);
+            ui.transcript_window_rows = 0;
+            ui.take_commit(120);
+            assert_eq!(
+                ui.committed_items,
+                ui.transcript.len(),
+                "unsettled tool card"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_scout_ends_the_turn_before_modify() {
+        for mut calls in [vec![], vec![("edit", "modify", WriteThenFinish)]] {
+            calls.insert(0, ("lookup", "scout", Refuse("failed_precondition")));
+            let card_count = calls.len();
+            let mut f = Fixture::new(calls).await;
+            assert!(
+                matches!(f.turn().await, Err(HarnessError::Session { code, message })
+                if code == "failed_precondition" && message == PREFIX_ERROR)
+            );
+            f.assert_aborted(ForkKind::Scout, 1);
+            assert_eq!(f.state.lock().unwrap().workers, ["lookup"]);
+            let cards: Vec<_> = f
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ToolResult { card } => Some(card),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards.len(), card_count);
+            assert!(cards.iter().all(|card| card.is_error));
+            assert!(cards[0].content.contains(PREFIX_ERROR));
+            if let Some(skipped) = cards.get(1) {
+                assert_eq!(skipped.call_id, "edit");
+                assert!(skipped.summary.contains("Skipped"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_modifications_discard_every_overlay() {
+        struct TrackedBackend {
+            inner: Arc<dyn WorkspaceBackend>,
+            paths: Mutex<Vec<PathBuf>>,
+        }
+        impl WorkspaceBackend for TrackedBackend {
+            fn kind(&self) -> BackendKind {
+                self.inner.kind()
+            }
+
+            fn create_branch(
+                &self,
+                repo: &Path,
+                index: u32,
+            ) -> Result<BranchWorkspace, WorkspaceError> {
+                let ws = self.inner.create_branch(repo, index)?;
+                fs::write(ws.upper_dir().join("lib.rs"), "uncommitted\n")?;
+                self.paths.lock().unwrap().push(ws.upper_dir().to_owned());
+                Ok(ws)
+            }
+        }
+
+        let mut f = Fixture::new(vec![
+            ("one", "modify", Refuse("invalid_argument")),
+            ("two", "modify", Refuse("invalid_argument")),
+        ])
+        .await;
+        let backend = Arc::new(TrackedBackend {
+            inner: f.session.workspace_backend.clone(),
+            paths: Mutex::new(Vec::new()),
+        });
+        f.session.workspace_backend = backend.clone();
+        assert!(
+            matches!(f.turn().await, Err(HarnessError::Session { code, .. })
+            if code == "invalid_argument")
+        );
+        f.assert_aborted(ForkKind::Modify, 2);
+        let paths = backend.paths.lock().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|path| !path.exists()));
+        assert_eq!(
+            fs::read_to_string(f.session.repo_root().join("lib.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonfatal_worker_failures_reach_the_trunk_as_tool_errors() {
+        for (reply, detail) in [
+            (Refuse("unavailable"), "unavailable"),
+            (Refuse("resource_exhausted"), "resource_exhausted"),
+            (Refuse("deadline_exceeded"), "deadline_exceeded"),
+            (Refuse("aborted"), "aborted"),
+            (Refuse("internal"), "internal"),
+            (Refuse("not_found"), "not_found"),
+            (Grpc(Code::Unavailable), PREFIX_ERROR),
+            (Grpc(Code::NotFound), PREFIX_ERROR),
+            (StreamStatus(Code::ResourceExhausted), PREFIX_ERROR),
+            (CloseStream, "stream ended"),
+            (FailAfterStart, "required tool choice was not satisfied"),
+        ] {
+            let mut f = Fixture::new(vec![("lookup", "scout", reply)]).await;
+            let turn = f.turn().await.unwrap();
+            assert_eq!(turn.text, "Recovered");
+            assert!(turn.tool_cards[0].is_error);
+            let st = f.state.lock().unwrap();
+            assert_eq!(st.trunk.len(), 2);
+            assert!(st.trunk[1].contains("[tool:lookup:scout err=true]"));
+            assert!(st.trunk[1].contains("worker error:") && st.trunk[1].contains(detail));
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_after_a_completed_round_retires_the_worker_and_returns_control() {
+        let mut f = Fixture::new(vec![("lookup", "scout", ReadThenFail)]).await;
+        let turn = f.turn().await.unwrap();
+        assert_eq!(turn.text, "Recovered");
+        assert!(turn.tool_cards[0].is_error);
+        let st = f.state.lock().unwrap();
+        assert_eq!(st.workers.len(), 2);
+        assert!(st.trunk[1].contains("worker error: server session error (failed_precondition)"));
+        assert!(
+            st.store
+                .deleted_ids
+                .iter()
+                .any(|id| id.starts_with("read-"))
+        );
+        assert_eq!(st.store.live_ids(), [f.root.clone(), turn.continuation_id]);
+    }
+
+    #[tokio::test]
+    async fn parallel_refusals_require_unanimity_not_zero_successes() {
+        for (tool, sibling, success) in [
+            ("scout", Finish, true),
+            ("scout", Refuse("unavailable"), false),
+            ("modify", WriteThenFinish, true),
+        ] {
+            let mut f = Fixture::new(vec![
+                ("rejected", tool, Refuse("invalid_argument")),
+                ("sibling", tool, sibling),
+            ])
+            .await;
+            let turn = f.turn().await.unwrap();
+            assert_eq!(turn.text, "Recovered");
+            assert_eq!(turn.tool_cards.len(), 2);
+            assert!(turn.tool_cards[0].is_error);
+            assert_eq!(turn.tool_cards[1].is_error, !success);
+            let st = f.state.lock().unwrap();
+            assert!(st.trunk[1].contains("worker error: server session error (invalid_argument)"));
+            assert!(st.trunk[1].contains(if success {
+                "Worker finished"
+            } else {
+                "unavailable"
+            }));
+            if tool == "modify" {
+                assert_eq!(
+                    fs::read_to_string(f.session.repo_root().join("result.txt")).unwrap(),
+                    "accepted"
+                );
+            }
+        }
+
+        let mut f = Fixture::new(vec![
+            ("a", "scout", Refuse("failed_precondition")),
+            ("b", "scout", Refuse("failed_precondition")),
+        ])
+        .await;
+        assert!(
+            matches!(f.turn().await, Err(HarnessError::Session { code, .. })
+            if code == "failed_precondition")
+        );
+        f.assert_aborted(ForkKind::Scout, 2);
+        assert_eq!(f.state.lock().unwrap().workers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refused_audit_preserves_scout_results_and_skips_modifications() {
+        let mut f = Fixture::new(vec![
+            ("lookup", "scout", Finish),
+            ("review", "audit", Refuse("context_length_exceeded")),
+            ("edit", "modify", WriteThenFinish),
+        ])
+        .await;
+        assert!(
+            matches!(f.turn().await, Err(HarnessError::Session { code, .. })
+            if code == "context_length_exceeded")
+        );
+        let st = f.state.lock().unwrap();
+        assert_eq!(st.trunk.len(), 1);
+        assert_eq!(st.workers, ["lookup", "review"]);
+        assert_eq!(st.store.live_ids(), [f.root.clone()]);
+        let cards: Vec<_> = f
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { card } => Some((card.call_id.as_str(), card.is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards, [("lookup", false), ("review", true), ("edit", true)]);
+    }
+
+    #[tokio::test]
+    async fn audit_preserves_grpc_status_on_open_and_in_the_stream() {
+        for code in [
+            Code::FailedPrecondition,
+            Code::InvalidArgument,
+            Code::PermissionDenied,
+            Code::Unauthenticated,
+            Code::Unimplemented,
+            Code::OutOfRange,
+        ] {
+            for reply in [Grpc(code), StreamStatus(code)] {
+                let mut f = Fixture::new(vec![("review", "audit", reply)]).await;
+                assert!(
+                    matches!(f.turn().await, Err(HarnessError::Client(ClientError::Grpc(status)))
+                    if status.code() == code && status.message() == PREFIX_ERROR)
+                );
+                f.assert_aborted(ForkKind::Audit, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_before_start_still_counts_as_startup_refusal() {
+        let mut f = Fixture::new(vec![("lookup", "scout", SteerBeforeStartThenRefuse)]).await;
+        let (_tx, rx) = watch::channel(false);
+        let result = f
+            .session
+            .run_turn_steerable(
+                "Inspect lib.rs",
+                AnswerFormat::None,
+                rx,
+                Some(f.steer.clone()),
+                |event| f.events.push(event),
+                &AutoAllowApproval,
+            )
+            .await;
+        assert!(matches!(result, Err(HarnessError::Session { code, .. })
+            if code == "failed_precondition"));
+        f.assert_aborted(ForkKind::Scout, 1);
+        assert_eq!(f.state.lock().unwrap().workers.len(), 2);
+        assert!(
+            f.events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::WorkerSteered { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_after_admitted_attempt_is_interrupted_recovers_as_tool_error() {
+        for reply in [StartedSteerThenRefuse, StartedLoopThenRefuse] {
+            let mut f = Fixture::new(vec![("lookup", "scout", reply)]).await;
+            let (_tx, rx) = watch::channel(false);
+            let steer_for_cb = f.steer.clone();
+            let mut steer_sent = false;
+            let turn = f
+                .session
+                .run_turn_steerable(
+                    "Inspect lib.rs",
+                    AnswerFormat::None,
+                    rx,
+                    Some(f.steer.clone()),
+                    |event| {
+                        if matches!(reply, StartedSteerThenRefuse)
+                            && !steer_sent
+                            && matches!(event, AgentEvent::WorkerReasoning { .. })
+                        {
+                            steer_sent = true;
+                            steer_for_cb.push("Check the error path".into());
+                        }
+                        f.events.push(event);
+                    },
+                    &AutoAllowApproval,
+                )
+                .await
+                .unwrap();
+            assert_eq!(turn.text, "Recovered");
+            assert!(turn.tool_cards[0].is_error);
+            let st = f.state.lock().unwrap();
+            assert_eq!(st.trunk.len(), 2);
+            assert_eq!(st.workers.len(), 2);
+            assert!(st.trunk[1].contains("worker error: server session error (failed_precondition)"));
+            assert!(f.events.iter().any(|event| matches!(
+                (reply, event),
+                (StartedSteerThenRefuse, AgentEvent::WorkerSteered { .. })
+                    | (StartedLoopThenRefuse, AgentEvent::LoopBroken { .. })
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_drain_observes_started_before_refused_retry() {
+        let mut f = Fixture::new(vec![("lookup", "scout", SteerDrainStartedThenRefuse)]).await;
+        let (_tx, rx) = watch::channel(false);
+        let turn = f
+            .session
+            .run_turn_steerable(
+                "Inspect lib.rs",
+                AnswerFormat::None,
+                rx,
+                Some(f.steer.clone()),
+                |event| f.events.push(event),
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.text, "Recovered");
+        assert!(turn.tool_cards[0].is_error);
+        let st = f.state.lock().unwrap();
+        assert_eq!(st.trunk.len(), 2);
+        assert_eq!(st.workers.len(), 2);
+        assert!(st.trunk[1].contains("worker error: server session error (failed_precondition)"));
+        assert!(
+            f.events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::WorkerSteered { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn unanimous_refusal_reports_first_call_in_dispatch_order() {
+        let mut f = Fixture::new(vec![
+            ("first", "scout", WaitSignalThenRefuse("failed_precondition")),
+            ("second", "scout", SignalAndRefuse("invalid_argument")),
+        ])
+        .await;
+        assert!(
+            matches!(f.turn().await, Err(HarnessError::Session { code, .. })
+            if code == "failed_precondition")
+        );
+        f.assert_aborted(ForkKind::Scout, 2);
+        assert_eq!(f.state.lock().unwrap().workers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_modify_args_keeps_its_card_when_sibling_modify_is_refused() {
+        let mut f = Fixture::with_rounds(
+            vec![vec![("valid", "modify", Refuse("invalid_argument"))]],
+            vec![("bad", "modify", "{}")],
+            false,
+        )
+        .await;
+        assert!(
+            matches!(f.turn().await, Err(HarnessError::Session { code, .. })
+            if code == "invalid_argument")
+        );
+        f.assert_aborted(ForkKind::Modify, 1);
+        let cards: Vec<_> = f
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { card } => {
+                    Some((card.call_id.as_str(), card.summary.as_str(), card.is_error))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cards,
+            [
+                ("valid", "Batch failed", true),
+                ("bad", "Modify (invalid args)", true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn round_two_refusal_after_merged_edit_preserves_checkpoint_for_rewind() {
+        let mut f = Fixture::with_rounds(
+            vec![
+                vec![("edit", "modify", WriteThenFinish)],
+                vec![("lookup", "scout", Refuse("failed_precondition"))],
+            ],
+            Vec::new(),
+            true,
+        )
+        .await;
+        assert!(
+            matches!(f.turn().await, Err(HarnessError::Session { code, .. })
+            if code == "failed_precondition")
+        );
+        assert_eq!(
+            fs::read_to_string(f.session.repo_root().join("result.txt")).unwrap(),
+            "accepted"
+        );
+        assert_eq!(f.session.continuation_id(), f.root);
+        assert_eq!(f.session.checkpoints().len(), 1);
+        assert!(f.session.session_record().transcript_fallback.is_empty());
+        let st = f.state.lock().unwrap();
+        assert_eq!(st.trunk.len(), 2);
+        assert_eq!(st.store.live_ids(), [f.root.clone()]);
+    }
+
+    #[tokio::test]
+    async fn probe_preserves_the_server_code_and_parent_on_refusal() {
+        let mut f = Fixture::new(vec![("lookup", "scout", Refuse("Unauthenticated"))]).await;
+        let (_tx, rx) = watch::channel(false);
+        let result = f
+            .session
+            .run_probe("Inspect lib.rs", rx, &AutoAllowApproval)
+            .await;
+        assert!(
+            matches!(result, Err(HarnessError::Session { code, .. }) if code == "Unauthenticated")
+        );
+        assert_eq!(f.state.lock().unwrap().store.live_ids(), [f.root.clone()]);
+        assert_eq!(f.session.continuation_id(), f.root);
+    }
+
+    #[tokio::test]
+    async fn side_question_refusal_releases_the_pin_without_changing_the_session() {
+        let mut f = Fixture::new(vec![("question", "scout", Refuse("PERMISSION_DENIED"))]).await;
+        let (_tx, rx) = watch::channel(false);
+        let result = f
+            .session
+            .btw_handle()
+            .run_btw(
+                "Inspect lib.rs",
+                rx,
+                None,
+                |event| f.events.push(event),
+                &AutoAllowApproval,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(HarnessError::Session { code, .. }) if code == "PERMISSION_DENIED")
+        );
+        assert!(f.session.live_trunk.lock().unwrap().pins.is_empty());
+        assert_eq!(f.session.continuation_id(), f.root);
+        assert!(matches!(
+            f.events.last(),
+            Some(AgentEvent::ForkCompleted {
+                succeeded: 0,
+                total: 1,
+                ..
+            })
+        ));
+        assert!(f.state.lock().unwrap().trunk.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_and_shell_appends() {
     struct State {
