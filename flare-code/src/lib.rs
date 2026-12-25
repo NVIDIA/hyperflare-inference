@@ -1099,45 +1099,15 @@ impl BtwHandle {
         }
         drop(workspace);
 
-        let (success, summary, raw_pins, raw_image_pins, deleted) = match outcome {
-            WorkerRunOutcome::Finished(done) => (
-                done.ret.success,
-                done.ret.summary,
-                done.ret.pins,
-                done.ret.image_pins,
-                done.deleted_continuations,
-            ),
-            WorkerRunOutcome::Cancelled {
-                deleted_continuations,
-            } => (
-                false,
-                "cancelled".to_owned(),
-                Vec::new(),
-                Vec::new(),
-                deleted_continuations,
-            ),
-            WorkerRunOutcome::TerminatedByUser {
-                deleted_continuations,
-                ..
-            } => (
-                false,
-                "Worker terminated by user before completion.".to_owned(),
-                Vec::new(),
-                Vec::new(),
-                deleted_continuations,
-            ),
-            WorkerRunOutcome::Failed {
-                message,
-                deleted_continuations,
-                ..
-            } => (
-                false,
-                format!("worker error: {message}"),
-                Vec::new(),
-                Vec::new(),
-                deleted_continuations,
-            ),
-        };
+        let mut batch = WorkerBatch::default();
+        let WorkerFinished {
+            ret: WorkerReturn { success, summary, pins: raw_pins, image_pins: raw_image_pins },
+            deleted_continuations: deleted,
+            ..
+        } = batch.record(0, outcome);
+        if !*cancel_rx.borrow() {
+            batch.check_startup(&fork_id, ForkKind::Scout, 1, on_event)?;
+        }
         let hydrated = hydrate_pins(&self.repo_root, &raw_pins);
         let hydrated_images = if self.capabilities.supports_vision {
             hydrate_image_pins(&self.repo_root, &raw_image_pins, max_image_bytes)
@@ -2789,6 +2759,37 @@ impl AgentSession {
                         }
                     }
 
+                    // Close every advertised tool card, including calls skipped after a batch
+                    // failure. These events reach the TUI and JSON stream, not the model.
+                    let abort_batch = |name: &str,
+                                       err: HarnessError,
+                                       mut results: BTreeMap<
+                                           String,
+                                           (ToolCard, Vec<String>, Option<StoredMessageMetadata>),
+                                       >,
+                                       on_event: &mut F| {
+                        for tc in &done.tool_calls {
+                            if !MAIN_ALLOWED_TOOLS.contains(&tc.name.as_str()) {
+                                continue;
+                            }
+                            let card = match results.remove(&tc.id) {
+                                Some((card, _, _)) => card,
+                                None if tc.name == name => error_tool_card(
+                                    tc,
+                                    "Batch failed",
+                                    format!("{name} batch failed: {err}"),
+                                ),
+                                None => error_tool_card(
+                                    tc,
+                                    "Skipped",
+                                    format!("Skipped because the {name} batch failed."),
+                                ),
+                            };
+                            on_event(AgentEvent::ToolResult { card });
+                        }
+                        Err(err)
+                    };
+
                     // 1. Concurrent read-only `scout` batch forked directly off `current_continuation_id`.
                     let round_terminate_baseline = steer
                         .as_ref()
@@ -2815,7 +2816,9 @@ impl AgentSession {
                             .await
                         {
                             Ok(res) => res,
-                            Err(err) => break Err(err),
+                            Err(err) => {
+                                break abort_batch("scout", err, results_by_call_id, &mut on_event);
+                            }
                         };
                         let elapsed = started.elapsed().as_millis() as u64;
                         for ((tc, _), (_, res, executed_commands)) in
@@ -2910,7 +2913,14 @@ impl AgentSession {
                                 .await
                             {
                                 Ok(res) => res,
-                                Err(err) => break Err(err),
+                                Err(err) => {
+                                    break abort_batch(
+                                        "audit",
+                                        err,
+                                        results_by_call_id,
+                                        &mut on_event,
+                                    );
+                                }
                             };
                             let elapsed = started.elapsed().as_millis() as u64;
                             for ((tc, _), (_, res, executed_commands)) in
@@ -3003,7 +3013,14 @@ impl AgentSession {
                                 .await
                             {
                                 Ok(cards) => cards,
-                                Err(err) => break Err(err),
+                                Err(err) => {
+                                    break abort_batch(
+                                        "modify",
+                                        err,
+                                        results_by_call_id,
+                                        &mut on_event,
+                                    );
+                                }
                             };
                             for (card, image_urls, metadata) in cards {
                                 if let Some(meta) = &metadata {
@@ -3328,53 +3345,18 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
             let mut indexed: Vec<Option<(String, ScoutResult, Vec<StoredCommandRecord>)>> =
                 vec![None; chunk.len()];
             let mut succeeded = 0usize;
+            let mut batch = WorkerBatch::default();
             loop {
                 tokio::select! {
                     Some(ev) = ev_rx.recv() => {
                         on_event(ev);
                     }
                     Some((idx, call_id, question, outcome)) = futs.next() => {
-                        let (success, summary, raw_pins, raw_image_pins, deleted, executed_commands) = match outcome {
-                            WorkerRunOutcome::Finished(done) => (
-                                done.ret.success,
-                                done.ret.summary,
-                                done.ret.pins,
-                                done.ret.image_pins,
-                                done.deleted_continuations,
-                                done.executed_commands,
-                            ),
-                            WorkerRunOutcome::Cancelled { deleted_continuations } => (
-                                false,
-                                "cancelled".to_owned(),
-                                Vec::new(),
-                                Vec::new(),
-                                deleted_continuations,
-                                Vec::new(),
-                            ),
-                            WorkerRunOutcome::TerminatedByUser {
-                                deleted_continuations,
-                                executed_commands,
-                            } => (
-                                false,
-                                "Worker terminated by user before completion.".to_owned(),
-                                Vec::new(),
-                                Vec::new(),
-                                deleted_continuations,
-                                executed_commands,
-                            ),
-                            WorkerRunOutcome::Failed {
-                                message,
-                                deleted_continuations,
-                                executed_commands,
-                            } => (
-                                false,
-                                format!("worker error: {message}"),
-                                Vec::new(),
-                                Vec::new(),
-                                deleted_continuations,
-                                executed_commands,
-                            ),
-                        };
+                        let WorkerFinished {
+                            ret: WorkerReturn { success, summary, pins: raw_pins, image_pins: raw_image_pins },
+                            deleted_continuations: deleted,
+                            executed_commands,
+                        } = batch.record(idx, outcome);
                         if success {
                             succeeded += 1;
                         }
@@ -3417,13 +3399,16 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
             drop(futs);
             drop(workspaces);
 
+            let batch_terminated =
+                steer.is_some_and(|sc| sc.terminated_since(batch_terminate_baseline));
+            if !*cancel_rx.borrow() && !batch_terminated && all_results.is_empty() {
+                batch.check_startup(&fork_id, kind, chunk.len(), on_event)?;
+            }
             let mut batch_summary_parts = Vec::new();
             for item in indexed.into_iter().flatten() {
                 batch_summary_parts.push(clamp_summary(&item.1.summary, 80));
                 all_results.push(item);
             }
-            let batch_terminated =
-                steer.is_some_and(|sc| sc.terminated_since(batch_terminate_baseline));
             let fork_summary = if *cancel_rx.borrow() {
                 "cancelled".to_owned()
             } else if batch_terminated {
@@ -3672,43 +3657,20 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 executed_commands: Vec<StoredCommandRecord>,
             }
             let mut successful_indices: Vec<usize> = Vec::new();
+            let mut batch = WorkerBatch::default();
             let mut parsed_workers: Vec<ParsedModifyWorker> = Vec::with_capacity(chunk.len());
             for (idx, out_opt) in outcomes.into_iter().enumerate() {
                 let parsed = match out_opt {
-                    Some(WorkerRunOutcome::Finished(done)) => ParsedModifyWorker {
-                        success: done.ret.success,
-                        summary: done.ret.summary,
-                        pins: done.ret.pins,
-                        image_pins: done.ret.image_pins,
-                        executed_commands: done.executed_commands,
-                    },
-                    Some(WorkerRunOutcome::Cancelled { .. }) => ParsedModifyWorker {
-                        success: false,
-                        summary: "cancelled".to_owned(),
-                        pins: Vec::new(),
-                        image_pins: Vec::new(),
-                        executed_commands: Vec::new(),
-                    },
-                    Some(WorkerRunOutcome::TerminatedByUser { executed_commands, .. }) => {
+                    Some(outcome) => {
+                        let done = batch.record(idx, outcome);
                         ParsedModifyWorker {
-                            success: false,
-                            summary: "Worker terminated by user before completion.".to_owned(),
-                            pins: Vec::new(),
-                            image_pins: Vec::new(),
-                            executed_commands,
+                            success: done.ret.success,
+                            summary: done.ret.summary,
+                            pins: done.ret.pins,
+                            image_pins: done.ret.image_pins,
+                            executed_commands: done.executed_commands,
                         }
                     }
-                    Some(WorkerRunOutcome::Failed {
-                        message,
-                        executed_commands,
-                        ..
-                    }) => ParsedModifyWorker {
-                        success: false,
-                        summary: format!("worker error: {message}"),
-                        pins: Vec::new(),
-                        image_pins: Vec::new(),
-                        executed_commands,
-                    },
                     None => ParsedModifyWorker {
                         success: false,
                         summary: "worker exited without result".to_owned(),
@@ -3721,6 +3683,9 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     successful_indices.push(idx);
                 }
                 parsed_workers.push(parsed);
+            }
+            if all_cards.is_empty() {
+                batch.check_startup(&fork_id, ForkKind::Modify, chunk.len(), on_event)?;
             }
 
             let merge_inputs: Vec<(String, &BranchWorkspace)> = successful_indices
@@ -5026,10 +4991,107 @@ enum WorkerRunOutcome {
         executed_commands: Vec<StoredCommandRecord>,
     },
     Failed {
-        message: String,
+        error: HarnessError,
+        startup_refused: bool,
         deleted_continuations: usize,
         executed_commands: Vec<StoredCommandRecord>,
     },
+}
+
+fn is_fatal_worker_startup_error(error: &HarnessError) -> bool {
+    use tonic::Code;
+
+    let refusals = [
+        ("failed_precondition", Code::FailedPrecondition),
+        ("invalid_argument", Code::InvalidArgument),
+        ("out_of_range", Code::OutOfRange),
+        ("unimplemented", Code::Unimplemented),
+        ("permission_denied", Code::PermissionDenied),
+        ("unauthenticated", Code::Unauthenticated),
+    ];
+    match error {
+        HarnessError::Session { code, .. } => {
+            // Context overflow has its own session code and no gRPC equivalent.
+            code.eq_ignore_ascii_case("context_length_exceeded")
+                || refusals.iter().any(|(name, _)| code.eq_ignore_ascii_case(name))
+        }
+        HarnessError::Client(ClientError::Grpc(status)) => {
+            refusals.iter().any(|(_, code)| *code == status.code())
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct WorkerBatch {
+    startup_refusals: usize,
+    first_refusal: Option<HarnessError>,
+}
+
+impl WorkerBatch {
+    fn record(&mut self, index: usize, outcome: WorkerRunOutcome) -> WorkerFinished {
+        let (summary, deleted_continuations, executed_commands) = match outcome {
+            WorkerRunOutcome::Finished(done) => return done,
+            WorkerRunOutcome::Cancelled { deleted_continuations } => (
+                "cancelled".to_owned(),
+                deleted_continuations,
+                Vec::new(),
+            ),
+            WorkerRunOutcome::TerminatedByUser {
+                deleted_continuations,
+                executed_commands,
+            } => (
+                "Worker terminated by user before completion.".to_owned(),
+                deleted_continuations,
+                executed_commands,
+            ),
+            WorkerRunOutcome::Failed {
+                error,
+                startup_refused,
+                deleted_continuations,
+                executed_commands,
+            } => {
+                let summary = format!("worker error: {error}");
+                if startup_refused {
+                    self.startup_refusals += 1;
+                    if index == 0 {
+                        self.first_refusal = Some(error);
+                    }
+                }
+                (summary, deleted_continuations, executed_commands)
+            }
+        };
+        WorkerFinished {
+            ret: WorkerReturn { success: false, summary, pins: Vec::new(), image_pins: Vec::new() },
+            deleted_continuations,
+            executed_commands,
+        }
+    }
+
+    // One rejected prompt need not invalidate its siblings. Only a unanimous startup refusal
+    // on the first chunk ends the turn, before any merge or later batch. Report the first
+    // call in dispatch order.
+    fn check_startup(
+        self,
+        fork_id: &str,
+        kind: ForkKind,
+        total: usize,
+        on_event: &mut impl FnMut(AgentEvent),
+    ) -> Result<(), HarnessError> {
+        if self.startup_refusals == total && let Some(error) = self.first_refusal {
+            on_event(AgentEvent::ForkCompleted {
+                fork_id: fork_id.to_owned(),
+                kind,
+                succeeded: 0,
+                total,
+                winner_index: None,
+                conflicts: Vec::new(),
+                summary: "Server refused to start any worker".into(),
+            });
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 fn build_fork_activation_deltas(
@@ -5380,6 +5442,10 @@ async fn run_single_worker(
     let mut delta_messages = std::mem::take(&mut ctx.initial_deltas);
     let mut continue_final_message = String::new();
     let mut is_first_round = true;
+    // True until the server emits `Started` for this worker. A steer before `Started`
+    // keeps this true across the retry; once the server admits an attempt, any later
+    // error is a worker failure rather than a startup refusal.
+    let mut awaiting_start = true;
     let mut loop_breaks_used: usize = 0;
     let mut loop_break_base_len: Option<usize> = None;
     let mut empty_tool_retries: usize = 0;
@@ -5462,6 +5528,7 @@ async fn run_single_worker(
             require_exact_prefix,
             ctx.reasoning_effort.clone(),
             &ctx.cancel_rx,
+            &mut awaiting_start,
             ctx.steer
                 .as_ref()
                 .map(|s| (s, worker_steer_cursor, ctx.worker_terminate_baseline)),
@@ -5562,7 +5629,10 @@ async fn run_single_worker(
                 )
                 .await;
                 return WorkerRunOutcome::Failed {
-                    message: err.to_string(),
+                    startup_refused: is_first_round
+                        && awaiting_start
+                        && is_fatal_worker_startup_error(&err),
+                    error: err,
                     deleted_continuations: deleted,
                     executed_commands,
                 };
@@ -6425,6 +6495,7 @@ async fn stream_worker_turn(
     require_exact_prefix: bool,
     reasoning_effort: Option<String>,
     cancel_rx: &watch::Receiver<bool>,
+    awaiting_start: &mut bool,
     steer: Option<(&SteerChannel, u64, u64)>,
     thinking_target: WorkerThinkingTarget<'_>,
 ) -> Result<WorkerTurnOutcome, HarnessError> {
@@ -6514,10 +6585,15 @@ async fn stream_worker_turn(
                     event: Some(session_client_event::Event::Cancel(CancelTurn {})),
                 }).await;
                 drop(tx);
-                let _ = tokio::time::timeout(
+                if let Ok(Ok(Some(msg))) = tokio::time::timeout(
                     std::time::Duration::from_millis(50),
                     server_stream.message(),
-                ).await;
+                )
+                .await
+                    && matches!(msg.event, Some(session_server_event::Event::Started(_)))
+                {
+                    *awaiting_start = false;
+                }
                 return Ok(WorkerTurnOutcome::Steered);
             }
             msg = server_stream.message() => msg.map_err(ClientError::Grpc)?,
@@ -6531,6 +6607,7 @@ async fn stream_worker_turn(
         };
         match ev {
             session_server_event::Event::Started(s) => {
+                *awaiting_start = false;
                 parent_prefix_tokens = s.parent_prefix_tokens;
             }
             session_server_event::Event::ReasoningDelta(r) => {
