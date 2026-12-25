@@ -1694,8 +1694,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
-        let mut deadline = GraphDeadline::new(self.watchdog_state.graph_now());
-        deadline.arm(kind, &self.watchdog_state);
+        let watchdog = &self.watchdog_state;
+        let dispatched = watchdog.graph_now();
+        let mut deadline = None;
         let peers = &self.peers;
         let local = &mut self.local;
         // SAFETY: Rank zero is the sole producer. For `next_epoch <= 2`, parity slot
@@ -1724,7 +1725,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                         blocks_following,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| {
+                    // Wall time includes readiness, but the graph budget starts at commit.
+                    let deadline = deadline.insert(GraphDeadline::new(dispatched));
+                    deadline.promote(watchdog.graph_now(), watchdog);
+                    deadline.arm(kind, watchdog);
+                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                },
             )
         };
         match coordinated {
@@ -1733,7 +1740,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     fence: submitted_fence,
                     graph,
                     blocks_following,
-                    deadline,
+                    deadline: deadline.expect("local submission arms the graph deadline"),
                     queued,
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
@@ -2319,11 +2326,11 @@ fn rank_loop<E: ThreadedRankEngine>(
                     );
                     return Err(error);
                 }
-                let mut deadline = GraphDeadline::new(watchdog.graph_now());
-                deadline.arm(executor.manifest().graphs[graph].kind, watchdog);
                 ring.mark_peer_ready(peer_index, next_epoch);
                 match ring.wait_decision(next_epoch, timeout)? {
                     DecisionEvent::Commit => {
+                        let mut deadline = GraphDeadline::new(watchdog.graph_now());
+                        deadline.arm(executor.manifest().graphs[graph].kind, watchdog);
                         // SAFETY: Rank zero committed `next_epoch` and will not overwrite
                         // `slots[next_epoch & 1]` until `wait_peer_acks((next_epoch + 1) << 1)`,
                         // which happens strictly after this block drops `&StepSlot`.
@@ -3587,6 +3594,40 @@ mod tests {
             assert!(observed.contains(&(peer_id, Fence(1), 0x1111_2222_3333_4444)));
             assert!(observed.contains(&(peer_id, Fence(2), 0x9999_AAAA_BBBB_CCCC)));
         }
+    }
+
+    fn assert_full_graph_window(ready_delay: Duration, decision_delay: Duration) {
+        use super::coordinator_tests::{
+            TEST_TIMEOUT, advance_disk, disk_ranks_with_delays, poll_until,
+        };
+
+        let (mut coord, stats, release) =
+            disk_ranks_with_delays(false, TEST_TIMEOUT, ready_delay, decision_delay);
+        // Counting readiness would expire the stall window before the first read
+        // and the five-window ceiling before the last one.
+        let tick = TEST_TIMEOUT / 4;
+        let reads = 19;
+        for _ in 0..reads {
+            advance_disk(&mut coord, &stats[0], tick);
+        }
+        release.store(1, Ordering::Release);
+        let frame = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(frame.fence, Fence(1));
+        let wall = ready_delay + decision_delay + tick * reads;
+        assert_eq!(frame.timing.wall_ns, wall.as_nanos() as u64);
+        assert!(coord.close().drained);
+    }
+
+    #[test]
+    fn delayed_peer_ack_preserves_the_coordinator_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn delayed_commit_preserves_the_peer_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(Duration::ZERO, delay);
     }
 
     #[test]

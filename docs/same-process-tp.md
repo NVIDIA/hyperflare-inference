@@ -77,8 +77,10 @@ while peer, pre-commit local, or post-commit errors publish `Drain`. Peers inspe
 for their epoch before `drain` so already-committed frames launch and drain. Parity slot
 `epoch & 1` is reused for `epoch >= 3` only after `wait_peer_acks((epoch - 1) << 1)` acquires
 every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows. Fences
-retire only when all ranks agree on epochs, consumed tokens, and status. Once a frame reaches
-the head of the queue, only successful demand reads from Engram disk tables renew the
+retire only when all ranks agree on epochs, consumed tokens, and status. Each rank starts
+its graph deadline at `Commit`, before local submission. A queued frame gets a fresh
+window when it reaches the head of the queue. Rank zero includes readiness and queue time
+in `timing.wall_ns`. Only successful demand reads from Engram disk tables renew the
 120-second stall limit for an Engram-consuming graph (`engram::consumes`). Advisory cache
 warming does not count. The completion deadline cannot extend beyond 600 seconds from
 head activation. Other graphs keep a fixed 120-second limit. Every thread observes the

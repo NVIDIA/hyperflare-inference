@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct TimedBarrier {
     parties: usize,
@@ -161,7 +161,7 @@ type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + S
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
 
-struct FakeRankEngine {
+pub(super) struct FakeRankEngine {
     manifest: ExecutionManifest,
     next_fence: u64,
     in_flight: VecDeque<(Fence, usize, bool)>,
@@ -517,7 +517,7 @@ fn spawn_coordinator(
     }
 }
 
-fn poll_until(
+pub(super) fn poll_until(
     coord: &mut ThreadedCoordinator<FakeRankEngine>,
     deadline: Duration,
 ) -> Result<FrameCompletion> {
@@ -546,6 +546,15 @@ fn disk_ranks(
     partitioned: bool,
     timeout: Duration,
 ) -> (ThreadedCoordinator<FakeRankEngine>, [Arc<crate::engram::Stats>; 2], Arc<AtomicU64>) {
+    disk_ranks_with_delays(partitioned, timeout, Duration::ZERO, Duration::ZERO)
+}
+
+pub(super) fn disk_ranks_with_delays(
+    partitioned: bool,
+    timeout: Duration,
+    ready_delay: Duration,
+    decision_delay: Duration,
+) -> (ThreadedCoordinator<FakeRankEngine>, [Arc<crate::engram::Stats>; 2], Arc<AtomicU64>) {
     use crate::engram::{Binding, Index, Shared};
 
     let release = Arc::new(AtomicU64::new(0));
@@ -569,15 +578,29 @@ fn disk_ranks(
         }));
         engine
     };
-    let local = rank(root, 0);
-    let peer = rank(other, usize::from(!partitioned));
+    let mut local = rank(root, 0);
+    let mut peer = rank(other, usize::from(!partitioned));
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    // The peer validates before acknowledging readiness. Rank zero revalidates
+    // after all peers acknowledge and before publishing the decision.
+    for (engine, call, delay) in [(&mut peer, 1, ready_delay), (&mut local, 2, decision_delay)] {
+        if !delay.is_zero() {
+            let clock = clock.clone();
+            engine.on_validate = Some(Box::new(move |index, _, fence, _| {
+                if index == call {
+                    *clock.lock().unwrap() += delay;
+                }
+                Ok(Some(fence))
+            }));
+        }
+    }
     let mut coord = spawn_coordinator(local, vec![peer], timeout);
-    coord.watchdog_state.graph_clock.set(Arc::new(Mutex::new(Instant::now()))).unwrap();
+    coord.watchdog_state.graph_clock.set(clock).unwrap();
     assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
     (coord, stats, release)
 }
 
-fn advance_disk(
+pub(super) fn advance_disk(
     coord: &mut ThreadedCoordinator<FakeRankEngine>,
     reader: &crate::engram::Stats,
     step: Duration,
