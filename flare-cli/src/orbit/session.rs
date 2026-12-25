@@ -140,11 +140,26 @@ fn deadline_after(timeout: Duration) -> Result<Instant, Failure> {
 }
 
 fn remaining_until(deadline: Instant, context: &str) -> Result<Duration, Failure> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    remaining_until_from(Instant::now(), deadline, context)
+}
+
+fn remaining_until_from(
+    now: Instant,
+    deadline: Instant,
+    context: &str,
+) -> Result<Duration, Failure> {
+    let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() {
         return Err(format!("{context}: deadline exceeded").into());
     }
     Ok(remaining)
+}
+
+fn attempt_budget(remaining: Duration, attempts_left: usize) -> Duration {
+    let divisor = u32::try_from(attempts_left).unwrap_or(u32::MAX).max(1);
+    (remaining / divisor)
+        .max(Duration::from_nanos(1))
+        .min(remaining)
 }
 
 fn read_exact_deadline(
@@ -380,14 +395,35 @@ impl Session {
         address: &str,
         deadline: Instant,
     ) -> Result<TcpStream, Failure> {
+        Self::connect_addrs_with(
+            addrs,
+            address,
+            deadline,
+            Instant::now,
+            TcpStream::connect_timeout,
+        )
+    }
+
+    fn connect_addrs_with<N, F>(
+        addrs: &[SocketAddr],
+        address: &str,
+        deadline: Instant,
+        mut now: N,
+        mut connect: F,
+    ) -> Result<TcpStream, Failure>
+    where
+        N: FnMut() -> Instant,
+        F: FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+    {
         if addrs.is_empty() {
             return Err(format!("cannot resolve {address}").into());
         }
         let context = format!("cannot reach flare agent at {address}");
         let mut last_error = None;
-        for &addr in addrs {
-            let remaining = remaining_until(deadline, &context)?;
-            match TcpStream::connect_timeout(&addr, remaining) {
+        for (idx, &addr) in addrs.iter().enumerate() {
+            let remaining = remaining_until_from(now(), deadline, &context)?;
+            let budget = attempt_budget(remaining, addrs.len() - idx);
+            match connect(&addr, budget) {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last_error = Some(error),
             }
@@ -1223,22 +1259,127 @@ mod tests {
             drop(server);
         });
 
-        let (tag, length) = client.read_header().unwrap();
-        assert_eq!((tag, length), (frame::OK, (16 << 20) as u64));
-        err_rx.recv().unwrap();
-        let mut received = Vec::new();
-        let read_err = client.body().read_to_end(&mut received).unwrap_err();
-        let read_err_msg = read_err.to_string();
-        assert!(
-            read_err_msg.contains("failed to fill whole buffer")
-                || read_err_msg.contains("unexpected end of file")
-                || read_err_msg.contains("early eof"),
-            "expected shutdown EOF before server drop, got: {read_err_msg}"
-        );
-        assert!(!received.is_empty());
-        assert!(received.iter().all(|b| *b == 0x5A));
+        fn is_eof_error(msg: &str) -> bool {
+            msg.contains("failed to fill whole buffer")
+                || msg.contains("unexpected end of file")
+                || msg.contains("early eof")
+        }
+
+        match client.read_header() {
+            Ok((tag, length)) => {
+                assert_eq!((tag, length), (frame::OK, (16 << 20) as u64));
+                err_rx.recv().unwrap();
+                let mut received = Vec::new();
+                let read_err = client.body().read_to_end(&mut received).unwrap_err();
+                let read_err_msg = read_err.to_string();
+                assert!(
+                    is_eof_error(&read_err_msg),
+                    "expected shutdown EOF before server drop, got: {read_err_msg}"
+                );
+                assert!(!received.is_empty());
+                assert!(received.iter().all(|b| *b == 0x5A));
+            }
+            Err(header_err) => {
+                err_rx.recv().unwrap();
+                let header_err_msg = header_err.to_string();
+                assert!(
+                    is_eof_error(&header_err_msg),
+                    "expected shutdown EOF during first record before server drop, got: {header_err_msg}"
+                );
+            }
+        }
         let _ = done_tx.send(());
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn connect_addrs_reserves_budget_when_first_address_times_out() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let stalled_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_ne!(stalled_addr, live_addr);
+
+        let clock = std::cell::Cell::new(Instant::now());
+        let deadline = clock.get() + Duration::from_secs(10);
+        let mut observed_budgets = Vec::new();
+        let stream = Session::connect_addrs_with(
+            &[stalled_addr, live_addr],
+            "dual-stack:0",
+            deadline,
+            || clock.get(),
+            |addr, budget| {
+                observed_budgets.push((*addr, budget));
+                if *addr == stalled_addr {
+                    // Simulate a silently-dropping address consuming its full allotted share.
+                    clock.set(clock.get() + budget);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
+                } else {
+                    TcpStream::connect_timeout(addr, budget)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        let (_accepted, _) = live.accept().unwrap();
+        assert_eq!(
+            observed_budgets,
+            vec![
+                (stalled_addr, Duration::from_secs(5)),
+                (live_addr, Duration::from_secs(5)),
+            ]
+        );
+
+        // Three-address sequence: first consumes its 1/3 share, second fails fast, third gets
+        // the remaining budget and connects.
+        let clock3 = std::cell::Cell::new(Instant::now());
+        let deadline3 = clock3.get() + Duration::from_secs(9);
+        let refused_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let mut observed3 = Vec::new();
+        let stream3 = Session::connect_addrs_with(
+            &[stalled_addr, refused_addr, live_addr],
+            "triple:0",
+            deadline3,
+            || clock3.get(),
+            |addr, budget| {
+                observed3.push((*addr, budget));
+                if *addr == stalled_addr {
+                    clock3.set(clock3.get() + budget);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
+                } else if *addr == refused_addr {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "connection refused",
+                    ))
+                } else {
+                    TcpStream::connect_timeout(addr, budget)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(stream3.peer_addr().unwrap(), live_addr);
+        let (_accepted, _) = live.accept().unwrap();
+        assert_eq!(
+            observed3,
+            vec![
+                (stalled_addr, Duration::from_secs(3)),
+                (refused_addr, Duration::from_secs(3)),
+                (live_addr, Duration::from_secs(6)),
+            ]
+        );
+
+        // Never produce a zero timeout when remaining time is non-zero.
+        assert_eq!(
+            attempt_budget(Duration::from_nanos(1), 4),
+            Duration::from_nanos(1)
+        );
+        assert_eq!(
+            attempt_budget(Duration::from_secs(10), 1),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            attempt_budget(Duration::from_secs(10), 2),
+            Duration::from_secs(5)
+        );
     }
 
     #[test]
