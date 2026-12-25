@@ -376,10 +376,10 @@ impl TuiPreferences {
     /// Loads preferences under `home`. Without an absolute home directory, no file can grant
     /// automatic approval.
     pub fn load_default(home: Option<&Path>) -> Self {
-        let Some(home) = home.filter(|dir| dir.is_absolute()) else {
+        let Some(path) = resolved_tui_config_path(home) else {
             return Self::default();
         };
-        Self::load_from(&default_tui_config_path(Some(home)))
+        Self::load_from(&path)
     }
 
     /// Atomically saves preferences without replacing unreadable or invalid configuration.
@@ -439,10 +439,10 @@ impl TuiPreferences {
 
     /// Saves preferences under `home`, returning an error without an absolute home directory.
     pub fn save_default(&self, home: Option<&Path>) -> Result<(), String> {
-        let Some(home) = home.filter(|dir| dir.is_absolute()) else {
+        let Some(path) = resolved_tui_config_path(home) else {
             return Err("cannot resolve home directory for preferences".to_owned());
         };
-        self.save_to(&default_tui_config_path(Some(home)))
+        self.save_to(&path)
     }
 }
 
@@ -550,9 +550,15 @@ fn publish_preferences(
     result
 }
 
-/// Resolves `~/.config/flare-code/config.toml` for an absolute `home`. Otherwise, explicit TUI
-/// saves use a temporary directory scoped to the effective user ID on Unix. Default loads and
-/// saves never use the temporary path.
+/// Resolves `~/.config/flare-code/config.toml` only when `home` is an absolute path.
+pub(crate) fn resolved_tui_config_path(home: Option<&Path>) -> Option<PathBuf> {
+    home.filter(|dir| dir.is_absolute())
+        .map(|dir| default_tui_config_path(Some(dir)))
+}
+
+/// Resolves `~/.config/flare-code/config.toml` for an absolute `home`, or a fallback path under
+/// `std::env::temp_dir()` scoped to the effective user ID on Unix. Default loads, default saves,
+/// and interactive TUI persistence require an absolute `home` and never use the temporary path.
 pub fn default_tui_config_path(home: Option<&Path>) -> PathBuf {
     if let Some(home) = home.filter(|dir| dir.is_absolute()) {
         return home.join(".config").join("flare-code").join("config.toml");
@@ -572,7 +578,7 @@ mod tests {
     use tempfile::TempDir;
 
     // Isolate the process-wide temp directory and sequence counter from concurrent saves.
-    fn with_private_temp_dir(test: impl FnOnce(&Path)) {
+    fn with_private_temp_dir(test_name: &str, test: impl FnOnce(&Path)) {
         const CHILD_DIR: &str = "FLARE_TEST_PREFERENCES_DIR";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             assert_eq!(std::env::temp_dir(), Path::new(&dir));
@@ -581,7 +587,7 @@ mod tests {
         }
         let dir = TempDir::new().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
+            .args(["--exact", test_name])
             .env(CHILD_DIR, dir.path())
             .env("TMPDIR", dir.path())
             .env("TMP", dir.path())
@@ -596,7 +602,13 @@ mod tests {
 
     #[test]
     fn missing_or_relative_home_never_reads_or_writes_preferences() {
-        with_private_temp_dir(|dir| {
+        let test_name = concat!(
+            module_path!(),
+            "::missing_or_relative_home_never_reads_or_writes_preferences"
+        )
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap();
+        with_private_temp_dir(test_name, |dir| {
             std::env::set_current_dir(dir).unwrap();
             let path = default_tui_config_path(None);
             #[cfg(unix)]
@@ -609,8 +621,13 @@ mod tests {
             let error = "cannot resolve home directory for preferences";
             for home in invalid_homes {
                 assert_eq!(default_tui_config_path(home), path);
+                assert_eq!(resolved_tui_config_path(home), None);
                 assert_eq!(prefs.save_default(home).unwrap_err(), error);
             }
+            assert_eq!(
+                resolved_tui_config_path(Some(dir)),
+                Some(dir.join(".config").join("flare-code").join("config.toml"))
+            );
             assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
 
             let contents = "auto_approve_all = true\n";
@@ -725,7 +742,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn preference_saves_skip_existing_temp_files_and_symlinks() {
-        with_private_temp_dir(|dir| {
+        let test_name = concat!(
+            module_path!(),
+            "::preference_saves_skip_existing_temp_files_and_symlinks"
+        )
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap();
+        with_private_temp_dir(test_name, |dir| {
             let target = dir.join("target");
             fs::write(&target, "preserve").unwrap();
             let tmp = |seq| dir.join(format!(".config.toml.tmp.{}.{seq}", std::process::id()));
