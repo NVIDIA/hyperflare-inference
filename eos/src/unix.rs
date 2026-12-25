@@ -732,15 +732,19 @@ fn populate_chunk(ptr: *mut u8, len: usize, page_size: usize) -> io::Result<()> 
     }
 }
 
-fn populate_chunks(
+fn populate_chunks_cancellable(
     ptr: *mut u8,
     len: usize,
     chunk_bytes: usize,
     page_size: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let chunk_bytes = chunk_bytes.max(page_size.max(1));
     let mut offset = 0usize;
     while offset < len {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(());
+        }
         let step = (len - offset).min(chunk_bytes);
         // SAFETY: `offset + step <= len` and `offset` stays page-aligned when `ptr` and
         // `chunk_bytes` are page-aligned.
@@ -748,6 +752,15 @@ fn populate_chunks(
         offset += step;
     }
     Ok(())
+}
+
+fn populate_chunks(
+    ptr: *mut u8,
+    len: usize,
+    chunk_bytes: usize,
+    page_size: usize,
+) -> io::Result<()> {
+    populate_chunks_cancellable(ptr, len, chunk_bytes, page_size, None)
 }
 
 /// Populate a Linux anonymous mapping under synchronous-compaction THP policies while
@@ -759,15 +772,21 @@ fn populate_chunks(
 /// whole-range `madvise` to collapse all sub-VMAs back into one VMA before CUDA or
 /// RDMA host registration.
 #[cfg(target_os = "linux")]
-fn populate_adaptive_with(
+#[allow(clippy::too_many_arguments)]
+fn populate_adaptive_with_cancel(
     base_ptr: *mut u8,
     bytes: usize,
     hpage_size: usize,
     page_size: usize,
     fallback_needs_nohugepage: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut read_free_hugepages: impl FnMut() -> Option<u64>,
     mut read_compact_stall: impl FnMut() -> Option<u64>,
 ) -> io::Result<()> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        return Ok(());
+    }
     let base = base_ptr as usize;
     let Some(end) = base.checked_add(bytes) else {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -780,7 +799,7 @@ fn populate_adaptive_with(
         if fallback_needs_nohugepage {
             advise_range(base_ptr, bytes, libc::MADV_NOHUGEPAGE);
         }
-        return populate_chunks(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size);
+        return populate_chunks_cancellable(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size, cancel);
     };
 
     // Single exact PMD mapping: no sub-range split is needed.
@@ -794,7 +813,7 @@ fn populate_adaptive_with(
         } else {
             advise_range(base_ptr, bytes, libc::MADV_HUGEPAGE);
         }
-        return populate_chunks(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size);
+        return populate_chunks_cancellable(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size, cancel);
     }
 
     if fallback_needs_nohugepage {
@@ -824,7 +843,10 @@ fn populate_adaptive_with(
 
     let prefix_len = aligned_start - base;
     if prefix_len > 0 {
-        populate_chunks(base_ptr, prefix_len, POPULATE_CHUNK_BYTES, page_size)?;
+        populate_chunks_cancellable(base_ptr, prefix_len, POPULATE_CHUNK_BYTES, page_size, cancel)?;
+    }
+    if is_cancelled() {
+        return Ok(());
     }
 
     let total_hugepages = ((aligned_end - aligned_start) / hpage_size) as u64;
@@ -836,6 +858,9 @@ fn populate_adaptive_with(
     let mut consecutive_compact_stalls = 0u32;
 
     while offset < interior_end {
+        if is_cancelled() {
+            return Ok(());
+        }
         let len = (interior_end - offset).min(chunk_bytes);
         let chunk_hugepages = (len / hpage_size) as u64;
         let required = buddyinfo_required_hugepages(chunk_hugepages, total_hugepages);
@@ -877,13 +902,19 @@ fn populate_adaptive_with(
         chunk_bytes = chunk_bytes.saturating_mul(2).min(max_chunk);
     }
 
+    if is_cancelled() {
+        return Ok(());
+    }
     if offset < bytes {
         // SAFETY: `offset < bytes` and `offset` is PMD-aligned (hence page-aligned).
         // When `fallback_needs_nohugepage` is true, the unsplit mapping already carries
         // `MADV_NOHUGEPAGE` and `[offset, bytes)` was never advised `MADV_HUGEPAGE`.
         let tail_ptr = unsafe { base_ptr.add(offset) };
         let tail_len = bytes - offset;
-        populate_chunks(tail_ptr, tail_len, POPULATE_CHUNK_BYTES, page_size)?;
+        populate_chunks_cancellable(tail_ptr, tail_len, POPULATE_CHUNK_BYTES, page_size, cancel)?;
+    }
+    if is_cancelled() {
+        return Ok(());
     }
 
     // All pages are populated writable; unify VMA flags across the whole mapping so Linux
@@ -895,6 +926,28 @@ fn populate_adaptive_with(
     };
     advise_range(base_ptr, bytes, final_advice);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn populate_adaptive_with(
+    base_ptr: *mut u8,
+    bytes: usize,
+    hpage_size: usize,
+    page_size: usize,
+    fallback_needs_nohugepage: bool,
+    read_free_hugepages: impl FnMut() -> Option<u64>,
+    read_compact_stall: impl FnMut() -> Option<u64>,
+) -> io::Result<()> {
+    populate_adaptive_with_cancel(
+        base_ptr,
+        bytes,
+        hpage_size,
+        page_size,
+        fallback_needs_nohugepage,
+        None,
+        read_free_hugepages,
+        read_compact_stall,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -980,6 +1033,75 @@ pub fn thp_prefault_is_nonblocking() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
+    }
+}
+
+/// Reports whether Linux transparent huge page population uses buddy-gated adaptive
+/// hugepages (synchronous defrag policies such as `madvise`, `always`, or `defer+madvise`).
+/// Always returns `false` on non-Linux targets.
+pub fn thp_uses_adaptive_hugepages() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            detect_thp_policy().mode,
+            PopulationMode::AdaptiveHugepage { .. }
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Populate an already-mapped Linux anonymous span using buddy-gated adaptive THP
+/// (`MADV_HUGEPAGE` + `MADV_POPULATE_WRITE`) while preserving a single merged VMA for
+/// subsequent CUDA or RDMA host registration.
+///
+/// Returns `Ok(true)` when the host uses adaptive THP (including clean early return on
+/// cancellation) and `Ok(false)` when the host THP policy is not adaptive or on non-Linux.
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a live,
+/// writable, page-aligned private anonymous mapping owned by the caller.
+pub unsafe fn populate_mapped_host_adaptive(
+    address: usize,
+    bytes: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if address == 0 || bytes == 0 {
+            return Ok(false);
+        }
+        let policy = detect_thp_policy();
+        let PopulationMode::AdaptiveHugepage {
+            fallback_needs_nohugepage,
+        } = policy.mode
+        else {
+            return Ok(false);
+        };
+        let hpage_size = policy
+            .hpage_pmd_size
+            .expect("adaptive mode requires validated hpage_pmd_size");
+        let page_size = policy.page_size.max(1);
+        let allowed_nodes = read_mems_allowed_list();
+        populate_adaptive_with_cancel(
+            address as *mut u8,
+            bytes,
+            hpage_size,
+            page_size,
+            fallback_needs_nohugepage,
+            Some(cancel),
+            || read_buddyinfo_free_hugepages(hpage_size, page_size, allowed_nodes.as_deref()),
+            read_compact_stall,
+        )?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, bytes, cancel);
+        Ok(false)
     }
 }
 
@@ -2766,6 +2888,63 @@ VmFlags: rd wr mr mw me ac hg sd
                 fallback_needs_nohugepage: true,
             }
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn populate_adaptive_with_cancel_stops_before_touching_when_cancelled() {
+        use std::sync::atomic::AtomicBool;
+
+        let hpage_size = 2 << 20;
+        let bytes = 4 << 20;
+        let mapping = MappingGuard::map(bytes).unwrap();
+        let cancel = AtomicBool::new(true);
+        let mut buddy_reads = 0usize;
+        populate_adaptive_with_cancel(
+            mapping.ptr().cast::<u8>(),
+            bytes,
+            hpage_size,
+            page_size().max(1),
+            false,
+            Some(&cancel),
+            || {
+                buddy_reads += 1;
+                Some(128)
+            },
+            || Some(0),
+        )
+        .unwrap();
+        assert_eq!(buddy_reads, 0, "cancelled call must not fault or probe buddyinfo");
+
+        // Cancellation triggered mid-loop stops before populating subsequent chunks.
+        let mid_cancel = AtomicBool::new(false);
+        let mut mid_buddy_reads = 0usize;
+        populate_adaptive_with_cancel(
+            mapping.ptr().cast::<u8>(),
+            bytes,
+            hpage_size,
+            page_size().max(1),
+            false,
+            Some(&mid_cancel),
+            || {
+                mid_buddy_reads += 1;
+                mid_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(128)
+            },
+            || Some(0),
+        )
+        .unwrap();
+        assert_eq!(
+            mid_buddy_reads, 1,
+            "mid-loop cancellation must stop after the active chunk"
+        );
+
+        // Zero-length or null calls to `populate_mapped_host_adaptive` return Ok(false).
+        let active = AtomicBool::new(false);
+        assert!(!unsafe { populate_mapped_host_adaptive(0, bytes, &active).unwrap() });
+        assert!(
+            !unsafe { populate_mapped_host_adaptive(mapping.ptr() as usize, 0, &active).unwrap() }
+        );
     }
 
     #[cfg(target_os = "linux")]
