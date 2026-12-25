@@ -5901,7 +5901,8 @@ fn normalizer_spec(token: u32, prompt: usize, boundaries: &[usize], output: u32)
 }
 
 /// Plans, commits, and completes one step. A prefill launch takes 6 ms plus 1 ms per 64 tokens
-/// of work, except a 15,000-token launch on the 16384 graph, which takes 236.8 ms (1.5% less).
+/// of work, except partial launches on the 16384 graph at 15,000 tokens (236.8 ms, narrow span)
+/// and 13,500 tokens (215 ms, wide span >= 0.15), which run slightly faster than affine scaling.
 /// Every other graph takes its estimate, and every speculative lane accepts all of its drafts.
 fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
     let plan = s.plan().expect("a runnable step");
@@ -5912,6 +5913,8 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
         plan.estimated_duration_ns().max(1)
     } else if plan.token_capacity == 16384 && work == 15_000 {
         236_800_000
+    } else if plan.token_capacity == 16384 && work == 13_500 {
+        215_000_000
     } else {
         6 * MS + work as u64 * MS / 64
     };
@@ -5937,15 +5940,16 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
 /// over the steps where the prompt waits in prefill, of its `service_rates` token normalizer to
 /// the best token rate among the prefill candidates that survive padding pruning.
 ///
-/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 31,384-token prompt
-/// measured at fills 1.0 and 0.916 only. Its duration fit keeps no intercept, so it predicts a
-/// few-token launch in tens of microseconds, while padding dominance never offers it for work
-/// that fits a smaller graph.
+/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 29,884-token prompt
+/// measured at fills 1.0 and 0.824 (span 0.176 >= 0.15, leaving the lower-fill floor inactive).
+/// Its duration fit keeps no intercept, so it predicts a few-token launch in tens of microseconds
+/// and any prompt up to 343 tokens faster than the smaller offered graphs, while padding dominance
+/// never offers it for work that fits a smaller graph.
 fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[usize]) -> (f64, f64) {
     let caps: &[usize] = if large_graph { &[128, 2048, 16384] } else { &[128, 2048] };
     let mut s = normalizer_engine(caps);
     if large_graph {
-        let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+        let warm = s.admit(normalizer_spec(1, 29_884, &[], 1)).unwrap();
         for _ in 0..1000 {
             if s.request(warm).is_err() {
                 break;
@@ -5953,6 +5957,15 @@ fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[u
             normalizer_step(&mut s);
         }
         assert!(s.request(warm).is_err(), "the long prompt should finish");
+        let p16k = s
+            .costs
+            .prefill_predictor(GraphKind::Prefill, 16384)
+            .expect("warm-up prompt should fit the 16384 predictor");
+        assert!(
+            p16k.predict(343, 0) < 8 * MS,
+            "dominated 16384 graph must predict small fills strictly faster than offered smaller graphs so service_rates padding dominance is exercised, got {} ns",
+            p16k.predict(343, 0)
+        );
     }
     let decoder = s.admit(normalizer_spec(3, 256, &[], 20_000)).unwrap();
     while s.request(decoder).unwrap().generated_tokens < 200 {
@@ -6100,10 +6113,10 @@ fn near_full_large_prefill_does_not_undercut_tail_in_cover_dp_or_unmeasured_norm
 /// Token-rate normalizer of a prompt whose next chunk is 16 tokens up to a message anchor, with
 /// mixed shapes `(rows, decode width, prompt capacity)` registered. Each shape in `small` is
 /// observed running that chunk in 8 ms. Shapes in `unmeasured` are registered without a duration
-/// and never observed. `large`, when given, has prompt capacity 2048 and is observed only at
-/// fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192), so its duration fit
-/// predicts the 16-token chunk in 0.3 ms. Also asserts that padding dominance offers the prompt a
-/// mixed candidate and does not offer `large`.
+/// and never observed. `large`, when given, has prompt capacity 2048 and is observed across a wide
+/// fill span at fill 1.0 (38 ms, position 0) and fill 0.824 (31.2 ms, position 8192; span 0.176 >=
+/// 0.15), so its duration fit keeps no intercept and predicts the 16-token chunk in ~0.3 ms. Also
+/// asserts that padding dominance offers the prompt a mixed candidate and does not offer `large`.
 fn mixed_chunk_normalizer(
     small: &[(usize, usize, usize)],
     unmeasured: &[(usize, usize, usize)],
@@ -6152,7 +6165,17 @@ fn mixed_chunk_normalizer(
     }
     if let Some(shape) = large {
         observe(shape, 0, 2048, 38 * MS);
-        observe(shape, 8192, 1876, 34_780_000);
+        observe(shape, 8192, 1688, 31_200_000);
+        let large_ns = s
+            .costs
+            .mixed_entry(shape.0, shape.1, shape.2)
+            .flatten()
+            .expect("large mixed shape should have a duration predictor")
+            .predict(16, 0);
+        assert!(
+            large_ns < MS,
+            "dominated large mixed shape {shape:?} must predict the 16-token chunk strictly faster than 8 ms so service_rates padding dominance is exercised, got {large_ns} ns"
+        );
     }
     for &(batch, width, capacity) in unmeasured {
         assert!(

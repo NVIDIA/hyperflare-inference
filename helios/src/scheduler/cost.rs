@@ -77,6 +77,7 @@ pub(super) struct PackedRoundShape {
 
 const PREFILL_FILL_STRATA: usize = 4;
 const PREFILL_NEAR_FULL_MIN_FILL: f64 = 0.85;
+const PREFILL_NARROW_FILL_SPAN: f64 = 0.15;
 const PREFILL_CTX_STRATA: usize = 4;
 const PREFILL_STRATA: usize = PREFILL_FILL_STRATA * PREFILL_CTX_STRATA;
 const PREFILL_CTX_SCALE: f64 = 4096.0;
@@ -280,7 +281,7 @@ impl PrefillPredictor {
         // jitter flips the fitted intercept sign.
         if !self.has_zero_fill
             && self.pos_u_max > 0.0
-            && (self.pos_u_max - self.pos_u_min) < 0.15
+            && (self.pos_u_max - self.pos_u_min) < PREFILL_NARROW_FILL_SPAN
             && u < self.pos_u_min
         {
             self.theta[0] + self.theta[1] * self.pos_u_min
@@ -291,7 +292,7 @@ impl PrefillPredictor {
 
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
         if self.pos_u_max > 0.0
-            && (self.pos_u_max - self.pos_u_min) < 0.15
+            && (self.pos_u_max - self.pos_u_min) < PREFILL_NARROW_FILL_SPAN
             && u > self.pos_u_max
         {
             self.pos_t_at_umax * (u / self.pos_u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION)
@@ -640,7 +641,10 @@ impl PrefillCostModel {
         let mut best_sse = f64::INFINITY;
         let mut best_params = usize::MAX;
         for mask in 1u8..8u8 {
-            if !has_deep_context && (mask & 4) != 0 {
+            // Require a positive base-cost parameter (`theta[0]` or `theta[1]`): a context-only
+            // fit (`mask == 4`) predicts zero runtime at `start_position == 0` and collapses
+            // `lower_extrapolation_floor` and persisted `last_measured_full_nanos` to zero.
+            if (mask & 3) == 0 || (!has_deep_context && (mask & 4) != 0) {
                 continue;
             }
             let mut idx = [0usize; 3];
@@ -661,6 +665,9 @@ impl PrefillCostModel {
             for pos in 0..k {
                 theta[idx[pos]] = sol[pos].max(0.0);
             }
+            if theta[0] == 0.0 && theta[1] == 0.0 {
+                continue;
+            }
             let sse: f64 = pts
                 .iter()
                 .map(|&(t, u, h)| {
@@ -676,8 +683,9 @@ impl PrefillCostModel {
                 best_params = k;
             }
         }
-        let wide_or_full_positive =
-            pos_u_max > 0.0 && (pos_u_max >= 1.0 - 1e-9 || (pos_u_max - pos_u_min) >= 0.15);
+        let wide_or_full_positive = pos_u_max > 0.0
+            && (pos_u_max >= 1.0 - 1e-9
+                || (pos_u_max - pos_u_min) >= PREFILL_NARROW_FILL_SPAN);
         let constant_nanos = (best_theta[1] == 0.0
             && best_theta[2] == 0.0
             && wide_or_full_positive)
@@ -5111,6 +5119,38 @@ mod tests {
         assert!(
             mixed_tail_2 >= 9 * MS && mixed_tail_2 < 15 * MS,
             "zero-fill-anchored Mixed fit must remain unfloored: mixed_tail_2={mixed_tail_2}"
+        );
+
+        // Case 6: Two nonzero-position context strata (`ctx_bin = 1` at pos=31_000 and `ctx_bin = 2`
+        // at pos=34_000) across a narrow near-full span must reject context-only `mask == 4` fits
+        // (`theta = [0, 0, theta2]`), keeping base cost, lower-fill floor, and persisted full-chunk
+        // baseline strictly positive instead of collapsing to 1 ns / microseconds.
+        costs.advance_to(4 * TTL + 8_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 16384, 31_000), make_test_timing(280 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 15000, 34_000), make_test_timing(282 * MS));
+        let pred_two_nonzero = costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+        assert!(pred_two_nonzero.has_deep_context(), "fixture should span two context strata");
+        assert!(
+            pred_two_nonzero.theta[0] + pred_two_nonzero.theta[1] > 0.0,
+            "multi-stratum nonzero-position fit must keep positive base cost: {:?}",
+            pred_two_nonzero.theta
+        );
+        let tail_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+        let tail_pos1481 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 1481).unwrap();
+        let full_pos0 = costs.prefill_duration(GraphKind::Prefill, 16384, 16384, 0).unwrap();
+        assert!(
+            tail_pos0 >= 275 * MS && tail_pos1481 >= 275 * MS && full_pos0 >= 275 * MS,
+            "nonzero-position narrow span must not collapse at shallow context: tail_pos0={tail_pos0}, tail_pos1481={tail_pos1481}, full_pos0={full_pos0}"
+        );
+        let p16k_saved = costs
+            .retained_durations()
+            .into_iter()
+            .find(|r| r.key == "Prefill:1:0:16384:0:0")
+            .expect("p16384 baseline must be retained");
+        assert!(
+            p16k_saved.nanos >= 275 * MS,
+            "persisted full-chunk baseline must not collapse to 1 ns, got {:?}",
+            p16k_saved
         );
     }
 }

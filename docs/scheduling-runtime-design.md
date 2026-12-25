@@ -361,7 +361,9 @@ medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`
 `0.0625 < u <= 0.45`, `0.45 < u <= 0.85`, `u > 0.85` × 4 context strata:
 `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
 for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
-by relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
+by relative-error NNLS while requiring a positive base cost (`theta_0 + theta_1 > 0`,
+excluding context-only fits that collapse `start_position == 0` durations to `1 ns`):
+narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
 floor base cost for `u > pos_u_max` at `pos_t_at_umax * min(u / pos_u_max, 4)`
 and, without a `zero_fill` observation, floor base cost for `u < pos_u_min` at
 `theta_0 + theta_1*pos_u_min` (preventing zero-intercept noise fits from
