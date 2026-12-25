@@ -329,7 +329,9 @@ complete executor.
 `CacheOwnership.tla` explores its complete finite graph with three one-time
 checkpoint identities, fences zero through two, binary direct pins, and a
 three-checkpoint chain or branch. Actions publish, pin, unpin, mark used, cancel
-pending publication, compact or evict, advance completion, and publish a duplicate.
+pending publication, compact or evict, split a compacted ancestor back out of
+its ready surviving heir without copying pages, advance completion, and publish
+a duplicate.
 Invariants require immutable descendant page chains, disjoint owned pages,
 inherited read fences, retirement retention, and completion-gated reclamation.
 

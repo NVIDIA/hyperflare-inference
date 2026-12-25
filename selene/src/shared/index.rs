@@ -668,6 +668,11 @@ impl<L> Index<L> {
         Ok(())
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn set_pins(&mut self, key: &PrefixKey, pins: u32) {
+        self.nodes.get_mut(key).expect("indexed key").pins = pins;
+    }
+
     pub fn unpin(&mut self, key: &PrefixKey) -> Result<()> {
         let node = self
             .nodes
@@ -741,6 +746,30 @@ impl<L> Index<L> {
             }
         }
         None
+    }
+
+    /// Exact row-only match for `key` when its complete KV pages are already
+    /// GPU-resident (GPU cache split). Only the endpoint record is read and
+    /// all of its `tail_pages` are skipped (`pages == 0`).
+    pub(crate) fn row_match(
+        &mut self,
+        key: &PrefixKey,
+        usable: impl Fn(&Node<L>) -> bool,
+    ) -> Option<Match> {
+        let endpoint = self.nodes.get(key)?;
+        if !endpoint.row || !usable(endpoint) {
+            return None;
+        }
+        let skip_pages = endpoint.tail_pages;
+        self.touch(key);
+        Some(Match {
+            key: *key,
+            consumed_tokens: key.consumed_tokens,
+            resident_tokens: key.consumed_tokens,
+            nodes: vec![*key],
+            skip_pages,
+            pages: 0,
+        })
     }
 
     pub fn complete(&self, key: &PrefixKey) -> bool {

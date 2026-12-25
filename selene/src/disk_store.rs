@@ -4536,6 +4536,16 @@ impl HostStore for DiskStore {
         Some(self.hit(chain))
     }
 
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        self.stats.lookups += 1;
+        let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.hits += 1;
+        Some(self.hit(chain))
+    }
+
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         self.store_excluding(checkpoint, None, None)
     }

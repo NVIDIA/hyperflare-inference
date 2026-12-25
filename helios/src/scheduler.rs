@@ -877,8 +877,14 @@ pub struct InboundRequest {
     pub key: PrefixKey,
     pub consumed_tokens: u64,
     /// Complete pages at `consumed_tokens` minus complete pages at the plan's
-    /// resident count.
+    /// resident count, or `0` when `split_child` supplies all complete pages
+    /// from a compacted GPU ancestor.
     pub pages: usize,
+    /// Ready GPU checkpoint whose `tail_pages` already hold `key`'s complete KV
+    /// pages after compaction. When `Some`, the inbound transfer restores only
+    /// `key`'s continuation row (`pages == 0`) and `finish_inbound` splits
+    /// `split_child` in place without copying KV pages.
+    pub split_child: Option<CheckpointId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -890,9 +896,11 @@ pub struct Admitted {
 }
 
 /// Scheduler-owned destination of one host-to-GPU restore. Its pages, snapshot,
-/// and pin on the GPU ancestor outlive the requests waiting for it.
+/// and pin on the GPU ancestor (or split child) outlive the requests waiting
+/// for it.
 struct Ticket {
     parent: Option<CheckpointId>,
+    split_child: Option<CheckpointId>,
     pages: Vec<PageId>,
     snapshot: SnapshotId,
     history: PrefixHistory,
@@ -900,6 +908,12 @@ struct Ticket {
     demand_epoch: u64,
     role: RetentionRole,
     preserve_boundary: bool,
+}
+
+impl Ticket {
+    fn pinned_checkpoint(&self) -> Option<CheckpointId> {
+        self.split_child.or(self.parent)
+    }
 }
 
 pub struct RequestScheduler {
@@ -1870,10 +1884,10 @@ impl RequestScheduler {
             if ticket.waiters.is_empty() {
                 continue;
             }
-            if let Some(parent) = ticket.parent {
+            if let Some(pinned) = ticket.pinned_checkpoint() {
                 match first_prefix {
-                    None => first_prefix = Some((parent, None)),
-                    Some((first_id, _)) if first_id != parent => multi_prefix = true,
+                    None => first_prefix = Some((pinned, None)),
+                    Some((first_id, _)) if first_id != pinned => multi_prefix = true,
                     Some(_) => {}
                 }
             }
@@ -1905,9 +1919,9 @@ impl RequestScheduler {
                 }
                 for ticket in self.tickets.values() {
                     if !ticket.waiters.is_empty()
-                        && let Some(parent) = ticket.parent
+                        && let Some(pinned) = ticket.pinned_checkpoint()
                     {
-                        add_chain(parent);
+                        add_chain(pinned);
                     }
                 }
                 total
@@ -1955,8 +1969,8 @@ impl RequestScheduler {
             for ticket in self.tickets.values() {
                 if !ticket.waiters.is_empty() {
                     exact_held.extend(ticket.pages.iter().copied());
-                    if let Some(parent) = ticket.parent {
-                        for page in self.cache.page_chain(parent).unwrap() {
+                    if let Some(pinned) = ticket.pinned_checkpoint() {
+                        for page in self.cache.page_chain(pinned).unwrap() {
                             exact_shared.insert(page);
                             exact_held.insert(page);
                         }
@@ -2151,11 +2165,23 @@ impl RequestScheduler {
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = inbound {
             let consumed = inbound.consumed_tokens;
+            let pages_valid = match inbound.split_child {
+                Some(child_id) => {
+                    inbound.pages == 0
+                        && self
+                            .cache
+                            .can_split_compacted_ancestor(child_id, &plan.history, consumed)
+                            .is_ok()
+                }
+                None => {
+                    inbound.pages as u64
+                        == consumed / page_tokens - plan.lookup.consumed_tokens / page_tokens
+                }
+            };
             if inbound.key.consumed_tokens != consumed
                 || consumed <= plan.lookup.consumed_tokens
                 || plan.history.key_at(consumed) != Some(inbound.key)
-                || inbound.pages as u64
-                    != consumed / page_tokens - plan.lookup.consumed_tokens / page_tokens
+                || !pages_valid
             {
                 return false;
             }
@@ -2193,7 +2219,9 @@ impl RequestScheduler {
             return false;
         }
         let pinned = if inbound.is_none() || creating {
-            plan.lookup.checkpoint
+            inbound
+                .and_then(|i| i.split_child)
+                .or(plan.lookup.checkpoint)
         } else {
             None
         };
@@ -2558,7 +2586,11 @@ impl RequestScheduler {
         let mut total_moved = 0usize;
         for (index, plan) in batch.plans.iter().enumerate() {
             let cp = self.cache.checkpoint(plan.checkpoint)?;
-            if !cp.ready() || cp.pin_count() > 0 || cp.last_use_fence() > self.cache.completed() {
+            if !cp.ready()
+                || cp.pin_count() > 0
+                || cp.last_use_fence() > self.cache.completed()
+                || !plan.pairs.iter().all(|(old, _)| cp.tail_pages().contains(old))
+            {
                 self.release_unaliased_destinations(&plan.pairs);
                 continue;
             }
@@ -3107,6 +3139,18 @@ impl RequestScheduler {
         })
     }
 
+    /// Deepest compacted ancestor matching `history` strictly above
+    /// `resident_tokens` and strictly below `before` whose KV pages remain
+    /// resident inside a ready GPU checkpoint.
+    pub fn lookup_compacted_ancestor(
+        &self,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        before: u64,
+    ) -> Result<Option<crate::cache::CompactedMatch>> {
+        self.cache.lookup_compacted(history, resident_tokens, before)
+    }
+
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
@@ -3177,11 +3221,23 @@ impl RequestScheduler {
                 ));
             }
             let consumed = inbound.consumed_tokens;
+            let pages_valid = match inbound.split_child {
+                Some(child_id) => {
+                    inbound.pages == 0
+                        && self
+                            .cache
+                            .can_split_compacted_ancestor(child_id, &history, consumed)
+                            .is_ok()
+                }
+                None => {
+                    inbound.pages as u64
+                        == consumed / page_tokens - lookup.consumed_tokens / page_tokens
+                }
+            };
             if inbound.key.consumed_tokens != consumed
                 || consumed <= lookup.consumed_tokens
                 || history.key_at(consumed) != Some(inbound.key)
-                || inbound.pages as u64
-                    != consumed / page_tokens - lookup.consumed_tokens / page_tokens
+                || !pages_valid
             {
                 return Err(
                     "inbound checkpoint does not extend the admission plan's prefix history".into(),
@@ -3195,9 +3251,13 @@ impl RequestScheduler {
         let creating = inbound
             .as_ref()
             .is_some_and(|inbound| !self.tickets.contains_key(&inbound.key));
-        // The request pins its own prefix; a new ticket pins the ancestor instead.
+        // The request pins its own prefix; a new ticket pins the split child (to keep its
+        // compacted pages resident) or the ancestor instead.
         let pinned = if inbound.is_none() || creating {
-            lookup.checkpoint
+            inbound
+                .as_ref()
+                .and_then(|inbound| inbound.split_child)
+                .or(lookup.checkpoint)
         } else {
             None
         };
@@ -3269,6 +3329,7 @@ impl RequestScheduler {
                     inbound.key,
                     Ticket {
                         parent: lookup.checkpoint,
+                        split_child: inbound.split_child,
                         pages: pages.clone(),
                         snapshot,
                         history: history.clone(),
@@ -3451,30 +3512,59 @@ impl RequestScheduler {
         if !success {
             return self.fail_ticket(ticket);
         }
-        let proposal = Publication {
-            parent: ticket.parent,
-            consumed_tokens: key.consumed_tokens,
-            tail_pages: ticket.pages.clone(),
-            snapshot: StateSnapshot {
-                id: ticket.snapshot,
-                consumed_tokens: key.consumed_tokens,
-            },
-            ready_after: self.completed,
+        let parent_tokens = match ticket.split_child {
+            Some(child_id) => self
+                .cache
+                .checkpoint(child_id)
+                .ok()
+                .and_then(|child| child.parent())
+                .and_then(|parent| self.cache.checkpoint(parent).ok())
+                .map_or(0, |parent| parent.prefix().consumed_tokens),
+            None => ticket
+                .parent
+                .and_then(|parent| self.cache.checkpoint(parent).ok())
+                .map_or(0, |parent| parent.prefix().consumed_tokens),
         };
-        let parent_tokens = ticket
-            .parent
-            .and_then(|parent| self.cache.checkpoint(parent).ok())
-            .map_or(0, |parent| parent.prefix().consumed_tokens);
         let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
-        let result = match self.cache.publish_with_retention_and_cost(
-            &ticket.history,
-            &proposal,
-            ticket.role,
-            ticket.demand_epoch,
-            has_fresh_waiter,
-            cost,
-        ) {
+        let result = match ticket.split_child {
+            Some(child_id) => self.cache.split_compacted_ancestor(
+                child_id,
+                &ticket.history,
+                key.consumed_tokens,
+                StateSnapshot {
+                    id: ticket.snapshot,
+                    consumed_tokens: key.consumed_tokens,
+                },
+                self.completed,
+                ticket.role,
+                ticket.demand_epoch,
+                has_fresh_waiter,
+                cost,
+                true,
+            ),
+            None => {
+                let proposal = Publication {
+                    parent: ticket.parent,
+                    consumed_tokens: key.consumed_tokens,
+                    tail_pages: ticket.pages.clone(),
+                    snapshot: StateSnapshot {
+                        id: ticket.snapshot,
+                        consumed_tokens: key.consumed_tokens,
+                    },
+                    ready_after: self.completed,
+                };
+                self.cache.publish_with_retention_and_cost(
+                    &ticket.history,
+                    &proposal,
+                    ticket.role,
+                    ticket.demand_epoch,
+                    has_fresh_waiter,
+                    cost,
+                )
+            }
+        };
+        let result = match result {
             Ok(result) => result,
             Err(error) => {
                 self.fail_ticket(ticket)?;
@@ -3482,7 +3572,12 @@ impl RequestScheduler {
             }
         };
         let (id, ready) = match result {
-            PublishResult::Created { id, ready } => (id, ready),
+            PublishResult::Created { id, ready } => {
+                if let Some(child_id) = ticket.split_child {
+                    self.partition_compacted_ancestors_on_split(child_id, id, key);
+                }
+                (id, ready)
+            }
             PublishResult::Existing { id, ready } => {
                 self.extend_free_pages(ticket.pages.iter().copied());
                 self.release_snapshot(ticket.snapshot);
@@ -3492,8 +3587,8 @@ impl RequestScheduler {
         if ticket.preserve_boundary {
             self.cache.preserve_boundary(id)?;
         }
-        if let Some(parent) = ticket.parent {
-            self.cache.unpin(parent)?;
+        if let Some(pinned) = ticket.pinned_checkpoint() {
+            self.cache.unpin(pinned)?;
         }
         if !ready {
             // The checkpoint becomes ready at a later fence; the waiters are
@@ -3532,10 +3627,11 @@ impl RequestScheduler {
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
         self.bump_prefix_topology();
+        let pinned = ticket.pinned_checkpoint();
         self.extend_free_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
-        if let Some(parent) = ticket.parent {
-            self.cache.unpin(parent)?;
+        if let Some(pinned) = pinned {
+            self.cache.unpin(pinned)?;
         }
         for &(handle, _) in &ticket.waiters {
             self.retire(handle, false)?;

@@ -2267,3 +2267,142 @@ fn dcp3_superpage_384_mid_superpage_resume_and_checkpoint_alignment() {
     assert_eq!(hit_full.consumed_tokens, 768);
     assert_eq!(hit_full.pages, vec![PageId(0), PageId(1)]);
 }
+
+#[test]
+fn split_compacted_ancestor_reuses_resident_pages_and_preserves_invariants() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    let full = history(4, 0); // 256 tokens
+    let g = created(&mut cache, &full, &proposal(None, 64, &[0], 0, 0));
+    let a = created(&mut cache, &full, &proposal(Some(g), 128, &[1], 1, 0));
+    let b = created(&mut cache, &full, &proposal(Some(a), 192, &[2], 2, 0));
+    let c = created(&mut cache, &full, &proposal(Some(b), 256, &[3], 3, 0));
+    cache.mark_used(a, Fence(2)).unwrap();
+    cache.advance_completed(Fence(3)).unwrap();
+
+    // Compact A into B, then compact B into C (cascading compaction onto C).
+    let retired_a = cache.evict_checkpoint(a).unwrap();
+    assert_eq!(retired_a.heir, Some(b));
+    let retired_b = cache.evict_checkpoint(b).unwrap();
+    assert_eq!(retired_b.heir, Some(c));
+    assert_eq!(cache.checkpoint(c).unwrap().parent(), Some(g));
+    assert_eq!(
+        cache.checkpoint(c).unwrap().tail_pages(),
+        &[PageId(1), PageId(2), PageId(3)]
+    );
+    assert_eq!(cache.checkpoint(c).unwrap().last_use_fence(), Fence(2));
+
+    // A diverging branch sharing 192 tokens (G -> A -> B) misses direct lookup past G,
+    // but lookup_compacted locates B inside C.
+    let mut branch_b = PrefixHistory::new([7; 32]);
+    let mut branch_b_tokens: Vec<u32> = (0..192).collect();
+    branch_b_tokens.extend(500..564);
+    branch_b.append(&branch_b_tokens, &[]).unwrap();
+    assert_eq!(cache.lookup(&branch_b).unwrap().consumed_tokens, 64);
+    let found_b = cache
+        .lookup_compacted(&branch_b, 64, u64::MAX)
+        .unwrap()
+        .expect("compacted ancestor B must match inside C");
+    assert_eq!(found_b.child, c);
+    assert_eq!(found_b.key, full.key_at(192).unwrap());
+
+    // Pin C before splitting to prove pins, last_use, and page ownership transfer cleanly.
+    cache.pin(c).unwrap();
+    let owned_before = cache.owned_pages.clone();
+    // Split B out of C using a fresh snapshot slot even while retired_a/retired_b are still pending.
+    let res_b = cache
+        .split_compacted_ancestor(
+            c,
+            &branch_b,
+            192,
+            StateSnapshot {
+                id: SnapshotId(10),
+                consumed_tokens: 192,
+            },
+            Fence(3),
+            RetentionRole::Message,
+            5,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap();
+    let new_b = match res_b {
+        PublishResult::Created { id, ready: true } => id,
+        other => panic!("expected Created ready split, got {other:?}"),
+    };
+    assert!(new_b > c, "re-created ancestor receives fresh monotonic id");
+    assert_eq!(cache.owned_pages, owned_before);
+    assert_eq!(cache.checkpoint(new_b).unwrap().parent(), Some(g));
+    assert_eq!(cache.checkpoint(new_b).unwrap().tail_pages(), &[PageId(1), PageId(2)]);
+    assert_eq!(cache.checkpoint(new_b).unwrap().pin_count(), 1);
+    assert_eq!(cache.checkpoint(new_b).unwrap().only_child(), Some(c));
+    assert_eq!(cache.checkpoint(new_b).unwrap().last_use_fence(), Fence(3));
+    assert_eq!(cache.checkpoint(c).unwrap().parent(), Some(new_b));
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(3)]);
+    assert_eq!(cache.checkpoint(g).unwrap().only_child(), Some(new_b));
+    assert_eq!(cache.page_chain(new_b).unwrap(), vec![PageId(0), PageId(1), PageId(2)]);
+    assert_eq!(cache.page_chain(c).unwrap(), vec![PageId(0), PageId(1), PageId(2), PageId(3)]);
+    // A moved onto new_b.compacted_ancestors so a shallower branch can split A out of new_b!
+    let mut branch_a = PrefixHistory::new([7; 32]);
+    let mut branch_a_tokens: Vec<u32> = (0..128).collect();
+    branch_a_tokens.extend(700..764);
+    branch_a.append(&branch_a_tokens, &[]).unwrap();
+    let found_a = cache
+        .lookup_compacted(&branch_a, 64, u64::MAX)
+        .unwrap()
+        .expect("compacted ancestor A must have transferred to new_b");
+    assert_eq!(found_a.child, new_b);
+    assert_eq!(found_a.key, full.key_at(128).unwrap());
+
+    let new_a = cache
+        .split_compacted_ancestor(
+            new_b,
+            &branch_a,
+            128,
+            StateSnapshot {
+                id: SnapshotId(11),
+                consumed_tokens: 128,
+            },
+            Fence(3),
+            RetentionRole::Endpoint,
+            6,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.page_chain(new_a).unwrap(), vec![PageId(0), PageId(1)]);
+    assert_eq!(cache.page_chain(new_b).unwrap(), vec![PageId(0), PageId(1), PageId(2)]);
+    assert_eq!(cache.page_chain(c).unwrap(), vec![PageId(0), PageId(1), PageId(2), PageId(3)]);
+
+    // Topological walks (demotion_subtree_state and reclaimable_if_pinned) remain exact
+    // even though new_a > new_b > c.
+    cache.unpin(c).unwrap();
+    let _ = cache.demotable_device_checkpoints_excluding(8, None);
+    let reclaimable = cache.reclaimable_if_pinned(new_a).unwrap();
+    assert_eq!(reclaimable.pages, vec![PageId(3), PageId(2)]);
+
+    // Transactional rejection: non-compacted key fails without mutating cache.
+    let before_stats = cache.stats();
+    assert!(
+        cache
+            .split_compacted_ancestor(
+                c,
+                &branch_b,
+                200,
+                StateSnapshot {
+                    id: SnapshotId(12),
+                    consumed_tokens: 200,
+                },
+                Fence(3),
+                RetentionRole::Endpoint,
+                7,
+                true,
+                CheckpointCost::default(),
+                true,
+            )
+            .is_err()
+    );
+    assert_eq!(cache.stats(), before_stats);
+}

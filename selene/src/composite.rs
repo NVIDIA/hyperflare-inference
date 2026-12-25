@@ -2229,6 +2229,32 @@ impl HostStore for CompositeStore {
         Some(hit)
     }
 
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        self.stats.lookups += 1;
+        let (memory, stale) = (&self.memory, &self.stale);
+        let chain = self.disk.index_mut().row_match(&key, |node| {
+            node.ready || resident_copy(memory, stale, &node.key, node.tail_pages, true)
+        })?;
+        // Serve resident records from DRAM and disk-only records directly via
+        // DiskStore so a row-only split never pulls `tail_pages` off NVMe into DRAM.
+        let is_resident = self
+            .disk
+            .index()
+            .node(&key)
+            .is_some_and(|node| self.resident(&key, node.tail_pages, true));
+        let hit = if is_resident {
+            self.hit(chain)
+        } else {
+            let chain = self.disk.index_mut().row_match(&key, |node| node.ready)?;
+            self.disk.hit(chain)
+        };
+        self.stats.hits += 1;
+        Some(hit)
+    }
+
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         self.reap_evicted_dram_only();
         if let Err(error) = Self::validate_tail(checkpoint) {
@@ -2522,7 +2548,15 @@ impl HostStore for CompositeStore {
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
-        if !self.retains_chain(&hit.chain) {
+        let split_row_only = hit.pages == 0
+            && hit.resident_tokens == hit.consumed_tokens
+            && hit.chain.nodes.as_slice() == [hit.key]
+            && !self
+                .disk
+                .index()
+                .node(&hit.key)
+                .is_some_and(|node| self.resident(&hit.key, node.tail_pages, true));
+        if split_row_only || !self.retains_chain(&hit.chain) {
             return self.disk.fetch(hit, ticket);
         }
         let chain = hit.chain;
