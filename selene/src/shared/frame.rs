@@ -247,20 +247,24 @@ fn checked_sums_byte_len(count: u32, max_pages: u32) -> io::Result<usize> {
     Ok(layout.size())
 }
 
+fn try_reserve_exact_oom<T>(buf: &mut Vec<T>, additional: usize) -> io::Result<()> {
+    buf.try_reserve_exact(additional)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
 async fn read_sums<R: AsyncRead + Unpin>(
     reader: &mut R,
     count: u32,
     max_pages: u32,
 ) -> io::Result<Vec<u64>> {
     let byte_len = checked_sums_byte_len(count, max_pages)?;
-    let no_memory = |_| invalid("window checksum table exceeds available memory");
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(byte_len).map_err(no_memory)?;
+    try_reserve_exact_oom(&mut bytes, byte_len)?;
     bytes.resize(byte_len, 0);
     reader.read_exact(&mut bytes).await?;
     let chunks = bytes.chunks_exact(8);
     let mut sums = Vec::new();
-    sums.try_reserve_exact(chunks.len()).map_err(no_memory)?;
+    try_reserve_exact_oom(&mut sums, chunks.len())?;
     sums.extend(chunks.map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())));
     Ok(sums)
 }
@@ -769,6 +773,24 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn try_reserve_exact_oom_returns_allocation_free_out_of_memory() {
+        let mut bytes = Vec::<u8>::new();
+        let err = try_reserve_exact_oom(&mut bytes, usize::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(err.get_ref().is_none());
+        assert_eq!(bytes.capacity(), 0);
+
+        let mut sums = Vec::<u64>::new();
+        let err = try_reserve_exact_oom(&mut sums, usize::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(err.get_ref().is_none());
+        assert_eq!(sums.capacity(), 0);
+
+        try_reserve_exact_oom(&mut sums, 4).unwrap();
+        assert!(sums.capacity() >= 4);
     }
 
     #[tokio::test]
