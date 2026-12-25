@@ -881,6 +881,20 @@ pub struct InboundRequest {
     pub pages: usize,
 }
 
+/// Active in-flight request currently prefilling a shared prefix boundary that
+/// a newly arriving follower can wait for and attach to zero-copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixLeader {
+    pub handle: RequestHandle,
+    pub matched_tokens: u64,
+    pub key: PrefixKey,
+}
+
+/// Monotonic scheduler planning watermark used to skip redundant leader
+/// checkpoint re-evaluation across unchanged spin iterations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixCoalesceStamp(u64);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admitted {
     pub handle: RequestHandle,
@@ -986,6 +1000,7 @@ pub struct RequestScheduler {
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
+    planning_revision: u64,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -1097,6 +1112,7 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            planning_revision: 0,
         })
     }
 
@@ -1133,6 +1149,7 @@ impl RequestScheduler {
         }
         self.prefill_catalog = catalog;
         self.recompute_terminal_prefill_window();
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1148,6 +1165,7 @@ impl RequestScheduler {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
         self.scored_prefill_catalog = catalog;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1168,6 +1186,7 @@ impl RequestScheduler {
         }
         self.terminal_prefill_catalog = catalog;
         self.recompute_terminal_prefill_window();
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1199,6 +1218,7 @@ impl RequestScheduler {
             );
         }
         self.packed_prefill_catalog = catalog;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1444,6 +1464,7 @@ impl RequestScheduler {
             catalog.iter().map(|&(batch, width, prefill)| (prefill, batch, width)).collect();
         self.mixed_prefill_catalog.sort_unstable();
         self.mixed_catalog = catalog;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1462,6 +1483,7 @@ impl RequestScheduler {
             .unwrap_or_else(|| widths.last().copied().unwrap_or(1)))?;
         self.speculative_widths = widths.to_vec();
         self.refresh_speculative_catalog();
+        self.bump_planning_revision();
         Ok(())
     }
     pub fn fixed_speculative_width(&mut self, width: Option<usize>) -> Result<()> {
@@ -1476,6 +1498,7 @@ impl RequestScheduler {
         }
         self.speculative_fixed_width = width;
         self.refresh_speculative_catalog();
+        self.bump_planning_revision();
         Ok(())
     }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
@@ -1522,6 +1545,7 @@ impl RequestScheduler {
             return Err("missing speculative graph for a runtime batch capacity".into());
         }
         self.speculative_catalog = catalog.into_iter().collect();
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1537,6 +1561,7 @@ impl RequestScheduler {
         if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
             self.refresh_speculative_catalog();
         }
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1568,6 +1593,7 @@ impl RequestScheduler {
         timing: crate::execution::ExecutionTiming,
     ) {
         self.costs.observe(step, timing);
+        self.bump_planning_revision();
     }
 
     pub fn submitted_timing(&self, fence: Fence) -> Result<SubmittedTiming> {
@@ -1622,6 +1648,7 @@ impl RequestScheduler {
         self.stats.snapshot_evictions += report.retired.len() as u64;
         let update = self.cache.advance_completed(self.completed)?;
         self.apply_completion(update);
+        self.bump_planning_revision();
         let stats = self.cache.stats();
         Ok(crate::execution::CacheEvictionReport {
             evicted_checkpoints: report.retired.len(),
@@ -2038,6 +2065,7 @@ impl RequestScheduler {
         } else {
             self.free_pages.range(..PageId(self.device_pages)).count()
         };
+        self.bump_planning_revision();
     }
     pub fn device_page_capacity(&self) -> u32 {
         self.device_pages
@@ -2049,10 +2077,18 @@ impl RequestScheduler {
             self.free_device_pages
         }
     }
+    #[inline]
+    pub(super) fn bump_planning_revision(&mut self) {
+        self.planning_revision = self.planning_revision.wrapping_add(1);
+    }
+
     pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
         let inserted = self.free_pages.insert(page);
-        if inserted && page.0 < self.device_pages {
-            self.free_device_pages += 1;
+        if inserted {
+            if page.0 < self.device_pages {
+                self.free_device_pages += 1;
+            }
+            self.bump_planning_revision();
         }
         inserted
     }
@@ -2063,8 +2099,11 @@ impl RequestScheduler {
     }
     pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
         let removed = self.free_pages.remove(&page);
-        if removed && page.0 < self.device_pages {
-            self.free_device_pages -= 1;
+        if removed {
+            if page.0 < self.device_pages {
+                self.free_device_pages -= 1;
+            }
+            self.bump_planning_revision();
         }
         removed
     }
@@ -2072,7 +2111,10 @@ impl RequestScheduler {
     /// allocations to `0..device_pages` so peer ranks never execute GPU writes into `PROT_READ`
     /// shared physical host-VMM mappings.
     pub fn set_shared_host_kv(&mut self, enabled: bool) {
-        self.shared_host_kv = enabled;
+        if self.shared_host_kv != enabled {
+            self.shared_host_kv = enabled;
+            self.bump_planning_revision();
+        }
     }
 
     pub fn has_shared_host_kv(&self) -> bool {
@@ -2102,6 +2144,7 @@ impl RequestScheduler {
         if page.0 < self.device_pages {
             self.free_device_pages -= 1;
         }
+        self.bump_planning_revision();
         Some(page)
     }
 
@@ -2389,8 +2432,7 @@ impl RequestScheduler {
     /// Rolls back a planned inter-tier migration on copy error. Destination pages are returned
     /// to `free_pages` only when the caller confirms the GPU stream drained cleanly.
     pub fn abort_kv_migration(&mut self, plan: KvPageMigrationPlan, drained: bool) -> Result<()> {
-        self.cache.unpin(plan.checkpoint)?;
-        self.pinned_eviction_pressure = false;
+        self.unpin_checkpoint(plan.checkpoint)?;
         if drained {
             self.release_unaliased_destinations(&plan.pairs);
         }
@@ -2398,8 +2440,7 @@ impl RequestScheduler {
     }
     fn commit_kv_migration_plan(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
         let moved = plan.pairs.len();
-        self.cache.unpin(plan.checkpoint)?;
-        self.pinned_eviction_pressure = false;
+        self.unpin_checkpoint(plan.checkpoint)?;
         if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
             self.release_unaliased_destinations(&plan.pairs);
             return Err(error);
@@ -2544,9 +2585,9 @@ impl RequestScheduler {
         direction: KvMigrationDirection,
     ) -> Result<usize> {
         for (index, plan) in batch.plans.iter().enumerate() {
-            if let Err(error) = self.cache.unpin(plan.checkpoint) {
+            if let Err(error) = self.unpin_checkpoint(plan.checkpoint) {
                 for rest in &batch.plans[index + 1..] {
-                    let _ = self.cache.unpin(rest.checkpoint);
+                    let _ = self.unpin_checkpoint(rest.checkpoint);
                 }
                 for p in &batch.plans {
                     self.release_unaliased_destinations(&p.pairs);
@@ -2554,7 +2595,6 @@ impl RequestScheduler {
                 return Err(error);
             }
         }
-        self.pinned_eviction_pressure = false;
         let mut total_moved = 0usize;
         for (index, plan) in batch.plans.iter().enumerate() {
             let cp = self.cache.checkpoint(plan.checkpoint)?;
@@ -2620,6 +2660,7 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         if request.cache_write_policy.allows_gpu_checkpoints() {
             request.capture_prompt_endpoint = true;
+            self.bump_planning_revision();
         }
         Ok(())
     }
@@ -2628,6 +2669,7 @@ impl RequestScheduler {
     /// splitting costs strictly more than the newly added prefix's marginal prefill duration.
     pub fn set_defer_uneconomical_anchor(&mut self, handle: RequestHandle) -> Result<()> {
         self.request_mut(handle)?.defer_uneconomical_anchor = true;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -2957,6 +2999,7 @@ impl RequestScheduler {
     /// returns its unused reservation and retains its state in a terminal checkpoint when
     /// KV backing allows; a preempted request is readmitted by the runtime.
     fn finish_early(&mut self, handle: RequestHandle, preempted: bool) -> Result<()> {
+        self.bump_planning_revision();
         let now_ns = self.now_ns;
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
@@ -3039,7 +3082,7 @@ impl RequestScheduler {
     /// scheduler's declared core parameters, builds its salted prefix history,
     /// and looks up the GPU cache without reserving anything.
     pub fn plan_admission_with_core_parameters(
-        &mut self,
+        &self,
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
@@ -3049,7 +3092,7 @@ impl RequestScheduler {
     /// Like [`Self::plan_admission_with_core_parameters`], isolating prefix-cache
     /// identity under an optional request-provided `cache_salt`.
     pub fn plan_admission_with_core_parameters_and_salt(
-        &mut self,
+        &self,
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
         cache_salt: Option<&str>,
@@ -3107,9 +3150,220 @@ impl RequestScheduler {
         })
     }
 
+    pub(crate) fn policy(&self) -> &PolicyConfig {
+        &self.policy
+    }
+
+    fn is_leader_phase(phase: RequestPhase) -> bool {
+        matches!(
+            phase,
+            RequestPhase::Inbound
+                | RequestPhase::Initialize
+                | RequestPhase::Restore
+                | RequestPhase::Vision
+                | RequestPhase::AudioEncode
+                | RequestPhase::Prefill
+                | RequestPhase::Snapshot
+        )
+    }
+
+    fn leader_base_eligible(req: &LiveRequest) -> bool {
+        // Multi-window conditioned leaders bump `handle.generation` on window
+        // resume, so skip them as coalesce targets rather than stranding followers.
+        Self::is_leader_phase(req.phase)
+            && req.cache_write_policy.allows_gpu_checkpoints()
+            && !req.prompt_logprobs
+            && req.conditioned_windows.len() <= 1
+    }
+
+    fn snapshot_boundary_capture(req: &LiveRequest) -> Option<BoundaryCapture> {
+        req.boundary_capture
+            .filter(|capture| matches!(capture.kind, BoundaryKind::Prompt | BoundaryKind::Message))
+    }
+
+    fn leader_eligible(req: &LiveRequest) -> bool {
+        if !Self::leader_base_eligible(req) {
+            return false;
+        }
+        if req.phase == RequestPhase::Snapshot {
+            return Self::snapshot_boundary_capture(req).is_some();
+        }
+        true
+    }
+
+    fn resumes_prefill(capture: BoundaryCapture) -> bool {
+        matches!(
+            capture.resume,
+            RequestPhase::Prefill | RequestPhase::Vision | RequestPhase::AudioEncode
+        )
+    }
+
+    fn leader_plans_depth(&self, req: &LiveRequest, depth: u64) -> bool {
+        if !Self::leader_base_eligible(req) {
+            return false;
+        }
+        if req.phase == RequestPhase::Snapshot {
+            let Some(capture) = Self::snapshot_boundary_capture(req) else {
+                return false;
+            };
+            if capture.consumed_tokens == depth {
+                return true;
+            }
+            // An intermediate boundary snapshot (e.g. a system-message cut) resumes
+            // prefill toward deeper planned cuts; keep followers waiting for `depth`
+            // rather than waking them prematurely before the deeper cut publishes.
+            if capture.consumed_tokens < depth && Self::resumes_prefill(capture) {
+                let Ok(endpoint) = usize::try_from(depth) else {
+                    return false;
+                };
+                return self.plans_checkpoint_cut(req, endpoint);
+            }
+            return false;
+        }
+        if req.consumed_tokens >= depth {
+            return false;
+        }
+        if req
+            .checkpoint_capture
+            .is_some_and(|capture| capture.endpoint == depth)
+        {
+            return true;
+        }
+        let Ok(endpoint) = usize::try_from(depth) else {
+            return false;
+        };
+        self.plans_checkpoint_cut(req, endpoint)
+    }
+
+    /// Checks for a possible leader in Inbound, Initialize, Restore, Vision,
+    /// AudioEncode, Prefill, or a prompt or message boundary Snapshot.
+    pub(crate) fn has_inflight_prefill_leader(&self) -> bool {
+        self.limits.snapshots > 0
+            && self
+                .slots
+                .iter()
+                .any(|slot| slot.request.as_ref().is_some_and(Self::leader_eligible))
+    }
+
+    /// Finds an active in-flight prefill leader that is actually planned or armed
+    /// to publish a shared prefix checkpoint strictly deeper than
+    /// `plan.resident_tokens()` by at least one full KV page.
+    pub(crate) fn inflight_prefix_leader(&self, plan: &AdmissionPlan) -> Option<PrefixLeader> {
+        if self.limits.snapshots == 0 {
+            return None;
+        }
+        let min_gain = self.capabilities.page_tokens as u64;
+        let resident = plan.resident_tokens();
+        let plan_tokens = plan.history().token_count();
+        let minimum = resident.checked_add(min_gain)?;
+        if minimum > plan_tokens {
+            return None;
+        }
+        // Compare only the cached block at or below the minimum gain. The exact
+        // cut check below also covers partial blocks and conditioning events.
+        let bucket = plan.history().bucket_at(minimum)?;
+        let mut best: Option<PrefixLeader> = None;
+
+        for slot in &self.slots {
+            let Some(req) = &slot.request else {
+                continue;
+            };
+            if !Self::leader_eligible(req) || req.core_parameters != plan.core_parameters {
+                continue;
+            }
+            let limit = (req.prompt_tokens as u64).min(plan_tokens);
+            if limit < minimum
+                || best.is_some_and(|current| limit <= current.matched_tokens)
+                || req.history.bucket_at(minimum) != Some(bucket)
+            {
+                continue;
+            }
+
+            let matching = |depth: u64, best: Option<PrefixLeader>| {
+                if depth > limit || depth < minimum
+                    || best.is_some_and(|current| depth <= current.matched_tokens)
+                {
+                    return None;
+                }
+                let key = plan.history().key_at(depth)?;
+                (req.history.key_at(depth) == Some(key)).then_some(PrefixLeader {
+                    handle: req.handle, matched_tokens: depth, key,
+                })
+            };
+            let (armed, cursor, continues) = if let (RequestPhase::Snapshot, Some(capture)) =
+                (req.phase, req.boundary_capture)
+            {
+                (Some(capture.consumed_tokens), capture.consumed_tokens, Self::resumes_prefill(capture))
+            } else {
+                (req.checkpoint_capture.map(|c| c.endpoint).filter(|&d| d > req.consumed_tokens),
+                    req.consumed_tokens, true)
+            };
+            if let Some(found) = armed.and_then(|depth| matching(depth, best)) {
+                best = Some(found);
+            }
+            if continues && cursor < limit && best.is_none_or(|current| current.matched_tokens < limit) {
+                // Selection stores cuts in endpoint order. Borrow them deepest first;
+                // never copy or sort a leader's checkpoint accounting for a follower.
+                if let Some(found) = self.with_planned_checkpoints(req, |accounting| {
+                    self.leader_checkpoint_cuts(req, accounting).rev().map(|end| end as u64)
+                        .take_while(|&depth| depth > cursor)
+                        .filter(|depth| Some(*depth) != armed)
+                        .find_map(|depth| matching(depth, best))
+                }) {
+                    best = Some(found);
+                }
+            }
+        }
+        best
+    }
+
+    /// Current scheduler planning watermark used to skip redundant coalesce
+    /// leader rechecks across unchanged spin iterations.
+    pub(crate) fn prefix_coalesce_stamp(&self) -> PrefixCoalesceStamp {
+        PrefixCoalesceStamp(self.planning_revision)
+    }
+
+    /// Returns the planning watermark while the leader can still publish the
+    /// requested cut and the GPU cache has no ready checkpoint covering it
+    /// (neither at `leader.key` nor a deeper resident match for `history`).
+    /// A matching watermark skips checkpoint selection.
+    pub(crate) fn is_prefix_leader_active_cached(
+        &self,
+        leader: PrefixLeader,
+        history: Option<&PrefixHistory>,
+        verified: Option<PrefixCoalesceStamp>,
+        on_recheck: impl FnOnce(),
+    ) -> Option<PrefixCoalesceStamp> {
+        let stamp = self.prefix_coalesce_stamp();
+        if verified == Some(stamp) {
+            return Some(stamp);
+        }
+        on_recheck();
+        if self.cache.ready_by_prefix(&leader.key).is_some()
+            || history.is_some_and(|h| {
+                self.cache
+                    .lookup(h)
+                    .is_ok_and(|lookup| lookup.consumed_tokens >= leader.matched_tokens)
+            })
+        {
+            return None;
+        }
+        let Ok(req) = self.request(leader.handle) else {
+            return None;
+        };
+        self.leader_plans_depth(req, leader.matched_tokens)
+            .then_some(stamp)
+    }
+
+    /// Checks the leader and GPU cache without reusing a previous watermark.
+    #[cfg(test)]
+    pub(crate) fn is_prefix_leader_active(&self, leader: PrefixLeader) -> bool {
+        self.is_prefix_leader_active_cached(leader, None, None, || {}).is_some()
+    }
+
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
-    pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
+    pub(crate) fn refresh_admission_plan_in_place(&self, plan: &mut AdmissionPlan) -> Result<()> {
         plan.lookup = self.cache.lookup(&plan.history)?;
         Ok(())
     }
@@ -3429,6 +3683,7 @@ impl RequestScheduler {
         if prefix.is_some() || inbound.is_some() {
             self.bump_prefix_topology();
         }
+        self.bump_planning_revision();
         Ok(Admitted { handle, ticket })
     }
 
@@ -3451,6 +3706,7 @@ impl RequestScheduler {
         if !success {
             return self.fail_ticket(ticket);
         }
+        self.bump_planning_revision();
         let proposal = Publication {
             parent: ticket.parent,
             consumed_tokens: key.consumed_tokens,
@@ -3532,6 +3788,7 @@ impl RequestScheduler {
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
         self.bump_prefix_topology();
+        self.bump_planning_revision();
         self.extend_free_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
         if let Some(parent) = ticket.parent {
@@ -3675,12 +3932,15 @@ impl RequestScheduler {
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
     /// compaction skip it until `unpin_checkpoint`.
     pub fn pin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
-        self.cache.pin(id)
+        self.cache.pin(id)?;
+        self.bump_planning_revision();
+        Ok(())
     }
 
     pub fn unpin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
         self.cache.unpin(id)?;
         self.pinned_eviction_pressure = false;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -3688,11 +3948,13 @@ impl RequestScheduler {
     /// so VRAM eviction prices already-offloaded checkpoints by restore cost.
     pub fn mark_checkpoint_host_resident(&mut self, id: CheckpointId, restore_ns: Option<u64>) {
         self.cache.set_host_restore_ns(id, restore_ns);
+        self.bump_planning_revision();
     }
 
     /// Clear all host-resident restore latency hints after host-store eviction or expiry.
     pub fn clear_host_restore_hints(&mut self) {
         self.cache.clear_host_restore_hints();
+        self.bump_planning_revision();
     }
 
     pub(crate) fn has_pinned_checkpoints(&self) -> bool {
@@ -3730,6 +3992,7 @@ impl RequestScheduler {
             return Err("invalid atomic prefill spans or prefix boundary".into());
         }
         request.prefill_spans.extend_from_slice(spans);
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -3742,6 +4005,7 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.conditioned_inputs_ready = ready;
         request.epoch += 1;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -3761,6 +4025,7 @@ impl RequestScheduler {
             return Err("invalid conditioned feature execution ranges".into());
         }
         request.conditioned_features = Some(ranges.to_vec());
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -3946,6 +4211,7 @@ impl RequestScheduler {
         request.conditioned_inputs_ready = inputs.is_empty();
         request.checkpoints.retain_window_ends(windows.iter().map(|window| window.prefill_end));
         request.conditioned_windows = windows;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -3985,6 +4251,7 @@ impl RequestScheduler {
         request.window_snapshot_ready = false;
         request.window_restore = true;
         request.phase = RequestPhase::Restore;
+        self.bump_planning_revision();
         Ok(next_handle)
     }
 
@@ -4017,6 +4284,7 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.image_slot = Some(slot);
         request.vision_patches.extend(patches.iter().copied());
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -4037,6 +4305,7 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.audio_slot = Some(slot);
         request.audio_encode_pending = true;
+        self.bump_planning_revision();
         Ok(slot)
     }
 
@@ -4546,6 +4815,7 @@ impl RequestScheduler {
                 participants,
             },
         );
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -5128,6 +5398,7 @@ impl RequestScheduler {
         }
         self.observe_service(fence, &participants, &useful_tokens, timing);
         self.refill_reservations()?;
+        self.bump_planning_revision();
         Ok(generated)
     }
 
@@ -5248,6 +5519,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
+        self.bump_planning_revision();
         let update = self.cache.advance_completed(fence)?;
         self.apply_completion(update);
         self.completed = fence;
@@ -5323,6 +5595,7 @@ impl RequestScheduler {
             "grammar constraint mode requires a live request with no pending GPU work",
         )?;
         self.request_mut(handle)?.grammar_constrained = constrained;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -5338,6 +5611,7 @@ impl RequestScheduler {
             "grammar delivery mode requires a live request with no pending GPU work",
         )?;
         self.request_mut(handle)?.async_grammar = async_enabled;
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -5379,6 +5653,7 @@ impl RequestScheduler {
                 let request = self.request_mut(handle)?;
                 request.boundary_capture.as_mut().unwrap().resume = RequestPhase::Finishing;
                 request.accounting.terminal_since_ns.get_or_insert(now_ns);
+                self.bump_planning_revision();
                 Ok(())
             }
             RequestPhase::Snapshot if has_terminal => Ok(()),
@@ -5441,6 +5716,7 @@ impl RequestScheduler {
     }
 
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
+        self.bump_planning_revision();
         if self.snapshot_discovery == Some(handle) {
             self.snapshot_discovery = None;
         }

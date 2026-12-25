@@ -763,6 +763,24 @@ Correctness relies on read-side KV masking:
 | `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
 | `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
+| `prefix_coalesce_wait_fraction` | 1.5 | Nonnegative multiplier of estimated prefill time saved by waiting for a leader's checkpoint |
+| `prefix_coalesce_min_wait_ms` | 0 | Minimum follower wait budget when enabled |
+| `prefix_coalesce_max_wait_ms` | 0 | Maximum follower wait budget in milliseconds; zero disables waiting; hard limit 15,000 ms |
+
+Helios server JSON maps `scheduler_prefix_coalesce_wait_fraction`,
+`scheduler_prefix_coalesce_min_wait_ms`, and `scheduler_prefix_coalesce_max_wait_ms`
+to the corresponding `PolicyConfig` fields without the `scheduler_` prefix.
+The worker multiplies the estimated prefill time saved by the finite,
+nonnegative fraction and clamps the result to the two bounds. Both bounds
+accept integers from 0 to 15,000 ms. A zero maximum disables waiting even
+with a positive minimum; otherwise the minimum cannot exceed the maximum.
+A follower waits at most once, before reserving a slot, for a planned or
+armed checkpoint at least one page deeper than its resident prefix.
+
+A queued snapshot is not a cache hit. The worker stops waiting when the
+checkpoint is ready, the leader no longer covers the cut, the deadline
+expires, or a [profitable host restore](prefix-cache-offload.md#28-worker-integration)
+covers the same depth or more. Diffusion-only cores reject all three keys.
 
 Coefficients express throughput/cadence preferences, not hard latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;

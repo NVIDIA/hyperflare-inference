@@ -1219,6 +1219,7 @@ pub(super) struct ActionCosts {
     /// borrow KV-attention scaling from strictly larger fresh peers (or restored priors as fallback)
     /// without extra lookups.
     prefill_context_slopes: [Vec<(usize, f64, u64, bool)>; 3],
+    next_prefill_slope_expiry_ns: Option<u64>,
     /// Measured peers for `GraphKind::Mixed`, sorted descending by `prefill`.
     mixed_context_slopes: Vec<MixedContextSlope>,
     measured_decode_count: usize,
@@ -1573,9 +1574,24 @@ impl ActionCosts {
         kind_index(kind).map_or(&[], |slot| &self.batches[slot])
     }
 
-    pub fn advance_to(&mut self, now_ns: u64, ttl_ns: u64) {
+    /// Returns true when an expiring peer slope can change checkpoint pricing.
+    pub fn advance_to(&mut self, now_ns: u64, ttl_ns: u64) -> bool {
+        let expired = self.next_prefill_slope_expiry_ns.is_some_and(|at| now_ns >= at);
+        let ttl_changed = ttl_ns != self.ttl_ns;
         self.now_ns = now_ns;
         self.ttl_ns = ttl_ns;
+        if expired || ttl_changed {
+            self.refresh_prefill_slope_expiry();
+        }
+        expired
+    }
+
+    fn refresh_prefill_slope_expiry(&mut self) {
+        self.next_prefill_slope_expiry_ns = self.prefill_context_slopes.iter().flatten()
+            .filter(|&&(_, _, _, seeded)| !seeded)
+            .filter_map(|&(_, _, observed, _)| observed.checked_add(self.ttl_ns))
+            .filter(|&at| at > self.now_ns)
+            .min();
     }
 
     pub fn duration(&self, kind: GraphKind, batch: usize, tokens: usize) -> Option<u64> {
@@ -2158,6 +2174,7 @@ impl ActionCosts {
         }
         self.mixed_context_slopes
             .sort_unstable_by(|a, b| b.prefill.cmp(&a.prefill));
+        self.refresh_prefill_slope_expiry();
     }
 
     fn refresh_packed_durations(&mut self) {

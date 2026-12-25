@@ -527,8 +527,16 @@ inbound rates excluding copier queue, `CopyEngineGate`, and host poll wait so
 both sides of `worth_restore` share the same uncontended service-time basis),
 fetching when effective transfer time is below half the saved prefill time;
 row-only restores (`pages == 0`) track setup/transfer latency separately from
-bulk bandwidth. If
-a distinct restore key cannot start immediately because the store has reached
+bulk bandwidth.
+
+A positive `scheduler_prefix_coalesce_max_wait_ms` in Helios server JSON
+allows a follower to wait once before admission for a matching in-flight
+checkpoint. The [scheduler policy](scheduling-runtime-design.md#policy-preferences)
+bounds this wait. A host hit, including a late pool answer, takes precedence
+only if it reaches the leader's planned depth and passes the same restore
+cost test. Admission still checks fetch capacity.
+
+If a distinct restore key cannot start immediately because the store has reached
 its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
 `!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`), or if GPU
 capacity cannot reserve restore buffers while active work, tickets, pins, or

@@ -5979,6 +5979,7 @@ fn cache_write_policy_no_store_skips_publication_and_preserves_shared_reads() {
     // require_prompt_endpoint_checkpoint is ignored for NoStore.
     s.require_prompt_endpoint_checkpoint(h_ns).unwrap();
     assert!(!s.request(h_ns).unwrap().capture_prompt_endpoint);
+    assert!(!s.has_inflight_prefill_leader());
 
     let mut fence = 10u64;
     let mut saw_snapshot = false;
@@ -6608,4 +6609,238 @@ fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
         "full-prompt prefill_only hit must promote Endpoint to Anchor"
     );
     s.cancel(exact).unwrap();
+}
+
+#[test]
+fn inflight_prefix_leader_detects_shared_prompt_and_message_boundaries_and_clears_on_publish() {
+    let mut s = scheduler(4, 32, 16);
+    // Allow extra-work budget with an interior message boundary (64) on a non-open-reasoning
+    // prompt so both 64 and prompt end (128) are genuine planned cuts in CheckpointAccounting.
+    s.policy.checkpoint_extra_work_fraction = 2.0;
+    let mut leader_spec = spec(128, 8);
+    leader_spec.message_boundaries = vec![64];
+    let leader = s.admit(leader_spec.clone()).unwrap();
+
+    // Identical 128-token follower matches the leader at prompt end (128 tokens).
+    let plan_same = s.plan_admission(&leader_spec).unwrap();
+    let found_same = s
+        .inflight_prefix_leader(&plan_same)
+        .expect("identical follower should detect active prefill leader");
+    assert_eq!(found_same.handle, leader);
+    assert_eq!(found_same.matched_tokens, 128);
+    assert!(s.is_prefix_leader_active(found_same));
+
+    // Divergent follower sharing the budgeted 64-token message boundary matches at 64 tokens.
+    let mut shared_prefix = leader_spec.prompt[..64].to_vec();
+    shared_prefix.extend(900..964);
+    let plan_msg = s.plan_admission(&RequestSpec { prompt: shared_prefix, ..spec(0, 8) }).unwrap();
+    let found_msg = s
+        .inflight_prefix_leader(&plan_msg)
+        .expect("divergent follower sharing budgeted message boundary should detect leader at 64");
+    assert_eq!(found_msg.handle, leader);
+    assert_eq!(found_msg.matched_tokens, 64);
+
+    // Unrelated prompt sees no leader.
+    let unrelated: Vec<u32> = (500..628).collect();
+    let plan_unrelated = s.plan_admission(&RequestSpec { prompt: unrelated, ..spec(0, 8) }).unwrap();
+    assert!(s.inflight_prefix_leader(&plan_unrelated).is_none());
+
+    // Drive leader through Init -> Prefill -> Snapshot (publishing its prompt checkpoint).
+    let mut fence = 1_u64;
+    while s.request(leader).unwrap().phase != RequestPhase::Decode {
+        let p = s.plan().unwrap();
+        let f = Fence(fence);
+        s.commit(&p, f).unwrap();
+        let req = s.request(leader).unwrap();
+        let consumed = match p.kind {
+            GraphKind::Prefill => (req.consumed_tokens + p.lanes[0].tokens as u64) as i64,
+            _ => req.consumed_tokens as i64,
+        };
+        let sampled = p.kind.is_prefill() && consumed == req.prompt_tokens as i64;
+        let generated = req.generated_tokens as i64 + i64::from(sampled);
+        s.complete(f, &records(leader, fence, consumed, generated, if sampled { 10 } else { -1 }, 1), Default::default())
+            .unwrap();
+        fence += 1;
+    }
+
+    // Once published, leader is no longer active and follower immediately sees GPU cache hit.
+    assert!(!s.is_prefix_leader_active(found_same));
+    let plan_after = s.plan_admission(&leader_spec).unwrap();
+    assert_eq!(plan_after.resident_tokens(), 128);
+    assert!(s.inflight_prefix_leader(&plan_after).is_none());
+}
+
+#[test]
+fn inflight_prefix_leader_tracks_audio_encoding() {
+    let mut s = scheduler(2, 32, 4);
+    s.set_audio_input_slots(1);
+    let prompt = spec(128, 8);
+    let handle = s.admit(prompt.clone()).unwrap();
+    let plan = s.plan_admission(&prompt).unwrap();
+    let leader = s.inflight_prefix_leader(&plan).unwrap();
+    let stamp = s.prefix_coalesce_stamp();
+    s.assign_audio_input(handle).unwrap();
+    assert_ne!(s.prefix_coalesce_stamp(), stamp);
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &state_records(&s, &init, 1), Default::default()).unwrap();
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::AudioEncode);
+    assert!(s.has_inflight_prefill_leader());
+    assert_eq!(s.inflight_prefix_leader(&plan), Some(leader));
+    assert!(s.is_prefix_leader_active(leader));
+}
+
+#[test]
+fn inflight_prefix_leader_tracks_vision_phase_and_ignores_terminal_snapshot() {
+    let mut s = scheduler(4, 32, 4);
+    let mut leader_spec = spec(128, 8);
+    leader_spec.prompt = (100..228).collect();
+    let leader = s.admit(leader_spec.clone()).unwrap();
+
+    let follower_plan = s.plan_admission(&leader_spec).unwrap();
+    let found = s
+        .inflight_prefix_leader(&follower_plan)
+        .expect("expected active leader in Initialize");
+    assert_eq!(found.matched_tokens, 128);
+
+    // Transitioning into RequestPhase::Vision (single-window) must keep the leader active.
+    s.request_mut(leader).unwrap().phase = RequestPhase::Vision;
+    assert!(s.has_inflight_prefill_leader());
+    assert!(
+        s.is_prefix_leader_active(found),
+        "Vision phase must keep coalesced followers waiting instead of waking prematurely"
+    );
+
+    // Terminal decode Snapshot (boundary_capture == None) must NOT be advertised or stay active.
+    {
+        let req = s.request_mut(leader).unwrap();
+        req.phase = RequestPhase::Snapshot;
+        req.boundary_capture = None;
+        req.prompt_snapshot = None;
+    }
+    assert!(!s.has_inflight_prefill_leader());
+    assert!(!s.is_prefix_leader_active(found));
+    assert!(s.inflight_prefix_leader(&follower_plan).is_none());
+}
+
+#[test]
+fn inflight_prefix_leader_stays_active_across_intermediate_boundary_snapshot() {
+    let mut s = scheduler(4, 32, 16);
+    s.policy.checkpoint_extra_work_fraction = 2.0;
+    let mut leader_spec = spec(128, 8);
+    leader_spec.message_boundaries = vec![64];
+    let leader = s.admit(leader_spec.clone()).unwrap();
+
+    // Follower matching the deeper 128-token cut selects depth 128.
+    let follower_plan = s.plan_admission(&leader_spec).unwrap();
+    let found = s
+        .inflight_prefix_leader(&follower_plan)
+        .expect("follower should find deeper planned cut");
+    assert_eq!(found.matched_tokens, 128);
+
+    // Simulate leader pausing in RequestPhase::Snapshot for the intermediate cut at 64
+    // with resume = RequestPhase::Prefill (will continue to 128 after publishing 64).
+    let snap = s.free_snapshots.pop_first().unwrap();
+    {
+        let req = s.request_mut(leader).unwrap();
+        req.consumed_tokens = 64;
+        req.phase = RequestPhase::Snapshot;
+        req.boundary_capture = Some(BoundaryCapture {
+            kind: BoundaryKind::Message,
+            snapshot: snap,
+            consumed_tokens: 64,
+            resume: RequestPhase::Prefill,
+            role: RetentionRole::Anchor,
+        });
+    }
+    assert!(
+        s.is_prefix_leader_active(found),
+        "intermediate boundary snapshot resuming prefill must keep deeper-cut follower waiting"
+    );
+    let rediscovered = s
+        .inflight_prefix_leader(&follower_plan)
+        .expect("new follower arriving during intermediate snapshot should still see deeper cut");
+    assert_eq!(rediscovered.matched_tokens, 128);
+
+    s.request_mut(leader).unwrap().boundary_capture.as_mut().unwrap().resume = RequestPhase::AudioEncode;
+    assert!(s.is_prefix_leader_active(found));
+    assert_eq!(s.inflight_prefix_leader(&follower_plan), Some(found));
+
+    // Once boundary_capture has resume = Decode (no further prefill), deeper cuts are no longer active.
+    s.request_mut(leader).unwrap().boundary_capture.as_mut().unwrap().resume = RequestPhase::Decode;
+    assert!(!s.is_prefix_leader_active(found));
+}
+
+#[test]
+fn deeper_gpu_checkpoint_wakes_prefix_coalesce_waiter_without_exact_leader_key() {
+    let mut s = scheduler(4, 16, 4);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    s.policy.checkpoint_extra_work_fraction = 1.0;
+
+    // Drive an independent sibling request through init + 128-token prefill (no 64-token cut),
+    // stopping right before its 128-token snapshot publishes.
+    let sibling = s.admit(spec(128, 1)).unwrap();
+    init(&mut s, 1);
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(2)).unwrap();
+    let generated = s
+        .complete(Fence(2), &records(sibling, 2, 128, 1, 42, 1), Default::default())
+        .unwrap();
+    for token in generated {
+        s.published_output(token.request, Fence(2)).unwrap();
+    }
+
+    // Admit a leader that plans an intermediate 64-token cut while the cache is still empty.
+    let mut leader_spec = spec(128, 3);
+    leader_spec.message_boundaries = vec![64];
+    let leader_handle = s.admit(leader_spec).unwrap();
+    let follower_plan = s.plan_admission(&spec(128, 3)).unwrap();
+    let leader = PrefixLeader {
+        handle: leader_handle,
+        matched_tokens: 64,
+        key: follower_plan.history().key_at(64).unwrap(),
+    };
+    let stamp0 = s.prefix_coalesce_stamp();
+    assert_eq!(
+        s.is_prefix_leader_active_cached(leader, Some(follower_plan.history()), None, || {}),
+        Some(stamp0)
+    );
+
+    // Complete the sibling's 128-token snapshot (running init for the leader first if scheduled).
+    let mut fence = 3u64;
+    for _ in 0..4 {
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = state_records(&s, &step, fence);
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+        if step.kind == GraphKind::Snapshot {
+            break;
+        }
+    }
+    assert!(
+        s.cache().ready_by_prefix(&leader.key).is_none(),
+        "sibling should publish only the deeper 128-token node, not an exact 64-token node"
+    );
+    assert_eq!(
+        s.cache().lookup(follower_plan.history()).unwrap().consumed_tokens,
+        128
+    );
+
+    // Without the follower's history, exact-key lookup misses and keeps waiting on the leader;
+    // with the follower's history, the deeper resident GPU checkpoint wakes the waiter immediately.
+    let mut rechecked = false;
+    assert_eq!(
+        s.is_prefix_leader_active_cached(
+            leader,
+            Some(follower_plan.history()),
+            Some(stamp0),
+            || rechecked = true,
+        ),
+        None,
+        "a deeper resident GPU checkpoint must wake a follower waiting on a shallower leader key"
+    );
+    assert!(rechecked);
 }
