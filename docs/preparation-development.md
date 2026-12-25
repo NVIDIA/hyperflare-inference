@@ -361,15 +361,19 @@ still join completion and failure relays). `ReplicaPreparation` scopes
 exchanges within each serving TP replica while sharding independent candidates
 across corresponding ranks of replicas.
 
-Pass the preparation coordinator to `capture_forwards` so each variant compiles
-once across ranks (borrowing idle host workers before closing compiler pools and
-exchanging missing artifacts across hosts). Local preparation may also supply
-homogeneous helper GPUs via `--compile-gpus` (propagated through `Plan`,
-`BasePreparationConfig`, `RecordedPreparationSession`, `bind_compile_gpus`, and
-`rank_group.prepare_group` to `ForwardCache` and `CompilePool`), which shards
-helper GPUs disjointly across local ranks, validates hardware parity
-fail-closed before and inside worker subprocesses, preserves each rank's
-logical CUDA ordinal through distinct `CUDA_VISIBLE_DEVICES` padding when
+Pass the preparation coordinator to `capture_forwards` so each forward variant
+or stage template compiles once across ranks. Ranks balance missing work within
+each host unless a host with missing work cannot admit a compiler. In that case,
+the group must have matching forward cache keys. Ranks balance work across hosts
+within each host's worker and memory limits. The borrower compiles the owner's
+metadata into its local cache and shares the artifact before warmup.
+
+Local preparation may also supply homogeneous helper GPUs via `--compile-gpus`
+(propagated through `Plan`, `BasePreparationConfig`, `RecordedPreparationSession`,
+`bind_compile_gpus`, and `rank_group.prepare_group` to `ForwardCache` and
+`CompilePool`), which shards helper GPUs disjointly across local ranks, validates
+hardware parity fail-closed before and inside worker subprocesses, preserves each
+rank's logical CUDA ordinal through distinct `CUDA_VISIBLE_DEVICES` padding when
 enough distinct helper GPUs exist (falling back to ordinal 0 with standard
 device relocation on load otherwise), and bounds workers by per-GPU free VRAM,
 shared host RAM, and `--compile-workers`. While any rank compiles or closes

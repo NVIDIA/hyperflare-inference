@@ -1071,35 +1071,51 @@ def compiler_resources(
 
 
 def allocate_workers(resources, counts, hosts):
-    """Admit forward compiler workers once per host, including zero-worker owners."""
+    """Budget local work first. Use spare host capacity only for hosts with no compiler."""
     workers = [0] * len(resources)
-    for host in dict.fromkeys(hosts):
-        members = [rank for rank, name in enumerate(hosts) if name == host]
-        jobs = sum(counts[rank] for rank in members)
-        if not jobs:
-            continue
-        available = min(resources[rank].available for rank in members)
-        headroom = max(resources[rank].headroom for rank in members)
-        limit = min(jobs, min(resources[rank].limit for rank in members))
-        remaining = available - headroom
-        for _ in range(limit):
+
+    def admit(members, slots, remaining):
+        for added in range(slots):
             able = [rank for rank in members if workers[rank] < resources[rank].capacity
                     and resources[rank].worker_bytes <= remaining]
             if not able:
-                break
+                # The minimum allowance admits only a host's first worker, never a concurrent one.
+                if not any(workers[rank] for rank in members):
+                    for rank in members:
+                        if resources[rank].capacity and resources[rank].min_worker_bytes <= remaining:
+                            workers[rank] = 1
+                            return 1, 0
+                return added, 0
             rank = min(able, key=lambda rank: (workers[rank], rank))
             workers[rank] += 1
             remaining -= resources[rank].worker_bytes
-        if not any(workers[rank] for rank in members):
-            # Small forwards can fit below the concurrency estimate. Preserve one worker per host
-            # under the minimum allowance without multiplying that allowance by the rank count.
-            able = [rank for rank in members if resources[rank].capacity
-                    and resources[rank].min_worker_bytes <= remaining]
-            if able:
-                workers[able[0]] = 1
-            else:
-                raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
-                                  f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
+        return slots, remaining
+
+    unserved_hosts, spare = [], []
+    for host in dict.fromkeys(hosts):
+        members = [rank for rank, name in enumerate(hosts) if name == host]
+        jobs = sum(counts[rank] for rank in members)
+        available = min(resources[rank].available for rank in members)
+        headroom = max(resources[rank].headroom for rank in members)
+        limit = min(resources[rank].limit for rank in members)
+        admitted, remaining = admit(members, min(jobs, limit), available - headroom)
+        if jobs and not admitted:
+            unserved_hosts.append((host, jobs, available, headroom))
+        elif admitted < limit and remaining > 0:
+            spare.append((members, limit - admitted, remaining))
+    if not unserved_hosts:
+        return workers
+
+    unserved_jobs = sum(jobs for _, jobs, _, _ in unserved_hosts)
+    for members, slots, remaining in spare:
+        added, _ = admit(members, min(slots, unserved_jobs), remaining)
+        unserved_jobs -= added
+        if not unserved_jobs:
+            break
+    if not any(workers):
+        host, jobs, available, headroom = unserved_hosts[0]
+        raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
+                          f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
     return workers
 
 
