@@ -45,8 +45,9 @@ const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum time each HTTP connection has to drain after shutdown starts.
-/// Kept shorter than the 5-second outer server drain timeout so `serve_http`
-/// finishes bounding active connections before callers abort the server task.
+/// The outer HTTP drain timeout in `helios/src/server.rs` is derived from this
+/// constant so `serve_http` finishes bounding active connections before the
+/// outer timeout aborts the server task.
 pub(super) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
 #[cfg(target_os = "linux")]
@@ -460,6 +461,7 @@ async fn read_protocol_preface(
     let deadline = tokio::time::Instant::now() + timeout;
     while len < H2_PREFACE.len() {
         let read = tokio::select! {
+            biased;
             _ = close_rx.changed() => return None,
             _ = tokio::time::sleep_until(deadline) => return None,
             result = stream.read(&mut prefix[len..]) => result,
@@ -540,8 +542,7 @@ where
                         && log_to_stderr
                     {
                         eprintln!(
-                            "closing HTTP connection to {peer} during shutdown: did not drain within {}s",
-                            shutdown_grace.as_secs()
+                            "closing HTTP connection to {peer} during shutdown: did not drain within {shutdown_grace:?}"
                         );
                     }
                 }

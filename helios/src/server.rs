@@ -1196,7 +1196,12 @@ impl Server {
                     shutdown_state.ingress_slots.close();
                     let _ = shutdown_state.shutdown_tx.send(true);
                     let _ = drain_tx.send(());
-                    match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
+                    match tokio::time::timeout(
+                        listener::DEFAULT_SHUTDOWN_GRACE + Duration::from_secs(1),
+                        &mut serving,
+                    )
+                    .await
+                    {
                         Ok(result) => result
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error)))),
