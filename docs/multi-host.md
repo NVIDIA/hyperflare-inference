@@ -31,13 +31,23 @@ verify cross-rank output agreement without shipping raw payloads over the contro
 records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
 rank-control protocol version (`16`); packet-framing changes do not require core re-export.
 
-Each frame's completion deadline starts when it reaches the head of the queue.
+A peer that sends `READY` waits up to 120 seconds for `COMMIT`. If an earlier frame
+is still executing on that peer, the wait starts when the earlier frame completes.
+This lets another peer defer `READY` until its outstanding frame releases the copy
+engine for offload. If a KV migration fails without draining after `READY`, the peer
+allows 120 seconds from the failure for `COMMIT` or `DRAIN`. Completing the earlier
+frame does not extend that bound.
+
+A frame's completion deadline starts at `COMMIT` or when the frame reaches the head
+of the queue, whichever is later. An uncommitted head frame waiting for `READY` is
+also bounded to 120 seconds. Wall time still includes preparation and queueing.
 For graphs that consume Engram (`Prefill`, including `TerminalPrefill` and
-`ScoredPrefill`, `Decode`, `Mixed`, and `Speculative`), successful Engram disk reads
-renew the 120-second stall limit, up to 600 seconds at the head of the queue.
-Other graph kinds have a fixed 120-second limit. Ranks coalesce reads into `DISK_PROGRESS` (`25`)
-reports carrying the fence, graph index, and increasing report sequence. Rank zero
-relays progress to other waiting ranks. Reports do not acknowledge graph completion.
+`ScoredPrefill`, `Decode`, `Mixed`, and `Speculative`), only successful demand reads
+from disk renew the 120-second stall limit. Advisory cache warming does not count.
+The total completion budget is 600 seconds. Other graph kinds have a fixed 120-second
+limit. Ranks coalesce demand reads into `DISK_PROGRESS` (`25`) reports carrying the
+fence, graph index, and increasing report sequence. Rank zero relays progress to
+other waiting ranks. Reports do not acknowledge graph completion.
 
 When idle (no
 outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and

@@ -1484,10 +1484,22 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             return Ok(None);
         }
+        if let Some(completion) = self.local.poll()? {
+            protocol::record_local_completion(&mut self.pending, completion)?;
+            #[cfg(unix)]
+            {
+                self.last_activity = Instant::now();
+            }
+            self.watchdog_state.record_progress();
+        }
+        self.poll_peer_channels()?;
+        let completed = protocol::pop_completed_front(&mut self.pending);
         let now = self.watchdog_state.graph_now();
         let pending_count = self.pending.len();
         if let Some(frame) = self.pending.front_mut() {
-            if frame.committed && frame.completions[0].is_none() {
+            if completed.is_some() {
+                frame.progress.promote(now, &self.watchdog_state);
+            } else if frame.committed && frame.completions[0].is_none() {
                 frame.progress.observe_local(now, self.timeout, &self.watchdog_state);
             }
             if frame.progress.deadline.expired(now, self.timeout) {
@@ -1508,15 +1520,6 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 }
             }
         }
-        if let Some(completion) = self.local.poll()? {
-            protocol::record_local_completion(&mut self.pending, completion)?;
-            #[cfg(unix)]
-            {
-                self.last_activity = Instant::now();
-            }
-            self.watchdog_state.record_progress();
-        }
-        self.poll_peer_channels()?;
         for frame in &mut self.pending {
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
@@ -1531,6 +1534,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
             let payload = identity(frame.fence, frame.graph);
+            frame.progress.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
             frame.progress.deadline.arm(
                 self.local.manifest().graphs[frame.graph].kind,
                 &self.watchdog_state,
@@ -1561,12 +1565,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.watchdog_state.record_progress();
         }
         self.flush_grammar_masks()?;
-        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+        let Some(mut frame) = completed else {
             return Ok(None);
         };
-        if let Some(next) = self.pending.front_mut() {
-            next.progress.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
-        }
         let mut root = frame.completions[0].take().unwrap();
         let descriptor = &self.local.manifest().graphs[root.graph_index];
         let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
@@ -2571,7 +2572,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     } else {
                         let payload = identity(fence, graph);
                         channel.send(READY, &payload)?;
-                        prepared_at = Some(Instant::now());
+                        prepared_at = Some(watchdog_state.graph_now());
                     }
                     watchdog_state.record_progress();
                 }
@@ -2897,6 +2898,10 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             progress = true;
             leases.release_through(completed.fence);
             finish_peer_frame(&mut started, watchdog_state);
+            // Another peer may have withheld READY until its head released an offload lease.
+            if latched_undrained_error.is_none() && prepared_at.is_some() {
+                prepared_at = Some(watchdog_state.graph_now());
+            }
             wire::completion_into(&completed, &mut completion_buf);
             wire::append_output_digests(&mut completion_buf, &completed.outputs);
             channel.send(COMPLETE, &completion_buf)?;
@@ -2928,6 +2933,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     // `READY` was already sent for `prepared`; keep the loop alive until rank zero
                     // sends `COMMIT` (which we must launch and drain) or `DRAIN`/EOF/timeout.
                     latched_undrained_error = Some(error);
+                    if prepared_at.is_some() {
+                        prepared_at = Some(watchdog_state.graph_now());
+                    }
                 } else {
                     // No `READY` is outstanding, so rank zero cannot commit `prepared`; drain
                     // frames already submitted and exit without accepting further steps.
@@ -2955,12 +2963,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             if let Some((fence, graph, _, _, _, _)) = prepared.as_ref() {
                 let payload = identity(*fence, *graph);
                 channel.send(READY, &payload)?;
-                prepared_at = Some(Instant::now());
+                prepared_at = Some(watchdog_state.graph_now());
                 watchdog_state.record_progress();
             }
             ready_pending = false;
         }
-        if prepared_at.is_some_and(|time| time.elapsed() > timeout) {
+        if (started.is_empty() || latched_undrained_error.is_some())
+            && prepared_at.is_some_and(|time| watchdog_state.graph_now().saturating_duration_since(time) > timeout)
+        {
             if let Some(error) = latched_undrained_error.take() {
                 let drain = drain_peer_outstanding_frames(
                     executor,
@@ -2986,6 +2996,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             watchdog_state.record_progress();
             if prepared.is_some() && !ready_pending {
                 latched_undrained_error = Some(error);
+                if prepared_at.is_some() {
+                    prepared_at = Some(watchdog_state.graph_now());
+                }
             } else {
                 let drain = drain_peer_outstanding_frames(
                     executor,
@@ -3022,7 +3035,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                 #[cfg(unix)]
                 {
                     if let Some(at) = prepared_at {
-                        let remaining = timeout.saturating_sub(at.elapsed());
+                        let remaining = timeout.saturating_sub(
+                            watchdog_state.graph_now().saturating_duration_since(at),
+                        );
                         if remaining.is_zero() {
                             if let Some(error) = latched_undrained_error.take() {
                                 return Err(error);

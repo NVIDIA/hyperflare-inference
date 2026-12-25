@@ -78,11 +78,12 @@ for their epoch before `drain` so already-committed frames launch and drain. Par
 `epoch & 1` is reused for `epoch >= 3` only after `wait_peer_acks((epoch - 1) << 1)` acquires
 every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows. Fences
 retire only when all ranks agree on epochs, consumed tokens, and status. Once a frame reaches
-the head of the queue, an Engram-consuming graph (`engram::consumes`) renews its 120-second
-stall limit on successful Engram disk reads up to a 600-second ceiling from head activation,
-while non-Engram graphs keep a fixed 120-second limit at the head of the queue. Every thread
-observes the shared and partitioned readers across local ranks. Frame, graph, and collective
-owners stay live until all referencing ranks complete.
+the head of the queue, only successful demand reads from Engram disk tables renew the
+120-second stall limit for an Engram-consuming graph (`engram::consumes`). Advisory cache
+warming does not count. The completion deadline cannot extend beyond 600 seconds from
+head activation. Other graphs keep a fixed 120-second limit. Every thread observes the
+shared and partitioned readers across local ranks. Frame, graph, and collective owners
+stay live until all referencing ranks complete.
 
 At most two steps are outstanding: a second step enters only after the first commits and is
 non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in

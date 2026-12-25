@@ -1503,6 +1503,7 @@ mod coordinator_tests {
         trace: Arc<FakeTrace>,
         on_submit: Option<SubmitHook>,
         on_complete: Option<CompleteHook>,
+        on_idle_poll: Option<Box<dyn FnMut() + Send>>,
         on_close: Option<CloseHook>,
         on_migrate: Option<MigrateHook>,
         async_migration_release: Option<Arc<AtomicBool>>,
@@ -1528,6 +1529,7 @@ mod coordinator_tests {
                     trace: Arc::clone(&trace),
                     on_submit: None,
                     on_complete: None,
+                    on_idle_poll: None,
                     on_close: None,
                     on_migrate: None,
                     async_migration_release: None,
@@ -1694,6 +1696,9 @@ mod coordinator_tests {
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             let Some(&(fence, graph, _)) = self.in_flight.front() else {
+                if let Some(hook) = &mut self.on_idle_poll {
+                    hook();
+                }
                 return Ok(None);
             };
             if self.release_fence.load(Ordering::Acquire) < fence.0 {
@@ -2053,6 +2058,100 @@ mod coordinator_tests {
     }
 
     #[test]
+    fn withheld_commit_expires_one_timeout_after_a_disk_renewed_head_completes() {
+        exercise_withheld_commit(false);
+    }
+
+    #[test]
+    fn undrained_migration_bounds_the_ready_wait_from_failure_not_head_completion() {
+        exercise_withheld_commit(true);
+    }
+
+    fn exercise_withheld_commit(undrained: bool) {
+        use crate::cache::PageId;
+        use crate::engram::{Binding, Index, Shared};
+
+        let mut manifest = crate::execution::tests::manifest();
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let watchdog = Arc::new(WatchdogState::for_ranks([&manifest]));
+        watchdog.graph_clock.set(clock.clone()).unwrap();
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut peer, trace) = FakeParallelEngine::new(manifest.clone(), release.clone());
+        if undrained {
+            peer.async_migration_release = Some(Arc::new(AtomicBool::new(true)));
+            peer.on_migration_complete = Some(Box::new(|| {
+                Ok(KvMigrationOutcome::err(invalid("undrained peer copy fault"), false))
+            }));
+        }
+
+        // Finish the head after the failure so restarting a latched wait at completion
+        // would overshoot the deadline. Step across the bound only on idle executor polls.
+        let tick = TIMEOUT / 3;
+        let failure_at = start + tick * 5;
+        let completed_at = failure_at + tick;
+        let expires = if undrained { failure_at } else { completed_at } + TIMEOUT;
+        let completion_clock = clock.clone();
+        let layout = manifest.clone();
+        peer.on_complete = Some(Box::new(move |fence, graph| {
+            *completion_clock.lock().unwrap() = completed_at;
+            Ok(ok_completion(&layout, fence, graph))
+        }));
+        let idle_clock = clock.clone();
+        let margin = Duration::from_millis(1);
+        let mut checks = [expires - margin, expires + margin].into_iter();
+        peer.on_idle_poll = Some(Box::new(move || {
+            let mut now = idle_clock.lock().unwrap();
+            if *now >= completed_at {
+                *now = checks.next().expect("peer polled past the commit deadline");
+            }
+        }));
+
+        let (root, socket) = crate::execution::rank_stream::test_pair().unwrap();
+        let handle = spawn_peer(peer, socket, watchdog, TIMEOUT);
+        let mut channel = Channel::new(root).unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        let mut prepare_buf = Vec::new();
+        for fence in [Fence(1), Fence(2)] {
+            prepare_with_grammar_into(&mut prepare_buf, &manifest, fence, 0, false, false, 0, &[], |tag, bytes| {
+                channel.send(tag, bytes)
+            }).unwrap();
+            assert_eq!(channel.receive_until(READY, limit).unwrap(), identity(fence, 0));
+            if fence == Fence(1) {
+                channel.send(COMMIT, &identity(fence, 0)).unwrap();
+            }
+        }
+        for sequence in 1..=5 {
+            *clock.lock().unwrap() += tick;
+            stats.record_disk_progress(1);
+            let packet = channel.receive_until(DISK_PROGRESS, limit).unwrap();
+            assert_eq!(read_progress(&packet).unwrap(), (Fence(1), 0, sequence));
+        }
+        if undrained {
+            let payload = encode_kv_migration_request(&[(PageId(1), PageId(17))], OffloadPriority::Urgent, Fence(0));
+            channel.send(MIGRATE_KV, &payload).unwrap();
+            let reply = channel.receive_until(MIGRATED_KV, limit).unwrap();
+            assert!(!decode_kv_migration_outcome(1, &reply).unwrap().drained);
+        }
+        release.store(1, Ordering::Release);
+        let complete = channel.receive_until(COMPLETE, limit).unwrap();
+        assert_eq!(read_identity(&complete[..16]).unwrap(), (Fence(1), 0));
+        let error = channel.wait_until(Some(limit)).unwrap_err();
+        let expected = if undrained {
+            "undrained peer copy fault"
+        } else {
+            "rank commit deadline expired after preparation"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!handle.join().unwrap().drained);
+        assert_eq!(*clock.lock().unwrap(), expires + margin);
+        assert_eq!(*trace.submitted.lock().unwrap(), [Fence(1)]);
+    }
+
+    #[test]
     fn disk_reports_coalesce_batches_without_repeating_a_sample() {
         let start = Instant::now();
         let mut progress = FrameProgress::new(start);
@@ -2204,6 +2303,7 @@ mod coordinator_tests {
         let error = coord.poll().unwrap_err().to_string();
         assert!(error.contains("tensor-parallel graph completion deadline expired"), "{error}");
         assert!(error.contains("elapsed_ms=510") && error.contains("stall_ms=60"), "{error}");
+        assert!(!coord.pending[1].committed, "an expired head must stop a ready tail");
         drop(channel);
         assert!(!coord.close().drained);
     }

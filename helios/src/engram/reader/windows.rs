@@ -90,6 +90,7 @@ impl Readers {
         fragments: &[Fragment],
         output: &mut [u8],
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         let output = Output {
             address: output.as_mut_ptr() as usize,
@@ -98,7 +99,7 @@ impl Readers {
         // Small gathers that fit inside one lane's queue depth stay on the delivery thread.
         // Larger gathers fan out across only as many helper lanes as needed.
         let Some((active_lanes, chunk)) = lane_fanout(reads.len(), self.lanes.len()) else {
-            return self.lanes[0].gather(reads, fragments, output, stats);
+            return self.lanes[0].gather(reads, fragments, output, stats, record_progress);
         };
         std::thread::scope(|scope| {
             let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
@@ -109,11 +110,13 @@ impl Readers {
                 joins.push(
                     std::thread::Builder::new()
                         .name(format!("flare-table-io-{}", index + 1))
-                        .spawn_scoped(scope, move || lane.gather(reads, fragments, output, stats))
+                        .spawn_scoped(scope, move || {
+                            lane.gather(reads, fragments, output, stats, record_progress)
+                        })
                         .map_err(|e| format!("start embedding read worker: {e}"))?,
                 );
             }
-            let mut result = local.gather(first, fragments, output, stats);
+            let mut result = local.gather(first, fragments, output, stats, record_progress);
             for worker in joins {
                 let next = worker
                     .join()
@@ -134,9 +137,10 @@ impl Lane {
         fragments: &[Fragment],
         output: Output,
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.read(reads, fragments, output, stats)
+            self.read(reads, fragments, output, stats, record_progress)
         }))
         .unwrap_or_else(|_| Err("embedding read worker panicked".into()));
         if result.is_err() {
@@ -151,6 +155,7 @@ impl Lane {
         fragments: &[Fragment],
         output: Output,
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         let mut timing = DiskTimings {
             stats,
@@ -183,7 +188,9 @@ impl Lane {
                                         );
                                     }
                                 }
-                                stats.record_disk_progress(1);
+                                if record_progress {
+                                    stats.record_disk_progress(1);
+                                }
                             }
                         }
                         result => {

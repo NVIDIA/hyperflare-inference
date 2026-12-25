@@ -636,6 +636,40 @@ fn threaded_disk_progress_keeps_a_queued_init_alive_until_promotion() {
 }
 
 #[test]
+fn threaded_poll_retires_queued_completions_before_checking_expiry() {
+    let release = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(TimedBarrier::new(2));
+    let rank = || {
+        let (mut engine, trace) = FakeRankEngine::new(test_manifest(), release.clone());
+        let barrier = barrier.clone();
+        engine.on_submit = Some(Box::new(move |_, fence, _, _| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        (engine, trace)
+    };
+    let (local, _) = rank();
+    let (peer, trace) = rank();
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+    for fence in [Fence(1), Fence(2)] {
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(fence));
+    }
+    release.store(2, Ordering::Release);
+    // The peer can poll frame 2 only after sending the reply for frame 1.
+    let limit = Instant::now() + TEST_TIMEOUT;
+    while trace.poll_completions_sent.load(Ordering::Acquire) < 2 {
+        assert!(Instant::now() < limit, "peer did not complete both frames");
+        thread::yield_now();
+    }
+    *clock.lock().unwrap() += TEST_TIMEOUT * 2;
+    assert_eq!(coord.poll().unwrap().unwrap().fence, Fence(1));
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    assert!(coord.close().drained);
+}
+
+#[test]
 fn threaded_disk_stall_expires_without_further_completions() {
     let (mut coord, stats, release) = disk_ranks(true, TEST_TIMEOUT);
     coord.timeout = Duration::from_millis(100);

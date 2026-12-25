@@ -1336,9 +1336,10 @@ impl UnixLane {
         fragments: &[Fragment],
         output: UnixOutput,
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.read(reads, fragments, output, stats)
+            self.read(reads, fragments, output, stats, record_progress)
         }))
         .unwrap_or_else(|_| {
             let reason = "embedding read worker panicked".to_string();
@@ -1395,6 +1396,7 @@ impl UnixLane {
         fragments: &[Fragment],
         output: UnixOutput,
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         if let Some(reason) = &self.broken {
             return Err(format!("Engram io_uring lane failed earlier: {reason}").into());
@@ -1503,7 +1505,9 @@ impl UnixLane {
                 }
                 self.free_slots.push(slot as u16);
             }
-            stats.record_disk_progress(completed);
+            if record_progress {
+                stats.record_disk_progress(completed);
+            }
             timing.complete += after_wait.elapsed().as_nanos() as u64;
         }
         // Flush once per lane to avoid cross-worker atomic contention while keeping
@@ -1680,6 +1684,7 @@ impl DiskReader {
         output: &mut [u8],
         priority: GatherPriority,
         preemptible: bool,
+        record_progress: bool,
     ) -> Result<()> {
         let mut timing = DiskTimings {
             stats: &self.stats,
@@ -1776,12 +1781,12 @@ impl DiskReader {
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
                                     crate::os::unpin_current_thread();
-                                    lane.gather(reads, fragments, output, stats)
+                                    lane.gather(reads, fragments, output, stats, record_progress)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
                         );
                     }
-                    let mut result = local.gather(first, fragments, output, stats);
+                    let mut result = local.gather(first, fragments, output, stats, record_progress);
                     for worker in joins {
                         let next = worker
                             .join()
@@ -1793,12 +1798,12 @@ impl DiskReader {
                     result
                 })?;
             } else {
-                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats)?;
+                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats, record_progress)?;
             }
         }
         #[cfg(windows)]
         self.windows
-            .gather(&self.reads, &self.fragments, output, &self.stats)?;
+            .gather(&self.reads, &self.fragments, output, &self.stats, record_progress)?;
 
         Ok(())
     }
@@ -2236,6 +2241,7 @@ impl CachedReader {
             &mut self.miss_output[..count * (weights + scales)],
             priority,
             preemptible,
+            true,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -2366,6 +2372,7 @@ impl CachedReader {
             &mut self.miss_output[..count * (weights + scales)],
             priority,
             preemptible,
+            true,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -2477,6 +2484,7 @@ impl CachedReader {
                     layer: u32::MAX,
                 },
                 true,
+                false,
             ) {
                 self.miss_ids.clear();
                 return Err(error);
@@ -3695,7 +3703,7 @@ impl Reader {
         match &mut self.data {
             Data::Disk(reader) => {
                 let result = reader
-                    .gather(planes, ids, output, priority, self.preemptible)
+                    .gather(planes, ids, output, priority, self.preemptible, true)
                     .map(|()| false);
                 let has_disk_rows = !reader.fragments.is_empty();
                 let elapsed = duration_ns_u64(begin.elapsed());
@@ -3936,6 +3944,7 @@ impl Reader {
                         &mut scratch[..needed],
                         priority,
                         self.preemptible,
+                        true,
                     );
                     disk.batch_unique_ids = unique_ids;
                     let res = gather_res.map(|()| {
@@ -5285,7 +5294,9 @@ mod tests {
             address: ok_out.as_mut_ptr() as usize,
             len: ok_out.len(),
         };
-        lane.gather(&reads, &fragments, output, &stats).unwrap();
+        lane.gather(&reads, &fragments, output, &stats, false).unwrap();
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads.len() as u64);
+        assert_eq!(stats.disk_progress(), 0);
         for i in 0..64 {
             assert_eq!(
                 &ok_out[i * BLOCK..(i + 1) * BLOCK],
@@ -5301,7 +5312,7 @@ mod tests {
         let partial = Stats::default();
         let short = UnixOutput { len: BLOCK, ..output };
         assert!(UnixLane::new(1, &files).unwrap()
-            .gather(&reads[..2], &fragments, short, &partial).is_err());
+            .gather(&reads[..2], &fragments, short, &partial, true).is_err());
         assert_eq!(partial.disk_progress(), 1);
         assert_eq!(partial.disk_reads.load(Ordering::Relaxed), 0);
         assert_eq!(partial.disk_bytes.load(Ordering::Relaxed), 0);
@@ -5312,11 +5323,11 @@ mod tests {
             address: ok_out.as_mut_ptr() as usize,
             len: 0,
         };
-        assert!(lane.gather(&reads, &fragments, bad_output, &stats).is_err());
+        assert!(lane.gather(&reads, &fragments, bad_output, &stats, true).is_err());
         assert!(lane.broken.is_some());
         assert_eq!(lane.in_flight, 0);
         // A poisoned lane must refuse subsequent gathers instead of reusing slots.
-        assert!(lane.gather(&reads, &fragments, output, &stats).is_err());
+        assert!(lane.gather(&reads, &fragments, output, &stats, true).is_err());
 
         // An unconsumed SQE left behind after a hard submit failure must not block
         // `drain_held` waiting for a completion the kernel never received.
@@ -5325,8 +5336,36 @@ mod tests {
         lane.in_flight += 1;
         lane.drain_held();
         assert_eq!(lane.in_flight, 1);
-        assert!(lane.gather(&reads, &fragments, output, &stats).is_err());
+        assert!(lane.gather(&reads, &fragments, output, &stats, true).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_demand_gathers_publish_disk_progress() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-progress-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = [0u8; 2 * BLOCK];
+        bytes[BLOCK..].fill(42);
+        std::fs::write(&path, &bytes[..]).unwrap();
+        let planes = Planes::single(Plane::single(0, 0, bytes.len(), BLOCK));
+        let stats = Arc::new(Stats::default());
+        let mut reader = Reader::open(&path, &planes, false, 65536, 1, stats.clone()).unwrap();
+
+        assert_eq!(reader.warm(&planes, &[0]).unwrap(), 1);
+        assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.disk_bytes.load(Ordering::Relaxed), BLOCK as u64);
+        assert_eq!(stats.disk_progress(), 0);
+
+        let mut output = [0u8; BLOCK];
+        reader.gather(&planes, &[1], &mut output).unwrap();
+        assert_eq!(output, bytes[BLOCK..]);
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.disk_bytes.load(Ordering::Relaxed), (2 * BLOCK) as u64);
+        assert_eq!(stats.disk_progress(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

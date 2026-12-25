@@ -1810,25 +1810,25 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        let pending_count = self.pending.len();
-        if let Some(frame) = self.pending.front_mut() {
-            let now = self.watchdog_state.graph_now();
-            frame.deadline.observe_disk(now, self.timeout, &self.watchdog_state);
-            if frame.deadline.expired(now, self.timeout) {
-                return Err(invalid(protocol::format_completion_deadline_error(
-                    frame,
-                    self.local.manifest(),
-                    now.saturating_duration_since(frame.deadline.dispatched),
-                    frame.deadline.stalled(now),
-                    pending_count,
-                )));
-            }
-        }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         self.drain_peer_replies()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            let pending_count = self.pending.len();
+            if let Some(frame) = self.pending.front_mut() {
+                let now = self.watchdog_state.graph_now();
+                frame.deadline.observe_disk(now, self.timeout, &self.watchdog_state);
+                if frame.deadline.expired(now, self.timeout) {
+                    return Err(invalid(protocol::format_completion_deadline_error(
+                        frame,
+                        self.local.manifest(),
+                        now.saturating_duration_since(frame.deadline.dispatched),
+                        frame.deadline.stalled(now),
+                        pending_count,
+                    )));
+                }
+            }
             return Ok(None);
         };
         if let Some(next) = self.pending.front_mut() {
