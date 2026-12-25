@@ -309,10 +309,11 @@ def _compile_module(module, calls, owner, output_tree):
     for node in cache_graph.nodes:
         node.args = torch.fx.node.map_aggregate(node.args, portable_device)
         node.kwargs = torch.fx.node.map_aggregate(node.kwargs, portable_device)
+    from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
+
     cache_code = torch.fx.GraphModule({}, cache_graph).code
     key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
-        runtime_patches.identity(),
-        torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
+        runtime_patches.identity(), cuda_hardware_geometry_key()))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
     cache_hit = path.is_file()
     if cache_hit:

@@ -1626,16 +1626,16 @@ class ForwardCache:
         self.compile_gpus = compile_gpus
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
-        from .kv_codec import effective_device_sm_count
+        from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
 
-        properties = torch.cuda.get_device_properties(device)
-        effective_sm_count = effective_device_sm_count(
-            self.device,
-            properties.multi_processor_count,
-        )
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
-        key_tail = (options, _b12x_forward_env(), torch_key(), runtime_patches.identity(),
-                    properties.name, properties.major, properties.minor, effective_sm_count)
+        key_tail = (
+            options,
+            _b12x_forward_env(),
+            torch_key(),
+            runtime_patches.identity(),
+            *cuda_hardware_geometry_key(self.device),
+        )
         key = hashlib.sha256(pickle.dumps((namespace, *key_tail)))
         from .source_identity import current_source_roots, forward_source_identity
 
