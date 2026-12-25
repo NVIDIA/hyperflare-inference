@@ -49,7 +49,11 @@ fn validate_view(view: &wire::PreparedWeightView, update: &Bf16Update) -> Result
         || view.nbytes != update.expected.len() as u64
         || update.expected.len() != update.replacement.len()
         || !view.padding.is_empty()
-        || view.packing.as_ref().is_none_or(|p| p.format != "bfloat16")
+        || view.packing.as_ref()
+            != Some(&wire::PackingParameters {
+                format: "bfloat16".into(),
+                ..Default::default()
+            })
         || update
             .replacement
             .chunks_exact(2)
@@ -411,6 +415,9 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
         .file_name()
         .and_then(|v| v.to_str())
         .ok_or_else(|| invalid("invalid local checkpoint name"))?;
+    if identity.trim().is_empty() || identity.len() > 256 {
+        return Err(invalid("invalid local checkpoint name"));
+    }
     if prep.reproduction_args.get(2) != Some(&core.model_identity)
         || identity == core.model_identity
     {
@@ -438,7 +445,10 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
     // Prefix records are stored under this identity. State computed with the
     // old weights must not be restored into the refitted model.
     contract.identity = id.iter().map(|byte| format!("{byte:02x}")).collect();
-    let owners = prepared_rank_owners(auth.ranks(), verified.payload_files()?)?;
+    let owners = prepared_rank_owners(
+        auth.ranks(),
+        reader::PayloadFiles::from_slices(BTreeMap::new()),
+    )?;
     let mut locations = metadata.locations.clone();
     let mut planned = BTreeMap::new();
     let mut rank_payloads = Vec::new();
@@ -490,16 +500,13 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
     fs::create_dir(&staging).map_err(|e| invalid(format!("create refit staging: {e}")))?;
     let _guard = TempDirectory(staging.clone());
     let mut bodies = Vec::new();
-    for (prepared, &old) in owners.iter().zip(&rank_payloads) {
-        if replacements.contains_key(old.as_bytes().as_slice()) {
-            continue;
-        }
+    for (&old, patches) in &planned {
         let file = &companions[&old];
-        let src = prepared
-            .payloads
-            .get(&old)
-            .ok_or_else(|| invalid("missing refit payload"))?;
-        let new = rewrite_payload(src, old, &planned[&old], &staging.join(file))?;
+        let opened = verified
+            .metadata
+            .payloads(&verified.catalog, [old.as_bytes().as_slice()])?;
+        let src = opened.get(old.as_bytes())?;
+        let new = rewrite_payload(src, old, patches, &staging.join(file))?;
         if !occupied.insert(new.as_bytes().to_vec()) {
             return Err(invalid(
                 "refitted payload collides with an existing companion",
@@ -549,17 +556,109 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
     }
     let signed = builder.sign_envelope(request.key)?;
     edit::write_edited_directory(metadata, &locations, signed, &staging, None, None, &written)?;
+    drop(verified);
     {
         let staged = Verified::open(&staging, None)?;
         protection::verify_metadata(&staged.metadata, request.publishers, selection)?;
         // The output keeps every source location, including payloads that no
         // consumer names, so check them all.
-        verify_stored_data(&staged.located_files()?, &StartupProgress::stderr_rows())?;
+        verify_located_payloads(&staged, &StartupProgress::stderr_rows())?;
     }
     crate::core::cache::synchronize(&staging)?;
     crate::core::cache::rename_noreplace(&staging, request.output)
         .map_err(|e| invalid(format!("install refitted directory: {e}")))?;
     sync_parent(request.output)
+}
+
+/// Verify every payload in the stored location set, including unconsumed
+/// payloads, opening at most one companion file per worker so multi-rank and
+/// LCM-atom cores do not exhaust open file descriptors.
+fn verify_located_payloads(staged: &Verified, progress: &StartupProgress) -> Result<()> {
+    let mut by_file: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut total = 0u64;
+    for location in &staged.metadata.locations.locations {
+        let id = location.payload_id.as_slice();
+        if seen.insert(id) {
+            total = add_bytes(total, staged.catalog.length(id)?)?;
+            by_file.entry(location.file.as_str()).or_default().push(id);
+        }
+    }
+    let phase = progress.phase("Verify stored data", Some(total));
+    let groups: Vec<Vec<&[u8]>> = by_file.into_values().collect();
+    if groups.is_empty() {
+        phase.finish("0 source bytes verified");
+        return Ok(());
+    }
+    let verify_group = |ids: &[&[u8]]| -> Result<()> {
+        let files = staged
+            .metadata
+            .payloads(&staged.catalog, ids.iter().copied())?;
+        files.verify_with_progress(&|bytes| {
+            phase.advance_bytes(bytes);
+            phase.check_cancelled()
+        })
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(groups.len())
+        .max(1);
+    if workers <= 1 {
+        for group in &groups {
+            verify_group(group)?;
+        }
+        phase.finish(format!("{total} source bytes verified"));
+        return Ok(());
+    }
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let cursor = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<Result<()>>>> =
+        Mutex::new((0..groups.len()).map(|_| None).collect());
+    let mut spawn_error = None;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let index = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(group) = groups.get(index) else {
+                        break;
+                    };
+                    let outcome = verify_group(group);
+                    if outcome.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    results.lock().expect("located payload verification mutex")[index] =
+                        Some(outcome);
+                }
+            });
+            if let Err(error) = worker {
+                failed.store(true, Ordering::Release);
+                spawn_error = Some(error);
+                break;
+            }
+        }
+    });
+    if let Some(error) = spawn_error {
+        return Err(invalid(format!("spawn payload verifier: {error}")));
+    }
+    for outcome in results
+        .into_inner()
+        .expect("located payload verification mutex")
+    {
+        if let Some(Err(err)) = outcome {
+            return Err(err);
+        }
+    }
+    phase.finish(format!("{total} source bytes verified"));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -764,6 +863,20 @@ mod tests {
                 "{shape:?} {stride:?}"
             );
         }
+        let mut tiled = view(&[2, 2], &[2, 1]);
+        tiled.packing.as_mut().unwrap().block_size = 32;
+        assert!(
+            validate_view(
+                &tiled,
+                &Bf16Update {
+                    name: String::new(),
+                    shape: vec![2, 2],
+                    expected: vec![0; 8],
+                    replacement: vec![0; 8],
+                },
+            )
+            .is_err()
+        );
 
         // Two BF16 values at stride two occupy [0, 2) and [4, 6), stored at offset 16.
         let id = PayloadId::of(b"payload");

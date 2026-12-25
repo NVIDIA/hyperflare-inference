@@ -171,6 +171,12 @@ fn refit_validates_preparation_before_and_after_the_edit() {
     let mut case = refit_case(None, |_, _| {});
     case.checkpoint = case.scratch.join("tab\there").join("retrained");
     case.rejects("invalid preparation checkpoint_repository");
+    let mut case = refit_case(None, |_, _| {});
+    case.checkpoint = case.scratch.join("   ");
+    case.rejects("invalid local checkpoint name");
+    let mut case = refit_case(None, |_, _| {});
+    case.checkpoint = case.scratch.join(&"a".repeat(257));
+    case.rejects("invalid local checkpoint name");
 }
 
 #[test]

@@ -678,19 +678,6 @@ impl Verified {
             .collect();
         self.metadata.payloads(&self.catalog, ids)
     }
-
-    /// Opens every payload in the stored location set, including payloads that
-    /// no consumer names. A location without a signed descriptor is an error.
-    #[cfg(feature = "frontend")]
-    fn located_files(&self) -> Result<reader::PayloadFiles> {
-        let ids = self
-            .metadata
-            .locations
-            .locations
-            .iter()
-            .map(|location| location.payload_id.as_slice());
-        self.metadata.payloads(&self.catalog, ids)
-    }
 }
 
 fn rank_consumers(body: &wire::RankBody, out: &mut BTreeSet<Vec<u8>>) {
