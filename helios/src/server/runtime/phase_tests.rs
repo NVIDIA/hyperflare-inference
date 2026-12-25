@@ -286,6 +286,8 @@ impl Fixture {
                 prompt_score_end: 0,
                 prompt_scored: 0,
                 blocked: None,
+                device_outbound_deadline: None,
+                device_outbound_waited: false,
                 pool_lookup: None,
                 pool_lookup_started: None,
                 pool_lookup_reissued: false,
@@ -2420,6 +2422,7 @@ struct FakeStore {
     events: VecDeque<flare_selene::StoreEvent>,
     close_error: Option<Error>,
     poll_error: Option<Error>,
+    poll_budget: Option<usize>,
     close_panics: bool,
     close_calls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
@@ -2474,6 +2477,7 @@ impl FakeStore {
             events: VecDeque::new(),
             close_error: None,
             poll_error: None,
+            poll_budget: None,
             close_panics: false,
             close_calls: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
@@ -2642,6 +2646,10 @@ impl flare_selene::HostStore for FakeStore {
         Ok(())
     }
     fn poll(&mut self, events: &mut Vec<flare_selene::StoreEvent>) -> flare_selene::Result<()> {
+        if let Some(budget) = &mut self.poll_budget {
+            assert!(*budget > 0, "cache reset exceeded its store poll budget");
+            *budget -= 1;
+        }
         if let Some(error) = &self.poll_error {
             return Err(error.clone().into());
         }
@@ -20922,14 +20930,18 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
     };
-    let h1 = admit_with_checkpoint_accounting(
+    let DeviceTieredAdmission::Admitted(admitted) = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
         spec_publish,
         &Default::default(),
         Some("salt-a"),
         None,
+        false,
     )
-    .unwrap();
+    .unwrap() else {
+        panic!("expected admission");
+    };
+    let h1 = admitted.handle;
     assert_eq!(w_reused(&worker, h1), 0);
     let init = worker.scheduler.plan().unwrap();
     worker.scheduler.commit(&init, Fence(1)).unwrap();
@@ -22729,4 +22741,726 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
     assert_eq!(report.evicted_pages, 1);
     assert_eq!(report.remaining_checkpoints, 1);
     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+}
+
+#[test]
+fn cache_reset_drains_idle_outbound_host_store_pins_before_evicting() {
+    use flare_selene::{
+        HostHit, HostStore, InboundTicket, PublishedCheckpoint, StoreEvent, StoreOutcome,
+        StoreReason, StoreStats,
+    };
+
+    struct DrainingOutboundStore {
+        polls_before_complete: usize,
+        outbound_in_flight: usize,
+        checkpoint: crate::cache::CheckpointId,
+        key: crate::cache::PrefixKey,
+        new_stores: usize,
+        evicted: Vec<crate::cache::PrefixKey>,
+    }
+
+    impl HostStore for DrainingOutboundStore {
+        fn lookup(&mut self, _: &dyn flare_selene::History, _: u64, _: u64) -> Option<HostHit> {
+            None
+        }
+        fn store(&mut self, _: &PublishedCheckpoint) -> flare_selene::Result<StoreOutcome> {
+            self.new_stores += 1;
+            Ok(StoreOutcome::Present)
+        }
+        fn fetch(&mut self, _: HostHit, _: InboundTicket) -> flare_selene::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> flare_selene::Result<()> {
+            if self.outbound_in_flight > 0 {
+                if self.polls_before_complete > 0 {
+                    self.polls_before_complete -= 1;
+                } else {
+                    self.outbound_in_flight = 0;
+                    events.push(StoreEvent::Stored {
+                        checkpoint: self.checkpoint,
+                        key: self.key,
+                        result: Ok(4096),
+                    });
+                }
+            }
+            Ok(())
+        }
+        fn stats(&self) -> StoreStats {
+            StoreStats {
+                outbound_in_flight: self.outbound_in_flight,
+                ..Default::default()
+            }
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+        fn evicted(&mut self, key: crate::cache::PrefixKey, _: Option<&PublishedCheckpoint>) {
+            self.evicted.push(key);
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(4);
+
+    // Publish an idle checkpoint occupying device VRAM page 0.
+    let spec = RequestSpec {
+        prompt: vec![5; 64],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        prefill_only: false,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::Default,
+    };
+    let h = worker.scheduler.admit(spec).unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(1),
+            &completion(&worker, &init, 1, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(3),
+            &completion(&worker, &snap, 3, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    let cp = worker.scheduler.finish(h).unwrap().unwrap();
+    let key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+
+    // Simulate an in-flight outbound host-cache transfer holding a pin on `cp`,
+    // plus queued deferred outbound work.
+    worker.scheduler.pin_checkpoint(cp).unwrap();
+    worker.attach_store(Some(Box::new(DrainingOutboundStore {
+        polls_before_complete: 2,
+        outbound_in_flight: 1,
+        checkpoint: cp,
+        key,
+        new_stores: 0,
+        evicted: Vec::new(),
+    })));
+    worker.deferred_stores.push((cp, StoreReason::Queue));
+    worker.deferred_copyouts.push(cp);
+
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let report = worker.handle_cache_reset(&mut executor).unwrap();
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.evicted_pages, 1);
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+    assert!(worker.scheduler.prefix_cache_empty());
+    assert!(worker.deferred_stores.is_empty());
+    assert!(worker.deferred_copyouts.is_empty());
+    assert!(!worker.draining_for_sleep);
+}
+
+struct MigratingStubExecutor {
+    inner: TimingStubExecutor,
+    migrated: Vec<(crate::cache::PageId, crate::cache::PageId)>,
+    urgent_history: std::cell::RefCell<Vec<bool>>,
+    pending_polls: usize,
+    outstanding_frames: usize,
+}
+
+impl MigratingStubExecutor {
+    fn new(fixture: &Fixture) -> Self {
+        Self {
+            inner: TimingStubExecutor::new(&fixture.config),
+            migrated: Vec::new(),
+            urgent_history: Default::default(),
+            pending_polls: 0,
+            outstanding_frames: 0,
+        }
+    }
+}
+
+impl RuntimeExecutor for MigratingStubExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        self.inner.manifest()
+    }
+    fn can_submit_step(&self, graph: usize, empty: bool, feedback: bool) -> bool {
+        self.inner.can_submit_step(graph, empty, feedback)
+    }
+    fn next_fence(&self) -> Result<Fence> {
+        self.inner.next_fence()
+    }
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        empty: bool,
+        feedback: bool,
+    ) -> Result<Option<Fence>> {
+        self.inner.submit_step(graph, uploads, empty, feedback)
+    }
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.inner.poll()
+    }
+    fn park(&self) -> bool {
+        self.inner.park()
+    }
+    fn outstanding(&self) -> usize {
+        self.outstanding_frames
+    }
+    fn supports_kv_page_migration(&self) -> bool {
+        true
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        self.migrated.extend_from_slice(pairs);
+        Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+    }
+    fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        if self.pending_polls > 0 {
+            self.pending_polls -= 1;
+            return Ok(None);
+        }
+        Ok(Some(crate::execution::kv_migration::KvMigrationOutcome::ok()))
+    }
+    fn has_copy_gate(&self) -> bool {
+        true
+    }
+    fn set_offload_background_urgent(&self, urgent: bool) {
+        self.urgent_history.borrow_mut().push(urgent);
+    }
+    fn close(&mut self) -> Shutdown {
+        self.inner.close()
+    }
+}
+
+fn start_reset_demotion(worker: &mut Worker<'_>) {
+    worker.scheduler.set_device_pages(4);
+    let cp = unpinned_checkpoint(worker, 3, 64);
+    let batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(1, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pins(worker, cp), 1);
+    worker.kv_migration = Some(InFlightKvMigration::Demotion {
+        batch,
+        priority: crate::offload::OffloadPriority::Background,
+    });
+}
+
+#[test]
+fn cache_reset_drains_migration_without_waiting_for_disk_spill() {
+    let fixture = Fixture::new();
+    for outbound in [0, 1] {
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        start_reset_demotion(&mut worker);
+        let mut store = FakeStore::new(None);
+        // A disk spill can still be running after the GPU copy has released its pin.
+        store.outbound_in_flight = outbound;
+        store.poll_budget = Some(2);
+        worker.attach_store(Some(Box::new(store)));
+        let mut executor = MigratingStubExecutor::new(&fixture);
+        executor.pending_polls = 2;
+        let report = worker.handle_cache_reset(&mut executor).unwrap();
+        assert!(worker.kv_migration.is_none());
+        assert_eq!(worker.scheduler.stats().device_pages_demoted, 1);
+        assert_eq!(report.evicted_checkpoints, 1);
+        assert_eq!(report.remaining_checkpoints, 0);
+        assert_eq!(fake_store(&mut worker).poll_budget, Some(0));
+        assert!(!worker.offload_background_urgent);
+    }
+}
+
+#[test]
+fn cache_reset_reaps_completed_migration_without_store() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    start_reset_demotion(&mut worker);
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    let report = worker.handle_cache_reset(&mut executor).unwrap();
+    assert!(worker.kv_migration.is_none());
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.remaining_checkpoints, 0);
+}
+
+#[test]
+fn cache_reset_with_pending_request_reaps_once() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    start_reset_demotion(&mut worker);
+    let cp = unpinned_checkpoint(&mut worker, 4, 64);
+    worker.scheduler.pin_checkpoint(cp).unwrap();
+    let key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+    let mut store = FakeStore::new(None);
+    store.outbound_in_flight = 1;
+    store.poll_budget = Some(1);
+    store.events.push_back(export_request(7, key, cp.value(), 0));
+    worker.attach_store(Some(Box::new(store)));
+    let (incoming, _generation) = fixture.incoming(vec![1; 32], 1);
+    worker.pending.push_back(incoming);
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    let report = worker.handle_cache_reset(&mut executor).unwrap();
+    assert!(worker.kv_migration.is_none());
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert_eq!(pins(&worker, cp), 1);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.store_in_flight);
+    assert!(!worker.reap_outbound_only);
+    assert!(executor.urgent_history.borrow().is_empty());
+    let store = fake_store(&mut worker);
+    assert_eq!(store.poll_budget, Some(0));
+    assert_eq!(store.refused, [(flare_selene::ExportId(7), flare_selene::ExportRefusal::Busy)]);
+}
+
+#[test]
+fn two_tier_admission_defers_vram_fitting_request_until_idle_outbound_pins_release() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // Two-tier pool: [0..2) device VRAM, [2..16) host VMM.
+    worker.scheduler.set_device_pages(2);
+
+    // Publish an idle 1-page VRAM checkpoint (`cp`) occupying device page 0, leaving 1 free VRAM page.
+    let spec_a = RequestSpec {
+        prompt: vec![3; 64],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        prefill_only: false,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::Default,
+    };
+    let h_a = worker.scheduler.admit(spec_a).unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(1),
+            &completion(&worker, &init, 1, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(3),
+            &completion(&worker, &snap, 3, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    let cp = worker.scheduler.finish(h_a).unwrap().unwrap();
+    let key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+
+    // Pin `cp` to model an active outbound host-cache offload.
+    worker.scheduler.pin_checkpoint(cp).unwrap();
+    let mut store = FakeStore::new(None);
+    store.outbound_in_flight = 1;
+    worker.attach_store(Some(Box::new(store)));
+    worker.store_outbound_in_flight = 1;
+
+    // Enqueue a cold 2-page prompt (65 tokens + 1 decode token = 2 pages <= 2 VRAM pages).
+    let (incoming, _gen) = fixture.incoming(vec![9; 65], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.drain_and_reap().unwrap();
+
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert!(worker.has_device_outbound_waiter());
+    assert_eq!(worker.idle_wait(), std::time::Duration::from_micros(50));
+    worker.update_offload_gate_urgency(&executor);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(executor.urgent_history.borrow().as_slice(), &[true]);
+    assert!(executor.migrated.is_empty());
+
+    // Complete the outbound offload: `service_store()` unpins `cp` and clears `DeviceOutboundDrain`
+    // without re-pinning new outbound copyouts ahead of `admit_waiting`.
+    {
+        let fake = fake_store(&mut worker);
+        fake.outbound_in_flight = 0;
+        fake.events.push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: cp,
+            key,
+            result: Ok(4096),
+        });
+    }
+    assert!(worker.service_store().unwrap());
+    assert!(!worker.has_device_outbound_waiter());
+    assert_eq!(worker.store_outbound_in_flight, 0);
+    assert!(!worker.store_in_flight);
+
+    // On the next admission pass, `cp` demotes to host VMM and the VRAM-fitting request
+    // reserves ALL of its pages from device VRAM [0..2) with zero host-RAM spillover.
+    assert!(worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert_eq!(executor.migrated.len(), 1);
+    assert_eq!(worker.scheduler.stats().device_pages_demoted, 1);
+    assert_eq!(
+        worker.scheduler.free_device_page_count(),
+        0,
+        "all 2 device VRAM pages [0..2) must be reserved by the admitted 2-page request"
+    );
+    worker.update_offload_gate_urgency(&executor);
+    assert!(!worker.offload_background_urgent);
+    assert_eq!(executor.urgent_history.borrow().as_slice(), &[true, false]);
+}
+
+fn pin_outbound_checkpoint(worker: &mut Worker<'_>) -> crate::cache::CheckpointId {
+    worker.scheduler.set_device_pages(2);
+    let cp = unpinned_checkpoint(worker, 4, 64);
+    worker.scheduler.pin_checkpoint(cp).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+    let mut store = FakeStore::new(None);
+    store.outbound_in_flight = 1;
+    worker.attach_store(Some(Box::new(store)));
+    worker.service_store().unwrap();
+    cp
+}
+
+#[test]
+fn device_outbound_wait_skips_outstanding_frames() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    pin_outbound_checkpoint(&mut worker);
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    executor.outstanding_frames = 1;
+    let (incoming, _generation) = fixture.incoming(vec![1; 65], 1);
+    worker.enqueue(vec![incoming]);
+    assert!(
+        worker.admit_waiting(Some(&mut executor)).unwrap(),
+        "outstanding frames must prevent outbound deferral"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+}
+
+#[test]
+fn device_outbound_wait_releases_exports_when_last_slot_fills() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_active = 1;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let cp = pin_outbound_checkpoint(&mut worker);
+    let key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    let (large, _large_generation) = fixture.incoming(vec![1; 65], 1);
+    worker.enqueue(vec![large]);
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert!(worker.has_device_outbound_waiter());
+    fake_store(&mut worker).events.push_back(export_request(1, key, cp.value(), 0));
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).refused, [(flare_selene::ExportId(1), flare_selene::ExportRefusal::Busy)]);
+
+    let (small, _small_generation) = fixture.incoming(vec![2; 32], 1);
+    worker.enqueue(vec![small]);
+    assert!(worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert!(!worker.scheduler.has_available_slot());
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].blocked.is_none(), "a full scheduler must release the outbound waiter");
+    assert_eq!(worker.idle_wait(), std::time::Duration::from_millis(2));
+    fake_store(&mut worker).events.push_back(export_request(2, key, cp.value(), 0));
+    worker.service_store().unwrap();
+    assert_eq!(worker.exports.get(&flare_selene::ExportId(2)), Some(&cp));
+}
+
+#[test]
+fn device_outbound_wait_renews_after_busy_clear_park_and_requeue() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_active = 1;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    pin_outbound_checkpoint(&mut worker);
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    let (large, _large_generation) = fixture.incoming(vec![1; 65], 1);
+    let (small, small_generation) = fixture.incoming(vec![2; 32], 1);
+    worker.enqueue(vec![large, small]);
+    assert!(worker.try_admit_one_text(Some(&mut executor)).unwrap().0);
+    assert!(worker.has_device_outbound_waiter());
+    let expired = std::time::Instant::now();
+    worker.pending[0].device_outbound_deadline = Some(expired);
+    worker.pending[0].blocked = Some(AdmissionBlock::DeviceOutboundDrain);
+    // Busy takes precedence over expiry and leaves the next idle budget intact.
+    worker.admit_waiting(Some(&mut executor)).unwrap();
+    assert!(worker.pending[0].blocked.is_none());
+    assert!(worker.pending[0].device_outbound_deadline.is_none());
+    drop(small_generation);
+    let _ = worker.drain_and_reap().unwrap();
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert!(worker.has_device_outbound_waiter());
+
+    for requeue in [false, true] {
+        if requeue {
+            worker.parked[0].0.device_outbound_deadline = Some(expired);
+            worker.parked[0].0.blocked = Some(AdmissionBlock::DeviceOutboundDrain);
+        } else {
+            worker.pending[0].device_outbound_deadline = Some(expired);
+            worker.pending[0].blocked = Some(AdmissionBlock::DeviceOutboundDrain);
+        }
+        assert!(worker.admit_waiting(Some(&mut executor)).unwrap());
+        let handle = worker.active[0].as_ref().unwrap().request;
+        if requeue {
+            worker.scheduler.cancel(handle).unwrap();
+            worker.requeue(handle, false);
+        } else {
+            worker.scheduler.finish_for_park(handle).unwrap();
+            worker.park(0, &[], 1).unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+        assert_eq!(worker.parked[0].0.blocked, Some(AdmissionBlock::DeviceOutboundDrain));
+        assert!(worker.parked[0].0.device_outbound_deadline.is_some_and(|deadline| deadline > start));
+    }
+}
+
+#[test]
+fn device_outbound_partial_release_preserves_deadline() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let cp = pin_outbound_checkpoint(&mut worker);
+    worker.scheduler.pin_checkpoint(cp).unwrap();
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    let (incoming, _generation) = fixture.incoming(vec![1; 65], 1);
+    worker.enqueue(vec![incoming]);
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert_eq!(worker.pending[0].blocked, Some(AdmissionBlock::DeviceOutboundDrain));
+    let deadline = worker.pending[0].device_outbound_deadline.unwrap();
+    complete_store(&mut worker, cp, true);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp), 1);
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert_eq!(worker.pending[0].blocked, Some(AdmissionBlock::DeviceOutboundDrain));
+    assert_eq!(worker.pending[0].device_outbound_deadline, Some(deadline));
+
+    // A non-terminal AdmissionBlock::KvMigration transition must also preserve the original
+    // episode deadline rather than restarting a fresh 5s budget on the next re-deferral.
+    worker.pending[0].blocked = Some(AdmissionBlock::KvMigration);
+    worker.pending[0].blocked = None;
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert_eq!(worker.pending[0].blocked, Some(AdmissionBlock::DeviceOutboundDrain));
+    assert_eq!(worker.pending[0].device_outbound_deadline, Some(deadline));
+
+    // Once outbound drains completely while blocked on KvMigration, both service_store() and
+    // admit_waiting() must clear the stale deadline without marking device_outbound_waited.
+    worker.pending[0].blocked = Some(AdmissionBlock::KvMigration);
+    fake_store(&mut worker).outbound_in_flight = 0;
+    worker.service_store().unwrap();
+    assert_eq!(worker.pending[0].device_outbound_deadline, None);
+    assert!(!worker.pending[0].device_outbound_waited);
+
+    worker.pending[0].device_outbound_deadline = Some(std::time::Instant::now());
+    worker.store_outbound_in_flight = 0;
+    let _ = worker.admit_waiting(Some(&mut executor)).unwrap();
+    assert_eq!(worker.pending[0].device_outbound_deadline, None);
+    assert!(!worker.pending[0].device_outbound_waited);
+}
+
+#[test]
+fn device_outbound_expiry_and_busy_reset_preserve_store_retries() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut w_edge = fixture.worker(receiver);
+    let cp_seed = pin_outbound_checkpoint(&mut w_edge);
+    fake_store(&mut w_edge).progress = 5;
+    w_edge.store_progress = 4;
+    let (incoming, _generation) = fixture.incoming(vec![10; 65], 1);
+    w_edge.enqueue(vec![incoming]);
+    let mut exec_edge = MigratingStubExecutor::new(&fixture);
+    assert!(!w_edge.admit_waiting(Some(&mut exec_edge)).unwrap());
+    assert!(w_edge.has_device_outbound_waiter());
+
+    w_edge.service_store().unwrap();
+    assert_eq!(w_edge.store_progress, 4, "outbound wait consumed the store retry edge");
+
+    let expired = std::time::Instant::now();
+    w_edge.pending[0].device_outbound_deadline = Some(expired);
+    w_edge.pending[0].blocked = Some(AdmissionBlock::DeviceOutboundDrain);
+    assert!(w_edge.admit_waiting(Some(&mut exec_edge)).unwrap(), "expired outbound wait must admit");
+    assert_eq!(w_edge.scheduler.active_request_count(), 1);
+    assert!(!w_edge.has_device_outbound_waiter());
+
+    // Busy cache reset must preserve the progress edge for surviving deferred stores.
+    w_edge
+        .deferred_stores
+        .push((cp_seed, flare_selene::StoreReason::Queue));
+    let _ = w_edge.handle_cache_reset(&mut exec_edge).unwrap();
+    assert_eq!(
+        w_edge.deferred_stores.len(),
+        1,
+        "busy-server cache reset must not discard deferred host-store work for surviving checkpoints"
+    );
+    assert_eq!(
+        w_edge.store_progress,
+        4,
+        "busy-server cache reset must not swallow the store_progress retry edge"
+    );
+    let _ = w_edge.service_store().unwrap();
+    assert_eq!(
+        w_edge.store_progress,
+        5,
+        "next normal service_store pass must observe and advance the preserved progress edge"
+    );
+    assert!(
+        fake_store(&mut w_edge)
+            .stored
+            .iter()
+            .any(|published| published.id == cp_seed),
+        "surviving deferred store must be retried on the next normal service_store pass"
+    );
+}
+
+#[test]
+fn device_outbound_wait_admits_into_host_while_busy() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut w_busy = fixture.worker(receiver);
+    pin_outbound_checkpoint(&mut w_busy);
+    let (small, _generation) = fixture.incoming(vec![5; 32], 1);
+    w_busy.scheduler.admit(small.spec()).unwrap();
+    assert_eq!(w_busy.scheduler.active_request_count(), 1);
+    assert_eq!(w_busy.scheduler.free_device_page_count(), 0);
+    let (mut x_waiter, _gw) = fixture.incoming(vec![11; 32], 1);
+    x_waiter.device_outbound_deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    x_waiter.blocked = Some(AdmissionBlock::DeviceOutboundDrain);
+    assert!(!x_waiter.device_outbound_waited);
+    w_busy.pending.push_back(x_waiter);
+    assert!(w_busy.has_device_outbound_waiter());
+    let mut exec_busy = MigratingStubExecutor::new(&fixture);
+    assert!(w_busy.admit_waiting(Some(&mut exec_busy)).unwrap());
+    assert_eq!(w_busy.scheduler.active_request_count(), 2);
+    assert!(!w_busy.has_device_outbound_waiter());
+}
+
+#[test]
+fn device_outbound_diverted_publication_submits_with_unchanged_resources() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(2);
+    let cp = unpinned_checkpoint(&mut worker, 4, 64);
+    let store = FakeStore::new(None);
+    worker.attach_store(Some(Box::new(store)));
+    // Capture `self.copyout_resources` and sync `self.store_progress` in a clean pass.
+    let _ = worker.service_store().unwrap();
+    fake_store(&mut worker).stored.clear();
+    let baseline_progress = worker.store_progress;
+    assert!(worker.copyout_resources.is_some());
+
+    // Divert a reoffered publication during `reap_outbound_only` without changing
+    // `store_progress` or any `CopyoutResources` field.
+    worker.scheduler.reoffer_publication(cp);
+    worker.reap_outbound_only = true;
+    let _ = worker.service_store().unwrap();
+    assert_eq!(worker.store_progress, baseline_progress);
+    assert!(worker.deferred_copyouts.contains(&cp));
+    assert!(fake_store(&mut worker).stored.is_empty());
+
+    // The next normal `service_store()` pass must submit the diverted publication even
+    // though `store_progress` and `CopyoutResources` match the pre-diversion snapshot.
+    worker.reap_outbound_only = false;
+    let _ = worker.service_store().unwrap();
+    assert_eq!(worker.store_progress, baseline_progress);
+    assert!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .any(|published| published.id == cp),
+        "diverted publication must submit on the next normal service_store pass even when CopyoutResources and store_progress are unchanged"
+    );
+    assert!(worker.deferred_copyouts.is_empty());
+}
+
+#[test]
+fn device_outbound_idle_unblocks_on_unpin_during_disk_spill() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let cp = pin_outbound_checkpoint(&mut worker);
+    let mut executor = MigratingStubExecutor::new(&fixture);
+    let (incoming, _generation) = fixture.incoming(vec![1; 65], 1);
+    worker.enqueue(vec![incoming]);
+    assert!(!worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert_eq!(worker.pending[0].blocked, Some(AdmissionBlock::DeviceOutboundDrain));
+    assert!(worker.pending[0].device_outbound_deadline.is_some());
+
+    // Unpin the GPU checkpoint while a post-unpin disk spill still reports outbound_in_flight > 0.
+    worker.scheduler.unpin_checkpoint(cp);
+    assert!(!worker.scheduler.has_pinned_checkpoints());
+    assert_eq!(fake_store(&mut worker).outbound_in_flight, 1);
+
+    // `service_store()` must treat unpinned disk spills as outbound_idle and clear the
+    // deadline/block without waiting for the disk write or marking device_outbound_waited.
+    let _ = worker.service_store().unwrap();
+    assert!(
+        worker.pending[0].device_outbound_deadline.is_none(),
+        "post-unpin disk spill must not retain device_outbound_deadline in service_store"
+    );
+    assert!(worker.pending[0].blocked.is_none());
+    assert!(!worker.pending[0].device_outbound_waited);
+
+    // Likewise, `admit_waiting()` must clear a stale deadline (even while blocked on
+    // KvMigration) without marking device_outbound_waited when no GPU pins remain.
+    worker.pending[0].device_outbound_deadline = Some(std::time::Instant::now());
+    worker.pending[0].blocked = Some(AdmissionBlock::KvMigration);
+    worker.store_outbound_in_flight = 1;
+    let _ = worker.admit_waiting(Some(&mut executor)).unwrap();
+    assert!(
+        worker.pending[0].device_outbound_deadline.is_none()
+            && !worker.pending[0].device_outbound_waited,
+        "post-unpin disk spill must not expire device_outbound_deadline in try_admit_one_text"
+    );
 }

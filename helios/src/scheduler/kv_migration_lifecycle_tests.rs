@@ -476,3 +476,106 @@ fn kv_migration_matches_model() {
         aliased_exhaustion_states
     );
 }
+
+#[test]
+fn pinned_device_vram_blocks_idle_vram_fitting_admission_until_unpin() {
+    let mut fixture = Fixture::new();
+    let s = &mut fixture.scheduler;
+    // Device tier has 2 pages [0..2), host tier has 3 pages [2..5).
+    // Checkpoint `fixture.cp` owns device page 0, leaving 1 free device page.
+    assert_eq!(s.free_device_page_count(), 1);
+    assert_eq!(s.cache.pinned_device_page_count_excluding(DEVICE_PAGES, None), 0);
+
+    // Pin `fixture.cp` to model an in-flight outbound host-cache offload.
+    s.pin_checkpoint(fixture.cp).unwrap();
+    assert_eq!(s.cache.pinned_device_page_count_excluding(DEVICE_PAGES, None), 1);
+    assert_eq!(
+        s.cache
+            .pinned_device_page_count_excluding(DEVICE_PAGES, Some(fixture.cp)),
+        0
+    );
+    assert_eq!(
+        s.cache
+            .pinned_device_page_count_excluding(DEVICE_PAGES, Some(CheckpointId::new(u64::MAX))),
+        0
+    );
+
+    // A cold 2-page prompt fits in the 2-page VRAM tier but only 1 free VRAM page exists
+    // while `fixture.cp` is pinned -> must report blocked by idle pins.
+    let vram_fitting = RequestSpec {
+        prompt: vec![9; 65],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        prefill_only: false,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::Default,
+    };
+    let plan_fit = s.plan_admission(&vram_fitting).unwrap();
+    assert!(s.device_vram_blocked_by_idle_pins(&vram_fitting, &plan_fit, None));
+
+    // A tiny 1-page prompt already fits in the 1 free VRAM page -> not blocked.
+    let tiny = RequestSpec {
+        prompt: vec![8; 63],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        prefill_only: false,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::Default,
+    };
+    let plan_tiny = s.plan_admission(&tiny).unwrap();
+    assert!(!s.device_vram_blocked_by_idle_pins(&tiny, &plan_tiny, None));
+
+    // A running request takes the last free page. Admission must not wait for idle pins.
+    let active = s.admit(tiny.clone()).unwrap();
+    assert_eq!(s.free_device_page_count(), 0);
+    let plan_busy = s.plan_admission(&tiny).unwrap();
+    assert!(!s.device_vram_blocked_by_idle_pins(&tiny, &plan_busy, None));
+    s.cancel(active).unwrap();
+
+    // An oversize 3-page prompt exceeds the 2-page VRAM tier -> must not defer.
+    let oversize = RequestSpec {
+        prompt: vec![7; 129],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        prefill_only: false,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::Default,
+    };
+    let plan_over = s.plan_admission(&oversize).unwrap();
+    assert!(!s.device_vram_blocked_by_idle_pins(&oversize, &plan_over, None));
+
+    // Once the outbound pin releases, `fixture.cp` is reclaimable -> no longer blocked.
+    s.unpin_checkpoint(fixture.cp).unwrap();
+    assert_eq!(s.cache.pinned_device_page_count_excluding(DEVICE_PAGES, None), 0);
+    assert!(!s.device_vram_blocked_by_idle_pins(&vram_fitting, &plan_fit, None));
+
+    // Prefix hit where hit checkpoint holds 1 of 2 VRAM pages and request needs 2 private tail
+    // pages: even with 0 pinned unrelated pages (or fewer than needed to make tail fit),
+    // must NOT defer when unpinning still cannot satisfy `demand.tail_pages`.
+    let hit_overflow = RequestSpec {
+        prompt: [vec![0u32; 64], vec![9u32; 65]].concat(),
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        prefill_only: false,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::Default,
+    };
+    let plan_hit = s.plan_admission(&hit_overflow).unwrap();
+    assert!(!s.device_vram_blocked_by_idle_pins(&hit_overflow, &plan_hit, None));
+}

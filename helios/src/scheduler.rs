@@ -2256,6 +2256,51 @@ impl RequestScheduler {
             promotable_host_pages,
         })
     }
+    /// Returns true when the scheduler is idle on a two-tier VMM pool, `plan`'s private tail
+    /// fits within the device VRAM tier, currently free plus unpinned-reclaimable VRAM pages
+    /// cannot cover that tail, and unrelated checkpoints still hold pinned device VRAM pages
+    /// (for example from an in-flight outbound host-cache offload) whose release would expand
+    /// available device VRAM.
+    pub fn device_vram_blocked_by_idle_pins(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+        inbound: Option<&InboundRequest>,
+    ) -> bool {
+        use std::ops::ControlFlow;
+
+        if self.active_request_count() > 0 || !self.cache.has_pins() {
+            return false;
+        }
+        let Some(demand) = self.device_admission_demand_for_plan(spec, plan, inbound) else {
+            return false;
+        };
+        let mut available_without_unpin = self.free_device_page_count();
+        if available_without_unpin >= demand.tail_pages || demand.tail_pages > self.device_pages as usize {
+            return false;
+        }
+        let walk = self.cache.walk_reclaimable(demand.hit_checkpoint, |step| {
+            if let ReclaimStep::Pages(pages) = step {
+                for page in pages {
+                    if page.0 < self.device_pages {
+                        available_without_unpin += 1;
+                        if available_without_unpin >= demand.tail_pages {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if !matches!(walk, Ok(ControlFlow::Continue(()))) {
+            return false;
+        }
+        let pinned_unrelated = self
+            .cache
+            .pinned_device_page_count_excluding(self.device_pages, demand.hit_checkpoint);
+        pinned_unrelated > 0
+            && available_without_unpin.saturating_add(pinned_unrelated) >= demand.tail_pages
+    }
     /// Reserves up to `max_pages` unaliased host VMM destination slots and pins the lowest-priority
     /// idle checkpoint holding device VRAM pages so the executor can copy its KV planes out of VRAM.
     pub fn begin_device_demotion(&mut self, max_pages: usize) -> Result<Option<KvPageMigrationPlan>> {

@@ -445,6 +445,20 @@ def main():
             "scheduler::cache_memory::tests::retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv",
             "execution::threaded::tests::poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target",
             "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
+            "scheduler::kv_migration_lifecycle_tests::pinned_device_vram_blocks_idle_vram_fitting_admission_until_unpin",
+            "server::runtime::phase_tests::cache_reset_drains_idle_outbound_host_store_pins_before_evicting",
+            "server::runtime::phase_tests::cache_reset_drains_migration_without_waiting_for_disk_spill",
+            "server::runtime::phase_tests::cache_reset_reaps_completed_migration_without_store",
+            "server::runtime::phase_tests::cache_reset_with_pending_request_reaps_once",
+            "server::runtime::phase_tests::two_tier_admission_defers_vram_fitting_request_until_idle_outbound_pins_release",
+            "server::runtime::phase_tests::device_outbound_wait_skips_outstanding_frames",
+            "server::runtime::phase_tests::device_outbound_wait_releases_exports_when_last_slot_fills",
+            "server::runtime::phase_tests::device_outbound_wait_renews_after_busy_clear_park_and_requeue",
+            "server::runtime::phase_tests::device_outbound_partial_release_preserves_deadline",
+            "server::runtime::phase_tests::device_outbound_expiry_and_busy_reset_preserve_store_retries",
+            "server::runtime::phase_tests::device_outbound_wait_admits_into_host_while_busy",
+            "server::runtime::phase_tests::device_outbound_diverted_publication_submits_with_unchanged_resources",
+            "server::runtime::phase_tests::device_outbound_idle_unblocks_on_unpin_during_disk_spill",
             "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
@@ -1391,6 +1405,53 @@ def main():
                      "waiting offload must fail with poisoned error on undrained close"),
                 ],
             )
+            runtime = ROOT / "helios/src/server/runtime.rs"
+            phase = "server::runtime::phase_tests::"
+            check_mutations(cargo, runtime, phase + "device_outbound_wait_skips_outstanding_frames", [
+                ("M1 defer with outstanding frames",
+                 "let defer_on_outbound_vram_pins = !scheduler_busy\n                && migration_enabled",
+                 "let defer_on_outbound_vram_pins = migration_enabled",
+                 "outstanding frames must prevent outbound deferral"),
+            ])
+            check_mutations(cargo, runtime, phase + "device_outbound_wait_releases_exports_when_last_slot_fills", [
+                ("M4 retain outbound wait at slot saturation",
+                 "if scheduler_busy {\n                    incoming.device_outbound_deadline = None;",
+                 "if scheduler_busy && self.scheduler.has_available_slot() {\n                    incoming.device_outbound_deadline = None;",
+                 "a full scheduler must release the outbound waiter"),
+            ])
+            check_mutations(cargo, runtime, phase + "cache_reset_drains_migration_without_waiting_for_disk_spill", [
+                ("M3 wait for disk spills after GPU unpin",
+                 "&& (!self.scheduler.has_pinned_checkpoints()\n"
+                 "                                || (self.store_outbound_in_flight == 0 && self.exports.is_empty()))",
+                 "&& self.store_outbound_in_flight == 0 && self.exports.is_empty()",
+                 "cache reset exceeded its store poll budget"),
+            ])
+            check_mutations(cargo, runtime, phase + "device_outbound_expiry_and_busy_reset_preserve_store_retries", [
+                ("M2 ignore outbound drain expiry",
+                 "else if now >= deadline {\n                    incoming.device_outbound_deadline = None;",
+                 "else if false {\n                    incoming.device_outbound_deadline = None;",
+                 "expired outbound wait must admit"),
+                ("M5 consume retry progress during outbound wait",
+                 "if had_device_outbound_waiter || self.reap_outbound_only {",
+                 "if self.reap_outbound_only {",
+                 "outbound wait consumed the store retry edge"),
+                ("M6 discard deferred stores during busy reset",
+                 "self.reap_outbound_only = true;",
+                 "self.discard_outbound_queues();\n                self.reap_outbound_only = true;",
+                 "busy-server cache reset must not discard deferred host-store work for surviving checkpoints"),
+            ])
+            check_mutations(cargo, runtime, phase + "device_outbound_diverted_publication_submits_with_unchanged_resources", [
+                ("M7 drop copyout_resources invalidation on diversion",
+                 "if !publications.is_empty() {\n                self.copyout_resources = None;",
+                 "if !publications.is_empty() {",
+                 "diverted publication must submit on the next normal service_store pass"),
+            ])
+            check_mutations(cargo, runtime, phase + "device_outbound_idle_unblocks_on_unpin_during_disk_spill", [
+                ("M8 wait on disk spills in admission outbound_idle",
+                 "let outbound_idle = !self.scheduler.has_pinned_checkpoints()\n            || (self.store_outbound_in_flight == 0 && self.exports.is_empty());",
+                 "let outbound_idle = self.store_outbound_in_flight == 0 && self.exports.is_empty();",
+                 "post-unpin disk spill must not expire device_outbound_deadline"),
+            ])
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
                 ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
                  "_capacity: None,\n                admission: admitted,",
