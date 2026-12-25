@@ -6,12 +6,12 @@
 
 //! Bounded in-memory LRU store for turn-boundary continuation records.
 
-use super::inference;
+use super::inference::{self, Part};
 use crate::frontend::RenderedPrefix;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
-    fmt,
+    collections::{BTreeSet, HashMap, hash_map},
+    fmt, mem,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -109,20 +109,43 @@ struct StoreInner {
 
 impl StoreInner {
     fn alloc_tick(&mut self) -> u64 {
-        let tick = self.next_tick;
-        self.next_tick = self.next_tick.wrapping_add(1);
+        if let Some(next) = self.next_tick.checked_add(1) {
+            return mem::replace(&mut self.next_tick, next);
+        }
+
+        // Reuse the index keys in eviction order, reserving the newest tick for the caller.
+        let mut tick = 1;
+        for (old_tick, id) in mem::take(&mut self.lru) {
+            if let Some(entry) = self.entries.get_mut(&id)
+                && entry.access_tick == old_tick
+            {
+                entry.access_tick = tick;
+                self.lru.insert((tick, id));
+                tick += 1;
+            }
+        }
+        self.next_tick = tick + 1;
         tick
     }
 
-    fn evict_oldest(&mut self) -> bool {
-        let Some((_, oldest)) = self.lru.pop_first() else {
-            return false;
-        };
-        if let Some(removed) = self.entries.remove(&oldest) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
-            return true;
+    fn remove_entry(&mut self, id: &str) -> Option<Arc<ContinuationRecord>> {
+        let (id, entry) = self.entries.remove_entry(id)?;
+        self.lru.remove(&(entry.access_tick, id));
+        self.total_bytes = self.total_bytes.saturating_sub(entry.estimated_bytes);
+        Some(entry.record)
+    }
+
+    fn evict_oldest(&mut self) -> Option<Arc<ContinuationRecord>> {
+        while let Some((tick, id)) = self.lru.pop_first() {
+            if let hash_map::Entry::Occupied(entry) = self.entries.entry(id)
+                && entry.get().access_tick == tick
+            {
+                let removed = entry.remove();
+                self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+                return Some(removed.record);
+            }
         }
-        false
+        None
     }
 }
 
@@ -155,6 +178,12 @@ impl ContinuationStore {
         input: NewContinuation,
     ) -> std::result::Result<Arc<ContinuationRecord>, ContinuationError> {
         validate_continuation_id(&input.continuation_id)?;
+        if let Some(parent) = &input.parent_continuation_id {
+            validate_continuation_id(parent)?;
+            if parent == &input.continuation_id {
+                return Err(ContinuationError::InvalidId(parent.clone()));
+            }
+        }
         let record = Arc::new(ContinuationRecord {
             continuation_id: input.continuation_id,
             parent_continuation_id: input.parent_continuation_id,
@@ -173,6 +202,8 @@ impl ContinuationStore {
             prefix_boundary_tokens: input.prefix_boundary_tokens,
         });
         let estimated_bytes = estimate_record_bytes(&record);
+        // Drop replaced or evicted records after releasing the mutex.
+        let mut evicted = Vec::new();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.max_entries == 0 || estimated_bytes > inner.max_bytes {
             return Err(ContinuationError::TooLarge {
@@ -180,18 +211,15 @@ impl ContinuationStore {
                 max_bytes: inner.max_bytes,
             });
         }
-        if let Some(existing) = inner.entries.remove(&record.continuation_id) {
-            inner
-                .lru
-                .remove(&(existing.access_tick, record.continuation_id.clone()));
-            inner.total_bytes = inner.total_bytes.saturating_sub(existing.estimated_bytes);
+        if let Some(previous) = inner.remove_entry(&record.continuation_id) {
+            evicted.push(previous);
         }
-        while inner.entries.len() >= inner.max_entries
-            || inner.total_bytes.saturating_add(estimated_bytes) > inner.max_bytes
-        {
-            if !inner.evict_oldest() {
+        let remaining_bytes = inner.max_bytes - estimated_bytes;
+        while inner.entries.len() >= inner.max_entries || inner.total_bytes > remaining_bytes {
+            let Some(removed) = inner.evict_oldest() else {
                 break;
-            }
+            };
+            evicted.push(removed);
         }
         let access_tick = inner.alloc_tick();
         inner.total_bytes = inner.total_bytes.saturating_add(estimated_bytes);
@@ -206,37 +234,46 @@ impl ContinuationStore {
                 access_tick,
             },
         );
+        drop(inner);
+        drop(evicted);
         Ok(record)
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<Arc<ContinuationRecord>> {
+        if validate_continuation_id(id).is_err() {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.entries.contains_key(id) {
+            return None;
+        }
+        // Allocation can renumber the entry, so read its previous tick afterwards.
         let tick = inner.alloc_tick();
-        let (old_tick, record) = {
-            let entry = inner.entries.get_mut(id)?;
-            let old_tick = entry.access_tick;
-            entry.access_tick = tick;
-            (old_tick, Arc::clone(&entry.record))
-        };
-        inner.lru.remove(&(old_tick, id.to_owned()));
-        inner.lru.insert((tick, id.to_owned()));
+        let entry = inner.entries.get_mut(id)?;
+        let old_key = (mem::replace(&mut entry.access_tick, tick), id.to_owned());
+        let record = Arc::clone(&entry.record);
+        inner.lru.remove(&old_key);
+        inner.lru.insert((tick, old_key.1));
         Some(record)
     }
 
     pub(crate) fn delete(&self, id: &str) -> Option<Arc<ContinuationRecord>> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(removed) = inner.entries.remove(id) {
-            inner.lru.remove(&(removed.access_tick, id.to_owned()));
-            inner.total_bytes = inner.total_bytes.saturating_sub(removed.estimated_bytes);
-            Some(removed.record)
-        } else {
-            None
+        if validate_continuation_id(id).is_err() {
+            return None;
         }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_entry(id)
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 
@@ -261,88 +298,130 @@ fn now_unix_ms() -> u64 {
 }
 
 fn estimate_record_bytes(record: &ContinuationRecord) -> usize {
-    let mut bytes = std::mem::size_of::<ContinuationRecord>()
-        + record.continuation_id.len()
-        + record.parent_continuation_id.as_ref().map_or(0, String::len)
-        + record.cache_salt.as_ref().map_or(0, String::len)
-        + record
-            .template_options
-            .iter()
-            .map(|(k, v)| k.len() + estimate_json_bytes(v))
-            .sum::<usize>()
-        + record.model_id.len()
-        + record.prefix.as_ref().map_or(0, |p| p.estimated_bytes())
-        + record.prompt_tokens.len() * std::mem::size_of::<u32>()
-        + record.generated_tokens.len() * std::mem::size_of::<u32>()
-        + record.conditioning.len() * std::mem::size_of::<crate::cache::ConditioningEvent>();
+    // The record, hash map and LRU index each own a copy of the ID.
+    let mut bytes = size_of::<ContinuationRecord>()
+        .saturating_add(size_of::<(String, Entry)>())
+        .saturating_add(size_of::<(u64, String)>())
+        .saturating_add(record.continuation_id.len().saturating_mul(3))
+        .saturating_add(
+            record
+                .parent_continuation_id
+                .as_ref()
+                .map_or(0, String::len),
+        )
+        .saturating_add(record.cache_salt.as_ref().map_or(0, String::len))
+        .saturating_add(record.model_id.len())
+        .saturating_add(record.prefix.as_ref().map_or(0, |p| p.estimated_bytes()))
+        .saturating_add(record.prompt_tokens.len().saturating_mul(size_of::<u32>()))
+        .saturating_add(
+            record
+                .generated_tokens
+                .len()
+                .saturating_mul(size_of::<u32>()),
+        )
+        .saturating_add(
+            record
+                .conditioning
+                .len()
+                .saturating_mul(size_of::<crate::cache::ConditioningEvent>()),
+        );
+    for key in record.core_parameters.keys() {
+        bytes = bytes
+            .saturating_add(size_of::<(String, f32)>())
+            .saturating_add(key.len());
+    }
+    for (key, value) in &record.template_options {
+        bytes = bytes
+            .saturating_add(size_of::<String>())
+            .saturating_add(key.len())
+            .saturating_add(estimate_json_bytes(value));
+    }
     for message in &record.messages {
-        bytes += std::mem::size_of::<inference::Message>()
-            + message.phase.as_ref().map_or(0, String::len);
+        bytes = bytes
+            .saturating_add(size_of::<inference::Message>())
+            .saturating_add(message.phase.as_ref().map_or(0, String::len));
         for part in &message.parts {
-            bytes += estimate_part_bytes(part);
+            bytes = bytes.saturating_add(estimate_part_bytes(part));
         }
     }
     for tool in &record.tools {
-        bytes += std::mem::size_of::<inference::Tool>()
-            + tool.name.len()
-            + tool.description.len()
-            + tool.raw_parameters.as_ref().map_or(0, String::len)
-            + estimate_json_bytes(&tool.parameters);
+        bytes = bytes
+            .saturating_add(size_of::<inference::Tool>())
+            .saturating_add(tool.name.len())
+            .saturating_add(tool.namespace.as_ref().map_or(0, String::len))
+            .saturating_add(tool.namespace_description.as_ref().map_or(0, String::len))
+            .saturating_add(tool.description.len())
+            .saturating_add(tool.raw_parameters.as_ref().map_or(0, String::len))
+            .saturating_add(estimate_json_bytes(&tool.parameters));
+        if let Some(grammar) = &tool.grammar {
+            bytes = bytes
+                .saturating_add(grammar.syntax.len())
+                .saturating_add(grammar.source.len());
+        }
     }
     bytes
 }
 
-fn estimate_part_bytes(part: &inference::Part) -> usize {
-    let base = std::mem::size_of::<inference::Part>();
-    match part {
-        inference::Part::Text(s)
-        | inference::Part::Image(s)
-        | inference::Part::Video(s)
-        | inference::Part::Reasoning(s)
-        | inference::Part::ToolReference(s) => {
-            base + s.len()
+fn estimate_part_bytes(part: &Part) -> usize {
+    let mut bytes = 0usize;
+    let mut pending = Vec::new();
+    let mut next = Some(part);
+    while let Some(part) = next {
+        bytes = bytes.saturating_add(size_of::<Part>());
+        match part {
+            Part::Text(s)
+            | Part::Image(s)
+            | Part::Video(s)
+            | Part::Reasoning(s)
+            | Part::ToolReference(s) => bytes = bytes.saturating_add(s.len()),
+            Part::ToolCall {
+                id,
+                name,
+                arguments,
+                arguments_source,
+            } => {
+                bytes = bytes
+                    .saturating_add(id.as_ref().map_or(0, String::len))
+                    .saturating_add(name.len())
+                    .saturating_add(estimate_json_bytes(arguments))
+                    .saturating_add(arguments_source.as_ref().map_or(0, String::len));
+            }
+            Part::ToolResult {
+                id, name, content, ..
+            } => {
+                bytes = bytes
+                    .saturating_add(id.as_ref().map_or(0, String::len))
+                    .saturating_add(name.as_ref().map_or(0, String::len));
+                pending.extend(content);
+            }
         }
-        inference::Part::ToolCall {
-            id,
-            name,
-            arguments,
-            arguments_source,
-        } => {
-            base + id.as_ref().map_or(0, String::len)
-                + name.len()
-                + estimate_json_bytes(arguments)
-                + arguments_source.as_ref().map_or(0, String::len)
-        }
-        inference::Part::ToolResult {
-            id,
-            name,
-            content,
-            ..
-        } => {
-            base + id.as_ref().map_or(0, String::len)
-                + name.as_ref().map_or(0, String::len)
-                + content.iter().map(estimate_part_bytes).sum::<usize>()
-        }
+        next = pending.pop();
     }
+    bytes
 }
 
 fn estimate_json_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) => 8,
-        Value::Number(_) => 16,
-        Value::String(s) => std::mem::size_of::<String>() + s.len(),
-        Value::Array(items) => {
-            std::mem::size_of::<Vec<Value>>()
-                + items.iter().map(estimate_json_bytes).sum::<usize>()
+    let mut bytes = 0usize;
+    let mut pending = Vec::new();
+    let mut next = Some(value);
+    while let Some(value) = next {
+        bytes = bytes.saturating_add(size_of::<Value>());
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(s) => bytes = bytes.saturating_add(s.len()),
+            Value::Array(items) => pending.extend(items),
+            Value::Object(map) => {
+                for (key, child) in map {
+                    bytes = bytes
+                        .saturating_add(size_of::<String>())
+                        .saturating_add(key.len());
+                    pending.push(child);
+                }
+            }
         }
-        Value::Object(map) => {
-            std::mem::size_of::<serde_json::Map<String, Value>>()
-                + map
-                    .iter()
-                    .map(|(k, v)| k.len() + estimate_json_bytes(v))
-                    .sum::<usize>()
-        }
+        next = pending.pop();
     }
+    bytes
 }
 
 #[cfg(test)]
@@ -370,6 +449,308 @@ mod tests {
             conditioning: Arc::new(Vec::new()),
             prefix_boundary_tokens: 0,
         }
+    }
+
+    fn tool(parameters: Value) -> inference::Tool {
+        inference::Tool {
+            name: "lookup".into(),
+            namespace: None,
+            namespace_description: None,
+            description: String::new(),
+            parameters,
+            raw_parameters: None,
+            declared_parameters: true,
+            defer_loading: false,
+            strict: false,
+            custom: false,
+            grammar: None,
+        }
+    }
+
+    fn stored_bytes(input: NewContinuation) -> usize {
+        let store = ContinuationStore::default();
+        store.put(input).unwrap();
+        store.inner.lock().unwrap().total_bytes
+    }
+
+    fn assert_lru(store: &ContinuationStore, expected: &[&str]) {
+        let inner = store.inner.lock().unwrap();
+        assert_eq!(inner.entries.len(), expected.len());
+        assert_eq!(inner.lru.len(), expected.len());
+        for ((tick, id), &expected_id) in inner.lru.iter().zip(expected) {
+            assert_eq!(id, expected_id);
+            assert_eq!(inner.entries[id].access_tick, *tick);
+        }
+    }
+
+    #[test]
+    fn deep_json_and_tool_results_fit_a_small_thread_stack() {
+        fn nested(depth: usize) -> NewContinuation {
+            let json = || {
+                (0..depth).fold(Value::Null, |child, _| {
+                    Value::Object(serde_json::Map::from_iter([(
+                        "k".into(),
+                        Value::Array(vec![child]),
+                    )]))
+                })
+            };
+            let mut input = sample("deep", "");
+            input.template_options.insert("opt".into(), json());
+            input.tools.push(tool(json()));
+            let mut part = Part::ToolCall {
+                id: None,
+                name: "lookup".into(),
+                arguments: json(),
+                arguments_source: None,
+            };
+            for _ in 0..depth {
+                part = Part::ToolResult {
+                    id: None,
+                    name: None,
+                    content: vec![part],
+                    is_error: false,
+                };
+            }
+            input.messages[0].parts.push(part);
+            input
+        }
+
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 20_000;
+                let store = ContinuationStore::default();
+                let saved = store.put(nested(DEPTH)).unwrap();
+                let bytes = store.inner.lock().unwrap().total_bytes;
+                drop(store);
+
+                // Dismantle the fixture before assertions so drop never recurses.
+                let mut record = Arc::into_inner(saved).unwrap();
+                let mut values = vec![
+                    record.template_options.remove("opt").unwrap(),
+                    record.tools.pop().unwrap().parameters,
+                ];
+                let mut parts = record.messages.pop().unwrap().parts;
+                while let Some(part) = parts.pop() {
+                    match part {
+                        Part::ToolResult { content, .. } => parts.extend(content),
+                        Part::ToolCall { arguments, .. } => values.push(arguments),
+                        _ => {}
+                    }
+                }
+                while let Some(value) = values.pop() {
+                    match value {
+                        Value::Array(items) => values.extend(items),
+                        Value::Object(map) => values.extend(map.into_iter().map(|(_, v)| v)),
+                        _ => {}
+                    }
+                }
+
+                let layer = 2 * size_of::<Value>() + size_of::<String>() + "k".len();
+                assert_eq!(
+                    bytes,
+                    stored_bytes(nested(0)) + DEPTH * (3 * layer + size_of::<Part>())
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn byte_limit_includes_both_store_keys_and_entry() {
+        let id = "cont-keys";
+        let input = sample(id, "");
+        let expected = size_of::<ContinuationRecord>()
+            + size_of::<inference::Message>()
+            + size_of::<Part>()
+            + input.model_id.len()
+            + size_of::<(String, Entry)>()
+            + size_of::<(u64, String)>()
+            + 3 * id.len();
+        let store = ContinuationStore::with_limits(1, expected - 1);
+        assert_eq!(
+            store.put(input).unwrap_err(),
+            ContinuationError::TooLarge {
+                estimated_bytes: expected,
+                max_bytes: expected - 1,
+            }
+        );
+        ContinuationStore::with_limits(1, expected)
+            .put(sample(id, ""))
+            .unwrap();
+    }
+
+    #[test]
+    fn counts_core_parameters_template_keys_and_tool_metadata() {
+        let mut input = sample("a", "");
+        input.tools.push(tool(serde_json::json!({})));
+        let base = stored_bytes(input.clone());
+        input.core_parameters.insert("gain".into(), 1.0);
+        input.core_parameters.insert("bias".into(), 0.0);
+        input.template_options.insert("option".into(), Value::Null);
+        let tool = &mut input.tools[0];
+        tool.namespace = Some("db".into());
+        tool.namespace_description = Some("data access".into());
+        tool.grammar = Some(inference::ToolGrammar {
+            syntax: "lark".into(),
+            source: "start: WORD".into(),
+        });
+        tool.parameters = serde_json::json!({"flag": true});
+        let parameters = 2 * size_of::<(String, f32)>() + "gain".len() + "bias".len();
+        let keys = 2 * size_of::<String>() + "option".len() + "flag".len();
+        let metadata = "db".len() + "data access".len() + "lark".len() + "start: WORD".len();
+        assert_eq!(
+            stored_bytes(input),
+            base + parameters + keys + 2 * size_of::<Value>() + metadata
+        );
+    }
+
+    #[test]
+    fn counts_tool_call_source_arguments_and_all_result_parts() {
+        let mut input = sample("a", "");
+        let base = stored_bytes(input.clone());
+        let source = r#"{"items":[1,"hi"]}"#;
+        input.messages[0].parts.extend([
+            Part::ToolCall {
+                id: Some("call".into()),
+                name: "lookup".into(),
+                arguments: serde_json::from_str(source).unwrap(),
+                arguments_source: Some(source.into()),
+            },
+            Part::ToolResult {
+                id: Some("call".into()),
+                name: Some("lookup".into()),
+                content: vec![Part::Text("done".into()), Part::Image("url".into())],
+                is_error: false,
+            },
+        ]);
+        let arguments = 4 * size_of::<Value>() + size_of::<String>() + "items".len() + "hi".len();
+        let payload =
+            2 * ("call".len() + "lookup".len()) + source.len() + "done".len() + "url".len();
+        assert_eq!(
+            stored_bytes(input),
+            base + 4 * size_of::<Part>() + arguments + payload
+        );
+    }
+
+    #[test]
+    fn disabled_store_and_oversized_overwrite_reject_without_mutation() {
+        let size = stored_bytes(sample("a", ""));
+        let disabled = ContinuationStore::with_limits(0, MAX_BYTES);
+        assert_eq!(
+            disabled.put(sample("a", "")).unwrap_err(),
+            ContinuationError::TooLarge {
+                estimated_bytes: size,
+                max_bytes: MAX_BYTES,
+            }
+        );
+        assert_lru(&disabled, &[]);
+
+        let store = ContinuationStore::with_limits(2, 2 * size);
+        let original = store.put(sample("a", "")).unwrap();
+        store.put(sample("b", "")).unwrap();
+        assert_eq!(
+            store.put(sample("a", &"x".repeat(size + 1))).unwrap_err(),
+            ContinuationError::TooLarge {
+                estimated_bytes: 2 * size + 1,
+                max_bytes: 2 * size,
+            }
+        );
+        assert_lru(&store, &["a", "b"]);
+        assert_eq!(store.inner.lock().unwrap().total_bytes, 2 * size);
+        assert!(Arc::ptr_eq(&store.get("a").unwrap(), &original));
+    }
+
+    #[test]
+    fn replacement_charges_only_the_live_record_and_refreshes_recency() {
+        let size = stored_bytes(sample("a", ""));
+        let store = ContinuationStore::with_limits(2, 2 * size + 5);
+        store.put(sample("a", "x")).unwrap();
+        store.put(sample("b", "")).unwrap();
+        let replacement = store.put(sample("a", "12345")).unwrap();
+        assert_lru(&store, &["b", "a"]);
+        assert_eq!(store.inner.lock().unwrap().total_bytes, 2 * size + 5);
+        store.put(sample("c", "")).unwrap();
+        assert_lru(&store, &["a", "c"]);
+        assert!(Arc::ptr_eq(&store.delete("a").unwrap(), &replacement));
+        assert_lru(&store, &["c"]);
+        assert_eq!(store.inner.lock().unwrap().total_bytes, size);
+    }
+
+    #[test]
+    fn eviction_skips_absent_ids_and_obsolete_ticks_for_live_ids() {
+        let store = ContinuationStore::with_limits(2, MAX_BYTES);
+        store.put(sample("a", "")).unwrap();
+        store.put(sample("b", "")).unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            inner.lru.insert((0, "absent".into()));
+            inner.lru.insert((0, "b".into()));
+        }
+        store.put(sample("c", "")).unwrap();
+        assert_lru(&store, &["b", "c"]);
+    }
+
+    #[test]
+    fn misses_preserve_ticks_and_compaction_preserves_eviction_order() {
+        let store = ContinuationStore::with_limits(4, MAX_BYTES);
+        for id in ["c", "a", "b"] {
+            store.put(sample(id, "")).unwrap();
+        }
+        store.inner.lock().unwrap().next_tick = u64::MAX - 1;
+        store.get("a").unwrap();
+        assert!(store.get("absent").is_none());
+        assert_eq!(store.inner.lock().unwrap().next_tick, u64::MAX);
+        store.put(sample("d", "")).unwrap();
+        assert_lru(&store, &["c", "b", "a", "d"]);
+        {
+            let inner = store.inner.lock().unwrap();
+            assert!(inner.lru.iter().map(|(tick, _)| *tick).eq(1..=4));
+            assert_eq!(inner.next_tick, 5);
+        }
+        // Leave a gap so compaction changes the tick of the entry being refreshed.
+        store.get("c").unwrap();
+        store.inner.lock().unwrap().next_tick = u64::MAX;
+        store.get("b").unwrap();
+        assert_lru(&store, &["a", "d", "c", "b"]);
+        for (insert, victim) in [("e", "a"), ("f", "d"), ("g", "c"), ("h", "b")] {
+            store.put(sample(insert, "")).unwrap();
+            assert!(store.get(victim).is_none());
+        }
+        assert_lru(&store, &["e", "f", "g", "h"]);
+    }
+
+    #[test]
+    fn ids_are_bounded_ascii_and_invalid_parents_preserve_the_child() {
+        let valid = format!("_-{}", "a".repeat(126));
+        validate_continuation_id(&valid).unwrap();
+        for id in [format!("{valid}a"), "caf\u{e9}".into()] {
+            assert_eq!(
+                validate_continuation_id(&id),
+                Err(ContinuationError::InvalidId(id))
+            );
+        }
+
+        let store = ContinuationStore::default();
+        let mut input = sample("child", "saved");
+        input.parent_continuation_id = Some(valid);
+        let original = store.put(input).unwrap();
+        for parent in ["", "bad/id", "child"] {
+            let mut replacement = sample("child", "replacement");
+            replacement.parent_continuation_id = Some(parent.into());
+            assert_eq!(
+                store.put(replacement).unwrap_err(),
+                ContinuationError::InvalidId(parent.into())
+            );
+            assert!(Arc::ptr_eq(&store.get("child").unwrap(), &original));
+        }
+        let oversized_id = "a".repeat(129);
+        for bad in ["", "bad/id", oversized_id.as_str()] {
+            assert!(store.get(bad).is_none());
+            assert!(store.delete(bad).is_none());
+        }
+        assert!(Arc::ptr_eq(&store.get("child").unwrap(), &original));
     }
 
     #[test]
@@ -415,30 +796,10 @@ mod tests {
 
     #[test]
     fn store_byte_budget_evicts_oldest_unreferenced_while_get_preserves_active_parent() {
-        let one_size = estimate_record_bytes(&ContinuationRecord {
-            continuation_id: "cont-a".into(),
-            parent_continuation_id: None,
-            messages: vec![inference::Message {
-                role: inference::Role::User,
-                parts: vec![inference::Part::Text("a".repeat(2048))],
-                phase: None,
-            }],
-            tools: Vec::new(),
-            core_parameters: Default::default(),
-            cache_salt: None,
-            template_options: Default::default(),
-            consumed_tokens: 16,
-            created_unix_ms: 0,
-            model_id: "test-model".into(),
-            prefix: None,
-            prompt_tokens: Arc::new(Vec::new()),
-            generated_tokens: Arc::new(Vec::new()),
-            conditioning: Arc::new(Vec::new()),
-            prefix_boundary_tokens: 0,
-        });
-        // Budget fits two ~2 KiB records, not three.
-        let store = ContinuationStore::with_limits(16, one_size * 2 + 64);
         let text = "a".repeat(2048);
+        let budget = stored_bytes(sample("cont-parent", &text))
+            + stored_bytes(sample("cont-child-1", &text));
+        let store = ContinuationStore::with_limits(16, budget);
         store.put(sample("cont-parent", &text)).unwrap();
         store.put(sample("cont-child-1", &text)).unwrap();
         // Refreshing parent moves cont-child-1 to LRU victim.
