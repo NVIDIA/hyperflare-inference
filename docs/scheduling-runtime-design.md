@@ -400,7 +400,10 @@ peers) outside an unobserved deeper context stratum (when lacking a
 multi-stratum fitted or borrowed context slope) likewise retains its prior model
 and `observed_at_ns` in `StaleSingleSample` across any intervening decode-only
 (`work == 0`) `MIXED` replays until the next positive-work observation confirms
-recovery or a sustained slowdown into `Confirmed`. Packed
+recovery or a sustained slowdown into `Confirmed`; while a `MIXED` entry is
+held in `StaleSingleSample`, funded `RefreshStart` probes require a
+prompt-bearing (`prefill_row.is_some()`) `MIXED` candidate and reject
+decode-only `MIXED` refresh attempts. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 

@@ -2392,6 +2392,12 @@ impl ActionCosts {
         }).map(|(key, _)| *key)
     }
 
+    pub fn needs_prefill_confirmation(&self, key: Key) -> bool {
+        self.entry(key).is_some_and(|estimate| {
+            estimate.prefill.is_some() && estimate.state == ObservationState::StaleSingleSample
+        })
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn refresh_order(&self, key: Key) -> u64 {
         self.refresh_order_for_refresh(key, self.has_deep_spec_costs)
@@ -2563,28 +2569,54 @@ impl ActionCosts {
             return;
         }
         if let Some(&index) = self.index.get(&key) {
-            let prefill_borrowed_slope = {
+            let (prefill_work, prefill_start_position) = prefill.unwrap_or((key.tokens, 0));
+            // Require a follow-up confirmation before an isolated post-TTL >20% spike
+            // wipes a confirmed prefill model's rolling strata and locks out larger
+            // prefill chunk capacities (for example 8192 -> 4096).
+            let post_ttl_prefill_spike = {
                 let estimate = &self.entries[index].1;
-                let (work, _) = prefill.unwrap_or((key.tokens, 0));
-                if work > 0
+                if prefill_work > 0
                     && estimate.state == ObservationState::Confirmed
                     && !estimate.seeded
                     && !estimate.fresh(self.now_ns, self.ttl_ns)
-                    && estimate
+                    && let Some(predictor) = estimate
                         .prefill
                         .as_ref()
                         .and_then(|model| model.predictor)
-                        .is_some_and(|p| p.has_near_full_observation() && !p.has_deep_context())
+                    && predictor.has_near_full_observation()
                 {
-                    if key.kind == GraphKind::Mixed {
-                        self.borrowed_mixed_context_slope(key.batch, key.tokens, key.prefill)
-                    } else if key.kind.is_prefill() && key.batch == 1 {
-                        self.borrowed_prefill_context_slope(key.kind, key.tokens)
+                    let borrowed_slope = if !predictor.has_deep_context() {
+                        if key.kind == GraphKind::Mixed {
+                            self.borrowed_mixed_context_slope(key.batch, key.tokens, key.prefill)
+                        } else if key.kind.is_prefill() && key.batch == 1 {
+                            self.borrowed_prefill_context_slope(key.kind, key.tokens)
+                        } else {
+                            None
+                        }
                     } else {
                         None
+                    };
+                    let ctx_bin = prefill_ctx_bin(prefill_start_position);
+                    let deep_context_upgrade = ctx_bin > 0
+                        && !predictor.has_deep_context()
+                        && borrowed_slope.is_none()
+                        && predictor
+                            .max_observed_ctx_bin()
+                            .is_none_or(|max_bin| ctx_bin > max_bin);
+                    if deep_context_upgrade {
+                        false
+                    } else {
+                        let effective_predictor = match borrowed_slope {
+                            Some(theta2) => predictor.with_borrowed_context_slope(theta2),
+                            None => predictor,
+                        };
+                        let prev_predicted =
+                            effective_predictor.predict(prefill_work, prefill_start_position);
+                        prev_predicted > 0
+                            && u128::from(sample) * 5 > u128::from(prev_predicted) * 6
                     }
                 } else {
-                    None
+                    false
                 }
             };
             let (was_measured, is_measured, observed_deep_spec, spec_confirmed) = {
@@ -2598,47 +2630,18 @@ impl ActionCosts {
                 let mut observed_deep_spec = false;
                 let mut spec_confirmed: Option<(usize, u64)> = None;
                 if let Some(model) = estimate.prefill.as_mut() {
-                    let (work, start_position) = prefill.unwrap_or((key.tokens, 0));
-                    // Require a follow-up confirmation before an isolated post-TTL >20% spike
-                    // wipes a confirmed prefill model's rolling strata and locks out larger
-                    // prefill chunk capacities (for example 8192 -> 4096).
-                    let post_ttl_spike = if work > 0
-                        && estimate.state == ObservationState::Confirmed
-                        && !estimate.seeded
-                        && !fresh
-                        && let Some(predictor) = model.predictor
-                        && predictor.has_near_full_observation()
-                    {
-                        let ctx_bin = prefill_ctx_bin(start_position);
-                        let deep_context_upgrade = ctx_bin > 0
-                            && !predictor.has_deep_context()
-                            && prefill_borrowed_slope.is_none()
-                            && predictor
-                                .max_observed_ctx_bin()
-                                .is_none_or(|max_bin| ctx_bin > max_bin);
-                        if deep_context_upgrade {
-                            false
-                        } else {
-                            let effective_predictor = match prefill_borrowed_slope {
-                                Some(theta2) => predictor.with_borrowed_context_slope(theta2),
-                                None => predictor,
-                            };
-                            let prev_predicted = effective_predictor.predict(work, start_position);
-                            prev_predicted > 0
-                                && u128::from(sample) * 5 > u128::from(prev_predicted) * 6
-                        }
-                    } else {
-                        false
-                    };
-                    if post_ttl_spike {
+                    if post_ttl_prefill_spike {
                         estimate.state = ObservationState::StaleSingleSample;
-                    } else if work == 0 && estimate.state == ObservationState::StaleSingleSample {
+                    } else if prefill_work == 0
+                        && estimate.state == ObservationState::StaleSingleSample
+                    {
                         // Keep the held positive-fill strata and pending prefill confirmation
                         // intact across decode-only mixed replays so a zero-fill sample neither
                         // erases measured prefill cost nor consumes StaleSingleSample.
                         estimate.nanos = model.observe(sample, 0, 0, true);
                     } else {
-                        estimate.nanos = model.observe(sample, work, start_position, fresh);
+                        estimate.nanos =
+                            model.observe(sample, prefill_work, prefill_start_position, fresh);
                         estimate.state = ObservationState::Confirmed;
                         estimate.observed_at_ns = self.now_ns;
                     }
