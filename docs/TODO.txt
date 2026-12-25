@@ -269,11 +269,6 @@
     transfer interruption, switching under load, accessibility, and recovery
     from sleep or GPU reset. See flare-winui/README.md.
 
-[ ] Distinguish untracked Hugging Face downloads from measured zero counts in
-    CLI and WinUI discovery. Revisit ranking before the shared catalog's
-    50-result limit so missing statistics do not bury cores. Verify display
-    and ordering with untracked, zero and positive counts.
-
 [ ] Propose a Hyperflare download counting rule in Hugging Face's library
     registry (huggingface/huggingface.js, packages/tasks/src/model-libraries.ts).
     Use the primary model.safetensors file and verify that a core download
