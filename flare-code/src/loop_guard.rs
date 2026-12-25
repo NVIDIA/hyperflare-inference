@@ -23,7 +23,7 @@ pub const MIN_NGRAM_WORDS: usize = 16;
 /// window required to trigger detection.
 pub const MIN_NGRAM_REPEATS: usize = 5;
 /// Minimum distinct lowercased alphanumeric characters required in a repeated period before
-/// standard prose/short-phrase substring thresholds apply. Prevents pixel-art fills (`..KGGGG..`)
+/// substring or n-gram thresholds apply. Prevents pixel-art fills (`..KGGGG..`)
 /// and zero-padding from tripping prose repetition rules.
 const MIN_PERIOD_DISTINCT_ALNUM: usize = 4;
 /// Minimum consecutive repeats required for `write`/`edit` file-content tool arguments when the
@@ -45,6 +45,8 @@ const FILE_LOW_DIVERSITY_RUNAWAY_CHARS: usize = 3072;
 const SUBSTRING_WINDOW_CHARS: usize = 4096;
 /// Maximum recent characters scanned for consecutive substring repetition in `write`/`edit` args.
 const FILE_SUBSTRING_WINDOW_CHARS: usize = 8192;
+/// Finish a word at the first UTF-8 boundary at or beyond this many bytes to bound rescans.
+const MAX_WORD_BYTES: usize = 256;
 /// Maximum recent words scanned for n-gram cycles per update.
 const NGRAM_WINDOW_WORDS: usize = 400;
 /// Maximum unique-to-total word ratio across the span of a candidate n-gram cycle. Productive
@@ -169,9 +171,9 @@ impl NgramScratch {
 struct StreamTracker {
     buf: String,
     words: VecDeque<WordSpan>,
-    /// Byte offset where the trailing unfinished word begins (or `buf.len()` after whitespace).
+    /// Byte offset where the trailing unfinished word begins, or `buf.len()` if none is pending.
     tail_scan_byte: usize,
-    /// Whether the final entry in `words` was a partial word without trailing whitespace yet.
+    /// Whether the final entry in `words` needs rescanning on the next delta.
     has_trailing_partial_word: bool,
     /// `buf.len()` at the previous substring Z-array scan (`0` before the first scan).
     last_substring_scan_len: usize,
@@ -215,16 +217,8 @@ impl StreamTracker {
                 break;
             }
             let word_start = i;
-            while i < len && self.buf[i..].chars().next().is_some_and(|c| !c.is_whitespace()) {
-                i += self.buf[i..].chars().next().unwrap().len_utf8();
-            }
-            let token = &self.buf[word_start..i];
-            let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-            let norm = if trimmed.is_empty() {
-                token.to_ascii_lowercase()
-            } else {
-                trimmed.to_ascii_lowercase()
-            };
+            i += word_chunk_len(&self.buf[word_start..]);
+            let norm = normalize_word(&self.buf[word_start..i]);
             let hash = fnv1a64(norm.as_bytes());
             if self.words.len() >= NGRAM_WINDOW_WORDS {
                 self.words.pop_front();
@@ -234,7 +228,7 @@ impl StreamTracker {
                 norm,
                 hash,
             });
-            if i < len {
+            if i < len || i - word_start >= MAX_WORD_BYTES {
                 self.completed_words = self.completed_words.saturating_add(1);
                 self.tail_scan_byte = i;
             } else {
@@ -437,6 +431,7 @@ fn detect_loop(
             && let Some(prefix_end) =
                 detect_low_novelty_reasoning(&tracker.words, buf.len(), ngram_scratch)
         {
+            let prefix_end = extend_low_novelty_start(buf, prefix_end, &tracker.words);
             let prefix = buf[..prefix_end].trim_end().to_owned();
             return Some(LoopDetection {
                 in_reasoning: true,
@@ -634,14 +629,14 @@ fn detect_low_diversity_runaway(
     None
 }
 
-fn has_min_distinct_alnum(slice: &[(usize, char)], min_distinct: usize) -> bool {
+fn has_min_distinct_alnum(chars: impl Iterator<Item = char>, min_distinct: usize) -> bool {
     if min_distinct == 0 {
         return true;
     }
     let mut seen = ['\0'; MIN_PERIOD_DISTINCT_ALNUM];
     let target = min_distinct.min(MIN_PERIOD_DISTINCT_ALNUM);
     let mut count = 0usize;
-    for &(_, ch) in slice {
+    for ch in chars {
         if !ch.is_alphanumeric() {
             continue;
         }
@@ -687,7 +682,8 @@ fn scan_consecutive_period_range_z(
         }
         // Ignore pure punctuation/whitespace dividers and low-diversity fills below the diversity
         // threshold (e.g. `========`, `....GGGGGGGG....`, or `0, 0, 0, 0,`).
-        if !has_min_distinct_alnum(&tail_chars[n - period..n], min_distinct_alnum) {
+        let chars = tail_chars[n - period..n].iter().map(|&(_, ch)| ch);
+        if !has_min_distinct_alnum(chars, min_distinct_alnum) {
             continue;
         }
 
@@ -719,6 +715,15 @@ struct WordSpan {
     hash: u64,
 }
 
+fn normalize_word(token: &str) -> String {
+    let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    if trimmed.is_empty() {
+        token.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
 #[inline]
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
@@ -741,10 +746,17 @@ fn ngrams_equal(words: &VecDeque<WordSpan>, a: usize, b: usize) -> bool {
     true
 }
 
-/// Detects any `MIN_NGRAM_WORDS`-word sequence occurring at least `MIN_NGRAM_REPEATS`
-/// non-overlapping times in the recent word window whose spanned region exhibits low lexical
-/// novelty (`unique / total < NGRAM_SPAN_MAX_NOVELTY_RATIO`), separating true reasoning/text
-/// cycles from productive code-shaped boilerplate across distinct structs or test cases.
+fn ngram_has_min_distinct_alnum(words: &VecDeque<WordSpan>, start: usize) -> bool {
+    let chars = words
+        .range(start..start + MIN_NGRAM_WORDS)
+        .flat_map(|word| word.norm.chars());
+    has_min_distinct_alnum(chars, MIN_PERIOD_DISTINCT_ALNUM)
+}
+
+/// Detects `MIN_NGRAM_REPEATS` non-overlapping copies of a `MIN_NGRAM_WORDS`-word sequence.
+/// The sequence must contain at least `MIN_PERIOD_DISTINCT_ALNUM` distinct alphanumeric characters
+/// and the repeats must span low-novelty text to distinguish loops from fills and shared code
+/// boilerplate.
 fn detect_ngram_cycle(
     words: &VecDeque<WordSpan>,
     scratch: &mut NgramScratch,
@@ -819,7 +831,9 @@ fn detect_ngram_cycle(
             }
         };
 
-        if let Some(first_word_idx) = candidate_span {
+        if let Some(first_word_idx) = candidate_span
+            && ngram_has_min_distinct_alnum(words, start)
+        {
             let span_end = start + MIN_NGRAM_WORDS;
             let span_len = span_end - first_word_idx;
             let unique = scratch.count_unique_words(words, first_word_idx, span_end);
@@ -850,6 +864,46 @@ fn detect_low_novelty_reasoning(
     } else {
         None
     }
+}
+
+/// Byte length of the leading non-whitespace word chunk, capped at the first UTF-8 boundary at or
+/// beyond [`MAX_WORD_BYTES`].
+fn word_chunk_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for ch in s.chars() {
+        if len >= MAX_WORD_BYTES || ch.is_whitespace() {
+            break;
+        }
+        len += ch.len_utf8();
+    }
+    len
+}
+
+/// Excludes contiguous repeated loop vocabulary before the detection window, even beyond the word
+/// ring, using the same [`MAX_WORD_BYTES`] chunking as [`StreamTracker::push`].
+fn extend_low_novelty_start(buf: &str, mut start: usize, words: &VecDeque<WordSpan>) -> usize {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for word in words.range(words.len() - LOW_NOVELTY_WINDOW_WORDS..) {
+        *counts.entry(word.norm.as_str()).or_insert(0) += 1;
+    }
+    for token in buf[..start].split_whitespace().rev() {
+        let token_start = token.as_ptr() as usize - buf.as_ptr() as usize;
+        let mut offset = 0usize;
+        let mut clean_end = 0usize;
+        while offset < token.len() {
+            let end = offset + word_chunk_len(&token[offset..]);
+            let norm = normalize_word(&token[offset..end]);
+            if counts.get(norm.as_str()).copied().unwrap_or(0) < 2 {
+                clean_end = end;
+            }
+            offset = end;
+        }
+        start = token_start + clean_end;
+        if clean_end > 0 {
+            break;
+        }
+    }
+    start
 }
 
 fn tail_start_byte(s: &str, max_chars: usize) -> usize {
@@ -925,6 +979,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_matrix_and_spaced_dividers_do_not_trip_ngram_guard() {
+        for fill in [
+            "[0, 0, 0, 0, 0, 0, 0, 0, 0],\n".repeat(9),
+            "- ".repeat(96),
+            "| --- ".repeat(48),
+            "a B c A ".repeat(24),
+        ] {
+            let mut guard = LoopGuard::new();
+            assert!(guard.push_text(&fill).is_none());
+            assert!(guard.push_reasoning(&fill).is_none());
+        }
+
+        let runaway = "0 ".repeat(LOW_DIVERSITY_RUNAWAY_CHARS / 2);
+        let cycle = "we need to test the code and see if it can read the file on disk";
+        let mut prose = String::new();
+        for i in 0..MIN_NGRAM_REPEATS {
+            prose.push_str(cycle);
+            prose.push_str(&format!(" {i} "));
+        }
+        for push in [LoopGuard::push_text, LoopGuard::push_reasoning] {
+            let hit = push(&mut LoopGuard::new(), &runaway).unwrap();
+            assert!(hit.reason.contains("substring"));
+            let hit = push(&mut LoopGuard::new(), &prose).unwrap();
+            assert!(hit.reason.contains("n-gram"));
+        }
+    }
+
+    #[test]
     fn parallel_test_case_planning_does_not_false_positive_ngram_guard() {
         let mut guard = LoopGuard::new();
         let template = "create a temp SessionStore and call prune_old_sessions with exclude_session_id and assert remaining";
@@ -980,6 +1062,31 @@ mod tests {
             .push_reasoning(&text)
             .expect("low-novelty excessive reasoning must trigger");
         assert!(detected.in_reasoning);
+    }
+
+    #[test]
+    fn low_novelty_prefix_excludes_preceding_loop_tokens() {
+        let prefix = "Verified the parser accepts \u{03bb} identifiers.\n";
+        let mut text = String::from(prefix);
+        text.push_str("(WAIT!)\t");
+        let words = [
+            "wait", "hmm", "check", "again", "maybe", "line", "next", "recheck",
+        ];
+        let mut state = 1u32;
+        let mut inserted_stray = false;
+        while text.len() < LOW_NOVELTY_MIN_CHARS {
+            if !inserted_stray && text.len() + 256 >= LOW_NOVELTY_MIN_CHARS {
+                // One occurrence inside the final window must not trim the matching clean word.
+                text.push_str("identifiers ");
+                inserted_stray = true;
+            }
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text.push_str(words[(state >> 29) as usize]);
+            text.push(' ');
+        }
+        let hit = LoopGuard::new().push_reasoning(&text).unwrap();
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, prefix.trim_end());
     }
 
     #[test]
@@ -1090,6 +1197,26 @@ mod tests {
         for _ in 0..500 {
             assert!(divider_guard.push_text("========").is_none());
         }
+    }
+
+    #[test]
+    fn unbroken_whitespace_free_token_keeps_rescan_tail_bounded() {
+        for delta in ["========", "=\u{1d11e}\u{1d11e}"] {
+            let mut guard = LoopGuard::new();
+            for _ in 0..2048 {
+                assert!(guard.push_text(delta).is_none());
+                assert!(guard.text.buf.len() - guard.text.tail_scan_byte < MAX_WORD_BYTES);
+            }
+        }
+
+        let prefix = "Checked the parser.";
+        let text = format!(
+            "{prefix}\n{}",
+            "=".repeat(MAX_WORD_BYTES * (LOW_NOVELTY_WINDOW_WORDS + 10))
+        );
+        let hit = LoopGuard::new().push_reasoning(&text).unwrap();
+        assert!(hit.reason.contains("low-novelty"));
+        assert_eq!(hit.pre_loop_prefix, prefix);
     }
 
     #[test]
