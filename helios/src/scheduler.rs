@@ -915,7 +915,6 @@ enum AudioSlotState {
     Encoding {
         digest: Option<[u8; 32]>,
         owner: RequestHandle,
-        failed: bool,
     },
     Owned {
         active_refs: usize,
@@ -3954,13 +3953,9 @@ impl RequestScheduler {
         self.audio_slot_clock = 0;
     }
 
-    pub fn has_available_audio_slot(&self) -> bool {
-        self.free_audio_slot_count() > 0
-    }
-
     /// Whether a request with optional reference-audio `digest` can acquire an audio feature slot
     /// immediately (either by sharing a warm `Ready` slot for `digest` or taking an idle slot).
-    pub fn has_available_audio_slot_for(&self, digest: Option<[u8; 32]>) -> bool {
+    pub fn has_available_audio_slot(&self, digest: Option<[u8; 32]>) -> bool {
         if let Some(target) = digest
             && self.audio_slots.iter().any(|slot| {
                 matches!(slot, AudioSlotState::Ready { digest: d, .. } if *d == target)
@@ -5558,14 +5553,10 @@ impl RequestScheduler {
         Ok(())
     }
 
-    pub fn assign_audio_input(&mut self, handle: RequestHandle) -> Result<usize> {
-        self.assign_audio_input_cached(handle, None)
-    }
-
     /// Assign an audio feature slot to `handle`, reusing a warm GPU-encoded `Ready` slot when
     /// `digest` matches an already encoded reference audio clip and otherwise allocating a free
     /// or least-recently-used idle slot for `GraphKind::AudioEncode`.
-    pub fn assign_audio_input_cached(
+    pub fn assign_audio_input(
         &mut self,
         handle: RequestHandle,
         digest: Option<[u8; 32]>,
@@ -5620,7 +5611,6 @@ impl RequestScheduler {
         self.audio_slots[victim] = AudioSlotState::Encoding {
             digest,
             owner: handle,
-            failed: false,
         };
         let request = self.request_mut(handle)?;
         request.audio_slot = Some(victim);
@@ -6429,20 +6419,10 @@ impl RequestScheduler {
                     if record.status == 3 {
                         request.error_code.get_or_insert(record.error_code);
                     }
-                    let failed_audio_slot = (kind == GraphKind::AudioEncode)
-                        .then_some(request.audio_slot)
-                        .flatten();
                     request.terminal_snapshot_ready = false;
                     request.phase = RequestPhase::Finishing;
                     if self.snapshot_discovery == Some(lane.request) {
                         self.snapshot_discovery = None;
-                    }
-                    if let Some(slot) = failed_audio_slot
-                        && let Some(AudioSlotState::Encoding { owner, failed, .. }) =
-                            self.audio_slots.get_mut(slot)
-                        && *owner == lane.request
-                    {
-                        *failed = true;
                     }
                 } else if kind == GraphKind::Snapshot {
                     let is_boundary = request.boundary_capture.is_some();
@@ -6466,11 +6446,7 @@ impl RequestScheduler {
                         request.phase = request.prompt_phase();
                         if let Some(slot) = encoded_slot
                             && let Some(state) = self.audio_slots.get(slot).copied()
-                            && let AudioSlotState::Encoding {
-                                digest,
-                                owner,
-                                failed: false,
-                            } = state
+                            && let AudioSlotState::Encoding { digest, owner } = state
                             && owner == lane.request
                         {
                             self.audio_slots[slot] = match digest {
@@ -6488,9 +6464,6 @@ impl RequestScheduler {
                                 }
                                 _ => AudioSlotState::Owned { active_refs: 1 },
                             };
-                        }
-                        if was_terminal_cleanup {
-                            self.costs.clear_cold_seed_backoff();
                         }
                         continue;
                     }
