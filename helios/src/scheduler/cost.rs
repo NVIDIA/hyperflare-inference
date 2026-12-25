@@ -271,6 +271,24 @@ impl PrefillPredictor {
         self.pos_u_max > PREFILL_NEAR_FULL_MIN_FILL
     }
 
+    fn lower_extrapolation_floor(&self, u: f64) -> f64 {
+        // Without a zero-fill observation, the intercept is unidentifiable across narrow
+        // positive-fill spans; slight timing jitter can drop `theta[0]` to zero and extrapolate
+        // tiny fills orders of magnitude below `predict(0, 0)` and the smallest measured sample.
+        // Holding base cost at `theta[0] + theta[1] * pos_u_min` preserves continuity at
+        // `pos_u_min`, reflects any borrowed context-slope de-biasing, and avoids a cliff when
+        // jitter flips the fitted intercept sign.
+        if !self.has_zero_fill
+            && self.pos_u_max > 0.0
+            && (self.pos_u_max - self.pos_u_min) < 0.15
+            && u < self.pos_u_min
+        {
+            self.theta[0] + self.theta[1] * self.pos_u_min
+        } else {
+            0.0
+        }
+    }
+
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
         if self.pos_u_max > 0.0
             && (self.pos_u_max - self.pos_u_min) < 0.15
@@ -300,7 +318,9 @@ impl PrefillPredictor {
     }
 
     fn base_cost(&self, u: f64) -> f64 {
-        let mut base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
+        let mut base = (self.theta[0] + self.theta[1] * u)
+            .max(self.lower_extrapolation_floor(u))
+            .max(self.upward_extrapolation_floor(u));
         if let Some(cap) = self.extrapolation_cap(u) {
             base = base.min(cap);
         }
@@ -4959,5 +4979,138 @@ mod tests {
             .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
             .unwrap();
         assert_eq!(t1024_saved.nanos, 6 * MS);
+    }
+
+    #[test]
+    fn prefill_predictor_floors_narrow_unanchored_lower_fill_extrapolation() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![
+            make_test_graph("p16384", GraphKind::Prefill, 1, 16384),
+            make_test_graph("t16384", GraphKind::TerminalPrefill, 1, 16384),
+            make_test_graph("p32768", GraphKind::Prefill, 1, 32768),
+            GraphDescriptor {
+                grammar_delivery: false,
+                output_bindings: vec![],
+                name: "m16384".into(),
+                kind: GraphKind::Mixed,
+                sampling_mode: SamplingMode::General,
+                confidence_width: 0,
+                draft_tokens: 0,
+                handle: 99,
+                batch_capacity: 2,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                prefill_capacity: 16384,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            },
+        ];
+        let step_at = |kind, cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        let mixed_step = |work: Option<usize>, pos: u64| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: 2,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: Some(super::super::MixedStep {
+                prefill_capacity: 16384,
+                prefill_row: work.map(|_| 0),
+                speculative: false,
+            }),
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work.unwrap_or(1),
+            }],
+            requires_feedback: true,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // Case 1: Near-full narrow span (fill 1.0 at pos=0 and fill 0.916 at pos=16384, landing
+        // in distinct context strata with span 0.084 < 0.15) whose affine intercept goes negative
+        // under timing noise, so NNLS clamps theta[0] = 0.
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 16384, 0), make_test_timing(262 * MS));
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 15000, 16384), make_test_timing(236_800_000));
+        let pred_zero_intercept = costs.prefill_predictor(GraphKind::TerminalPrefill, 16384).unwrap();
+        assert_eq!(pred_zero_intercept.theta[0], 0.0, "fixture should trigger zero-intercept NNLS fit");
+        let tail_2 = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 2, 1481).unwrap();
+        let at_umin = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 15000, 0).unwrap();
+        let at_full = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 16384, 0).unwrap();
+        let at_zero = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 0, 0).unwrap();
+        assert_eq!(tail_2, at_umin, "narrow-span lower fill must hold continuous at pos_u_min");
+        assert!(tail_2 >= 236 * MS && at_zero == 236_800_000, "tail_2={tail_2}, at_zero={at_zero}");
+        assert!(at_full > at_umin && at_full <= 262 * MS, "at_full={at_full}, at_umin={at_umin}");
+        // Same-capacity sibling interpolation inherits the floored duration.
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 16384, 2, 1481),
+            Some(at_umin)
+        );
+
+        // Case 2: Narrow span across distinct context strata with slight jitter in the opposite
+        // direction (positive theta[0]) still holds at the fitted value at pos_u_min instead of
+        // dropping to a cliff.
+        costs.advance_to(TTL + 2_000, TTL);
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 16384, 0), make_test_timing(262 * MS));
+        costs.observe(&step_at(GraphKind::TerminalPrefill, 16384, 15000, 16384), make_test_timing(244 * MS));
+        let pred_pos_intercept = costs.prefill_predictor(GraphKind::TerminalPrefill, 16384).unwrap();
+        assert!(pred_pos_intercept.theta[0] > 0.0, "fixture should yield positive theta[0]");
+        let pos_tail_2 = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 2, 0).unwrap();
+        let pos_at_umin = costs.prefill_duration(GraphKind::TerminalPrefill, 16384, 15000, 0).unwrap();
+        assert_eq!(pos_tail_2, pos_at_umin);
+
+        // Case 3: Single-context-stratum narrow span straddling fill_bin 2/3 (0.84 and 0.90 at
+        // pos=65536, span 0.06 < 0.15) with a borrowed context slope de-biases the lower floor.
+        costs.advance_to(2 * TTL + 4_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 32768, 32768, 0), make_test_timing(500 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 32768, 32768, 65_536), make_test_timing(628 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 14746, 65_536), make_test_timing(236 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 13762, 65_536), make_test_timing(218 * MS));
+        let deep_pred = costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+        assert!(!deep_pred.has_deep_context(), "fixture should borrow context slope from 32768");
+        let deep_tail_shallow = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+        let deep_umin_shallow = costs.prefill_duration(GraphKind::Prefill, 16384, 13762, 0).unwrap();
+        let deep_umin_deep = costs.prefill_duration(GraphKind::Prefill, 16384, 13762, 65_536).unwrap();
+        assert_eq!(deep_tail_shallow, deep_umin_shallow);
+        assert!(
+            deep_umin_shallow < deep_umin_deep && deep_umin_shallow > 150 * MS,
+            "borrowed context slope should de-bias lower floor: shallow={deep_umin_shallow}, deep={deep_umin_deep}"
+        );
+
+        // Case 4: Wide positive-fill span (>= 0.15) leaves the affine model unfloored.
+        costs.advance_to(3 * TTL + 6_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 4096, 0), make_test_timing(70 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 16384, 16384, 0), make_test_timing(262 * MS));
+        let wide_tail_2 = costs.prefill_duration(GraphKind::Prefill, 16384, 2, 0).unwrap();
+        assert!(
+            wide_tail_2 > 5 * MS && wide_tail_2 < 10 * MS,
+            "wide-span affine intercept must remain unfloored: wide_tail_2={wide_tail_2}"
+        );
+
+        // Case 5: Zero-fill-anchored Mixed predictor trusts its measured intercept.
+        costs.observe(&mixed_step(None, 0), make_test_timing(10 * MS));
+        costs.observe(&mixed_step(Some(15000), 16384), make_test_timing(236_800_000));
+        costs.observe(&mixed_step(Some(16384), 0), make_test_timing(262 * MS));
+        let mixed_tail_2 = costs.mixed_duration(2, 1, 16384, 2, 0).unwrap();
+        assert!(
+            mixed_tail_2 >= 9 * MS && mixed_tail_2 < 15 * MS,
+            "zero-fill-anchored Mixed fit must remain unfloored: mixed_tail_2={mixed_tail_2}"
+        );
     }
 }

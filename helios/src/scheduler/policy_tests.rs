@@ -6017,6 +6017,86 @@ fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder
     }
 }
 
+#[test]
+fn near_full_large_prefill_does_not_undercut_tail_in_cover_dp_or_unmeasured_normalizer() {
+    // Part 1: All capacities measured; the 16384 graph has only near-full observations (1.0 and
+    // 0.916) whose jittered affine intercept drops to zero. `PrefillCoverCatalog::solve_dp`
+    // evaluates every capacity directly without padding pruning, so without a lower-fill floor
+    // it would price a 2-token tail at ~32 us on 16384 instead of 8 ms on 128.
+    let mut s = normalizer_engine(&[128, 2048, 16384]);
+    let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+    for _ in 0..1000 {
+        if s.request(warm).is_err() {
+            break;
+        }
+        normalizer_step(&mut s);
+    }
+    assert!(s.request(warm).is_err(), "warm-up prompt should finish");
+    let cover = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
+    let tail_ns = cover.solve_dp(1481, 1483, 0.0)[0][0];
+    assert_eq!(
+        tail_ns,
+        8 * MS,
+        "2-token tail cover DP must use cap 128 (8 ms), not extrapolated cap 16384"
+    );
+
+    // Part 2: When smaller capacities (128, 2048) are unmeasured and only 16384 has the near-full
+    // zero-intercept fit, `service_rates` falls through to 16384. The lower-fill floor prevents
+    // inflating the 2-token tail normalizer to ~94.4 tok/ms.
+    let mut s_unmeasured = normalizer_engine(&[128, 2048, 16384]);
+    let graphs: Vec<_> = [128usize, 2048, 16384]
+        .into_iter()
+        .map(|capacity| crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        })
+        .collect();
+    let mut base_graphs = super::tests::duration_graphs(4);
+    base_graphs.retain(|g| g.kind != GraphKind::Prefill);
+    base_graphs.extend(graphs);
+    s_unmeasured.measured_graph_durations(&base_graphs).unwrap();
+    for (start_position, work, ns) in [(0u64, 16384usize, 262 * MS), (16384, 15000usize, 236_800_000)] {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 16384,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        s_unmeasured.costs.observe(&step, gpu_time(ns));
+    }
+    let p16k = s_unmeasured.costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+    assert!(!p16k.is_constant(), "16384 fixture should fit two context strata, not collapse into one bucket");
+    let prompt = s_unmeasured.admit(normalizer_spec(4, 1483, &[700, 1481], 16)).unwrap();
+    initialize(&mut s_unmeasured, prompt);
+    s_unmeasured.request_mut(prompt).unwrap().consumed_tokens = 1481;
+    let rate = s_unmeasured.service_rates(s_unmeasured.request(prompt).unwrap()).0.unwrap();
+    assert!(
+        rate < 0.02,
+        "2-token tail normalizer from near-full 16384 must reflect the floored duration (~0.0126 tok/ms), got {rate}"
+    );
+}
+
 /// Token-rate normalizer of a prompt whose next chunk is 16 tokens up to a message anchor, with
 /// mixed shapes `(rows, decode width, prompt capacity)` registered. Each shape in `small` is
 /// observed running that chunk in 8 ms. Shapes in `unmeasured` are registered without a duration

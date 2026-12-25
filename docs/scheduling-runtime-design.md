@@ -363,6 +363,9 @@ medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`
 for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
 by relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
 floor base cost for `u > pos_u_max` at `pos_t_at_umax * min(u / pos_u_max, 4)`
+and, without a `zero_fill` observation, floor base cost for `u < pos_u_min` at
+`theta_0 + theta_1*pos_u_min` (preventing zero-intercept noise fits from
+extrapolating tiny fills far below the smallest observed fill or `predict(0, 0)`)
 before adding `theta_2*h`; each model retains its most recent near-full
 (`pos_u_max > 0.85`) zero-context baseline `last_measured_full_nanos` across
 freshness resets (de-biased with any available larger-peer borrowed context
