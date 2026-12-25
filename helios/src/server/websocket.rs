@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::{
     fmt,
     future::Future,
+    marker::PhantomData,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -225,25 +226,7 @@ pub(super) async fn responses_websocket_with_limits(
     local_max_bytes: usize,
     timeouts: WebSocketTimeouts,
 ) -> Response {
-    responses_websocket_with_socket_timeouts(
-        state,
-        headers,
-        uri_authority,
-        upgrade,
-        local_max_bytes,
-        SocketTimeouts::from(timeouts),
-    )
-    .await
-}
-
-async fn responses_websocket_with_socket_timeouts(
-    state: Arc<HttpState>,
-    headers: &HeaderMap,
-    uri_authority: Option<&str>,
-    upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    local_max_bytes: usize,
-    timeouts: SocketTimeouts,
-) -> Response {
+    let timeouts = SocketTimeouts::from(timeouts);
     // Reject cross-origin browser upgrades before completing the handshake
     // regardless of API key configuration.
     if check_browser_origin_headers(headers, uri_authority, &state.allowed_origins).is_err() {
@@ -342,218 +325,155 @@ impl<'de> Deserialize<'de> for EnvelopeKey {
     }
 }
 
+trait StrictJsonTarget: Sized {
+    fn expecting() -> &'static str {
+        "any valid JSON value"
+    }
+
+    fn fallback() -> Self;
+
+    fn from_bool(_: bool) -> Self {
+        Self::fallback()
+    }
+
+    fn from_str(_: &str) -> Self {
+        Self::fallback()
+    }
+
+    fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<StrictSkip, StrictSkip>()?.is_some() {}
+        Ok(Self::fallback())
+    }
+}
+
+struct StrictVisitor<T>(PhantomData<T>);
+
+impl<'de, T: StrictJsonTarget> Visitor<'de> for StrictVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(T::expecting())
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(T::from_bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(T::fallback())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(T::fallback())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(T::fallback())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(T::from_str(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(T::fallback())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<StrictSkip>()?.is_some() {}
+        Ok(T::fallback())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        T::from_map(map)
+    }
+}
+
 struct StrictSkip;
+
+impl StrictJsonTarget for StrictSkip {
+    fn fallback() -> Self {
+        Self
+    }
+}
 
 impl<'de> Deserialize<'de> for StrictSkip {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SkipVisitor;
-        impl<'de> Visitor<'de> for SkipVisitor {
-            type Value = StrictSkip;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any valid JSON value")
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(StrictSkip)
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(StrictSkip)
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(StrictSkip)
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(StrictSkip)
-            }
-
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(StrictSkip)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictSkip)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<StrictSkip>()?.is_some() {}
-                Ok(StrictSkip)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<StrictSkip, StrictSkip>()?.is_some() {}
-                Ok(StrictSkip)
-            }
-        }
-        deserializer.deserialize_any(SkipVisitor)
+        deserializer.deserialize_any(StrictVisitor::<Self>(PhantomData))
     }
 }
 
 struct OptionalEventType(Option<WsEventType>);
 
+impl StrictJsonTarget for OptionalEventType {
+    fn fallback() -> Self {
+        Self(None)
+    }
+
+    fn from_str(value: &str) -> Self {
+        Self(Some(match value {
+            "response.create" => WsEventType::Create,
+            "response.cancel" => WsEventType::Cancel,
+            _ => WsEventType::Other,
+        }))
+    }
+}
+
 impl<'de> Deserialize<'de> for OptionalEventType {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TypeVisitor;
-        impl<'de> Visitor<'de> for TypeVisitor {
-            type Value = OptionalEventType;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(OptionalEventType(Some(match value {
-                    "response.create" => WsEventType::Create,
-                    "response.cancel" => WsEventType::Cancel,
-                    _ => WsEventType::Other,
-                })))
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptionalEventType(None))
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptionalEventType(None))
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptionalEventType(None))
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptionalEventType(None))
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptionalEventType(None))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<StrictSkip>()?.is_some() {}
-                Ok(OptionalEventType(None))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<StrictSkip, StrictSkip>()?.is_some() {}
-                Ok(OptionalEventType(None))
-            }
-        }
-        deserializer.deserialize_any(TypeVisitor)
+        deserializer.deserialize_any(StrictVisitor::<Self>(PhantomData))
     }
 }
 
 struct IsBoolFalse(bool);
 
+impl StrictJsonTarget for IsBoolFalse {
+    fn fallback() -> Self {
+        Self(false)
+    }
+
+    fn from_bool(value: bool) -> Self {
+        Self(!value)
+    }
+}
+
 impl<'de> Deserialize<'de> for IsBoolFalse {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StreamVisitor;
-        impl<'de> Visitor<'de> for StreamVisitor {
-            type Value = IsBoolFalse;
+        deserializer.deserialize_any(StrictVisitor::<Self>(PhantomData))
+    }
+}
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any JSON value")
-            }
+impl StrictJsonTarget for ParsedWsFrame {
+    fn expecting() -> &'static str {
+        "a JSON WebSocket frame"
+    }
 
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(IsBoolFalse(!value))
-            }
+    fn fallback() -> Self {
+        Self::NonObject
+    }
 
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(IsBoolFalse(false))
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(IsBoolFalse(false))
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(IsBoolFalse(false))
-            }
-
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(IsBoolFalse(false))
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(IsBoolFalse(false))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<StrictSkip>()?.is_some() {}
-                Ok(IsBoolFalse(false))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<StrictSkip, StrictSkip>()?.is_some() {}
-                Ok(IsBoolFalse(false))
+    fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut envelope = WsEnvelope::default();
+        while let Some(key) = map.next_key::<EnvelopeKey>()? {
+            match key {
+                EnvelopeKey::Type => {
+                    envelope.event_type = map.next_value::<OptionalEventType>()?.0;
+                }
+                EnvelopeKey::Stream => {
+                    envelope.stream_false = map.next_value::<IsBoolFalse>()?.0;
+                }
+                EnvelopeKey::Other => {
+                    let _: StrictSkip = map.next_value()?;
+                }
             }
         }
-        deserializer.deserialize_any(StreamVisitor)
+        Ok(Self::Object(envelope))
     }
 }
 
 impl<'de> Deserialize<'de> for ParsedWsFrame {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FrameVisitor;
-        impl<'de> Visitor<'de> for FrameVisitor {
-            type Value = ParsedWsFrame;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON WebSocket frame")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut envelope = WsEnvelope::default();
-                while let Some(key) = map.next_key::<EnvelopeKey>()? {
-                    match key {
-                        EnvelopeKey::Type => {
-                            envelope.event_type = map.next_value::<OptionalEventType>()?.0;
-                        }
-                        EnvelopeKey::Stream => {
-                            envelope.stream_false = map.next_value::<IsBoolFalse>()?.0;
-                        }
-                        EnvelopeKey::Other => {
-                            let _: StrictSkip = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(ParsedWsFrame::Object(envelope))
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(ParsedWsFrame::NonObject)
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(ParsedWsFrame::NonObject)
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(ParsedWsFrame::NonObject)
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(ParsedWsFrame::NonObject)
-            }
-
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(ParsedWsFrame::NonObject)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(ParsedWsFrame::NonObject)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<StrictSkip>()?.is_some() {}
-                Ok(ParsedWsFrame::NonObject)
-            }
-        }
-        deserializer.deserialize_any(FrameVisitor)
+        deserializer.deserialize_any(StrictVisitor::<Self>(PhantomData))
     }
 }
 
