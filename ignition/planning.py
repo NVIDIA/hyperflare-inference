@@ -358,7 +358,8 @@ class Plan:
 
     @property
     def fixed_bytes(self) -> int:
-        return self.rank_weights[self.limiting_rank] + self.graph_bytes + self.live_bytes
+        weights = self.rank_weights
+        return weights[self._limiting_rank(weights)] + self.graph_bytes + self.live_bytes
 
     @property
     def demand_pages(self) -> int:
@@ -381,10 +382,12 @@ class Plan:
         offsets = self.costs.weight_offsets or (0,) * self.world_size
         return tuple(self.weights_bytes + offset for offset in offsets)
 
+    def _limiting_rank(self, weights: tuple[int, ...]) -> int:
+        return min(range(self.world_size), key=lambda rank: self.gpus[rank].free_bytes - weights[rank])
+
     @property
     def limiting_rank(self) -> int:
-        weights = self.rank_weights
-        return min(range(self.world_size), key=lambda rank: self.gpus[rank].free_bytes - weights[rank])
+        return self._limiting_rank(self.rank_weights)
 
     @property
     def headroom_bytes(self) -> int:
@@ -704,15 +707,17 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         if candidate.fits or not candidate.costs.weight_offsets:
             return candidate
         # Pair the largest shards with the most free memory to maximize the
-        # minimum remaining space across ranks. Explicit GPU order is binding.
+        # minimum remaining space across ranks.
         by_space = sorted(supported, key=lambda gpu: -gpu.free_bytes)
         weights = candidate.rank_weights
         by_size = sorted(range(world_size), key=lambda rank: -weights[rank])
+        paired = [by_space[0]] * world_size
         for rank, gpu in zip(by_size, by_space):
-            fitting[rank] = gpu
-        return fitted(tuple(fitting[:world_size]), candidate_params, flags=flags)
+            paired[rank] = gpu
+        return fitted(tuple(paired), candidate_params, flags=flags)
 
     def candidates(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = explicit_flags) -> list[Plan]:
+        # Explicit GPU order is binding.
         if chosen is not None:
             return [fitted(chosen, candidate_params, flags=flags)]
         candidate_sizes = candidate_params.filter_world_sizes(

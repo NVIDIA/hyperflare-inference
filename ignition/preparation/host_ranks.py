@@ -1681,19 +1681,24 @@ def _peer_payload_cache(stage, *, cached, core_cache, export_staging, disconnect
         Path(core_cache).mkdir(parents=True, exist_ok=True)
         directory = tempfile.TemporaryDirectory(prefix=".flare-peer-cache-", dir=core_cache)
         lock = threading.Lock()
+        path = Path(directory.name)
 
-        def cleanup():
+        def cleanup(*, ignore_errors=False):
             # The control watcher calls os._exit. If normal cleanup already
             # started, wait for it to finish before the process exits.
             nonlocal directory
             with lock:
                 if directory is not None:
-                    directory.cleanup()
+                    if ignore_errors:
+                        shutil.rmtree(path, ignore_errors=True)
+                        with contextlib.suppress(OSError):
+                            directory.cleanup()
+                    else:
+                        directory.cleanup()
                     directory = None
 
-        path = Path(directory.name)
         if disconnect is not None:
-            disconnect.callback(cleanup)
+            disconnect.callback(cleanup, ignore_errors=True)
         try:
             yield path
         finally:
