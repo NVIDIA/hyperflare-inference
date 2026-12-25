@@ -4921,6 +4921,7 @@ mod tests {
                 image_tokens: None,
                 speech: None,
                 reasoning_effort: None,
+                transcription: None,
             },
             core_parameters: vec![],
         };

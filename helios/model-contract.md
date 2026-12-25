@@ -220,6 +220,27 @@ Voice conditioning uses reference audio via
 `AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
 or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
+### Audio transcription and translation
+
+Single-clip text-outputting cores with `ModelContract.audio_input` and an
+`AUDIO_ENCODE` graph (without `AUDIO_PCM_F32` speech outputs or
+`FrontendContract.speech` on the same `audio_input`) may declare
+`FrontendContract.transcription` (`TranscriptionFrontend`, tags `1..=6`) to
+serve `/v1/audio/transcriptions` (when `prompt_template` is non-empty) and/or
+`/v1/audio/translations` (when `translation_prompt_template` is non-empty; at
+least one must be non-empty). Both templates render per clip via Helios's
+sandboxed Jinja engine with `audio_samples`, `sample_rate`, `audio_channels`,
+`audio_duration_ms`, `language`, `prompt` (accepted when a startup probe render
+confirms the template consumes `prompt`, and encoded as ordinary text so caller
+text cannot inject control tokens), and `task` (`"transcribe"` or
+`"translate"`), alongside optional `languages` allowlist (also compatible with
+`LANGUAGE_INDEX`), `default_language`, and optional
+`default_max_tokens_per_second` / `default_max_tokens_offset` bounds. Dedicated
+non-chat ASR cores (empty `assistant_marker`, no tools, reasoning, or
+`prefix_boundary`) may use `PromptRawText` with tokenizer-only assets, skip
+grammar compilation, and reject text/chat/completions/gRPC continuation routes
+with HTTP 400 `unsupported_feature`.
+
 ### Iterative diffusion and omni graphs
 
 Iterative diffusion cores declare three graph operations—`DIFFUSION_ENCODE`

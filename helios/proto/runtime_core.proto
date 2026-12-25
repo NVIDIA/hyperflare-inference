@@ -618,6 +618,7 @@ message FrontendContract {
   ImageTokenLayout image_tokens = 10;
   SpeechFrontend speech = 11;
   EnumValues reasoning_effort = 12;
+  TranscriptionFrontend transcription = 13;
 }
 // Accepted string values and the served default for an enumerated request option.
 message EnumValues {
@@ -632,6 +633,27 @@ message SpeechFrontend {
   // Two zeroes leave only the context and 4096-token caps.
   uint32 default_max_tokens_per_input_token = 4;
   uint32 default_max_tokens_offset = 5;
+}
+message TranscriptionFrontend {
+  // Optional sandboxed Jinja template rendered for `/v1/audio/transcriptions`.
+  // Receives audio_samples, sample_rate, audio_channels, audio_duration_ms,
+  // language (string or null), prompt (string or null), and task ("transcribe"|"translate").
+  // At least one of prompt_template or translation_prompt_template must be non-empty.
+  string prompt_template = 1;
+  // Optional sandboxed Jinja template rendered for `/v1/audio/translations`.
+  // Empty means audio translation is not declared by this core.
+  string translation_prompt_template = 2;
+  // Optional allowlist of accepted canonical language codes; empty accepts any language.
+  repeated string languages = 3;
+  // Optional default canonical language code used when the caller omits `language`
+  // (or passes "auto"). Must appear in `languages` when `languages` is non-empty.
+  // Empty uses auto-detection (`language = null`) unless the core binds `LANGUAGE_INDEX`
+  // with multiple languages.
+  string default_language = 4;
+  // Bound omitted max_tokens by ceil(audio_duration_s * rate) + offset, clamped to
+  // [1, min(remaining_context, 4096)]. Two zeroes use min(remaining_context, 4096).
+  uint32 default_max_tokens_per_second = 5;
+  uint32 default_max_tokens_offset = 6;
 }
 message Cluster {
   uint32 world = 1;

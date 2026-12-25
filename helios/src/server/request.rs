@@ -1218,7 +1218,6 @@ fn requests_continuation(value: Option<&Value>) -> bool {
 
 /// `sampling_parameters_clamped` without clamp reporting, for callers that only need the
 /// effective values.
-#[cfg(test)]
 pub(super) fn sampling_parameters(
     object: &Map<String, Value>,
     defaults: &SamplingParameters,

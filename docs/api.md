@@ -25,6 +25,7 @@ Clients execute tools and return results in subsequent turns.
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
+| `POST /v1/audio/transcriptions` / `POST /v1/audio/translations` | Multipart WAV `file` (bounded to `audio_input.max_samples`), optional `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `temperature`, `stream` | JSON, plain text, `verbose_json`, or SSE `transcript.text.delta` / `transcript.text.done` events |
 | `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
 
 ## Tokenization
@@ -74,7 +75,8 @@ admission rules, counts every request that reaches it toward
   and `output_modalities`, `allow_logprobs` reflects prepared logprob outputs;
   slashes supported on `{model}`; unknown names return HTTP 404
   `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
-  LiteLLM-compatible `mode` (`chat`, `image_generation`, or `video_generation`),
+  LiteLLM-compatible `mode` (`chat`, `image_generation`, `video_generation`,
+  `audio_speech`, or `audio_transcription`),
   `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
   image size metadata derived from `CoreCapabilities`. The `flare` sub-object
   exposes `vocab_size`, `max_concurrency`, `core_parameters`,
@@ -88,7 +90,8 @@ admission rules, counts every request that reaches it toward
   "verbose": bool?}` bounded to `64 KiB` and a `15 s` body-read timeout
   (`400` malformed, `404` unknown, `408` timeout, `413` oversized, `415`
   unsupported media type), reporting contract-derived capabilities
-  (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`),
+  (`completion`, `vision`, `tools`, `thinking`, `image_generation`,
+  `video_generation`, `audio_speech`, `audio_transcription`, `audio_translation`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -191,7 +194,8 @@ timeout (`helios/src/server/listener.rs`).
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 bounded to `max_body_bytes` (default `32 MiB`) encoded and decoded, with a 60 s
 body-read timeout (`helios/src/server/http.rs`). Audio routes
-(`POST /v1/audio/speech` and `POST /v1/audio/voices` multipart uploads) enforce
+(`POST /v1/audio/speech`, `POST /v1/audio/voices`, `POST /v1/audio/transcriptions`,
+and `POST /v1/audio/translations`) enforce
 the same 60 s body-read deadline (`helios/src/server/audio.rs`). Control routes
 (`/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`, and `/api/show`) bound request
 bodies to `64 KiB` and a `15 s` read timeout. OpenAI/Responses errors use
@@ -869,6 +873,7 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   use the prefix-cache scheduler (`POST /v1/chat/completions`,
   `POST /v1/completions`, `POST /v1/messages`, `POST /v1/responses`,
   `GET /v1/responses` WebSocket upgrade, `POST /v1/audio/speech`,
+  `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`,
   `POST /v1/decisions`, and `POST /v1/systemone`; `POST /v1/messages/count_tokens`
   does not generate and ignores `Cache-Control`) honor the standard
   case-insensitive, argument-less RFC 9111 `Cache-Control: no-store` request
@@ -1165,6 +1170,45 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   and `<id>.wav` (bounded by 256 voices and 1 GiB aggregate WAV bytes). `DELETE`
   accepts a voice ID or name, removes both files, and returns
   `{"id": "...", "object": "audio.voice.deleted", "deleted": true}` or HTTP 404.
+
+## Audio transcription and translation
+
+Enabled on single-clip text-outputting cores declaring
+`FrontendContract.transcription` alongside `ModelContract.audio_input` and an
+`AUDIO_ENCODE` graph (mutually exclusive with `AUDIO_PCM_F32` /
+`FrontendContract.speech` on the shared `audio_input`; distinct from multi-turn
+omni chat `input_audio`). Cores with non-empty `prompt_template` advertise
+`"/v1/audio/transcriptions"` in `model_info.supported_endpoints`,
+`"audio_transcription"` in Ollama `capabilities`, and `"audio-transcriptions"`
+in mDNS `protocols`; cores with non-empty `translation_prompt_template`
+similarly advertise `"/v1/audio/translations"`, `"audio_translation"`, and
+`"audio-translations"`. Dedicated non-chat ASR cores (empty `assistant_marker`,
+no tools, reasoning, or `prefix_boundary`) report
+`model_info.mode = "audio_transcription"`, omit all chat, completions, and gRPC
+continuation routes from discovery, skip grammar compilation, and reject
+`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, and
+`ContinuationService` with `unsupported_feature`.
+
+- **`POST /v1/audio/transcriptions` and `POST /v1/audio/translations`.** Accepts
+  `multipart/form-data` with required WAV `file` (or `audio`), optional `model`,
+  `language` (defaults to `default_language` when set, auto-detects when empty
+  unless `LANGUAGE_INDEX` is bound with multiple languages), `prompt` (accepted
+  when a startup probe render confirms the compiled template consumes `prompt`),
+  `response_format` (`"json"` default, `"text"`, or `"verbose_json"` reporting
+  `task`, `language`, `duration`, and `text`; `"srt"`, `"vtt"`,
+  `"diarized_json"`, `timestamp_granularities[]`, and `chunking_strategy` return
+  HTTP 400 `unsupported_feature`), `temperature` (resolved through the shared
+  `sampling_defaults` and `sampling_ranges` clamping path; omitted inherits core
+  defaults), and `stream` (`true` streams OpenAI SSE `transcript.text.delta` and
+  `transcript.text.done` events and requires `response_format` `"json"` or
+  omitted; generation is validated and enqueued before returning HTTP `200`).
+  Multipart uploads enforce the shared `audio_input` `max_body_bytes` budget
+  (HTTP `413` `request_too_large`) and a 60 s body-read deadline (HTTP `408`).
+  Input WAVs are resampled to `audio_input` geometry and bounded strictly to
+  `16..=audio_input.max_samples` (longer clips return HTTP `400`). Prompts are
+  rendered by the core's sandboxed Jinja `prompt_template` or
+  `translation_prompt_template`, keeping untrusted `prompt` text encoded as
+  ordinary tokens so it cannot inject control tokens.
 
 ## Clients and tests
 
