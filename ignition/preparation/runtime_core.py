@@ -397,7 +397,7 @@ def instantiate_graph(graph):
         raise RuntimeError("export graph metadata does not match its instantiated executable")
 
 
-def _graphs(graphs, *, recorder=None):
+def _graphs(graphs, *, recorder=None, max_irreducible_min_compute_sms=None):
     result = []
     for name, graph in graphs.items():
         raw_min_sms = getattr(graph, "_flare_min_compute_sms", None)
@@ -425,6 +425,69 @@ def _graphs(graphs, *, recorder=None):
             if bindings:
                 bindings.sort(key=lambda item: item["function"])
                 extra["cooperative_grid_policies"] = bindings
+        raw_sm_bindings = getattr(graph, "_flare_kernel_sm_bindings", None)
+        if raw_sm_bindings is not None:
+            from ignition.runtime_patches.static_triton import COOPERATIVE_GRID_POLICIES
+
+            if not isinstance(raw_sm_bindings, (list, tuple)):
+                raise ValueError(f"graph {name!r} kernel_sm_bindings must be a list or tuple")
+            sm_bindings = []
+            for entry in raw_sm_bindings:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"graph {name!r} kernel_sm_bindings entries must be dicts")
+                node_handle = entry.get("node", 0)
+                fn_handle = entry.get("function", 0)
+                if type(node_handle) is not int or node_handle < 0:
+                    raise ValueError(
+                        f"graph {name!r} kernel_sm_bindings node handle must be a nonnegative integer"
+                    )
+                if type(fn_handle) is not int or fn_handle < 0:
+                    raise ValueError(
+                        f"graph {name!r} kernel_sm_bindings function handle must be a nonnegative integer"
+                    )
+                if node_handle == 0 and fn_handle == 0:
+                    raise ValueError(
+                        f"graph {name!r} kernel_sm_bindings requires a positive node or function handle"
+                    )
+                policy = entry.get("policy")
+                if policy is not None and policy not in COOPERATIVE_GRID_POLICIES:
+                    raise ValueError(
+                        f"graph {name!r} unsupported kernel_sm_bindings policy {policy!r}"
+                    )
+                res_sms = entry.get("reserve_sms", 0)
+                node_min_sms = entry.get("min_compute_sms", 0)
+                if type(res_sms) is not int or res_sms < 0:
+                    raise ValueError(
+                        f"graph {name!r} kernel_sm_bindings reserve_sms must be a nonnegative integer"
+                    )
+                if type(node_min_sms) is not int or node_min_sms < 0:
+                    raise ValueError(
+                        f"graph {name!r} kernel_sm_bindings min_compute_sms must be a nonnegative integer"
+                    )
+                encoded_entry = {
+                    "node": node_handle,
+                    "function": fn_handle,
+                    "reserve_sms": res_sms,
+                    "min_compute_sms": node_min_sms,
+                }
+                if policy is not None:
+                    encoded_entry["policy"] = policy
+                sm_bindings.append(encoded_entry)
+            if sm_bindings:
+                sm_bindings.sort(key=lambda item: (item["node"], item["function"]))
+                extra["kernel_sm_bindings"] = sm_bindings
+        raw_gate = getattr(graph, "_flare_max_irreducible_min_compute_sms", None)
+        if raw_gate is None and isinstance(max_irreducible_min_compute_sms, dict):
+            raw_gate = max_irreducible_min_compute_sms.get(name)
+        elif raw_gate is None and type(max_irreducible_min_compute_sms) is int:
+            raw_gate = max_irreducible_min_compute_sms
+        if raw_gate is not None:
+            if type(raw_gate) is not int or raw_gate < 0:
+                raise ValueError(
+                    f"graph {name!r} max_irreducible_min_compute_sms must be a nonnegative integer"
+                )
+            if raw_gate > 0:
+                extra["max_irreducible_min_compute_sms"] = raw_gate
         if isinstance(graph, RecordedExportGraph):
             if graph.recorder is not recorder:
                 raise ValueError(f"graph {name!r} metadata belongs to another native module recorder")

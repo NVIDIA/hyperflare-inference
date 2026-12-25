@@ -723,3 +723,96 @@ def test_capture_forwards_records_cooperative_grid_policies_and_validates(monkey
     graphs["plain"]._flare_cooperative_grid_policies = {123: ["fixed"]}
     with pytest.raises(ValueError, match="unsupported cooperative_grid_policy"):
         _graphs({"plain": graphs["plain"]})
+
+
+def test_capture_forwards_records_per_node_kernel_sm_bindings_and_export_gate(monkeypatch, recorder):
+    from ignition.runtime_patches.static_triton import record_cooperative_kernel_capture
+
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+    )
+    _patch_export_capture(monkeypatch, stream)
+
+    def multi_launch_forward():
+        # Same CUfunction launched twice with different CUgraphNode handles and reserve_sms.
+        record_cooperative_kernel_capture(
+            0x1234,
+            policy="clamp_largest_axis",
+            reserve_sms=4,
+            min_compute_sms=1,
+            node=0x7001,
+        )
+        record_cooperative_kernel_capture(
+            0x1234,
+            policy="clamp_largest_axis",
+            reserve_sms=0,
+            min_compute_sms=1,
+            node=0x7002,
+        )
+
+    graphs, _ = capture.capture_forwards(
+        {"mixed": multi_launch_forward},
+        {"mixed": SimpleNamespace(kind="prefill")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    assert graphs["mixed"]._flare_min_compute_sms == 5
+    assert graphs["mixed"]._flare_kernel_sm_bindings == (
+        {
+            "node": 0x7001,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 4,
+            "min_compute_sms": 1,
+        },
+        {
+            "node": 0x7002,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 0,
+            "min_compute_sms": 1,
+        },
+    )
+    expected_flags = (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+    assert _graphs(graphs, max_irreducible_min_compute_sms=110) == [
+        dict(
+            name="mixed",
+            graph=11,
+            instantiate_flags=expected_flags,
+            min_compute_sms=5,
+            kernel_sm_bindings=[
+                {
+                    "node": 0x7001,
+                    "function": 0,
+                    "policy": "clamp_largest_axis",
+                    "reserve_sms": 4,
+                    "min_compute_sms": 1,
+                },
+                {
+                    "node": 0x7002,
+                    "function": 0,
+                    "policy": "clamp_largest_axis",
+                    "reserve_sms": 0,
+                    "min_compute_sms": 1,
+                },
+            ],
+            max_irreducible_min_compute_sms=110,
+        )
+    ]
+
+    graphs["mixed"]._flare_kernel_sm_bindings = ({"node": 0, "function": 0, "reserve_sms": 0, "min_compute_sms": 1},)
+    with pytest.raises(ValueError, match="requires a positive node or function handle"):
+        _graphs({"mixed": graphs["mixed"]})
+    graphs["mixed"]._flare_kernel_sm_bindings = ({"node": 1, "reserve_sms": -1, "min_compute_sms": 1},)
+    with pytest.raises(ValueError, match="reserve_sms must be a nonnegative integer"):
+        _graphs({"mixed": graphs["mixed"]})

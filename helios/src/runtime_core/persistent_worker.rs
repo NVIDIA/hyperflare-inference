@@ -2998,6 +2998,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3051,6 +3053,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3091,6 +3095,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3525,6 +3531,8 @@ extern "C" __global__ void step_emit_completion(
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3546,6 +3554,8 @@ extern "C" __global__ void step_emit_completion(
                     ],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3568,6 +3578,8 @@ extern "C" __global__ void step_emit_completion(
                     ],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3887,6 +3899,8 @@ extern "C" __global__ void worker_ignore_stop(
                 arguments: vec![ptr_blob("worker_ctrl", 4), ptr_blob("worker_ctrl", 64)],
                 attributes: vec![],
                 cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
             })),
         }
         .encode_to_vec();
@@ -4208,6 +4222,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -4258,6 +4274,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -4856,6 +4874,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -5492,6 +5512,8 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                     ],
                     attributes: vec![coop_attr()],
                     cooperative_grid_policy: policy,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec()
