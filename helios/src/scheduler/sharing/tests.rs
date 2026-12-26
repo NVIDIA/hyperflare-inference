@@ -154,6 +154,41 @@ fn compaction_and_leaf_eviction_are_reported_with_the_heir() {
 }
 
 #[test]
+fn joint_snapshot_reservation_reports_the_surviving_heir_for_each_compaction() {
+    let mut s = scheduler(2, 16, 3);
+    s.enable_publications();
+    s.enable_evictions();
+    let h = history(3);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 0);
+    for id in [a, b, c] {
+        s.record_publication(id);
+    }
+    let offered = s.take_publications();
+    assert_eq!(offered[2].parent(), Some(offered[1].key));
+
+    // A message capture and its anchor guard reclaim both ancestor rows in one report.
+    let rank = RetentionRank {
+        use_epoch: s.cache.new_use_epoch().unwrap(),
+        role: RetentionRole::Message,
+        consumed_tokens: 64,
+    };
+    let quote = s.quote_snapshots(2, 0, rank).unwrap();
+    s.apply_snapshot_quote(&quote).unwrap().unwrap();
+
+    let notices = s.take_evictions();
+    assert_eq!(notices.len(), 2);
+    for (notice, ancestor) in notices.iter().zip(&offered) {
+        assert_eq!(notice.key, ancestor.key);
+        let heir = notice.heir.as_ref().expect("missing surviving heir");
+        assert_eq!(heir.id, c);
+        assert_eq!(heir.parent(), None);
+        assert_eq!(tail(heir), &[PageId(0), PageId(1), PageId(2)]);
+    }
+}
+
+#[test]
 fn deferred_heirs_are_not_announced_and_offered_descendants_skip_them() {
     let mut s = scheduler(2, 16, 4);
     s.enable_publications();
