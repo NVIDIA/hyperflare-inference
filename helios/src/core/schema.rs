@@ -436,27 +436,43 @@ pub enum ContractMode {
     Omni,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphClass {
+    TextForward,
+    Diffusion,
+    Other,
+}
+
+fn classify_graph_operation(kind: i32) -> GraphClass {
+    use crate::runtime_core::wire::GraphOperation;
+    match GraphOperation::try_from(kind) {
+        Ok(
+            GraphOperation::DiffusionEncode
+            | GraphOperation::DiffusionDenoise
+            | GraphOperation::DiffusionDecode,
+        ) => GraphClass::Diffusion,
+        Ok(
+            GraphOperation::Prefill
+            | GraphOperation::TerminalPrefill
+            | GraphOperation::ScoredPrefill
+            | GraphOperation::Resume
+            | GraphOperation::Decode
+            | GraphOperation::Speculative
+            | GraphOperation::Mixed,
+        ) => GraphClass::TextForward,
+        _ => GraphClass::Other,
+    }
+}
+
 /// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
 pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
     let mut has_diffusion = false;
     let mut has_text = false;
     for graph in &model.graphs {
-        match crate::runtime_core::wire::GraphOperation::try_from(graph.kind) {
-            Ok(
-                crate::runtime_core::wire::GraphOperation::DiffusionEncode
-                | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
-                | crate::runtime_core::wire::GraphOperation::DiffusionDecode,
-            ) => has_diffusion = true,
-            Ok(
-                crate::runtime_core::wire::GraphOperation::Prefill
-                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
-                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
-                | crate::runtime_core::wire::GraphOperation::Resume
-                | crate::runtime_core::wire::GraphOperation::Decode
-                | crate::runtime_core::wire::GraphOperation::Speculative
-                | crate::runtime_core::wire::GraphOperation::Mixed,
-            ) => has_text = true,
-            _ => {}
+        match classify_graph_operation(graph.kind) {
+            GraphClass::Diffusion => has_diffusion = true,
+            GraphClass::TextForward => has_text = true,
+            GraphClass::Other => {}
         }
     }
     match (has_text, has_diffusion) {
@@ -477,6 +493,52 @@ pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
 /// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
 pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::DiffusionOnly
+}
+
+/// Whether a protobuf `ModelContract` declares standalone autoregressive audio-speech outputs
+/// (non-diffusion text-forward graphs emitting `AUDIO_PCM_F32` without `TEXT_TOKENS`, video,
+/// or image outputs), allowing `PromptRawText` without a Jinja chat template.
+pub fn is_speech_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    use crate::runtime_core::wire::OutputKind;
+
+    let mut has_text_forward = false;
+    let mut has_diffusion = false;
+    let mut has_standalone_audio = false;
+    let mut has_non_audio_output = false;
+    for graph in &model.graphs {
+        let is_text_forward = match classify_graph_operation(graph.kind) {
+            GraphClass::Diffusion => {
+                has_diffusion = true;
+                false
+            }
+            GraphClass::TextForward => {
+                has_text_forward = true;
+                true
+            }
+            GraphClass::Other => false,
+        };
+        let mut graph_has_audio = false;
+        for output in &graph.outputs {
+            match OutputKind::try_from(output.kind) {
+                Ok(OutputKind::AudioPcmF32) => graph_has_audio = true,
+                Ok(OutputKind::Logprobs | OutputKind::PromptLogprobs) => {}
+                Ok(
+                    OutputKind::TextTokens
+                    | OutputKind::ImageRgbU8
+                    | OutputKind::ImageRgbaU8
+                    | OutputKind::ImagePreviewRgbU8
+                    | OutputKind::VideoRgbU8
+                    | OutputKind::VideoNv12U8
+                    | OutputKind::Unspecified,
+                )
+                | Err(_) => has_non_audio_output = true,
+            }
+        }
+        if is_text_forward && graph_has_audio {
+            has_standalone_audio = true;
+        }
+    }
+    has_text_forward && !has_diffusion && has_standalone_audio && !has_non_audio_output
 }
 
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
@@ -3891,6 +3953,134 @@ mod tests {
             &[],
             &[StridedDestination { inner_count: 0, ..base_item }]
         ));
+    }
+
+    #[test]
+    fn is_speech_only_contract_matches_standalone_ar_speech_only() {
+        use crate::runtime_core::wire::{GraphContract, GraphOperation, ModelContract, OutputBinding, OutputKind};
+
+        let graph = |kind: GraphOperation, outputs: &[OutputKind]| GraphContract {
+            graph: "g".into(),
+            kind: kind as i32,
+            outputs: outputs
+                .iter()
+                .map(|&ok| OutputBinding {
+                    buffer: "b".into(),
+                    kind: ok as i32,
+                    rate_hz: 24000,
+                    default_variant: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        // Standalone AR speech-only contract -> true
+        let speech_only = ModelContract {
+            vocabulary: 3072,
+            graphs: vec![
+                graph(GraphOperation::Prefill, &[]),
+                graph(GraphOperation::TerminalPrefill, &[OutputKind::AudioPcmF32]),
+                graph(GraphOperation::Decode, &[OutputKind::AudioPcmF32]),
+            ],
+            ..Default::default()
+        };
+        assert!(is_speech_only_contract(&speech_only));
+
+        // Legacy implicit text (no explicit outputs) -> false
+        let legacy_text = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![graph(GraphOperation::Decode, &[])],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&legacy_text));
+
+        // Explicit TEXT_TOKENS + AUDIO_PCM_F32 -> false
+        let text_and_audio = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![graph(
+                GraphOperation::Decode,
+                &[OutputKind::TextTokens, OutputKind::AudioPcmF32],
+            )],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&text_and_audio));
+
+        // Non-diffusion VIDEO_NV12_U8 + AUDIO_PCM_F32 -> false
+        let video_and_audio = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![graph(
+                GraphOperation::Decode,
+                &[OutputKind::VideoNv12U8, OutputKind::AudioPcmF32],
+            )],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&video_and_audio));
+
+        // Diffusion-only audio -> false (handled by is_diffusion_only_contract)
+        let diffusion_audio = ModelContract {
+            graphs: vec![graph(GraphOperation::DiffusionDecode, &[OutputKind::AudioPcmF32])],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&diffusion_audio));
+
+        // Omni (text + diffusion) -> false
+        let omni_audio = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![
+                graph(GraphOperation::Decode, &[OutputKind::AudioPcmF32]),
+                graph(GraphOperation::DiffusionDecode, &[OutputKind::ImageRgbU8]),
+            ],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&omni_audio));
+
+        // Non-text-forward graph emitting AUDIO_PCM_F32 alongside empty Decode -> false
+        let vision_audio = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![
+                graph(GraphOperation::Decode, &[]),
+                graph(GraphOperation::Vision, &[OutputKind::AudioPcmF32]),
+            ],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&vision_audio));
+
+        // Unspecified OutputKind fails closed -> false
+        let unspecified_output = ModelContract {
+            vocabulary: 3072,
+            graphs: vec![graph(
+                GraphOperation::Decode,
+                &[OutputKind::AudioPcmF32, OutputKind::Unspecified],
+            )],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&unspecified_output));
+
+        // Unknown/future OutputKind wire value fails closed -> false
+        let unknown_output = ModelContract {
+            vocabulary: 3072,
+            graphs: vec![GraphContract {
+                graph: "g".into(),
+                kind: GraphOperation::Decode as i32,
+                outputs: vec![
+                    OutputBinding {
+                        buffer: "audio".into(),
+                        kind: OutputKind::AudioPcmF32 as i32,
+                        rate_hz: 24000,
+                        default_variant: true,
+                    },
+                    OutputBinding {
+                        buffer: "future".into(),
+                        kind: 999,
+                        rate_hz: 0,
+                        default_variant: false,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&unknown_output));
     }
 }
 
