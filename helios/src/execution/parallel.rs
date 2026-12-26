@@ -148,6 +148,9 @@ impl protocol::PendingFrame for Pending {
     fn committed(&self) -> bool {
         self.committed
     }
+    fn dispatched(&self) -> Instant {
+        self.dispatched
+    }
     fn ready(&self) -> &[bool] {
         &self.ready
     }
@@ -1383,9 +1386,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         self.poll_peer_channels()?;
         for frame in &mut self.pending {
+            if !frame.completions.iter().all(Option::is_some)
+                && frame.dispatched.elapsed() > self.timeout
+            {
+                break;
+            }
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
-            if frame.dispatched.elapsed() > self.timeout { break; }
             let uploads = frame.uploads();
             if self.local.validate_submission_step(
                 frame.graph,
@@ -1424,17 +1431,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         self.flush_grammar_masks()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
-            if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-                let elapsed = frame.dispatched.elapsed();
-                (elapsed > self.timeout).then_some((frame, elapsed))
-            }) {
-                return Err(invalid(protocol::format_completion_deadline_error(
-                    frame,
-                    self.local.manifest(),
-                    elapsed,
-                    self.pending.len(),
-                )));
-            }
+            protocol::check_completion_deadline(
+                &self.pending,
+                self.local.manifest(),
+                self.timeout,
+            )?;
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();

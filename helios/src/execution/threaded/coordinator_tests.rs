@@ -139,6 +139,7 @@ struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
     poll_completions_sent: AtomicUsize,
+    completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
 }
@@ -149,6 +150,7 @@ impl EngineTrace {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
+            completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
         })
@@ -418,6 +420,12 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        // `rank_loop` invokes `poll_rank_migration` strictly after `send(Reply::Complete)` returns,
+        // so publishing `poll_completions_sent` here establishes a post-send happens-before edge.
+        self.trace.completions_sent.store(
+            self.trace.poll_completions_sent.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         if let Some(gate) = &self.async_migrate_gate
             && self.pending_async_migrate.is_some()
             && gate.load(Ordering::Acquire)
@@ -2277,23 +2285,25 @@ fn poll_ranks_harvests_already_completed_frames_after_host_pause_past_timeout() 
     assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
     assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
 
-    // Complete both frames on rank 0 and peer 1 before simulating a host pause
-    // longer than `coord.timeout`.
+    // Complete both frames on rank 0 and peer 1 and wait until the peer thread has
+    // returned from `send(Reply::Complete)` for both before simulating a host pause.
     release.store(2, Ordering::Release);
     let wait_start = Instant::now();
-    while peer1_trace.poll_completions_sent.load(Ordering::Acquire) < 2 {
-        assert!(wait_start.elapsed() < TEST_TIMEOUT, "peer did not complete both frames");
+    while peer1_trace.completions_sent.load(Ordering::Acquire) < 2 {
+        assert!(
+            wait_start.elapsed() < TEST_TIMEOUT,
+            "peer did not publish both Reply::Complete messages"
+        );
         thread::sleep(Duration::from_millis(1));
     }
-    // Give the peer thread a moment to push both `Reply::Complete` messages into its channel.
-    thread::sleep(Duration::from_millis(5));
 
     coord.timeout = Duration::from_millis(20);
-    let past = Instant::now()
-        .checked_sub(Duration::from_millis(50))
-        .unwrap();
-    for frame in &mut coord.pending {
-        frame.dispatched = past;
+    if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
+        for frame in &mut coord.pending {
+            frame.dispatched = past;
+        }
+    } else {
+        thread::sleep(Duration::from_millis(30));
     }
 
     // Both already-completed frames must be harvested instead of triggering a false deadline error.
