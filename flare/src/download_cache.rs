@@ -117,7 +117,14 @@ fn real_transport_root_chain(parent: &Path) -> io::Result<Option<PathBuf>> {
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -128,7 +135,14 @@ fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
     match fs::metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error),
     }
     real_transport_root_chain(parent)
@@ -151,7 +165,10 @@ fn is_real_transport_root(root: &Path) -> io::Result<bool> {
         && component_matches_root(transport_name, ROOT[0])
         && let Some(parent) = transport.parent()
     {
-        return Ok(real_transport_root_chain(parent)?.is_some());
+        if parent.as_os_str().is_empty() {
+            return Ok(real_transport_root_chain(parent)?.is_some());
+        }
+        return Ok(real_transport_root(parent)?.is_some());
     }
     Ok(false)
 }
@@ -189,41 +206,27 @@ fn open_regular_nofollow(path: &Path) -> io::Result<Option<fs::File>> {
 }
 
 fn ensure_real_dir_chain(base: &Path, components: &[&str]) -> io::Result<PathBuf> {
+    let not_real_dir = |path: &Path| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("transport path is not a real directory: {}", path.display()),
+        )
+    };
     let mut current = base.to_path_buf();
     if !is_real_dir(&current) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "transport path is not a real directory: {}",
-                current.display()
-            ),
-        ));
+        return Err(not_real_dir(&current));
     }
     for component in components {
         current.push(component);
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "transport path is not a real directory: {}",
-                        current.display()
-                    ),
-                ));
-            }
+            Ok(_) => return Err(not_real_dir(&current)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 match fs::create_dir(&current) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         if !is_real_dir(&current) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "transport path is not a real directory: {}",
-                                    current.display()
-                                ),
-                            ));
+                            return Err(not_real_dir(&current));
                         }
                     }
                     Err(error) => return Err(error),
@@ -792,8 +795,8 @@ pub fn reclaim_installed(
     };
     let pending = all_recorded_installs(root, &mut consumed.deferred)?;
     // Snapshots can refer to blobs fetched from other repositories. Defer
-    // cleanup before touching snapshots when the blob store or any valid scope
-    // directory cannot be inspected as a real directory.
+    // cleanup before touching snapshots when the blob store or a valid scope
+    // directory cannot be inspected due to permissions.
     let Some(complete) = collect_complete_blobs_for_reclaim(root)? else {
         consumed.deferred = true;
         return Ok(consumed);
@@ -864,7 +867,16 @@ fn collect_complete_blobs_for_reclaim(root: &Path) -> Result<Option<Vec<PathBuf>
     let blobs_dir = match real_dir_chain(root, &["blobs"]) {
         Ok(RealDir::Dir(directory)) => directory,
         Ok(RealDir::Missing) => return Ok(Some(Vec::new())),
-        Ok(RealDir::NotDir) => return Ok(None),
+        Ok(RealDir::NotDir) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "transport blobs path is not a real directory: {}",
+                    root.join("blobs").display()
+                ),
+            )
+            .into());
+        }
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
         Err(error) => return Err(error.into()),
     };
@@ -889,7 +901,7 @@ fn collect_complete_blobs_for_reclaim(root: &Path) -> Result<Option<Vec<PathBuf>
         }
         match entry_metadata(&entry) {
             Ok(Some(metadata)) if metadata.is_dir() => scope_names.push(name),
-            Ok(Some(_)) => return Ok(None),
+            Ok(Some(_)) => continue,
             Ok(None) => continue,
             Err(error) if is_permission_denied(&error) => return Ok(None),
             Err(error) => return Err(error),
@@ -3871,6 +3883,15 @@ mod adoption_tests {
         assert!(dotdot_inspection.transport.present);
         assert_eq!(dotdot_inspection.transport.marker, "valid");
 
+        // File-typed parent paths return `Ok(false)` / `Ok(None)` instead of `NotADirectory`.
+        let file_parent = temporary.path().join("not-a-dir-parent");
+        fs::write(&file_parent, b"regular-file").unwrap();
+        assert!(real_transport_root(&file_parent).unwrap().is_none());
+        assert!(!is_real_transport_root(&super::root(&file_parent)).unwrap());
+        let nested_under_file = file_parent.join("nested");
+        assert!(real_transport_root(&nested_under_file).unwrap().is_none());
+        assert!(!is_real_transport_root(&super::root(&nested_under_file)).unwrap());
+
         // `reclaim_installed` and `reclaim` operate normally through a `..`-containing parent.
         let scope_dotdot = "d".repeat(64);
         let blobs_dd = root.join("blobs").join(&scope_dotdot);
@@ -3940,6 +3961,52 @@ mod adoption_tests {
         assert_eq!(consumed_c.snapshot_files, 1);
         assert!(!blob_c.exists());
         assert!(!snap_c.exists());
+
+        // Stray regular file named like a 64-hex scope under `blobs/` is skipped without
+        // stalling healthy repository reclamation.
+        let stray_scope = "e".repeat(64);
+        let stray_file = root.join("blobs").join(&stray_scope);
+        fs::write(&stray_file, b"stray-blob-scope-file").unwrap();
+        let healthy_scope = "f".repeat(64);
+        let blobs_f = root.join("blobs").join(&healthy_scope);
+        let blob_f = blobs_f.join("etag-f");
+        let snap_f = root
+            .join("repos")
+            .join(&healthy_scope)
+            .join("models--o--delta/snapshots/commit-f/payload");
+        fs::create_dir_all(&blobs_f).unwrap();
+        fs::create_dir_all(snap_f.parent().unwrap()).unwrap();
+        fs::write(&blob_f, b"healthy-delta").unwrap();
+        fs::hard_link(&blob_f, &snap_f).unwrap();
+        let consumed_f =
+            reclaim_installed(&root, &healthy_scope, "models--o--delta", "commit-f").unwrap();
+        assert!(!consumed_f.deferred);
+        assert_eq!(consumed_f.complete_files, 1);
+        assert_eq!(consumed_f.snapshot_files, 1);
+        assert!(!blob_f.exists());
+        assert!(!snap_f.exists());
+        assert!(stray_file.is_file());
+
+        // Non-directory `blobs/` container surfaces an explicit `InvalidInput` error while
+        // preserving snapshots rather than latching `deferred = true` silently.
+        let bad_parent = temporary.path().join("bad-blobs-cache");
+        let bad_root = super::root(&bad_parent);
+        fs::create_dir_all(bad_root.join("repos")).unwrap();
+        fs::write(bad_root.join("version"), VERSION).unwrap();
+        fs::write(bad_root.join("blobs"), b"not-a-directory").unwrap();
+        let bad_snap = bad_root
+            .join("repos")
+            .join(&healthy_scope)
+            .join("models--o--delta/snapshots/commit-bad/payload");
+        fs::create_dir_all(bad_snap.parent().unwrap()).unwrap();
+        fs::write(&bad_snap, b"preserve-me").unwrap();
+        let err = reclaim_installed(&bad_root, &healthy_scope, "models--o--delta", "commit-bad")
+            .expect_err("non-directory blobs container must return an explicit error");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("non-directory blobs container error must be io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(bad_snap.is_file());
     }
 
     #[cfg(unix)]
@@ -4029,6 +4096,64 @@ mod adoption_tests {
         assert_eq!(consumed_c.snapshot_files, 1);
         assert!(!blob_c.exists());
         assert!(!snap_c.exists());
+
+        // Symlinked 64-hex scope entry under `blobs/` is skipped without touching its target
+        // or stalling reclamation for unrelated healthy repositories.
+        let ext_blob_scope = temporary.path().join("ext-blob-scope");
+        fs::create_dir_all(&ext_blob_scope).unwrap();
+        fs::write(ext_blob_scope.join("etag-ext"), b"keep-external-blob").unwrap();
+        let sym_scope = "4".repeat(64);
+        std::os::unix::fs::symlink(&ext_blob_scope, root.join("blobs").join(&sym_scope)).unwrap();
+        let scope_d = "5".repeat(64);
+        let blobs_d = root.join("blobs").join(&scope_d);
+        let blob_d = blobs_d.join("etag-d");
+        let snap_d = root
+            .join("repos")
+            .join(&scope_d)
+            .join("models--o--delta/snapshots/commit-d/payload");
+        fs::create_dir_all(&blobs_d).unwrap();
+        fs::create_dir_all(snap_d.parent().unwrap()).unwrap();
+        fs::write(&blob_d, b"healthy-delta").unwrap();
+        fs::hard_link(&blob_d, &snap_d).unwrap();
+        let consumed_d =
+            reclaim_installed(&root, &scope_d, "models--o--delta", "commit-d").unwrap();
+        assert!(!consumed_d.deferred);
+        assert_eq!(consumed_d.complete_files, 1);
+        assert_eq!(consumed_d.snapshot_files, 1);
+        assert!(!blob_d.exists());
+        assert!(!snap_d.exists());
+        assert!(ext_blob_scope.join("etag-ext").is_file());
+        assert!(
+            fs::symlink_metadata(root.join("blobs").join(&sym_scope))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Symlinked `blobs/` container surfaces an explicit `InvalidInput` error without
+        // traversing or deleting external targets or snapshots.
+        let sym_blobs_parent = temporary.path().join("sym-blobs-cache");
+        let sym_blobs_root = super::root(&sym_blobs_parent);
+        let ext_blobs_dir = temporary.path().join("ext-blobs-dir");
+        fs::create_dir_all(&ext_blobs_dir).unwrap();
+        fs::write(ext_blobs_dir.join("keep"), b"external").unwrap();
+        fs::create_dir_all(sym_blobs_root.join("repos")).unwrap();
+        fs::write(sym_blobs_root.join("version"), VERSION).unwrap();
+        std::os::unix::fs::symlink(&ext_blobs_dir, sym_blobs_root.join("blobs")).unwrap();
+        let preserved_snap = sym_blobs_root
+            .join("repos")
+            .join(&scope_d)
+            .join("models--o--delta/snapshots/commit-sym/payload");
+        fs::create_dir_all(preserved_snap.parent().unwrap()).unwrap();
+        fs::write(&preserved_snap, b"keep-snap").unwrap();
+        let err = reclaim_installed(&sym_blobs_root, &scope_d, "models--o--delta", "commit-sym")
+            .expect_err("symlinked blobs container must return an explicit error");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("symlinked blobs container error must be io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(preserved_snap.is_file());
+        assert!(ext_blobs_dir.join("keep").is_file());
     }
 
     #[cfg(windows)]
