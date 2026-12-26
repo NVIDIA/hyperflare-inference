@@ -1675,178 +1675,340 @@ fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a Ra
     }
 }
 
+const INLINE_FLAGS: [u8; 7] = *b"imsRUux";
+const FLAG_M: usize = 1;
+const FLAG_U: usize = 5;
+
+#[derive(Clone, Copy)]
+struct InlineFlags([bool; 7]);
+
+impl Default for InlineFlags {
+    fn default() -> Self {
+        let mut f = [false; 7];
+        f[FLAG_U] = true;
+        Self(f)
+    }
+}
+
+impl InlineFlags {
+    fn apply(&mut self, directive: &str) {
+        let mut negated = false;
+        for b in directive.bytes() {
+            if b == b'-' {
+                negated = true;
+            } else if let Some(idx) = INLINE_FLAGS.iter().position(|&f| f == b) {
+                self.0[idx] = !negated;
+            }
+        }
+    }
+
+    fn write_directive(self, out: &mut String) {
+        let any_on = self.0.iter().enumerate().any(|(i, &on)| i != FLAG_U && on);
+        if !any_on && self.0[FLAG_U] {
+            return;
+        }
+        out.push_str("(?");
+        for (i, &on) in self.0.iter().enumerate() {
+            if i != FLAG_U && on {
+                out.push(INLINE_FLAGS[i] as char);
+            }
+        }
+        if !self.0[FLAG_U] {
+            out.push_str("-u");
+        }
+        out.push(')');
+    }
+}
+
+fn standalone_inline_flags_len(pat: &str) -> Option<usize> {
+    let after_open = pat.strip_prefix("(?")?;
+    let end = after_open.find(')')?;
+    let flags = &after_open[..end];
+    if flags.is_empty() {
+        return None;
+    }
+    let mut seen = 0u8;
+    let mut seen_neg = false;
+    let mut after_neg = false;
+    for b in flags.bytes() {
+        if b == b'-' {
+            if seen_neg {
+                return None;
+            }
+            seen_neg = true;
+        } else {
+            let idx = INLINE_FLAGS.iter().position(|&f| f == b)?;
+            let bit = 1u8 << idx;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            if seen_neg {
+                after_neg = true;
+            }
+        }
+    }
+    if seen_neg && !after_neg {
+        return None;
+    }
+    Some(2 + end + 1)
+}
+
+fn hex_escape_len(pat: &str) -> Option<usize> {
+    let bytes = pat.as_bytes();
+    if bytes.first() != Some(&b'\\') {
+        return None;
+    }
+    let digits = match bytes.get(1) {
+        Some(b'x') => 2,
+        Some(b'u') => 4,
+        Some(b'U') => 8,
+        _ => return None,
+    };
+    if bytes.get(2) == Some(&b'{') {
+        let mut end = 3;
+        while bytes.get(end).is_some_and(u8::is_ascii_hexdigit) {
+            end += 1;
+        }
+        (end > 3 && bytes.get(end) == Some(&b'}')).then_some(end + 1)
+    } else {
+        let end = 2 + digits;
+        bytes
+            .get(2..end)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+            .then_some(end)
+    }
+}
+
+fn named_capture_header_len(pat: &str) -> Option<usize> {
+    let prefix_len = if pat.starts_with("(?P<") {
+        4
+    } else if pat.starts_with("(?<") {
+        3
+    } else {
+        return None;
+    };
+    let mut chars = pat[prefix_len..].char_indices();
+    let (_, first) = chars.next()?;
+    if !(first == '_' || first.is_alphabetic()) {
+        return None;
+    }
+    for (idx, ch) in chars {
+        if ch == '>' {
+            return Some(prefix_len + idx + 1);
+        }
+        if !(ch == '_' || ch == '.' || ch == '[' || ch == ']' || ch.is_alphanumeric()) {
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClassState {
+    Open,
+    AfterCaret,
+    LeadingDash,
+    Ready,
+    Atom,
+    RangeDash,
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    None,
+    Flags(usize),
+    Anchor(usize),
+}
+
+impl Tail {
+    fn start_flags(&mut self, pos: usize) {
+        if matches!(self, Self::None) {
+            *self = Self::Flags(pos);
+        }
+    }
+
+    fn mark_anchor(&mut self, pos: usize) {
+        *self = match *self {
+            Self::None => Self::Anchor(pos),
+            Self::Flags(cut) | Self::Anchor(cut) => Self::Anchor(cut),
+        };
+    }
+}
+
 fn unanchored_regex(pat: &str) -> String {
     let decimal = schema::decimal_pattern(pat);
     let pat = decimal.as_deref().unwrap_or(pat);
     // The lexer matches complete strings. Extend each top-level alternative
-    // separately; a bar inside a group, class or escape is not a branch here.
-    let mut out = String::from("(?:");
-    let mut start = 0;
-    let (mut depth, mut class, mut escape) = (0usize, false, false);
-    let mut append = |branch: &str| {
-        let left = branch.starts_with('^');
-        let without_start = branch.strip_prefix('^').unwrap_or(branch);
-        let right = without_start.strip_suffix('$').is_some_and(|prefix| {
-            prefix.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0
-        });
-        let body = if right {
-            &without_start[..without_start.len() - 1]
-        } else {
-            without_start
+    // separately while carrying depth-0 inline flags across `|`.
+    let mut out = String::with_capacity(pat.len() + 24);
+    out.push_str("(?:");
+    let header_len = out.len();
+    let mut flags = InlineFlags::default();
+    let mut start_flags = flags;
+    let (mut body_start, mut left, mut at_branch_start) = (0usize, false, true);
+    let (mut depth, mut escape) = (0usize, false);
+    // Per-frame class state tracks leading `^`/`-`/`]`, range `-` endpoints
+    // (`[A-[]`, `[\--[]`, `[A-\x5a-[a]]`), and nested set operators
+    // (`--`, `&&`, `~~`).
+    let mut class_stack: Vec<ClassState> = Vec::new();
+    let mut tail = Tail::None;
+
+    let mut flush =
+        |end: usize, body_start: usize, start_flags: InlineFlags, left: bool, tail: Tail| {
+            if out.len() > header_len {
+                out.push('|');
+            }
+            let (body_end, right) = match tail {
+                Tail::Anchor(cut) => (cut, true),
+                Tail::None | Tail::Flags(_) => (end, false),
+            };
+            if !left {
+                out.push_str("(?su:.*)");
+            }
+            out.push_str("(?:");
+            start_flags.write_directive(&mut out);
+            out.push_str(&pat[body_start..body_end]);
+            out.push(')');
+            if !right {
+                out.push_str("(?su:.*)");
+            }
         };
-        if out.len() > 3 {
-            out.push('|');
-        }
-        if !left {
-            out.push_str("(?s:.*)");
-        }
-        out.push_str("(?:");
-        out.push_str(body);
-        out.push(')');
-        if !right {
-            out.push_str("(?s:.*)");
-        }
-    };
-    for (i, c) in pat.char_indices() {
+
+    let mut i = 0usize;
+    while i < pat.len() {
+        let c = pat[i..].chars().next().unwrap();
         if escape {
             escape = false;
+            i += c.len_utf8();
             continue;
         }
+        if let Some(state) = class_stack.last_mut() {
+            if *state == ClassState::RangeDash {
+                if c == ']' {
+                    class_stack.pop();
+                } else {
+                    *state = ClassState::Ready;
+                    if c == '\\' {
+                        if let Some(len) = hex_escape_len(&pat[i..]) {
+                            i += len;
+                            continue;
+                        }
+                        escape = true;
+                    }
+                }
+                i += c.len_utf8();
+                continue;
+            }
+            match (*state, c) {
+                (ClassState::Open, '^') => *state = ClassState::AfterCaret,
+                (ClassState::Open | ClassState::AfterCaret | ClassState::LeadingDash, '-') => {
+                    *state = ClassState::LeadingDash;
+                }
+                (ClassState::Open | ClassState::AfterCaret, ']') => *state = ClassState::Ready,
+                (_, ']') => {
+                    class_stack.pop();
+                }
+                (_, '[') => {
+                    *state = ClassState::Ready;
+                    class_stack.push(ClassState::Open);
+                }
+                (_, '\\') => {
+                    *state = ClassState::Atom;
+                    if let Some(len) = hex_escape_len(&pat[i..]) {
+                        i += len;
+                        continue;
+                    }
+                    escape = true;
+                }
+                (_, '&' | '-' | '~') if pat.as_bytes().get(i + 1) == Some(&(c as u8)) => {
+                    *state = ClassState::Ready;
+                    i += 2;
+                    continue;
+                }
+                (ClassState::Atom, '-') => *state = ClassState::RangeDash,
+                (_, '-') => *state = ClassState::Ready,
+                _ => *state = ClassState::Atom,
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        if depth == 0 {
+            if c == '|' {
+                flush(i, body_start, start_flags, left, tail);
+                i += 1;
+                body_start = i;
+                start_flags = flags;
+                left = false;
+                at_branch_start = true;
+                tail = Tail::None;
+                continue;
+            }
+            if c == '('
+                && let Some(len) = standalone_inline_flags_len(&pat[i..])
+            {
+                flags.apply(&pat[i..i + len]);
+                if at_branch_start {
+                    start_flags = flags;
+                    body_start = i + len;
+                } else {
+                    tail.start_flags(i);
+                }
+                i += len;
+                continue;
+            }
+            if at_branch_start {
+                if c == '^' && !flags.0[FLAG_M] {
+                    left = true;
+                    i += 1;
+                    body_start = i;
+                    continue;
+                }
+                if pat[i..].starts_with(r"\A") {
+                    left = true;
+                    i += 2;
+                    body_start = i;
+                    continue;
+                }
+                at_branch_start = false;
+            }
+            if pat[i..].starts_with(r"\z") {
+                tail.mark_anchor(i);
+                i += 2;
+                continue;
+            }
+            if c == '$' && !flags.0[FLAG_M] {
+                tail.mark_anchor(i);
+                i += 1;
+                continue;
+            }
+        }
+        tail = Tail::None;
         match c {
             '\\' => escape = true,
-            '[' => class = true,
-            ']' => class = false,
-            '(' if !class => depth += 1,
-            ')' if !class => depth = depth.saturating_sub(1),
-            '|' if !class && depth == 0 => {
-                append(&pat[start..i]);
-                start = i + 1;
+            '[' => class_stack.push(ClassState::Open),
+            '(' => {
+                depth += 1;
+                if let Some(len) = named_capture_header_len(&pat[i..]) {
+                    i += len;
+                    continue;
+                }
             }
+            ')' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        i += c.len_utf8();
     }
-    append(&pat[start..]);
+    flush(pat.len(), body_start, start_flags, left, tail);
     out.push(')');
     out
 }
 
-fn extract_leading_inline_flags(pat: &str) -> (&str, &str) {
-    let mut rest = pat;
-    let mut prefix_len = 0usize;
-    while let Some(after_open) = rest.strip_prefix("(?") {
-        let Some(end) = after_open.find(')') else {
-            break;
-        };
-        let flags = &after_open[..end];
-        if flags.is_empty()
-            || !flags
-                .bytes()
-                .all(|b| matches!(b, b'i' | b'm' | b's' | b'u' | b'U' | b'x' | b'R' | b'-'))
-        {
-            break;
-        }
-        prefix_len += 2 + end + 1;
-        rest = &after_open[end + 1..];
-    }
-    (&pat[..prefix_len], rest)
-}
-
 fn anchored_full_string_regex(pat: &str) -> String {
     // Wrap full-string custom tool regexes with \A...\z for JSON Schema
-    // SearchRegex, preserving leading inline flags across top-level
-    // alternatives and stripping redundant top-level ^/\A and $/\z per branch.
-    let (leading_flags, pat) = extract_leading_inline_flags(pat);
-    let mut out = if leading_flags.is_empty() {
-        String::from(r"\A(?:")
-    } else {
-        format!(r"\A(?:{leading_flags}(?:")
-    };
-    let header_len = out.len();
-    let mut start = 0;
-    let (mut depth, mut class, mut class_start, mut class_negated, mut escape) =
-        (0usize, false, false, false, false);
-    let mut append = |branch: &str| {
-        let mut body = branch;
-        loop {
-            if let Some(rest) = body.strip_prefix('^') {
-                body = rest;
-            } else if let Some(rest) = body.strip_prefix(r"\A") {
-                body = rest;
-            } else {
-                break;
-            }
-        }
-        loop {
-            if let Some(prefix) = body.strip_suffix('$')
-                && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
-            {
-                body = prefix;
-            } else if let Some(prefix) = body.strip_suffix(r"\z")
-                && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
-            {
-                body = prefix;
-            } else {
-                break;
-            }
-        }
-        if out.len() > header_len {
-            out.push('|');
-        }
-        out.push_str("(?:");
-        out.push_str(body);
-        out.push(')');
-    };
-    for (i, c) in pat.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if class {
-            match c {
-                '\\' => {
-                    escape = true;
-                    class_start = false;
-                }
-                '^' if class_start && !class_negated => {
-                    class_negated = true;
-                }
-                ']' if class_start => {
-                    class_start = false;
-                }
-                ']' => {
-                    class = false;
-                    class_start = false;
-                    class_negated = false;
-                }
-                _ => {
-                    class_start = false;
-                }
-            }
-            continue;
-        }
-        match c {
-            '\\' => escape = true,
-            '[' => {
-                class = true;
-                class_start = true;
-                class_negated = false;
-            }
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            '|' if depth == 0 => {
-                append(&pat[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    append(&pat[start..]);
-    if leading_flags.is_empty() {
-        out.push_str(r")\z");
-    } else {
-        out.push_str(r"))\z");
-    }
-    out
+    // SearchRegex; derivre natively propagates start/end anchors across
+    // top-level alternations and preserves inline flags inside (?:...).
+    format!(r"\A(?:{pat})\z")
 }
 
 fn value_matches_kind(v: &Value, kind: &str) -> bool {
@@ -7824,7 +7986,7 @@ eof_line: \"*** End of File\" LF
     #[test]
     fn anchored_full_string_regex_preserves_leading_inline_flags_across_alternatives() {
         let anchored = anchored_full_string_regex("(?i)a|b");
-        assert_eq!(anchored, r"\A(?:(?i)(?:(?:a)|(?:b)))\z");
+        assert_eq!(anchored, r"\A(?:(?i)a|b)\z");
 
         let tokenizer = crate::grammar::tests::byte_tokenizer();
         let compiler = GrammarCompiler::new(&tokenizer, 288, &[256], &[]).unwrap();
@@ -7853,7 +8015,7 @@ eof_line: \"*** End of File\" LF
 
         // Scoped flag group (?i:a)|b must remain scoped to the first branch only.
         let scoped = anchored_full_string_regex("(?i:a)|b");
-        assert_eq!(scoped, r"\A(?:(?:(?i:a))|(?:b))\z");
+        assert_eq!(scoped, r"\A(?:(?i:a)|b)\z");
         let scoped_schema = json!({ "type": "string", "pattern": scoped });
         let mut rg = compiler.compile_json_schema(&scoped_schema).unwrap();
         rg.advance(u32::from(b'"')).unwrap();
@@ -7864,16 +8026,10 @@ eof_line: \"*** End of File\" LF
 
     #[test]
     fn anchored_full_string_regex_handles_leading_closing_bracket_in_char_class() {
-        assert_eq!(anchored_full_string_regex("[]|]"), r"\A(?:(?:[]|]))\z");
-        assert_eq!(anchored_full_string_regex("[^]|]"), r"\A(?:(?:[^]|]))\z");
-        assert_eq!(
-            anchored_full_string_regex("[^^]|b"),
-            r"\A(?:(?:[^^])|(?:b))\z"
-        );
-        assert_eq!(
-            anchored_full_string_regex(r"[\]]|b"),
-            r"\A(?:(?:[\]])|(?:b))\z"
-        );
+        assert_eq!(anchored_full_string_regex("[]|]"), r"\A(?:[]|])\z");
+        assert_eq!(anchored_full_string_regex("[^]|]"), r"\A(?:[^]|])\z");
+        assert_eq!(anchored_full_string_regex("[^^]|b"), r"\A(?:[^^]|b)\z");
+        assert_eq!(anchored_full_string_regex(r"[\]]|b"), r"\A(?:[\]]|b)\z");
 
         let tokenizer = crate::grammar::tests::byte_tokenizer();
         let compiler = GrammarCompiler::new(&tokenizer, 288, &[256], &[]).unwrap();
@@ -7896,6 +8052,429 @@ eof_line: \"*** End of File\" LF
         assert!(rg.allows(u32::from(b'a')));
         assert!(!rg.allows(u32::from(b']')));
         assert!(!rg.allows(u32::from(b'|')));
+    }
+
+    #[test]
+    fn unanchored_regex_preserves_inline_flags_and_respects_multiline() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let accepts = |pat: &str, input: &str| {
+            compiler
+                .compile_text("regex", &unanchored_regex(pat))
+                .unwrap_or_else(|e| panic!("pattern {pat:?} failed to compile: {e}"))
+                .validate(input)
+                .is_ok()
+        };
+
+        for (pat, yes, no) in [
+            ("(?i)^foo$", &["foo", "FOO"][..], &["xfoo", "fooy"][..]),
+            ("(?i)foo|bar", &["xFOOy", "xBARy"], &["baz"]),
+            ("(?i)(?s)a.b|c", &["xA\nBy", "xCy"], &["d"]),
+            ("(?i-s)^a.b$", &["AxB"], &["A\nB", "xAxB"]),
+            ("(?-s)a.b", &["p\naxb\nq"], &["a\nb"]),
+            ("(?i:foo)|bar", &["xFOOy", "xbary"], &["xBARy"]),
+            ("a|(?i)^b$", &["xay", "b", "B"], &["xb", "by"]),
+            ("(?i)a|(?-i)^b$", &["xAy", "b"], &["B", "xb"]),
+            ("a|(?i)b|c", &["a", "b", "B", "c", "C", "xCy"], &["A", "d"]),
+            ("(?i)a|(?-i)b|c", &["a", "A", "b", "c"], &["B", "C"]),
+            (
+                "^(?i)foo|bar",
+                &["foo", "FOO", "FOOx", "BAR", "xBAR"],
+                &["xFOO"],
+            ),
+            ("foo(?i)bar|baz", &["fooBAR", "BAZ", "xBAZy"], &["FOObar"]),
+            ("a|(?s)b|c.d", &["a", "b", "c\nd", "xc\ndy"], &["e"]),
+            ("^(?i)foo$", &["foo", "FOO"], &["xfoo", "fooy"]),
+            ("^(?i)^foo$", &["foo", "FOO"], &["xfoo", "fooy"]),
+            (r"(?m)\Afoo\z", &["foo"], &["xfoo", "fooy"]),
+            ("(?m:foo)$", &["xfoo"], &["fooy"]),
+            ("((?m)foo)$", &["xfoo"], &["fooy"]),
+            ("(?m)a|(?-m)^b$", &["xay", "b"], &["xb", "by"]),
+            ("(?m)a|(?-m)b|^c$", &["xay", "xby", "c"], &["xc", "cy"]),
+            ("(?m)(?-m)^foo$", &["foo"], &["xfoo"]),
+            (r"(?m)foo\$", &["xfoo$y"], &["xfooy"]),
+            // Trailing standalone inline flags after `$` preserve pre-flag multiline state
+            // while carrying the updated flag state into subsequent branches.
+            ("foo$(?i)", &["foo", "xfoo"], &["FOO", "fooy"]),
+            ("foo$(?i)|bar", &["xfoo", "BAR", "xBARy"], &["FOO", "fooy"]),
+            ("(?i)foo$(?-i)|bar", &["xFOO", "xbar"], &["FOOy", "BAR"]),
+            (
+                "(?i)^foo$(?-i)|bar",
+                &["FOO", "xbar"],
+                &["xFOO", "FOOy", "BAR"],
+            ),
+            ("^foo$(?m)|bar", &["foo", "bar", "xbary"], &["xfoo", "fooy"]),
+            (r"foo\(\?i\)|bar", &["xfoo(?i)y", "xbar"], &["BAR"]),
+            (r"foo\\(?i)|bar", &[r"xfoo\y", "xBARy"], &[r"FOO\"]),
+            (r"foo\$(?i)|bar", &["xfoo$y", "xBARy"], &["foo"]),
+            (r"foo\\$(?i)|bar", &[r"xfoo\", "xBARy"], &[r"foo\y"]),
+            // Non-unicode mode: injected `(?su:.*)` padding stays valid UTF-8.
+            ("(?-u)foo", &["foo", "xfooy", "\nfoo\n"], &["bar"]),
+            ("(?-u)[a-z]+", &["abc", "1abc2"], &["123"]),
+            ("(?-u)foo|bar", &["xfooy", "xbary"], &["baz"]),
+            ("(?-u)", &["", "abc", "\n"], &[]),
+            // Empty / flags-only and multi-byte UTF-8 patterns.
+            ("(?i)", &["", "abc"], &[]),
+            ("(?i)^$", &[""], &["a"]),
+            ("", &["", "abc", "\n"], &[]),
+            ("^日本語$", &["日本語"], &["a日本語", "日本語b"]),
+            ("[日本語|a]", &["日", "本", "語", "|", "a", "x語y"], &["b"]),
+            ("(?i)^café$", &["café", "CAFÉ"], &["xcafé", "caféy"]),
+        ] {
+            for s in yes {
+                assert!(accepts(pat, s), "{pat:?} should accept {s:?}");
+            }
+            for s in no {
+                assert!(!accepts(pat, s), "{pat:?} should reject {s:?}");
+            }
+        }
+
+        // Multiline `^`/`$` are line anchors (StartLF/EndLF), not string anchors.
+        // Do not strip them silently into string anchors; let derivre reject them.
+        for unsupported in [
+            "(?m)^foo$",
+            "foo(?m)$",
+            "foo(?m)$(?-m)",
+            "^foo$(?m)$",
+            "a|(?m)^b$",
+            "a|(?m)b|^c$",
+            "^foo$(?m)|^bar$",
+            "(?-)^foo$",
+            "(?--i)^foo$",
+            "(?i-)^foo$",
+            "(?ii)foo",
+            "(?m-m)^foo$",
+            "(?-ii)foo",
+            "foo(?ii)$",
+            "foo$(?ii)",
+            "a|(?ii)b",
+        ] {
+            assert!(
+                compiler
+                    .compile_text("regex", &unanchored_regex(unsupported))
+                    .is_err(),
+                "unanchored_regex({unsupported:?}) must be rejected by derivre"
+            );
+        }
+
+        // Verify anchored_full_string_regex through compile_json_schema (real caller path).
+        let accepts_anchored = |pat: &str, input: &str| {
+            let schema = json!({ "type": "string", "pattern": anchored_full_string_regex(pat) });
+            let mut rg = compiler
+                .compile_json_schema(&schema)
+                .unwrap_or_else(|e| panic!("anchored {pat:?} failed to compile: {e}"));
+            let quoted = serde_json::to_string(input).unwrap();
+            quoted
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|t| rg.advance(t).is_ok())
+        };
+        for unsupported in ["(?m)^foo$", "a|(?m)b|^c$", "foo(?m)$"] {
+            let schema =
+                json!({ "type": "string", "pattern": anchored_full_string_regex(unsupported) });
+            assert!(
+                compiler.compile_json_schema(&schema).is_err(),
+                "anchored_full_string_regex({unsupported:?}) must be rejected by derivre"
+            );
+        }
+        for (pat, yes, no) in [
+            (
+                "a|(?i)b|c",
+                &["a", "b", "B", "c", "C"][..],
+                &["A", "ab"][..],
+            ),
+            ("(?m)a|(?-m)b|^c$", &["a", "b", "c"], &["xc", "cy"]),
+            ("foo$(?i)", &["foo"], &["FOO", "xfoo", "fooy"]),
+            ("foo$(?i)|bar", &["foo", "bar", "BAR"], &["FOO", "xfoo"]),
+            ("^[A-[]|a$", &["A", "[", "a"], &["b", "Aa"]),
+            ("(?:^foo$)", &["foo"], &["xfoo", "fooy"]),
+            ("(?-u)foo", &["foo"], &["xfoo", "fooy"]),
+        ] {
+            for s in yes {
+                assert!(accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn regex_lowering_handles_char_classes_anchors_and_escapes() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let accepts_unanchored = |pat: &str, input: &str| {
+            compiler
+                .compile_text("regex", &unanchored_regex(pat))
+                .unwrap_or_else(|e| panic!("unanchored {pat:?} failed to compile: {e}"))
+                .validate(input)
+                .is_ok()
+        };
+        let accepts_anchored = |pat: &str, input: &str| {
+            let schema = json!({ "type": "string", "pattern": anchored_full_string_regex(pat) });
+            let mut rg = compiler
+                .compile_json_schema(&schema)
+                .unwrap_or_else(|e| panic!("anchored {pat:?} failed to compile: {e}"));
+            let quoted = serde_json::to_string(input).unwrap();
+            quoted
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|t| rg.advance(t).is_ok())
+        };
+
+        // Character classes: leading `]`, escapes, POSIX classes, range endpoints
+        // ending in `[`, and nested set ops (`&&`, `--`, `~~`).
+        for (pat, yes, no) in [
+            ("[]|a]", &["]", "|", "a"][..], &["b"][..]),
+            ("[^]|a]", &["b"], &["]", "|", "a"]),
+            ("[a|b]", &["a", "|", "b"], &["c"]),
+            (r"[\]|a]", &["]", "|", "a"], &["b"]),
+            (r"[\[]|a", &["[", "a"], &["b"]),
+            ("[[:alpha:]|]", &["A", "z", "|"], &["5"]),
+            ("[[:^alpha:]|]", &["5", "|"], &["a"]),
+            ("[a-z&&[^c|d]]", &["a", "b", "e"], &["c", "|", "d"]),
+            ("[A-[]", &["A", "Z", "["], &["a", "]"]),
+            ("[A-[|b]", &["A", "[", "|", "b"], &["a", "]"]),
+            ("[a--[|]]", &["a"], &["|", "b"]),
+            ("[a-z--[|]]", &["a", "z"], &["|", "0"]),
+            ("[a-z~~[|]]", &["a", "|"], &["0"]),
+            ("[a-z-[|]]", &["a", "-", "|"], &["0"]),
+            (r"[ -\--[|]]", &[" ", "-", "|"], &["a"]),
+            ("[-[|]]", &["-", "|"], &["a"]),
+            ("[--[|]]", &["-", "|"], &["a"]),
+            ("[]-[|]]", &["]", "-", "|"], &["a"]),
+            ("[a--[b]]|c", &["a", "c"], &["b", "d"]),
+            ("[[a-z]--[aeiou]]|b", &["b", "c", "z"], &["a", "e"]),
+            ("[A---]|b", &["A", "b"], &["-", "c"]),
+            (
+                r"[A-\x5a-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+            (
+                r"[A-\x{5a}-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+            (
+                r"[A-\u005a-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+            (
+                r"[A-\U0000005a-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+        ] {
+            for s in yes {
+                assert!(accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+                assert!(accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+                assert!(!accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+        }
+
+        // Unescaped `[` as a character-class range upper bound with anchors and `|`.
+        for (pat, yes, no) in [
+            (
+                "^[A-[]|a",
+                &["A", "[x", "a", "xa", "ax"][..],
+                &["xA", "x["][..],
+            ),
+            ("[A-[]$", &["A", "xA", "x["], &["Ax", "[x"]),
+            ("^[A-[]|a$", &["A", "[x", "a", "xa"], &["xA", "ax"]),
+            ("[^A-[]$", &["a", "xa", "Aa"], &["A", "aA", "a["]),
+            (r"[\--[]$", &["-", "x-", "xA", "x["], &["-x", "[x"]),
+            ("[-A-[]$", &["-", "x-", "xA", "x["], &["-x", "[x"]),
+            ("[]-A-[]$", &["]", "x]", "x-", "x["], &["]x", "[x"]),
+            ("[ -&&-[]$", &[" ", "x&", "x["], &["[x", "ax"]),
+            ("[a--[b]]|c$", &["a", "xay", "c", "xc"], &["b", "cx"]),
+            (
+                "[[a-z]--[aeiou]]|a$",
+                &["c", "xcy", "a", "ea"],
+                &["e", "ae", "ei"],
+            ),
+            (
+                r"^[A-\x5a-[a](]foo|bar",
+                &["Afoo", "Afoox", "afoo", "(foo", "bar", "xbar"],
+                &["xAfoo", "x(foo"],
+            ),
+            (
+                r"[A-\x5a-[a](]foo$",
+                &["Afoo", "xAfoo", "x(foo"],
+                &["Afoox", "(foox"],
+            ),
+            (r"[\x5a-[]$", &["Z", "xZ", "x["], &["Zx", "[x"]),
+            (r"[\x{5a}-[]$", &["Z", "xZ", "x["], &["Zx", "[x"]),
+            ("(?<a[>foo)$", &["foo", "xfoo"], &["foox"]),
+            ("(?P<a[>foo)$", &["foo", "xfoo"], &["foox"]),
+            ("((?<a[>foo))$", &["foo", "xfoo"], &["foox"]),
+            (
+                "^(?<a[>foo)|bar",
+                &["foo", "foox", "bar", "xbar"],
+                &["xfoo"],
+            ),
+        ] {
+            for s in yes {
+                assert!(accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+        }
+
+        // Invalid range (`a` > `[`) or unclosed nested class after leading `-`/`]`
+        // must be rejected by derivre in both unanchored and anchored lowering.
+        for invalid in ["[a-[]$", "[a-[|b]", "[-[]$", "[--[]$", "[^-[]$", "[]-[]$"] {
+            assert!(
+                compiler
+                    .compile_text("regex", &unanchored_regex(invalid))
+                    .is_err(),
+                "unanchored_regex({invalid:?}) must be rejected by derivre"
+            );
+            let schema =
+                json!({ "type": "string", "pattern": anchored_full_string_regex(invalid) });
+            assert!(
+                compiler.compile_json_schema(&schema).is_err(),
+                "anchored_full_string_regex({invalid:?}) must be rejected by derivre"
+            );
+        }
+
+        // Anchors, repeated/mixed anchors, empty branches, and escaped metacharacters.
+        for (pat, yes, no) in [
+            (r"\Afoo\z", &["foo"][..], &["xfoo", "fooy"][..]),
+            (r"\Afoo", &["foo", "fooy"], &["xfoo"]),
+            (r"foo\z", &["foo", "xfoo"], &["fooy"]),
+            ("^^foo$$", &["foo"], &["xfoo", "fooy"]),
+            (r"\A^foo$\z", &["foo"], &["xfoo", "fooy"]),
+            ("^$", &[""], &["a"]),
+            (r"\A\z", &[""], &["a"]),
+            ("|foo", &["", "x", "foo"], &[]),
+            ("foo|", &["", "x", "foo"], &[]),
+            ("^|foo$", &["", "x", "foo"], &[]),
+            ("^foo|bar$", &["foox", "xbar"], &["xfoox", "bary"]),
+            (r"\^", &["a^b"], &["ab"]),
+            (r"\$", &["a$b"], &["ab"]),
+            (r"\\$", &[r"a\"], &[r"\a"]),
+            (r"\\A", &[r"x\Ay"], &["xAy"]),
+            (r"\\z", &[r"x\zy"], &["xzy"]),
+            (r"\\\z", &[r"x\"], &[r"\x"]),
+            (r"foo\$$", &["xfoo$"], &["foo$y"]),
+            (r"foo\\$$", &[r"xfoo\"], &[r"foo\y"]),
+            (r"a\|b", &["xa|by"], &["xay"]),
+            (r"\[|a", &["x[y", "xay"], &["xyz"]),
+            (r"\]|a", &["x]y", "xay"], &["xyz"]),
+            (r"\(|a", &["x(y", "xay"], &["xyz"]),
+            (r"\)|a", &["x)y", "xay"], &["xyz"]),
+        ] {
+            for s in yes {
+                assert!(accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+        }
+
+        // Empty alternatives in anchored full-string mode match "" or the other branch.
+        for pat in ["|foo", "foo|"] {
+            assert!(accepts_anchored(pat, ""));
+            assert!(accepts_anchored(pat, "foo"));
+            assert!(!accepts_anchored(pat, "x"));
+        }
+        assert!(accepts_anchored(r"foo\\$$", r"foo\"));
+        assert!(!accepts_anchored(r"foo\\$$", r"foo\$"));
+        // Escaped backslash before `^` leaves an unescaped mid-pattern `^`, which derivre rejects.
+        assert!(
+            compiler
+                .compile_text("regex", &unanchored_regex(r"\\^"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lower_raw_string_with_close_expr_enforces_unanchored_regex_lowering() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let test_pattern = |pattern: &str, cases: &[(&str, bool)]| {
+            let schema = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["v"],
+                "properties": { "v": { "type": "string", "pattern": pattern } }
+            });
+            validate_strict_tool_schema(&compiler, "weather", &schema).unwrap();
+            let env =
+                OutputPipeline::grammar_envelope(&qwen_special_config(&schema, 0, false)).unwrap();
+            let plan = qwen_special_plan(&schema, 0, false, true);
+            let grammar = compiler
+                .compile_with_strict_tools(None, Some(&env), &plan)
+                .unwrap();
+            for &(value, valid) in cases {
+                let text = format!(
+                    "<tool_call><function=weather><parameter=v>{value}</parameter></function></tool_call>"
+                );
+                let mut rg = grammar.clone();
+                let accepted = text
+                    .bytes()
+                    .map(u32::from)
+                    .chain([256])
+                    .all(|t| rg.advance(t).is_ok());
+                assert_eq!(accepted, valid, "pattern={pattern:?} value={value:?}");
+            }
+        };
+
+        test_pattern(
+            "(?i)^yes|no$",
+            &[
+                ("YESx", true),
+                ("xNO", true),
+                ("xYESx", false),
+                ("NOx", false),
+            ],
+        );
+        test_pattern("a|(?i)b|c", &[("C", true), ("xCy", true), ("A", false)]);
+        test_pattern("(?-u)foo", &[("xfooy", true), ("bar", false)]);
+        test_pattern(
+            r"\A[a-z]+\z",
+            &[("abc", true), ("1abc", false), ("abc1", false)],
+        );
+        test_pattern(
+            "[]|a]",
+            &[("]", true), ("|", true), ("a", true), ("z", false)],
+        );
+        test_pattern(
+            "^[A-[]|a",
+            &[
+                ("A", true),
+                ("[x", true),
+                ("a", true),
+                ("xa", true),
+                ("xA", false),
+                ("x[", false),
+            ],
+        );
+        test_pattern(
+            "[A-[]$",
+            &[("x[", true), ("xA", true), ("[x", false), ("Ax", false)],
+        );
+        test_pattern(
+            "^[A-[]|a$",
+            &[("[x", true), ("xa", true), ("xA", false), ("ax", false)],
+        );
+        test_pattern(
+            "[a--[|]]",
+            &[("a", true), ("xay", true), ("|", false), ("b", false)],
+        );
+
+        let multiline_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["v"],
+            "properties": { "v": { "type": "string", "pattern": "(?m)^foo$" } }
+        });
+        assert!(validate_strict_tool_schema(&compiler, "weather", &multiline_schema).is_err());
     }
 
     #[test]
