@@ -37,6 +37,9 @@ and mDNS records, see [native inference APIs](api.md).
   `HF_TOKEN_PATH`, `HF_HOME` — never `HF_HUB_CACHE` or `HF_ENDPOINT`);
   `TERM=dumb` (disables styling/animation); `TMPDIR` (fallback scratch,
   including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
+  `LD_PRELOAD`, `LD_LIBRARY_PATH` (`PATH` on Windows), `CUDA_HOME`, and
+  `CUDA_PATH` solely to locate `libnvJitLink` for export-time fat-cubin linking
+  ([core format](core-format-design.md));
   and on Unix, `HOME` solely as a home-directory fallback when the running UID
   has no system user-database entry (validated as a non-empty absolute path
   without `..` components; see
