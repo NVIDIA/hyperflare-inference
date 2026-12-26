@@ -2147,6 +2147,33 @@ fn device_reservation_range(
     Ok((start, res_end))
 }
 
+/// Maximum number of `snapshot_spans` ranges formatted inline in a
+/// below-floor retention diagnostic before summarizing the remainder.
+const MAX_FLOOR_DIAGNOSTIC_SPANS: usize = 4;
+
+fn format_snapshot_spans(allocation: &Allocation) -> Option<String> {
+    let spans = allocation.snapshot_spans.as_deref()?;
+    if spans.is_empty() {
+        return None;
+    }
+    let mut formatted: Vec<String> = spans
+        .iter()
+        .take(MAX_FLOOR_DIAGNOSTIC_SPANS)
+        .map(|&(offset, size)| {
+            let start = allocation.address.saturating_add(offset);
+            let end = start.saturating_add(size);
+            format!("{start:#x}..{end:#x}")
+        })
+        .collect();
+    if spans.len() > MAX_FLOOR_DIAGNOSTIC_SPANS {
+        formatted.push(format!(
+            "... ({} more)",
+            spans.len() - MAX_FLOOR_DIAGNOSTIC_SPANS
+        ));
+    }
+    Some(formatted.join(", "))
+}
+
 fn check_retained_allocation_bounds(
     allocation: &Allocation,
     device_address_floor: u64,
@@ -2154,14 +2181,26 @@ fn check_retained_allocation_bounds(
     device_window: Option<(u64, u64)>,
     reservation_granule: u64,
     adapter_va_bits: Option<u32>,
+    provenance: Option<(&Reachability, &[wire::Function])>,
 ) -> ExportResult<()> {
     if !allocation.preserve_address {
         return Ok(());
     }
     if allocation.memory == "device" && allocation.address < device_address_floor {
+        let mut details = vec![format!("nbytes {}", allocation.nbytes)];
+        if let Some(spans) = format_snapshot_spans(allocation) {
+            details.push(format!("snapshot_spans [{spans}]"));
+        }
+        let reached_from = provenance
+            .and_then(|(reach, functions)| reach.explain_reach(&allocation.name, functions))
+            .map(|chain| format!("; first reached from {chain}"))
+            .unwrap_or_default();
         return Err(invalid(format!(
-            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
-            allocation.name, allocation.address, device_address_floor
+            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x} ({}{reached_from})",
+            allocation.name,
+            allocation.address,
+            device_address_floor,
+            details.join(", "),
         )));
     }
     let portable_bits = crate::allocator::window_fits_portable_va(
@@ -4694,6 +4733,7 @@ pub(crate) fn capture_rank(
                     request.device_window,
                     request.granularity,
                     adapter_va_bits,
+                    Some((&reach, &output.index.ranks[0].functions)),
                 )?;
                 let file = format!("storage-{}.bin", output.allocations.len());
                 let (source, spans) = write_allocation(
@@ -7790,9 +7830,9 @@ mod tests {
             let scratch = scratch_group(&allocations).name.clone();
             let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
             reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
-            assert!(!reach.reached.contains(&scratch));
+            assert!(!reach.is_reached(&scratch));
             reach.pointer(0x7941_2bc0_0010)?;
-            assert_eq!(reach.reached.contains(&scratch), retained);
+            assert_eq!(reach.is_reached(&scratch), retained);
         }
         Ok(())
     }
@@ -8758,6 +8798,7 @@ mod tests {
             None,
             granule,
             Some(40),
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8766,6 +8807,7 @@ mod tests {
             1,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8778,6 +8820,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8787,6 +8830,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8795,6 +8839,7 @@ mod tests {
             4,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8810,6 +8855,7 @@ mod tests {
                     world,
                     window,
                     granule,
+                    None,
                     None,
                 )
                 .unwrap_err()
@@ -8829,6 +8875,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8837,6 +8884,7 @@ mod tests {
             16,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8848,6 +8896,7 @@ mod tests {
             high_window,
             granule,
             None,
+            None,
         )
         .is_ok());
         assert!(check_retained_allocation_bounds(
@@ -8856,6 +8905,7 @@ mod tests {
             1,
             high_window,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8869,6 +8919,7 @@ mod tests {
             low_window,
             granule,
             None,
+            None,
         )
         .is_err());
 
@@ -8879,6 +8930,7 @@ mod tests {
             1,
             None,
             granule,
+            None,
             None,
         )
         .unwrap_err()
@@ -8894,6 +8946,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_err());
         assert!(check_retained_allocation_bounds(
@@ -8902,6 +8955,7 @@ mod tests {
             8,
             None,
             granule,
+            None,
             None,
         )
         .is_ok());
@@ -8914,6 +8968,7 @@ mod tests {
             high_window,
             granule,
             Some(40),
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -8925,6 +8980,7 @@ mod tests {
             low_window,
             granule,
             Some(40),
+            None,
         )
         .is_ok());
 
@@ -8936,6 +8992,7 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .is_ok());
         let err = check_retained_allocation_bounds(
@@ -8945,10 +9002,12 @@ mod tests {
             None,
             granule,
             None,
+            None,
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("restorable address floor"), "{err}");
+        assert!(err.contains("nbytes 2097152"), "{err}");
 
         // Reservation rounding helper checks power-of-two granule and overflow.
         assert_eq!(
@@ -8957,5 +9016,110 @@ mod tests {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn device_address_floor_diagnostic_reports_size_spans_and_provenance() -> ExportResult<()> {
+        let mut low = allocation("external-0", 0x3_27c0_0000, 0x20_0000);
+        low.snapshot_spans = Some(vec![
+            (0x0, 0x1000),
+            (0x2000, 0x400),
+            (0x4000, 0x200),
+            (0x6000, 0x100),
+            (0x8000, 0x80),
+        ]);
+        let table = allocation("ptr-table", 0x50_0000_0000, 0x1000);
+        let mut relocatable = allocation("reloc-low", 0x3_2000_0000, 0x1000);
+        relocatable.preserve_address = false;
+        let mut host = allocation("host-low", 0x3_1000_0000, 0x1000);
+        host.memory = "mapped_host".into();
+
+        let mut reach = Reachability::new(
+            &[low.clone(), table.clone(), relocatable.clone(), host.clone()],
+            &[],
+            &[],
+            &[],
+        )?;
+        let kernel = Kernel {
+            function: 0,
+            module: "decode.cubin".into(),
+            arguments: vec![Argument {
+                size: 8,
+                relocations: vec![],
+                numeric: vec![],
+            }],
+        };
+        let functions = vec![wire::Function {
+            module: "decode.cubin".into(),
+            symbol: "decode_step".into(),
+            parameter_sizes: vec![8],
+            attributes: vec![],
+        }];
+        let node = wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                arguments: vec![wire::Blob {
+                    data: table.address.to_le_bytes().to_vec(),
+                    relocations: vec![],
+                }],
+                ..Default::default()
+            })),
+        };
+        reach.graph("decode_b1", &[node], &[kernel])?;
+        let mut table_bytes = vec![0u8; 32];
+        table_bytes[16..24].copy_from_slice(&(low.address + 0x40).to_le_bytes());
+        reach.contents(&table, 0, &table_bytes)?;
+
+        let floor = 0x40_0000_0000u64;
+        let granule = 2 << 20;
+        let check = |alloc: &Allocation, floor: u64| {
+            check_retained_allocation_bounds(
+                alloc,
+                floor,
+                1,
+                None,
+                granule,
+                None,
+                Some((&reach, &functions)),
+            )
+        };
+        check(&table, floor)?;
+        check(&relocatable, floor)?;
+        check(&host, floor)?;
+        check(&low, 0)?;
+
+        let message = check(&low, floor).unwrap_err().to_string();
+        assert!(
+            message.starts_with(
+                "retained device allocation \"external-0\" at 0x327c00000 is below the restorable address floor 0x4000000000"
+            ),
+            "unexpected message: {message}"
+        );
+        assert!(message.contains("nbytes 2097152"), "unexpected message: {message}");
+        assert!(
+            message.contains(
+                "snapshot_spans [0x327c00000..0x327c01000, 0x327c02000..0x327c02400, 0x327c04000..0x327c04200, 0x327c06000..0x327c06100, ... (1 more)]"
+            ),
+            "unexpected message: {message}"
+        );
+        assert!(
+            message.contains(
+                "first reached from allocation \"ptr-table\" offset 0x10 (0x327c00040) <- graph \"decode_b1\" node 0 kernel decode_step (decode.cubin), argument 0, offset 0x0 (0x5000000000)"
+            ),
+            "unexpected message: {message}"
+        );
+
+        let mut plain_low = low;
+        plain_low.snapshot_spans = None;
+        let plain_message = check(&plain_low, floor).unwrap_err().to_string();
+        assert!(
+            plain_message.contains("(nbytes 2097152; first reached from "),
+            "unexpected plain message: {plain_message}"
+        );
+        assert!(
+            !plain_message.contains("snapshot_spans"),
+            "unexpected snapshot_spans in plain message: {plain_message}"
+        );
+        Ok(())
     }
 }
