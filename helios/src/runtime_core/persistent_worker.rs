@@ -1578,6 +1578,24 @@ impl PersistentWorkerRuntime {
         result
     }
 
+    /// Exclude worker startup until synchronization and the copy both finish.
+    pub(super) fn with_copy_guard<T>(&self, copy: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::sync::TryLockError;
+
+        let guard = self.machine.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => {
+                invalid("cannot copy during a persistent worker transition")
+            }
+            TryLockError::Poisoned(_) => invalid("persistent worker lifecycle lock is poisoned"),
+        })?;
+        match guard.state() {
+            WorkerState::Idle | WorkerState::Stopped => copy(),
+            WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain => Err(
+                invalid("primary context copies require an idle or stopped persistent worker"),
+            ),
+        }
+    }
+
     /// Lock-free read of the worker lifecycle state.
     pub(super) fn state(&self) -> WorkerState {
         WorkerState::from_u8(self.atomic_state.load(Ordering::Acquire))
@@ -2998,6 +3016,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3051,6 +3071,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3091,6 +3113,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3243,7 +3267,23 @@ extern "C" __global__ void cluster_2cta(int* out) {
             );
 
             assert_eq!(owner.persistent_worker_state(), Some(WorkerState::Idle));
-            owner.start_persistent_worker().unwrap();
+            let full = owner.download("compute_state").unwrap();
+            owner.upload("compute_state", &full).unwrap();
+            // Startup takes the same mutex. It must stay locked throughout the copy.
+            owner
+                .with_copy_allocation("compute_state", |_| {
+                    let worker = owner.persistent_worker.as_ref().unwrap();
+                    assert!(matches!(
+                        worker.machine.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    assert!(owner.download("compute_state").is_err());
+                    assert!(owner.upload("compute_state", &full).is_err());
+                    Ok(())
+                })
+                .unwrap();
+
+            owner.persistent_worker_control().unwrap().start().unwrap();
             owner.start_persistent_worker().unwrap();
             assert_eq!(owner.persistent_worker_state(), Some(WorkerState::Running));
 
@@ -3260,10 +3300,18 @@ extern "C" __global__ void cluster_2cta(int* out) {
                 std::thread::yield_now();
             };
 
-            assert!(
-                owner.download("compute_state").is_err(),
-                "primary context download must refuse while persistent worker is running"
-            );
+            // Check the guard before risking a blocking synchronization on a spinning worker.
+            let worker = owner.persistent_worker.as_ref().unwrap();
+            assert!(worker.with_copy_guard(|| Ok(())).is_err());
+            for result in [
+                owner.download("compute_state").map(drop),
+                owner.upload("compute_state", &full),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Execution(ExecutionError::Manifest(_)))
+                ));
+            }
 
             let coop_idx = owner
                 .names
@@ -3525,6 +3573,8 @@ extern "C" __global__ void step_emit_completion(
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3546,6 +3596,8 @@ extern "C" __global__ void step_emit_completion(
                     ],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3568,6 +3620,8 @@ extern "C" __global__ void step_emit_completion(
                     ],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3887,6 +3941,8 @@ extern "C" __global__ void worker_ignore_stop(
                 arguments: vec![ptr_blob("worker_ctrl", 4), ptr_blob("worker_ctrl", 64)],
                 attributes: vec![],
                 cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
             })),
         }
         .encode_to_vec();
@@ -4008,6 +4064,7 @@ extern "C" __global__ void worker_ignore_stop(
             "expected ExecutionError::Drain on timeout, got {err:?}"
         );
         assert_eq!(timed_worker.state(), WorkerState::FailedDrain);
+        let copy = timed_worker.with_copy_guard(|| Ok(()));
         // Stop flag was written before polling timed out.
         let stop_val = unsafe { AtomicU32::from_ptr(ctrl_base as *mut u32).load(Ordering::Acquire) };
         assert_eq!(stop_val, 1);
@@ -4030,6 +4087,10 @@ extern "C" __global__ void worker_ignore_stop(
         }
         drop(timed_worker);
         drop(owner);
+        assert!(matches!(
+            copy,
+            Err(Error::Execution(ExecutionError::Manifest(_)))
+        ));
     }
 
     #[test]
@@ -4208,6 +4269,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -4258,6 +4321,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -4856,6 +4921,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                         }),
                     }],
                     cooperative_grid_policy: 0,
+                    reserve_sms: 0,
+                    min_compute_sms: 0,
                 })),
             }
             .encode_to_vec(),
@@ -5476,26 +5543,29 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                 relocations: vec![],
             }),
         };
-        let make_kernel = |grid_x: u32, slot: i32, policy: i32| {
-            wire::Node {
-                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
-                    function: 0,
-                    grid: vec![grid_x, 1, 1],
-                    block: vec![256, 1, 1],
-                    shared: one_block_smem,
-                    arguments: vec![
-                        ptr_blob("out", 0),
-                        wire::Blob {
-                            data: slot.to_le_bytes().to_vec(),
-                            relocations: vec![],
-                        },
-                    ],
-                    attributes: vec![coop_attr()],
-                    cooperative_grid_policy: policy,
-                })),
-            }
-            .encode_to_vec()
-        };
+        let make_kernel =
+            |grid_x: u32, slot: i32, policy: i32, reserve_sms: u32, min_compute_sms: u32| {
+                wire::Node {
+                    operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                        function: 0,
+                        grid: vec![grid_x, 1, 1],
+                        block: vec![256, 1, 1],
+                        shared: one_block_smem,
+                        arguments: vec![
+                            ptr_blob("out", 0),
+                            wire::Blob {
+                                data: slot.to_le_bytes().to_vec(),
+                                relocations: vec![],
+                            },
+                        ],
+                        attributes: vec![coop_attr()],
+                        cooperative_grid_policy: policy,
+                        reserve_sms,
+                        min_compute_sms,
+                    })),
+                }
+                .encode_to_vec()
+            };
 
         let mut fixed_oversized_records = Vec::new();
         encode_record(
@@ -5503,6 +5573,8 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                 total_sms as u32,
                 0,
                 wire::CooperativeGridPolicy::Fixed as i32,
+                0,
+                0,
             ),
             &mut fixed_oversized_records,
         );
@@ -5512,11 +5584,13 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                 total_sms as u32,
                 0,
                 wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+                0,
+                0,
             ),
             &mut mixed_records,
         );
         encode_record(
-            make_kernel(16, 1, wire::CooperativeGridPolicy::Fixed as i32),
+            make_kernel(16, 1, wire::CooperativeGridPolicy::Fixed as i32, 0, 0),
             &mut mixed_records,
         );
         encode_record(
@@ -5529,10 +5603,42 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
             &mut mixed_records,
         );
 
+        let mut reserved_records = Vec::new();
+        encode_record(
+            make_kernel(
+                total_sms as u32,
+                0,
+                wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+                4,
+                1,
+            ),
+            &mut reserved_records,
+        );
+        encode_record(
+            make_kernel(
+                total_sms as u32,
+                1,
+                wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+                0,
+                1,
+            ),
+            &mut reserved_records,
+        );
+        encode_record(
+            wire::Edge {
+                source: 0,
+                destination: 1,
+                data: vec![0; 8],
+            }
+            .encode_to_vec(),
+            &mut reserved_records,
+        );
+
         let mut blobs = HashMap::new();
         blobs.insert("fixed_coop.cubin".to_string(), cubin_bytes);
         blobs.insert("g_fixed_oversized".to_string(), fixed_oversized_records);
         blobs.insert("g_mixed".to_string(), mixed_records);
+        blobs.insert("g_reserved".to_string(), reserved_records);
         let files = TestFiles(blobs);
 
         let make_core =
@@ -5672,6 +5778,114 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
         assert_eq!(slot1, 16, "fixed cooperative kernel must retain exact captured grid");
         assert!(worker.close().drained);
         drop(mixed_owner);
+
+        // 5. Same-function cooperative kernels with reserve_sms=4 vs reserve_sms=0 clamp to
+        //    compute_sm_count - 4 and compute_sm_count respectively on a Green Context partition.
+        let reserved_core = make_core("g_reserved", 2, 1, 5, 0);
+        let phase_reserved =
+            crate::startup::StartupProgress::silent().phase("Reserved coop", None);
+        let mut reserved_owner =
+            unsafe { NativeResources::initialize_with_options(&reserved_core, 0, true).unwrap() };
+        unsafe {
+            reserved_owner.reserve(&reserved_core).unwrap();
+            reserved_owner.allocate(&reserved_core, &phase_reserved).unwrap();
+            reserved_owner
+                .load_payload(&files, &reserved_core, &phase_reserved, 1)
+                .unwrap();
+            reserved_owner
+                .prepare_kernels(&files, &reserved_core, &phase_reserved, None, true)
+                .unwrap();
+            reserved_owner
+                .prepare_graphs(&files, &reserved_core, &phase_reserved)
+                .unwrap();
+        }
+        let reserved_compute_sms = reserved_owner.green_partition.as_ref().unwrap().compute_sm_count;
+        assert_eq!(reserved_compute_sms, compute_sms);
+        let worker =
+            unsafe { crate::ReplayWorker::new(reserved_owner.graph_bundle(), 1).unwrap() };
+        worker.submit(0, 1).unwrap();
+        let result = worker
+            .poll(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let out_bytes = reserved_owner.download("out").unwrap();
+        let reserved_slot0 = i32::from_le_bytes(out_bytes[0..4].try_into().unwrap());
+        let reserved_slot1 = i32::from_le_bytes(out_bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            reserved_slot0,
+            (compute_sms - 4) as i32,
+            "reserve_sms=4 cooperative kernel must clamp to compute_sm_count - 4"
+        );
+        assert_eq!(
+            reserved_slot1, compute_sms as i32,
+            "reserve_sms=0 cooperative kernel must clamp to full compute_sm_count"
+        );
+        assert!(worker.close().drained);
+        drop(reserved_owner);
+
+        // 6. Per-node reserve_sms + max(1, min_compute_sms) exceeding compute_sm_count fails
+        //    closed both via preflight node scanning (graph.min_compute_sms == 0) and via
+        //    per-node validation in add_graph_node (graph.min_compute_sms == 1).
+        let mut tight_records = Vec::new();
+        encode_record(
+            make_kernel(
+                16,
+                0,
+                wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+                4,
+                compute_sms - 3,
+            ),
+            &mut tight_records,
+        );
+        let mut tight_blobs = files.0;
+        tight_blobs.insert("g_reserved_too_high".to_string(), tight_records);
+        let tight_files = TestFiles(tight_blobs);
+
+        let tight_scan_core = make_core("g_reserved_too_high", 1, 0, 0, 0);
+        let phase_scan = crate::startup::StartupProgress::silent().phase("Tight scan", None);
+        let mut scan_owner = unsafe {
+            NativeResources::initialize_with_options(&tight_scan_core, 0, true).unwrap()
+        };
+        let err_scan = unsafe {
+            scan_owner
+                .preflight_green_partition(&tight_files, &tight_scan_core, true)
+                .expect_err("node reserve_sms + min_compute_sms > compute_sms must fail preflight")
+        }
+        .to_string();
+        assert!(
+            err_scan.contains(&format!("min_compute_sms={}", compute_sms + 1)),
+            "unexpected preflight per-node SM rejection: {err_scan}"
+        );
+        drop(scan_owner);
+
+        let tight_node_core = make_core("g_reserved_too_high", 1, 0, 1, 1);
+        let mut node_owner = unsafe {
+            NativeResources::initialize_with_options(&tight_node_core, 0, true).unwrap()
+        };
+        unsafe {
+            node_owner.reserve(&tight_node_core).unwrap();
+            node_owner.allocate(&tight_node_core, &phase_scan).unwrap();
+            node_owner
+                .load_payload(&tight_files, &tight_node_core, &phase_scan, 1)
+                .unwrap();
+            node_owner
+                .prepare_kernels(&tight_files, &tight_node_core, &phase_scan, None, true)
+                .unwrap();
+        }
+        let err_node = unsafe {
+            node_owner
+                .prepare_graphs(&tight_files, &tight_node_core, &phase_scan)
+                .expect_err("add_graph_node must reject reserve_sms + min_compute_sms > partition SMs")
+        }
+        .to_string();
+        assert!(
+            err_node.contains("min_compute_sms=")
+                && err_node.contains("reserve_sms=4")
+                && err_node.contains("partition has"),
+            "unexpected add_graph_node per-node SM rejection: {err_node}"
+        );
+        drop(node_owner);
     }
 
     #[test]

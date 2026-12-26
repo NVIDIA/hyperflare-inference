@@ -2830,7 +2830,7 @@ fn session(
                 let _controllers_guard = agent.controllers_lock.lock().unwrap();
                 agent
                     .dir
-                    .apply_controllers(&record)
+                    .update_controllers(&record)
                     .map(|set| json!({"revision": set.revision}).to_string().into_bytes())
             }
             frame::HAVE => {
@@ -3020,7 +3020,8 @@ fn pair(
     request: &Value,
 ) -> Result<Vec<u8>, Failure> {
     let _controllers_guard = agent.controllers_lock.lock().unwrap();
-    if agent.dir.controllers()?.is_some() {
+    let mut state = agent.dir.lock_state()?;
+    if state.controllers()?.is_some() {
         return Err("this node is paired; add controllers with `flare orbit controllers add` or run `flare agent reset` on it".into());
     }
     let record: Signed = serde_json::from_value(request["controllers"].clone())
@@ -3034,15 +3035,15 @@ fn pair(
         "fingerprint": agent.key.public().fingerprint(),
     });
     let hash = *session.handshake_hash();
-    match (agent.dir.join_code()?, request["proof"].as_str()) {
+    match (state.join_code()?, request["proof"].as_str()) {
         (Some(code), Some(proof)) => {
             let expected = hmac_sha256(&code.key, &[b"controller".as_slice(), &hash].concat());
             if !super::constant_time_equal(&super::unhex(proof)?, &expected) {
                 return Err("join code proof rejected".into());
             }
-            let set = agent.dir.apply_controllers(&record)?;
-            agent.dir.consume_join_code()?;
-            agent.dir.clear_accept_first()?;
+            let set = state.apply_controllers(&record)?;
+            state.consume_join_code()?;
+            state.clear_accept_first()?;
             reply["proof"] = hex(&hmac_sha256(
                 &code.key,
                 &[b"node".as_slice(), &hash].concat(),
@@ -3051,10 +3052,10 @@ fn pair(
             reply["revision"] = set.revision.into();
         }
         (Some(_), None) => return Err("this node requires its join code".into()),
-        (None, _) if agent.dir.accept_first() => {
-            let set = agent.dir.apply_controllers(&record)?;
-            agent.dir.clear_accept_first()?;
-            agent.dir.consume_join_code()?;
+        (None, _) if state.accept_first() => {
+            let set = state.apply_controllers(&record)?;
+            state.clear_accept_first()?;
+            state.consume_join_code()?;
             reply["revision"] = set.revision.into();
         }
         (None, _) => {
@@ -4932,46 +4933,13 @@ fn core_file_size(path: &Path) -> Result<u64, Failure> {
 
 /// Reject wildcard, flag-like, malformed, or zero-port rendezvous addresses before invoking `flare run`.
 fn validate_grant_rendezvous(address: &str) -> Result<(), Failure> {
-    let Some((host, port_str)) = address.rsplit_once(':') else {
-        return Err("grant rendezvous lacks a port".into());
-    };
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return Err(format!("grant rendezvous host {host:?} is invalid").into());
+    match super::grant::parse_rendezvous_address(address)? {
+        super::grant::RendezvousAddress::Wildcard { .. } => Err(format!(
+            "grant rendezvous address {address:?} must specify a concrete IP, not a wildcard"
+        )
+        .into()),
+        super::grant::RendezvousAddress::Concrete => Ok(()),
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("grant rendezvous port {port_str:?} is invalid"))?;
-    if port == 0 {
-        return Err("grant rendezvous port must be non-zero".into());
-    }
-    let unbracketed = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if inner.is_empty() {
-            return Err(format!("grant rendezvous host {host:?} is invalid").into());
-        }
-        inner
-    } else if host.contains(':') || host.contains('[') || host.contains(']') {
-        return Err(format!("grant rendezvous host {host:?} is invalid").into());
-    } else {
-        host
-    };
-    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
-        let is_wildcard = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_unspecified(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
-            }
-        };
-        if is_wildcard {
-            return Err(format!(
-                "grant rendezvous address {address:?} must specify a concrete IP, not a wildcard"
-            )
-            .into());
-        }
-    }
-    Ok(())
 }
 
 fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
@@ -6608,8 +6576,9 @@ fn prepare_pairing(
         return Err("--accept-first and --join-code cannot be used together".into());
     }
     if accept_first {
-        dir.consume_join_code()?;
-        dir.set_accept_first()?;
+        let mut state = dir.lock_state()?;
+        state.consume_join_code()?;
+        state.set_accept_first()?;
         Ok(None)
     } else {
         let code = match join_code {
@@ -6619,8 +6588,9 @@ fn prepare_pairing(
         if code.len() < 16 {
             return Err("a join code needs at least 16 characters".into());
         }
-        dir.clear_accept_first()?;
-        dir.set_join_code(&code, 24 * 3600)?;
+        let mut state = dir.lock_state()?;
+        state.clear_accept_first()?;
+        state.set_join_code(&code, 24 * 3600)?;
         Ok(Some(code))
     }
 }
@@ -13998,20 +13968,33 @@ exit 0
             "0.0.0.0:29800",
             "[::]:29800",
             "[::ffff:0.0.0.0]:29800",
+            "[::%0]:30000",
+            "[::%7]:30000",
+            "[::ffff:0.0.0.0%7]:30000",
             "10.0.0.1:0",
             "host:0",
+            "node0:+29800",
+            "[fd00::1]:+30000",
+            "[node0]:29800",
+            "[fe80::1%eth0]:30000",
             "-flag:29800",
             ":29800",
             "10.0.0.1",
             "fe80::1:29800",
             "10.0.0.1 :29800",
+            "node\n0:29800",
         ] {
             assert!(
                 validate_grant_rendezvous(bad).is_err(),
                 "expected rejection for {bad:?}"
             );
         }
-        for good in ["10.0.0.1:29800", "[fd00::1]:29800", "spark-0:29800"] {
+        for good in [
+            "10.0.0.1:29800",
+            "[fd00::1]:29800",
+            "[fe80::1%7]:29800",
+            "spark-0:29800",
+        ] {
             assert!(
                 validate_grant_rendezvous(good).is_ok(),
                 "expected acceptance for {good:?}"

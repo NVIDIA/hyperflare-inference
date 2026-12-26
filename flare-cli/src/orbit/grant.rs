@@ -119,7 +119,8 @@ pub struct Grant {
     #[serde(rename = "package")]
     pub core: Core,
     pub members: Vec<Member>,
-    /// Rank zero's rendezvous address as peers reach it, `IP:PORT`.
+    /// Rank zero's rendezvous address as peers reach it (`HOST:PORT`, `[IPv6]:PORT`, or
+    /// `[fe80::1%SCOPE]:PORT` with a numeric scope ID).
     pub rendezvous: String,
     /// Serving options every rank loads with.
     pub serving: Vec<String>,
@@ -183,14 +184,84 @@ impl Grant {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RendezvousAddress {
+    Concrete,
+    Wildcard { port: u16 },
+}
+
+/// Validate a `HOST:PORT` rendezvous address and classify whether its host is a wildcard.
+///
+/// Rejects missing, zero, or non-digit ports; empty, leading-`-`, whitespace, or control-character
+/// hosts; unbracketed IPv6; malformed brackets; non-IPv6 bracketed hosts; non-numeric or
+/// out-of-range `%zone` scopes; and zoned wildcard addresses.
+pub(crate) fn parse_rendezvous_address(address: &str) -> Result<RendezvousAddress, Failure> {
+    let (host, port_str) = address
+        .rsplit_once(':')
+        .ok_or("rendezvous requires HOST:PORT")?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("rendezvous port must be a valid TCP port".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "rendezvous port must be a valid TCP port")?;
+    if port == 0 {
+        return Err("rendezvous port must be nonzero".into());
+    }
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("rendezvous host is invalid".into());
+    }
+    let wildcard = if host.starts_with('[') || host.ends_with(']') {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid bracketed rendezvous host")?;
+        let (ip, has_zone) = match inner.split_once('%') {
+            Some((_, zone))
+                if zone.is_empty()
+                    || !zone.bytes().all(|b| b.is_ascii_digit())
+                    || zone.parse::<u32>().is_err() =>
+            {
+                return Err("invalid bracketed rendezvous host".into());
+            }
+            Some((ip, _)) => (ip, true),
+            None => (inner, false),
+        };
+        let v6: std::net::Ipv6Addr = ip
+            .parse()
+            .map_err(|_| "invalid bracketed rendezvous host")?;
+        let wildcard =
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified());
+        if wildcard && has_zone {
+            return Err("wildcard rendezvous host must not include a zone".into());
+        }
+        wildcard
+    } else {
+        if host.contains(['[', ']', ':']) {
+            return Err("invalid rendezvous host; IPv6 addresses must be bracketed".into());
+        }
+        host.parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|v4| v4.is_unspecified())
+    };
+    Ok(if wildcard {
+        RendezvousAddress::Wildcard { port }
+    } else {
+        RendezvousAddress::Concrete
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerKey {
     pub name: String,
     pub public_key: String,
 }
 
-/// The set of controllers a node obeys, at a revision. Revision 1 is created by pairing; each
-/// later revision is signed by a key present in the revision before it.
+/// The controllers a node obeys. Pairing adopts the orbit's revision; each update must be
+/// signed by a member of the stored set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerSet {
     pub revision: u64,
@@ -198,6 +269,14 @@ pub struct ControllerSet {
 }
 
 impl ControllerSet {
+    pub(super) fn validate_revision(&self) -> Result<(), Failure> {
+        match self.revision {
+            0 => Err("controller set revision must be at least 1".into()),
+            u64::MAX => Err("controller set revision must be less than u64::MAX".into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn contains(&self, key: &PublicKey) -> bool {
         let hex = key.to_hex();
         self.keys.iter().any(|k| k.public_key == hex)
@@ -221,6 +300,7 @@ pub fn verify_controller_set(
         None => record.verify(|_| true)?,
         Some(stored) => record.verify(|signer| stored.contains(signer))?,
     };
+    set.validate_revision()?;
     if set.keys.is_empty() {
         return Err("a controller set must list at least one key".into());
     }
@@ -358,6 +438,37 @@ mod tests {
                 .member(&Key::from_seed(&[3; 32]).unwrap().public())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn controller_revisions_exclude_unpaired_and_exhausted_values() {
+        let signer = Key::from_seed(&[1; 32]).unwrap();
+        let set = |revision| ControllerSet {
+            revision,
+            keys: vec![ControllerKey {
+                name: "controller".into(),
+                public_key: signer.public().to_hex(),
+            }],
+        };
+        for revision in [1, 3, u64::MAX - 1] {
+            let first = set(revision);
+            let record = Signed::sign(&signer, &first).unwrap();
+            assert_eq!(verify_controller_set(&record, None).unwrap(), first);
+        }
+        let stored = set(1);
+        for (revision, message) in [
+            (0, "controller set revision must be at least 1"),
+            (
+                u64::MAX,
+                "controller set revision must be less than u64::MAX",
+            ),
+        ] {
+            let record = Signed::sign(&signer, &set(revision)).unwrap();
+            for previous in [None, Some(&stored)] {
+                let error = verify_controller_set(&record, previous).unwrap_err();
+                assert_eq!(error.to_string(), message);
+            }
+        }
     }
 
     #[test]

@@ -647,11 +647,18 @@ admission plan, the runtime performs demand-driven checkpoint page migration
 across local, threaded, and socket-coordinated ranks without mutating VRAM on
 failed admissions: unrelated idle checkpoints demote device pages to host RAM
 (propagating descendant recency and reuse protection upward so shared
-system-prompt roots demote last), and decode-bound prefix hits
+system-prompt roots demote last, first compacting lossless role-preserving
+host-snapshot ancestors on snapshot-aliased cores and then evicting a bounded
+batch of strictly colder quiescent host-tier leaf checkpoints when unaliased
+free host pages run short without displacing a candidate's own hottest
+descendant), and decode-bound prefix hits
 (`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
 VRAM and refresh the admission plan in place while reserving device pages for
 new prompt tail and Selene inbound pages; a background demotion also restores
-free device pages when fewer than 10 percent remain. Local, threaded, and
+free device pages when fewer than 10 percent remain. On shared read-only
+host-VMM topologies (`has_shared_host_kv()`), writable page-pressure eviction
+and snapshot quoting filter victims below `device_pages` on both
+snapshot-aliased and pure paged-KV cores. Local, threaded, and
 socket-coordinated multi-host ranks copy pages on a per-rank lowest-priority
 copy stream (`KvMigrationWorker`) that overlaps graph execution, gated by the
 shared `CopyEngineGate`
@@ -742,10 +749,14 @@ exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
 `min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
-with a zero `max_cluster_size` (including legacy cores), it scans recorded
-regular cluster dimensions (attribute 4). SM bounds apply to the compute
-partition, or to the physical device for unpartitioned loads. Structured splits
-must also satisfy the required co-scheduled alignment.
+with zero `max_cluster_size` or zero `min_compute_sms` (including legacy cores),
+it scans recorded kernel node records, folding per-node SM requirements
+(`reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0`, or
+`min_compute_sms` otherwise) into `min_compute_sms` and (when `max_cluster_size`
+is zero) extracting recorded regular cluster dimensions (attribute 4). Graph and
+per-node SM bounds apply to the compute partition, or to the physical device for
+unpartitioned loads. Structured splits must also satisfy the required
+co-scheduled alignment.
 
 On a count-based compute partition, a regular cluster wider than the reported
 alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)
@@ -758,13 +769,17 @@ load. If setting a kernel-node attribute or instantiating a partitioned graph re
 `CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
 partition geometry. This status does not trigger an occupancy retry.
 
-Cooperative grid capacity in CTAs is `blocks_per_sm * available_sms`. For a
+Cooperative grid capacity in CTAs is `blocks_per_sm * usable_sms`, where
+`usable_sms = available_sms - kernel.reserve_sms` (`reserve_sms > 0` is valid
+only on cooperative kernels and excludes the node from direct launch). Every
+kernel node must satisfy `available_sms >= reserve_sms + max(1, min_compute_sms)`
+when `reserve_sms > 0`, or `available_sms >= min_compute_sms` otherwise. For a
 clustered cooperative node on a count-based compute partition, capacity is the
-lesser of that bound and `active_clusters * regular_cluster_size`. Helios
-resolves cooperative residency proactively on both partitioned and unpartitioned
-loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than waiting for
-deferred instantiation errors). `FIXED` preserves the captured grid (for
-example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
+lesser of `blocks_per_sm * usable_sms` and `active_clusters * regular_cluster_size`.
+Helios resolves cooperative residency proactively on both partitioned and
+unpartitioned loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than
+waiting for deferred instantiation errors). `FIXED` preserves the captured grid
+(for example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
 capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`. `CLAMP_LARGEST_AXIS` and
 legacy `UNSPECIFIED` reduce only the largest axis; when a regular (or
 compile-time required) cluster dimension applies, Helios validates recorded
@@ -792,9 +807,36 @@ stays within the cap. Reads cover complete 4 KiB blocks (accepting a partial
 final block that covers the requested payload) and write only declared bytes.
 
 Each rank uploads device chunks asynchronously on its own CUDA stream with
-completion events guarding staging reuse. Host-resident `MappedHost` spans whose
-file and destination offsets share 4 KiB alignment read directly into mapped
-host memory via `O_DIRECT` without CUDA staging; unaligned edges,
+completion events guarding staging reuse. When a rank's `DeviceLoadPlan`
+includes at least one chunk eligible for device bounce staging, `Staging`
+allocates one temporary per-rank device bounce buffer sized to the maximum
+bounce span required across eligible chunks (at most `chunk_bytes`, capped at
+`8 MiB` per rank), falling back to direct host-to-device 2D copies on
+`CUDA_ERROR_OUT_OF_MEMORY` and releasing the bounce buffer only after
+`cuStreamSynchronize` succeeds. On discrete GPUs, any chunk containing a
+narrow (`< 256 B`) 2D or 3D `StridedInitializer` field targeting
+`Memory::Device` is eligible: chunks whose device payload covers at least half
+of `chunk.nbytes`—or whose per-field sparse host-to-device upload total would
+meet or exceed `chunk.nbytes`—upload contiguously into the device bounce
+buffer and scatter every `Memory::Device` field in the chunk on the upload
+stream via device-to-device `cuMemcpyAsync` / `cuMemcpy2DAsync_v2`; sparser
+narrow chunks bounce only narrow 2D/3D fields while keeping wider fields on
+direct host-to-device copies. On unified-memory GPUs
+(`NativeResources::is_unified()`), eligibility is decided at chunk scope: only
+dense chunks (`device_bytes * 2 >= chunk.nbytes`) containing at least one
+narrow `< 256 B` 2D/3D `Memory::Device` field whose width avoids the fast
+direct host-to-device path (`nbytes != 64 && nbytes % 128 != 0`) qualify for
+whole-chunk bounce, uploading the chunk contiguously into the bounce buffer
+and scattering every `Memory::Device` field in that chunk (including wide or
+64/128-byte sibling fields) from device memory. Sparse chunks and chunks
+without an eligible narrow field stay on direct host-to-device copies, and no
+bounce buffer is allocated when no chunk qualifies. When a bounce buffer is
+allocated on unified memory, it draws from the same physical DRAM pool as
+pinned host staging and is deducted from the per-rank staging budget when
+sizing host staging slots (omitting the bounce allocation if one host slot
+plus the bounce buffer would exceed the per-rank budget). Host-resident
+`MappedHost` spans whose file and destination offsets share 4 KiB alignment
+read directly into mapped host memory via `O_DIRECT` without CUDA staging; unaligned edges,
 alignment-mismatched spans, and strided initializers read through per-worker
 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
 `cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and

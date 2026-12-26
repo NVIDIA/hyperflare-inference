@@ -37,8 +37,14 @@ impl RequestScheduler {
 
     /// Retire cache entries for mandatory execution resources and queue notices
     /// when tracking is enabled.
+    ///
+    /// Filters tail pages against `writable_page_limit()`; snapshot-aliased
+    /// page-pressure paths route through `evict_for_pressure_cached`, which
+    /// additionally clamps `snapshot_pages` alias spans to `< writable_page_limit()`.
     pub(super) fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
-        let report = self.cache.evict(target);
+        let report = self
+            .cache
+            .evict_within_page_limit(target, self.writable_page_limit() as u32);
         self.record_evictions(&report);
         report
     }
@@ -131,6 +137,35 @@ impl RequestScheduler {
                     heir,
                 });
             }
+        }
+    }
+
+    /// Partitions offered compaction lineage on `child` when `key` is split back
+    /// out as `ancestor`, moving shallower compacted ancestors onto `ancestor`
+    /// and removing `key` itself.
+    pub(super) fn partition_compacted_ancestors_on_split(
+        &mut self,
+        child: CheckpointId,
+        ancestor: CheckpointId,
+        key: PrefixKey,
+    ) {
+        let Some(keys) = self.compacted_ancestors.get_mut(&child) else {
+            return;
+        };
+        let mut moved = Vec::new();
+        keys.retain(|&candidate| {
+            if candidate.consumed_tokens < key.consumed_tokens {
+                moved.push(candidate);
+                false
+            } else {
+                candidate != key
+            }
+        });
+        if keys.is_empty() {
+            self.compacted_ancestors.remove(&child);
+        }
+        if !moved.is_empty() {
+            self.compacted_ancestors.insert(ancestor, moved);
         }
     }
 

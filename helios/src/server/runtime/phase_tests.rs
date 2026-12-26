@@ -2407,6 +2407,7 @@ fn fatal_broadcast_preserves_first_failure_and_reaches_pending_and_ingress() {
 struct FakeStore {
     copies: std::collections::HashSet<crate::cache::PrefixKey>,
     hit: Option<flare_selene::HostHit>,
+    row_hit: Option<flare_selene::HostHit>,
     pool_hit: Option<flare_selene::HostHit>,
     reject_fetch: bool,
     max_inbound: Option<usize>,
@@ -2460,6 +2461,7 @@ impl FakeStore {
     fn new(hit: Option<flare_selene::HostHit>) -> Self {
         Self {
             hit,
+            row_hit: None,
             pool_hit: None,
             copies: Default::default(),
             reject_fetch: false,
@@ -2602,6 +2604,15 @@ impl flare_selene::HostStore for FakeStore {
                 && hit.consumed_tokens > resident
                 && hit.consumed_tokens <= history.token_count()
                 && hit.consumed_tokens < before
+        })
+    }
+    fn lookup_row(
+        &mut self,
+        history: &dyn flare_selene::History,
+        key: crate::cache::PrefixKey,
+    ) -> Option<flare_selene::HostHit> {
+        self.row_hit.clone().filter(|hit| {
+            hit.key == key && history.key_at(key.consumed_tokens) == Some(key)
         })
     }
     fn store(
@@ -8589,6 +8600,7 @@ fn unpinned_checkpoint(
                 key,
                 consumed_tokens: end as u64,
                 pages,
+                split_child: None,
             }),
         )
         .unwrap();
@@ -8752,6 +8764,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
                 key,
                 consumed_tokens: 64,
                 pages: 1,
+                split_child: None,
             }),
         )
         .unwrap();
@@ -22729,4 +22742,296 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
     assert_eq!(report.evicted_pages, 1);
     assert_eq!(report.remaining_checkpoints, 1);
     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+}
+
+#[test]
+fn admit_with_host_store_prefers_zero_copy_gpu_cache_split_for_compacted_ancestor() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.limits.snapshots = 2;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 40_000_000);
+
+    // Seed GPU checkpoints A (64 tokens, page 0) -> B (128 tokens, page 1), then seed an
+    // unrelated checkpoint C so snapshot pressure compacts A into B while keeping both of
+    // B's KV pages resident on GPU.
+    let a = unpinned_checkpoint(&mut worker, 7, 64);
+    let b = unpinned_checkpoint(&mut worker, 7, 128);
+    let a_key = worker.scheduler.cache().checkpoint(a).unwrap().prefix();
+    let b_pages_before = worker.scheduler.cache().page_chain(b).unwrap();
+    assert_eq!(b_pages_before.len(), 2);
+
+    let _c = unpinned_checkpoint(&mut worker, 99, 64);
+    assert!(worker.scheduler.cache().checkpoint(a).is_err());
+    assert_eq!(worker.scheduler.cache().page_chain(b).unwrap(), b_pages_before);
+
+    // A diverging branch shares A's 64-token prefix and diverges past token 64.
+    let mut branch_tokens = vec![7u32; 64];
+    branch_tokens.extend(std::iter::repeat_n(500u32, 64));
+    let (incoming, _gen, mut bulk_hit) = incoming_with_hit(&fixture, branch_tokens, 4, 64);
+    assert_eq!(bulk_hit.key, a_key);
+    assert_eq!(bulk_hit.pages, 1);
+    bulk_hit.estimated_seconds = 0.010;
+
+    let mut row_hit = bulk_hit.clone();
+    row_hit.resident_tokens = 64;
+    row_hit.pages = 0;
+    row_hit.bytes = 128;
+    row_hit.estimated_seconds = 0.001;
+    row_hit.chain.resident_tokens = 64;
+    row_hit.chain.pages = 0;
+    row_hit.chain.skip_pages = 1;
+
+    let mut store = FakeStore::new(Some(bulk_hit));
+    store.row_hit = Some(row_hit);
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    // Must have chosen the row-only GPU cache split (`pages == 0`, empty ticket.pages)
+    // instead of the bulk 1-page host restore!
+    let fetched = &fake_store(&mut worker).fetched;
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].0.pages, 0);
+    assert!(fetched[0].1.pages.is_empty());
+    assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().pin_count(), 1);
+
+    // Completing the row-only fetch via `StoreEvent::Fetched` splits A back out
+    // of B using B's exact original page 0 and leaves `host_restore_ns` unset so
+    // row-only bytes do not underprice full-tail restore if B is later evicted.
+    let fs = fake_store(&mut worker);
+    fs.store_outcomes
+        .push_back(flare_selene::StoreOutcome::Unprofitable);
+    fs.events.push_back(flare_selene::StoreEvent::Fetched {
+        key: a_key,
+        result: Ok(128),
+    });
+    assert!(worker.service_store().unwrap());
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_a = live.prefix().unwrap();
+    assert_eq!(
+        worker.scheduler.cache().page_chain(new_a).unwrap(),
+        vec![b_pages_before[0]]
+    );
+    assert_eq!(worker.scheduler.cache().checkpoint(new_a).unwrap().host_restore_ns(), None);
+    assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().parent(), Some(new_a));
+    assert_eq!(worker.scheduler.cache().page_chain(b).unwrap(), b_pages_before);
+}
+
+#[test]
+fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and_protect_hot_descendant() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+
+    struct ImmediateMigrationExecutor {
+        manifest: ExecutionManifest,
+        started: Vec<(Vec<(crate::cache::PageId, crate::cache::PageId)>, OffloadPriority)>,
+    }
+    impl RuntimeExecutor for ImmediateMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(100))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            priority: OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            self.started.push((pairs.to_vec(), priority));
+            Ok(KvMigrationStart::Completed)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            Ok(None)
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.snapshots = 8;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    // 8 total pages: [0..4) device VRAM, [4..8) writable host VMM (`!shared_host_kv`).
+    worker.scheduler.set_device_pages(4);
+    let mut exec = ImmediateMigrationExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        started: Vec::new(),
+    };
+
+    let mut fence = 1u64;
+    let publish_prompt =
+        |worker: &mut Worker<'_>, fence: &mut u64, prompt: Vec<u32>| -> crate::cache::CheckpointId {
+            let h = worker
+                .scheduler
+                .admit(RequestSpec {
+                    prompt,
+                    message_boundaries: vec![],
+                    conditioning: vec![],
+                    max_new_tokens: 0,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    prefill_only: true,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
+                })
+                .unwrap();
+            while let Some(plan) = worker.scheduler.plan() {
+                let f = Fence(*fence);
+                *fence += 1;
+                worker.scheduler.commit(&plan, f).unwrap();
+                match plan.kind {
+                    GraphKind::Init
+                    | GraphKind::Restore
+                    | GraphKind::Snapshot
+                    | GraphKind::Prefill => {
+                        let recs = completion(worker, &plan, f.0, None).records;
+                        worker
+                            .scheduler
+                            .complete(f, &recs, Default::default())
+                            .unwrap();
+                    }
+                    other => panic!("unexpected graph kind {other:?}"),
+                }
+            }
+            worker.scheduler.finish(h).unwrap().unwrap()
+        };
+
+    // Fill host VMM [4..8) with two cold 2-page checkpoints.
+    let host_cold_1 = publish_prompt(&mut worker, &mut fence, vec![11; 128]);
+    let d1 = worker.scheduler.begin_device_demotion(2).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(d1).unwrap();
+    let host_cold_2 = publish_prompt(&mut worker, &mut fence, vec![12; 128]);
+    let d2 = worker.scheduler.begin_device_demotion(2).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(d2).unwrap();
+
+    // Fill device VRAM [0..4) with two warmer 2-page checkpoints (0 free device, 0 free host).
+    let dev_warm_1 = publish_prompt(&mut worker, &mut fence, vec![21; 128]);
+    let _dev_warm_2 = publish_prompt(&mut worker, &mut fence, vec![22; 128]);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert_eq!(worker.scheduler.stats().free_host_pages, 0);
+
+    // 1. Proactive demotion must NOT stall or latch exhausted when host VMM is full of strictly
+    //    colder checkpoints; it evicts host_cold_1 and demotes dev_warm_1 into host VMM.
+    assert!(worker.maybe_start_proactive_demotion(&mut exec).unwrap());
+    assert!(!worker.proactive_demotion_exhausted);
+    assert_eq!(exec.started.len(), 1);
+    assert_eq!(exec.started[0].1, OffloadPriority::Background);
+    assert!(worker.scheduler.cache().checkpoint(host_cold_1).is_err());
+    assert!(worker.scheduler.cache().checkpoint(dev_warm_1).is_ok());
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+
+    // 2. Urgent admission demotion with host VMM full of strictly colder `host_cold_2` evicts
+    //    `host_cold_2`, demotes device pages, and admits a fresh 2-page request into device VRAM.
+    let _dev_fill = publish_prompt(&mut worker, &mut fence, vec![23; 64]);
+    let d_fill = worker.scheduler.begin_device_demotion(1).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(d_fill).unwrap();
+    let _dev_fill_2 = publish_prompt(&mut worker, &mut fence, vec![24; 64]);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert_eq!(worker.scheduler.stats().free_host_pages, 0);
+
+    let (incoming, _gen) = fixture.incoming(vec![99; 127], 1);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(fence);
+        fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        match plan.kind {
+            GraphKind::Init | GraphKind::Restore => {
+                let recs = completion(&worker, &plan, f.0, None).records;
+                worker.scheduler.complete(f, &recs, Default::default()).unwrap();
+            }
+            GraphKind::Prefill => {
+                let lane = &plan.lanes[0];
+                let end = lane.start_position + lane.tokens as u64;
+                let out_tok = (end == 127).then_some(5);
+                let recs = completion(&worker, &plan, f.0, out_tok).records;
+                for out in worker.scheduler.complete(f, &recs, Default::default()).unwrap() {
+                    worker.scheduler.published_output(out.request, f).unwrap();
+                }
+                if out_tok.is_some() {
+                    break;
+                }
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        }
+    }
+    let live = worker.scheduler.request(handle).unwrap();
+    let pages: Vec<_> = live.pages().collect();
+    assert_eq!(pages.len(), 2);
+    assert!(
+        pages.iter().all(|p| p.0 < 4),
+        "fresh request must allocate device VRAM via host-full urgent demotion: {pages:?}"
+    );
+    assert!(worker.scheduler.cache().checkpoint(host_cold_2).is_err());
+    worker.scheduler.cancel(handle).unwrap();
+    drop(worker);
+
+    // 3. Idle proactive demotion must NEVER self-cannibalize a device ancestor's own latest
+    //    host-tier descendant in a single multi-turn conversation.
+    fixture.config.limits.max_sequence_tokens = 512;
+    let (_tx2, rx2) = mpsc::channel();
+    let mut worker2 = fixture.worker(rx2);
+    worker2.scheduler.set_device_pages(4);
+    exec.started.clear();
+    let mut fence2 = 1u64;
+    let parent_turn = publish_prompt(&mut worker2, &mut fence2, vec![77u32; 256]);
+    let mut turn2_prompt = vec![77u32; 256];
+    turn2_prompt.extend(vec![88u32; 256]);
+    let child_turn = publish_prompt(&mut worker2, &mut fence2, turn2_prompt);
+    assert_eq!(worker2.scheduler.free_device_page_count(), 0);
+    assert_eq!(worker2.scheduler.stats().free_host_pages, 0);
+    assert!(worker2.scheduler.checkpoint_has_ancestor(child_turn, parent_turn));
+
+    assert!(
+        !worker2.maybe_start_proactive_demotion(&mut exec).unwrap(),
+        "idle proactive demotion must not destroy parent's own latest host-tier turn"
+    );
+    assert!(worker2.proactive_demotion_exhausted);
+    assert!(exec.started.is_empty());
+    assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
+    assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
 }
