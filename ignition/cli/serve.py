@@ -1449,6 +1449,7 @@ def join(args) -> int:
             world=args.ranks,
             config=args.config,
             checkpoint_token_file=getattr(args, "checkpoint_token_file", None),
+            local_checkpoint=getattr(args, "local_checkpoint", None),
             progress=progress,
         )
     try:
@@ -1457,9 +1458,17 @@ def join(args) -> int:
         control.close()
         executor.close()
         raise
-    serve_peer(control, executor, args.rank, args.ranks, hub_cache=hub_cache, progress=progress,
-               export_staging=configuration.directory("export_staging"), identity=identity,
-               core_cache=configuration.directory("core_cache"),
-               kernel_cache=configuration.directory("kernel_cache"),
-               checkpoint_token_file=token_file)
+    peer_kwargs = dict(
+        hub_cache=hub_cache,
+        progress=progress,
+        export_staging=configuration.directory("export_staging"),
+        identity=identity,
+        core_cache=configuration.directory("core_cache"),
+        kernel_cache=configuration.directory("kernel_cache"),
+        checkpoint_token_file=token_file,
+    )
+    local_checkpoint = getattr(args, "local_checkpoint", None)
+    if local_checkpoint is not None:
+        peer_kwargs["local_checkpoint"] = local_checkpoint
+    serve_peer(control, executor, args.rank, args.ranks, **peer_kwargs)
     return 0

@@ -66,6 +66,10 @@ the source core's weight semantics, tensor-parallel size, and GPU architecture,
 and invokes `Recipe.rebuild(importer, plan, ...)` to export a new signed core
 without reading the original checkpoint.
 
+`ignition join --local-checkpoint [require|prefer]` lets a peer read verified
+`.safetensors` shards from a pinned Hub commit in its local `hub_cache`.
+Without the flag, the peer reads checkpoint ranges from rank zero.
+
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
 - Serving & diagnostics: `run`, `plan`, `download`, `inspect`, `doctor`, `parallax`
