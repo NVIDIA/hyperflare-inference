@@ -258,7 +258,21 @@ the stream's capture frontier holds that kernel's `CUgraphNode`) to record
 per-`CUgraphNode` SM bindings instead of reading private tracker thread-locals. Undeclared
 cooperative Triton kernels (such as Inductor reductions with compiled-in
 `RSPLIT`) default to `"fixed"` and occupancy-derived full-grid
-`min_compute_sms` so non-clampable kernels fail closed.
+`min_compute_sms` so non-clampable kernels fail closed; if an undeclared kernel
+records `min_compute_sms` above `active_sm_cap(device)` during graph capture,
+`static_triton.py` also emits a `RuntimeWarning`. To keep Inductor cooperative
+reductions within active export SM budgets (such as GPU KV-codec Green Context
+reservations), [`ignition/runtime_patches/cooperative_reductions.py`](../ignition/runtime_patches/cooperative_reductions.py)
+clamps Inductor's CUDA `DeviceProperties.create` SM count and cooperative
+`RSPLIT` sizing through `effective_device_sm_count`, and keys Inductor's
+`FxGraphHashDetails` (used by `FxGraphCache` and `AOTAutogradCache`) on active
+SM caps. Standalone forward caching (`ignition/preparation/compilation.py`)
+resolves the forward's single CUDA target device for hardware signatures, SM
+budgets, and reload binding; tensor-parallel artifact sharing
+(`ignition/preparation/aot.py`, `ignition/preparation/compile_pool.py`) resolves
+each shared variant's tightest consumer SM budget before cache lookup, includes
+it in artifact identity, and forwards it explicitly to local and borrowing
+compiler workers.
 
 Capture serialized variants (prefill, decode, speculative, maintenance, vision)
 in one shared CUDA graph pool via `capture_forwards`, warming and capturing

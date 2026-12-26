@@ -461,13 +461,28 @@ def test_declared_clampable_cooperative_triton_kernel_skips_full_sm_pinning(patc
     kernel_mixed_ns = _kernel(constants={2: 16, 3: 1.0})
     kernel_mixed_ns.src.fn.cooperative_min_compute_sms = 48
     static_triton.declare_cooperative_grid_policy('clamp_largest_axis', min_compute_sms=None)(kernel_mixed_ns.src.fn)
-    assert static_triton._declared_cooperative_grid_policy(kernel_mixed_ns) == ('clamp_largest_axis', None)
+    assert static_triton._resolve_declared_cooperative_grid_policy(kernel_mixed_ns) == (
+        'clamp_largest_axis',
+        None,
+        True,
+    )
 
     # Plain cooperative_grid_policy / cooperative_min_compute_sms attributes still resolve in their own namespace.
     kernel_plain_ns = _kernel(constants={2: 16, 3: 1.0})
     kernel_plain_ns.src.fn.cooperative_grid_policy = 'clamp_largest_axis'
     kernel_plain_ns.src.fn.cooperative_min_compute_sms = 8
-    assert static_triton._declared_cooperative_grid_policy(kernel_plain_ns) == ('clamp_largest_axis', 8)
+    assert static_triton._resolve_declared_cooperative_grid_policy(kernel_plain_ns) == (
+        'clamp_largest_axis',
+        8,
+        True,
+    )
+
+    # Unmarked kernels default fail-closed to fixed with declared=False.
+    assert static_triton._resolve_declared_cooperative_grid_policy(_kernel()) == (
+        'fixed',
+        None,
+        False,
+    )
 
 
 def test_record_cooperative_kernel_capture_public_helper_and_validation(monkeypatch):
@@ -747,3 +762,106 @@ def test_kernel_sm_binding_tracker_enforces_policy_conflicts_before_mutating_min
                     node=0x7001, policy="clamp_largest_axis", min_compute_sms=1
                 )
         assert outer == [{"node": 0x7001, "policy": "fixed", "reserve_sms": 0, "min_compute_sms": 8}]
+
+
+def test_unmarked_cooperative_kernel_warns_above_active_sm_cap_and_keeps_fixed_policy(
+    patched, monkeypatch
+):
+    import warnings
+    from b12x._lib.utils.device import limit_active_sm_count, track_capture_min_compute_sms
+
+    unmarked = launcher.StaticallyLaunchedCudaKernel(
+        _kernel(name="triton_red_fused_sum_0", constants={2: 16, 3: 1.0})
+    )
+    assert unmarked.cooperative_grid_policy == "fixed"
+    assert unmarked.cooperative_min_compute_sms is None
+    assert unmarked.cooperative_grid_policy_declared is False
+    unmarked.__dict__["_attributes_launcher"] = (lambda *args: None, None, None)
+    unmarked.function = 444
+    monkeypatch.setattr(static_triton, "_query_cooperative_blocks_per_sm", lambda *_a: 1)
+
+    # Device-agnostic path resolves ordinal via _current_device() without needing CUDA init.
+    unmarked.device_agnostic = True
+    unmarked._current_device = lambda: 0
+    unmarked.functions = {0: 444}
+
+    with (
+        limit_active_sm_count(40, device=0),
+        track_capture_min_compute_sms() as sm_tracker,
+        static_triton.track_capture_cooperative_policies() as policies,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        unmarked.run(48, 1, 1, 777, object(), 19)
+    assert policies == {444: "fixed"}
+    assert sm_tracker["min_compute_sms"] == 48
+    assert len(caught) == 1
+    assert caught[0].category is RuntimeWarning
+    message = str(caught[0].message)
+    assert "triton_red_fused_sum_0" in message
+    assert "min_compute_sms=48" in message
+    assert "policy='fixed'" in message
+    assert "active SM cap 40" in message
+
+    # Within the active SM cap: records fixed policy and min_compute_sms with no warning.
+    with (
+        limit_active_sm_count(40, device=0),
+        track_capture_min_compute_sms() as sm_tracker,
+        static_triton.track_capture_cooperative_policies() as policies,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        unmarked.run(32, 1, 1, 777, object(), 19)
+    assert policies == {444: "fixed"}
+    assert sm_tracker["min_compute_sms"] == 32
+    assert caught == []
+
+    # Without an active SM cap: records fixed policy and min_compute_sms with no warning.
+    with (
+        track_capture_min_compute_sms() as sm_tracker,
+        static_triton.track_capture_cooperative_policies() as policies,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        unmarked.run(48, 1, 1, 777, object(), 19)
+    assert policies == {444: "fixed"}
+    assert sm_tracker["min_compute_sms"] == 48
+    assert caught == []
+
+    # Non-device-agnostic path resolves the current CUDA device when CUDA is available.
+    unmarked.device_agnostic = False
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with (
+        limit_active_sm_count(40, device=0),
+        track_capture_min_compute_sms() as sm_tracker,
+        static_triton.track_capture_cooperative_policies() as policies,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        unmarked.run(48, 1, 1, 777, object(), 19)
+    assert policies == {444: "fixed"}
+    assert sm_tracker["min_compute_sms"] == 48
+    assert len(caught) == 1
+    assert "triton_red_fused_sum_0" in str(caught[0].message)
+
+    # Explicitly declared kernels do not trigger the unmarked-kernel warning.
+    marked_kernel = _kernel(name="explicit_fixed_kernel", constants={2: 16, 3: 1.0})
+    static_triton.declare_cooperative_grid_policy("fixed", min_compute_sms=48)(marked_kernel.src.fn)
+    marked = launcher.StaticallyLaunchedCudaKernel(marked_kernel)
+    assert marked.cooperative_grid_policy_declared is True
+    marked_roundtrip = pickle.loads(pickle.dumps(marked))
+    assert marked_roundtrip.cooperative_grid_policy_declared is True
+    marked.__dict__["_attributes_launcher"] = (lambda *args: None, None, None)
+    marked.function = 555
+    with (
+        limit_active_sm_count(40, device=0),
+        track_capture_min_compute_sms() as sm_tracker,
+        static_triton.track_capture_cooperative_policies() as policies,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        marked.run(48, 1, 1, 777, object(), 19)
+    assert policies == {555: "fixed"}
+    assert sm_tracker["min_compute_sms"] == 48
+    assert caught == []

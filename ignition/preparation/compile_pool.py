@@ -1423,16 +1423,21 @@ class CompilePool:
             isolate_outputs=isolate_outputs,
         )
 
-    def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
+    def submit(self, forward, path, *, example_args=None, isolate_outputs=False, sm_budget=None):
         from .forward_metadata import dumps
 
         target = self.compile_payload(
             forward, example_args=example_args, isolate_outputs=isolate_outputs,
         )
-        return self.submit_payload(dumps(target), path)
+        return self.submit_payload(dumps(target), path, sm_budget=sm_budget)
 
-    def submit_payload(self, payload, path):
-        """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
+    def submit_payload(self, payload, path, *, sm_budget=None):
+        """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`.
+
+        When ``sm_budget`` is provided, workers bind that explicit ``(codec_budget, sm_cap)``
+        snapshot (for example, a shared variant's tightest consumer budget or a lending rank's
+        budget) instead of snapshotting this pool's own device budget.
+        """
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
         from .kv_codec import snapshot_active_sm_budget
         from .source_identity import current_source_roots
@@ -1451,7 +1456,8 @@ class CompilePool:
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
         extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
-        sm_budget = snapshot_active_sm_budget(self.device)
+        if sm_budget is None:
+            sm_budget = snapshot_active_sm_budget(self.device)
         if isinstance(self.pool, _MultiGPUCompilePool):
             return self.pool.submit_compile(
                 payload, self.options, str(path),
