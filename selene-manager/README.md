@@ -1,6 +1,7 @@
 # selene-manager
 
-The Selene manager (binary `selene`) is a Linux, CPU-only service that lets Flare instances
+The Selene manager (`flare selene`, alias `flare cache-server`, backed by the `selene-manager`
+library crate) is a Linux, CPU-only service that lets Flare instances
 share KV-cache records. Instances announce their holdings; the manager answers lookups from that
 index, brokers every copy without moving KV payload bytes through control messages, keeps its
 own DRAM arena and optional local NVMe store, and owns the shared-memory windows used for local
@@ -47,22 +48,23 @@ specified in [prefix-cache-offload.md](../docs/prefix-cache-offload.md#215-shari
 
 ## Build and deploy
 
-Build on Linux with Rust 1.88 or newer (`Dockerfile` and `Dockerfile.rdma` use Rust `1.94.1`)
-and `protoc` on `PATH` (for `flare-selene`'s build script compiling `selene/proto/selene.proto`).
-Run from `selene-manager/`:
+Build `flare` on Linux with Rust 1.88 or newer (root `Dockerfile` and `Dockerfile.rdma` use Rust
+`1.94.1`) and `protoc` on `PATH` (for `flare-selene`'s build script compiling
+`selene/proto/selene.proto`). Run from the repository root:
 
 ```sh
-cargo build --release --locked
+cargo build --release --locked --manifest-path flare-cli/Cargo.toml --bin flare
 mkdir -p /run/selene /var/lib/selene
-target/release/selene \
+flare-cli/target/release/flare selene \
   --socket /run/selene/pool.sock \
   --root /var/lib/selene \
   --memory 8G --nvme 256G --staging 512M \
   --metrics 127.0.0.1:9108
 ```
 
-See `selene-manager/src/config.rs::help_text()` (or `selene --help`) for all flags and defaults.
-Key constraints: sizes accept binary `K`/`M`/`G`/`T` suffixes; `--memory` (>= 4 KiB) and
+See `flare selene --help` (or `flare cache-server --help`) for all flags and defaults.
+Key constraints: sizes accept binary `K`/`M`/`G`/`T` suffixes (with optional `B` or `iB`);
+`--memory` (>= 4 KiB) and
 `--staging` (>= 8 MiB, default 4 GiB) must be multiples of 4,096 bytes; `--nvme` requires
 `--root` (>= 8 KiB with `--root`, `0` without); `--name` is 1–64 ASCII bytes of letters, digits,
 `.`, `_`, or `-`; `--socket` is at most 107 bytes; `--listen-data`, paired
@@ -77,12 +79,12 @@ at startup naming `io_uring`). Set a 5-minute stop grace (`--stop-timeout 300`, 
 `stop_grace_period: 5m`, or `TimeoutStopSec=300s`) above the 270 s shutdown budget:
 
 ```sh
-docker build -f selene-manager/Dockerfile -t selene .   # from the repository root
+docker build -t flare:local .   # from the repository root
 docker run --rm --name selene --stop-timeout 300 \
   --user "$(id -u):$(id -g)" --network=host --ipc=host \
   --security-opt seccomp=selene-manager/deploy/seccomp-io-uring.json \
   -v /run/selene:/run/selene -v /var/lib/selene:/var/lib/selene \
-  selene --root /var/lib/selene --nvme 256G --memory 8G --metrics 127.0.0.1:9108
+  flare:local selene --root /var/lib/selene --nvme 256G --memory 8G --metrics 127.0.0.1:9108
 ```
 
 Start the manager before Flare instances (Compose `depends_on` with a
@@ -259,8 +261,9 @@ files outside images and mounted read-only (`deploy/compose-network.yaml`).
   [`selene/src/shared/frame.rs`](../selene/src/shared/frame.rs)). Transfers fail after the
   3 s default progress timeout or a 20 s stalled socket, and windows return to the store only
   after the manager's data handler exits.
-- **RDMA (experimental).** Default builds and `Dockerfile` do not link `libibverbs`. Build with
-  `--features rdma` (or `Dockerfile.rdma`) and run with `--rdma`, `--listen`, and a concrete
+- **RDMA (experimental).** Default builds and the root `Dockerfile` do not link `libibverbs`.
+  Build `flare` with `--features rdma` (or `selene-manager/Dockerfile.rdma`) and run
+  `flare selene` with `--rdma`, `--listen`, and a concrete
   RoCE interface IP on `--listen-data` (wildcards are refused). `--rdma` cannot be combined with
   TLS because RDMA bytes are unencrypted. Containers require `--device /dev/infiniband`,
   `--ulimit memlock=-1:-1`, and `--network=host` so each end selects the device whose RoCE v2
@@ -356,11 +359,11 @@ unit tests. This procedure covers single-process manager-store transfers over TC
 not cover multi-host `--rank` pools, peer-to-peer GPU export relays, experimental RDMA, or network
 fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `tmpfs`).
 
-1. **Plaintext TCP.** Start `selene` on `HOST_A` (`--listen-data` defaults to `port + 1`, here
-   `19401`):
+1. **Plaintext TCP.** Start `flare selene` on `HOST_A` (`--listen-data` defaults to `port + 1`,
+   here `19401`):
 
    ```sh
-   selene --name pool-tcp --socket /run/selene/pool-tcp.sock --root /var/lib/selene/pool-tcp \
+   flare selene --name pool-tcp --socket /run/selene/pool-tcp.sock --root /var/lib/selene/pool-tcp \
      --memory 2G --nvme 6G --staging 1G \
      --listen <HOST_A_IP>:19400 --metrics 127.0.0.1:19408
    ```

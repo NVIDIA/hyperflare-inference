@@ -9,14 +9,15 @@
 # bind mounts. On Linux 6.5+ they need not share the manager's PID namespace; on older
 # kernels add `pid: host` to the manager and every instance.
 #
-#   MANAGER_IMAGE   manager image (default selene:local; from the Flare repository root, `docker build -f selene-manager/Dockerfile -t selene:local .`)
+#   MANAGER_IMAGE   Flare image (default flare:local; from the Flare repository root, `docker build -t flare:local .`)
 #   SELENE_DATA     host directory on local NVMe for the durable records (default /var/lib/selene)
 services:
   manager:
     stop_grace_period: 5m
-    image: ${MANAGER_IMAGE:-selene:local}
+    image: ${MANAGER_IMAGE:-flare:local}
     user: "${CACHE_UID:-1000}:${CACHE_GID:-1000}"
     command:
+      - selene
       - --name
       - pool
       - --socket

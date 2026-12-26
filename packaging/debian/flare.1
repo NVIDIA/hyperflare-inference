@@ -69,6 +69,11 @@ non-interactive turn via
 against a local or mDNS-discovered Flare server supporting
 \fIflare.continuations.v1\fR. Requires Linux with unprivileged user namespaces
 and overlayfs.
+.TP
+.B selene
+Run the Linux Selene prefix-cache pool server for cross-instance KV cache
+sharing over local shared memory and optional TCP/TLS/RDMA channels. Alias:
+.BR cache-server .
 .SH OPTIONS
 .TP
 .B \-\-help

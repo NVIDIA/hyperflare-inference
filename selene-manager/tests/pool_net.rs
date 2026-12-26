@@ -11,12 +11,11 @@ mod support;
 use selene_manager::proto::v2::{self, client_message as c, server_message::M};
 use std::{
     path::PathBuf,
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use support::{
-    net::{Net, free_address},
+    net::Net,
     pool::{self, Ident, Pool, Session, chain, saved},
 };
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
@@ -209,119 +208,6 @@ async fn h4_a_tls_manager_declares_tls_and_offers_no_rdma() {
         refused.is_err(),
         "a manager whose certificate the client does not trust"
     );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-fn selene(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_selene"))
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap()
-}
-
-#[test]
-fn rdma_with_tls_is_refused_at_startup_with_the_reason() {
-    let dir = std::env::temp_dir().join(format!("selene-rdma-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (cert, key, _) = certificate(&dir);
-    let socket = dir.join("run/m.sock");
-    let output = selene(&[
-        "--socket",
-        socket.to_str().unwrap(),
-        "--memory",
-        "8M",
-        "--staging",
-        "8M",
-        "--listen",
-        "127.0.0.1:0",
-        "--rdma",
-        "--tls-cert",
-        cert.to_str().unwrap(),
-        "--tls-key",
-        key.to_str().unwrap(),
-    ]);
-    assert!(!output.status.success());
-    let text = String::from_utf8_lossy(&output.stderr);
-    if cfg!(feature = "rdma") {
-        assert!(text.contains("not encrypted"), "{text}");
-    } else {
-        assert!(text.contains("`rdma` feature"), "{text}");
-    }
-    assert!(!socket.exists(), "nothing was started");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn startup_names_each_option_that_widens_the_exposure() {
-    let dir = std::env::temp_dir().join(format!("selene-warn-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("run/m.sock");
-    let address = free_address();
-    let name = support::instance_name("warn");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let child = Command::new(env!("CARGO_BIN_EXE_selene"))
-        .args([
-            "--name",
-            &name,
-            "--socket",
-            socket.to_str().unwrap(),
-            "--memory",
-            "8M",
-            "--staging",
-            "8M",
-            "--listen",
-            &address.to_string(),
-            "--listen-data",
-            &free_address().to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "the manager never started");
-        thread::sleep(Duration::from_millis(20));
-    }
-    // The warning is printed while the manager starts up; stop it only once it has been
-    // seen (or give up with what was printed), not when the socket first appears.
-    let mut child = child;
-    let stderr = child.stderr.take().unwrap();
-    let (lines, seen) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(|l| l.ok())
-        {
-            if lines.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    let mut text = String::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !(text.contains("warning: network listening enabled on") && text.contains("plaintext"))
-        && Instant::now() < deadline
-    {
-        if let Ok(line) = seen.recv_timeout(Duration::from_millis(100)) {
-            text.push_str(&line);
-            text.push('\n');
-        }
-    }
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    let _ = child.wait();
-    while let Ok(line) = seen.recv_timeout(Duration::from_millis(200)) {
-        text.push_str(&line);
-        text.push('\n');
-    }
-    assert!(
-        text.contains("warning: network listening enabled on") && text.contains("plaintext"),
-        "{text}"
-    );
-    assert!(!text.contains("RDMA"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

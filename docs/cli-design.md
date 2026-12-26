@@ -70,6 +70,12 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
 - Serving & diagnostics: `run`, `plan`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
+- Prefix-cache pool server (Linux only; non-Linux platforms reject it): `selene`
+  (visible alias `cache-server`). Runs the centralized Selene KV-cache pool
+  manager (`selene-manager`) with shared-memory arenas, optional local NVMe
+  store, and optional TCP/TLS/mTLS/RDMA listeners without requiring `HOME` or
+  `config.toml` (explicit `--config` is rejected). See
+  [Selene manager](../selene-manager/README.md).
 - Standalone host updates: `update [--check] [--version VERSION] [--force]`
   updates an installation created by `install.sh` or `install.ps1` (identified by
   `install.json`) against official GitHub Releases verified with `SHA256SUMS`;

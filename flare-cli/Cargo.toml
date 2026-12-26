@@ -10,7 +10,7 @@ publish = false
 # Multi-host collectives on Linux x86_64; loads libibverbs.so.1 at run time.
 roce = ["flare-helios/roce", "flare/roce"]
 # The prefix cache pool's data channel may use RDMA when its manager offers it (experimental).
-rdma = ["flare-helios/rdma", "flare/rdma"]
+rdma = ["flare-helios/rdma", "flare/rdma", "flare-selene-manager/rdma"]
 
 [profile.release]
 strip = "symbols"
@@ -43,6 +43,7 @@ prost = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 flare-code = { path = "../flare-code", default-features = false }
+flare-selene-manager = { path = "../selene-manager" }
 
 # DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which loads libibverbs.so.1 lazily at run time.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]

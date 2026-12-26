@@ -64,6 +64,8 @@ pub struct Local {
     /// Identifies this set of region files. It changes exactly when the files are recreated, so
     /// a process that registered the old files can tell the new ones are different.
     regions_generation: u64,
+    /// Whether this startup reused existing shared-memory region files.
+    reused_regions: bool,
     /// Processes of the previous run that may still access the reused regions.
     prior: Option<Prior>,
     /// True while `prior` holds the regions; the pool reads it to refuse claims distinctly.
@@ -328,6 +330,7 @@ impl Local {
             holders: HashMap::new(),
             pid_zero_holders: HashMap::new(),
             regions_generation,
+            reused_regions: reused.is_some(),
             held: Arc::new(std::sync::atomic::AtomicBool::new(prior.is_some())),
             prior,
         };
@@ -339,6 +342,11 @@ impl Local {
     /// process that mapped and registered them can keep using them.
     pub fn regions_generation(&self) -> u64 {
         self.regions_generation
+    }
+
+    /// True when startup reused existing shared-memory region files instead of creating fresh ones.
+    pub fn reused_regions(&self) -> bool {
+        self.reused_regions
     }
 
     /// The flag that is true while the regions are held for the previous run.

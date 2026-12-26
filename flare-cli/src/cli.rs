@@ -100,6 +100,99 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<std::ffi::OsString>,
     },
+    /// Run the Selene prefix-cache pool server for cross-instance KV sharing (Linux).
+    #[command(
+        visible_alias = "cache-server",
+        after_help = "Sizes accept binary K, M, G, and T suffixes (with optional B or iB)."
+    )]
+    Selene(SeleneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SeleneArgs {
+    /// Pool name (1-64 ASCII letters, digits, '.', '_', or '-').
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    pub name: String,
+
+    /// Local Unix socket path [default: /run/selene/NAME.sock].
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    /// Exclusive local NVMe directory for durable checkpoint storage.
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+
+    /// Shared DRAM arena size in bytes (multiple of 4096).
+    #[arg(long, value_name = "BYTES", default_value = "1G", value_parser = parse_selene_size)]
+    pub memory: u64,
+
+    /// Durable NVMe budget in bytes; required when --root is set.
+    #[arg(long, value_name = "BYTES", default_value = "0", value_parser = parse_selene_size)]
+    pub nvme: u64,
+
+    /// Shared staging region size in bytes (>= 8 MiB, multiple of 4096).
+    #[arg(long, value_name = "BYTES", default_value = "4G", value_parser = parse_selene_size)]
+    pub staging: u64,
+
+    /// Serve pool sessions to Flare instances on other hosts at ADDR:PORT.
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub listen: Option<SocketAddr>,
+
+    /// Bulk data channel listener address [default: --listen IP on port + 1].
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub listen_data: Option<SocketAddr>,
+
+    /// Server TLS certificate chain PEM for --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Server TLS private key PEM for --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Client CA certificate PEM requiring mutual TLS on --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_client_ca: Option<PathBuf>,
+
+    /// Shared bearer token file required from network (--listen) clients.
+    #[arg(long, value_name = "PATH")]
+    pub auth_token_file: Option<PathBuf>,
+
+    /// Offer RDMA data transfers (experimental; requires the `rdma` feature and cannot combine with TLS).
+    #[arg(long)]
+    pub rdma: bool,
+
+    /// Last-use checkpoint expiry duration or `off` (accepts ms, s, m, h, or bare seconds).
+    #[arg(long, value_name = "DURATION|off", default_value = "off", value_parser = parse_max_age)]
+    pub max_age: std::time::Duration,
+
+    /// Prometheus metrics HTTP listener address (serves GET /metrics).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub metrics: Option<SocketAddr>,
+}
+
+fn parse_selene_size(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let digits_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (number, suffix) = trimmed.split_at(digits_end);
+    if number.is_empty() {
+        return Err(format!("invalid byte size {text:?}"));
+    }
+    let multiplier = match suffix.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1u64,
+        "K" | "KB" | "KIB" => 1u64 << 10,
+        "M" | "MB" | "MIB" => 1u64 << 20,
+        "G" | "GB" | "GIB" => 1u64 << 30,
+        "T" | "TB" | "TIB" => 1u64 << 40,
+        _ => return Err(format!("invalid byte size {text:?}")),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|value| value.checked_mul(multiplier))
+        .ok_or_else(|| format!("invalid byte size {text:?}"))
 }
 
 #[derive(Debug, Args)]

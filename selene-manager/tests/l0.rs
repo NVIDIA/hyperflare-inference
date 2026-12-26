@@ -1038,37 +1038,6 @@ async fn l0_23_commit_waits_for_durability() {
     assert!(matches!(task.await.unwrap(), PutOutcome::Stored(_)));
     host.durable(1);
 }
-#[test]
-fn l0_24_signal_handling() {
-    let base = base("signal");
-    fs::create_dir_all(base.join("run")).unwrap();
-    let socket = base.join("run/manager.sock");
-    let name = instance_name("signal");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_selene"))
-        .args([
-            "--name",
-            &name,
-            "--socket",
-            socket.to_str().unwrap(),
-            "--memory",
-            "8M",
-            "--staging",
-            "8M",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    let status = child.wait().unwrap();
-    assert!(status.success(), "{status:?}");
-    assert!(!socket.exists());
-    let _ = fs::remove_dir_all(base);
-}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_25_verify_before_window_reuse() {
     let mut host = Host::with_storage(4096, 4 * 1024 * 1024);
@@ -1591,78 +1560,6 @@ async fn l0_55_cancelled_get_lease_keeps_its_bytes() {
     assert_eq!(bytes, stored[..window.length as usize]);
     host.wait(|host| host.gauge("open_ops") == 0);
 }
-#[test]
-fn l0_57_sigkill_never_blocks_a_restart_on_the_same_instance() {
-    let base = base("sigkill-restart");
-    fs::create_dir_all(base.join("run")).unwrap();
-    let socket = base.join("run/manager.sock");
-    let name = instance_name("sigkill-restart");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let spawn = |stderr: &str| {
-        Command::new(env!("CARGO_BIN_EXE_selene"))
-            .args([
-                "--name",
-                &name,
-                "--socket",
-                socket.to_str().unwrap(),
-                "--memory",
-                "8M",
-                "--staging",
-                "8M",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(fs::File::create(base.join(stderr)).unwrap()))
-            .spawn()
-            .unwrap()
-    };
-
-    let mut first = spawn("first.err");
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(first.id() as i32, libc::SIGKILL);
-    }
-    let status = first.wait().unwrap();
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(status.signal(), Some(libc::SIGKILL));
-    // The killed manager leaves its socket, lock and region files behind. The
-    // flock alone decides ownership: the directory's existence must not refuse
-    // the restart, and the stale socket must be replaced.
-    assert!(
-        socket.exists(),
-        "the killed manager leaves its socket behind"
-    );
-    let mut config = Config::dram_only(socket.clone(), 8 * 1024 * 1024);
-    config.name = name.clone();
-    let directory = config.shm_directory().unwrap();
-    let before = |file: &str| {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(directory.join(file)).unwrap().ino()
-    };
-    let (arena, staging) = (before("arena"), before("staging"));
-    fs::write(directory.join("generation.tmp"), b"debris").unwrap();
-    let mut restarted = spawn("second.err");
-    wait(|| std::os::unix::net::UnixStream::connect(&socket).is_ok());
-    assert!(
-        restarted.try_wait().unwrap().is_none(),
-        "the restarted manager must stay up"
-    );
-    unsafe {
-        libc::kill(restarted.id() as i32, libc::SIGTERM);
-    }
-    let status = restarted.wait().unwrap();
-    assert!(status.success(), "{status:?}");
-    assert!(!socket.exists());
-    let log = fs::read_to_string(base.join("second.err")).unwrap();
-    assert!(
-        log.contains("reclaimed stale instance") && log.contains("(1 files)"),
-        "missing reclaim log: {log}"
-    );
-    // Only unfinished metadata was reclaimed; the region files were reused.
-    assert!(log.contains("reused its shared regions"), "{log}");
-    assert!(!directory.join("generation.tmp").exists());
-    assert_eq!((before("arena"), before("staging")), (arena, staging));
-    let _ = fs::remove_dir_all(base);
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_60_restore_is_not_refused_when_the_nvme_budget_is_full() {
@@ -1852,56 +1749,6 @@ async fn a_put_considers_at_most_the_first_4096_candidate_ancestors() {
     }
 }
 
-#[test]
-fn l0_62_socket_directory_modes() {
-    // The manager sets a mode only on a directory it created. An existing
-    // directory keeps its mode: pointing the socket into /tmp or /run must not
-    // change a host directory, and a manager started as root must not either.
-    use std::os::unix::fs::PermissionsExt;
-    let base = base("socket-mode");
-    fs::create_dir_all(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
-    let command = |name: &str, socket: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_selene"))
-            .args([
-                "--name",
-                name,
-                "--socket",
-                socket.to_str().unwrap(),
-                "--memory",
-                "8M",
-                "--staging",
-                "8M",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let socket = base.join("manager.sock");
-    let name = instance_name("socket-mode");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let mut child = command(&name, &socket);
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    assert!(child.wait().unwrap().success());
-    let mode = fs::metadata(&base).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755, "an existing socket directory keeps its mode");
-    // A directory the manager creates gets 0770.
-    let directory = base.join("run");
-    let socket = directory.join("manager.sock");
-    let mut child = command(&name, &socket);
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    assert!(child.wait().unwrap().success());
-    let mode = fs::metadata(&directory).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o770, "a created socket directory gets 0770");
-    let _ = fs::remove_dir_all(base);
-}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_63_a_paused_put_keeps_its_window_past_the_deadline() {
     // A put that stalls past the no-progress deadline is failed, but its

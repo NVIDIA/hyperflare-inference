@@ -34,6 +34,7 @@ mod orbit;
 mod parallax;
 mod plan;
 mod release;
+mod selene;
 mod self_update;
 mod trust;
 #[cfg(windows)]
@@ -155,6 +156,7 @@ fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
         },
         cli::Command::Update(_)
         | cli::Command::Agent(_)
+        | cli::Command::Selene(_)
         | cli::Command::HardwareRevision { .. }
         | cli::Command::HardwarePlan { .. }
         | cli::Command::DeviceCapabilities { .. } => CommandUpdatePolicy {
@@ -181,6 +183,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let cli::Command::HardwarePlan { revision } = &parsed.command {
         let plan = hardware::probe_hub_plan(revision.as_deref())?;
         println!("{}", serde_json::to_string(&plan)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    // Dispatch `flare selene` before home-directory or config.toml resolution so container
+    // launches under an arbitrary UID without `HOME` work out of the box.
+    if matches!(&parsed.command, cli::Command::Selene(_)) {
+        if parsed.config.is_some() {
+            return Err(
+                "`--config` is not used by `flare selene`; configure the cache server with CLI flags"
+                    .into(),
+            );
+        }
+        let cli::Command::Selene(selene_args) = parsed.command else {
+            unreachable!();
+        };
+        selene::run(selene_args)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if let cli::Command::Code { args } = &mut parsed.command
@@ -308,6 +325,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::DeviceCapabilities { .. } => {
             return Err("device-capabilities must be dispatched before config load".into());
+        }
+        cli::Command::Selene(_) => {
+            return Err("selene must be dispatched before config load".into());
         }
         cli::Command::Code { args } => {
             #[cfg(target_os = "linux")]

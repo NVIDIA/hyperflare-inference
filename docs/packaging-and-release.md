@@ -22,9 +22,10 @@ releases. Each release also attaches `SHA256SUMS` covering all four archives,
 standalone installer). Each archive ships `LICENSE`, `NOTICE`,
 `THIRD_PARTY_NOTICES.md`, `licenses/`, and `third_party/`
 ([third-party notices](../THIRD_PARTY_NOTICES.md)).
-GitHub Releases exclude Debian packages (`#debian-package`), the
-[Selene manager](../selene-manager/README.md), the serving container
-(`#serving-container`), Ignition, Python, and model cores.
+GitHub Releases exclude Debian packages (`#debian-package`), the serving
+container (`#serving-container`), Ignition, Python, and model cores. Linux
+archives, Debian packages, and the serving container include `flare selene`
+(alias `flare cache-server`; see [Selene manager](../selene-manager/README.md)).
 
 ## Standalone installers and automatic updates
 
