@@ -507,6 +507,8 @@ impl Cascade {
                 .or_else(|| entry.path.front().map(|_| entry.record.key)),
             row: record.row,
             packed: packed_offer,
+            handoff_lease_ms: 0,
+            ephemeral: false,
             source: PutSource::Host(Box::new(PinBytes {
                 pin,
                 page_bytes: self.page_bytes,

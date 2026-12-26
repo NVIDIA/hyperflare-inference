@@ -421,3 +421,31 @@
     CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
     Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
     conversion latency measurements are recorded.
+
+[ ] Complete remaining live multi-GPU qualification of same-host disaggregated
+    prefill/decode serving (`docs/disaggregated-serving.md`): 8-GPU SM120
+    (TP4 P + TP4 D over centralized UDS/SHM `selene`) has been verified on
+    `DeepSeek-V4.1-Flash-1214-8108c1f4-raw` (`gb202-tp4`, `--prefill-handoff-policy
+    strict`, `flare_prefill_tokens_total == 0` on Decode, `fallback == 0`,
+    `no-store` ephemeral consumption, vision PNG, WebSocket, Responses,
+    Anthropic Messages, 4x ~25.3K prefill bursts at `12.72 ms` max decode ITL,
+    and clean `SIGTERM` shutdown with `selene_pool_quarantined_bytes == 0`).
+    Still needed: colocated A/B greedy token-parity and ITL baseline
+    measurements, live `ContinuationService` gRPC session checks, and TP1+TP1 /
+    TP2+TP2 deployment checks. Close when those remaining live GPU checks are
+    recorded.
+
+[ ] Extend disaggregated prefill/decode transport inside `selene/` and
+    `selene-manager/` without expanding Helios's `PrefillService` contract:
+    (1) cross-host RDMA on the `Put` leg (and multi-rank RDMA) so remote
+    Prefill and Decode hosts share a centralized `selene` over RoCEv2, and
+    (2) multi-host `--rank` uncompressed `PutSource::Gpu` in
+    `selene/src/pool/{engine/writer.rs,agent.rs,rank.rs}` so multi-host TP
+    Prefill groups can publish directly to a pool without local disk tiers.
+    Close when cross-host RDMA `Put` and multi-host `--rank` direct GPU puts
+    are implemented and qualified on multi-host hardware.
+
+[ ] Add multi-Decode (`M > 1`) front-end load balancing and Orbit
+    `[[disagg_group]]` supervision if deployments require scaling Decode
+    horizontally alongside multiple Prefill groups. Close when multi-Decode
+    routing and Orbit group supervision are implemented and tested.

@@ -220,15 +220,15 @@ message Limits {
   uint32 max_notices_per_batch = 5;     // default 256
   uint32 max_resync_chunk_entries = 7;  // default 1024
   uint32 max_resync_entries = 8;        // per session snapshot; default 4 million
-  uint32 max_claims_in_flight = 10;     // per requester; default 8
+  uint32 max_claims_in_flight = 10;     // per requester; default 16
   uint32 max_export_slots = 11;         // upper bound on OpenSession.export_slots; default 2
   uint32 window_credits = 12;           // unreleased windows per claim or put; default 2
   uint64 max_window_bytes = 13;         // a window is whole pages and/or the row; default 4 MiB.
                                         // A single page or the row may exceed it as a window of its own.
   uint32 max_claim_deadline_ms = 14;    // clamp on claim setup allowance; default 30000
   uint32 pin_deadline_ms = 15;          // how long a source has to answer ExportRequest; default 250
-  uint32 progress_timeout_ms = 16;      // no window fill/release for this long expires a claim; default 3000
-  uint32 max_open_puts = 17;            // per writer; default 4
+  uint32 progress_timeout_ms = 16;      // no window fill/release for this long expires a claim; default 5000
+  uint32 max_open_puts = 17;            // per writer; default 16
 }
 
 // Mapped MAP_SHARED by the client at these paths. The files persist across
@@ -627,6 +627,10 @@ message Claim {
   // Limits.max_claim_deadline_ms; 0 means the limit. The manager adds
   // the claimed bytes divided by a conservative 8 MiB/s transfer rate.
   uint32 deadline_ms = 10;
+  // When true, allows claiming an ephemeral record from the manager's own store
+  // and deletes it once transferred. Rejected with INVALID_CLAIM on non-manager
+  // sources.
+  bool consume_ephemeral = 11;
 }
 
 // What the source pinned, record by record, in restore order. For a data-channel
@@ -1017,6 +1021,15 @@ message PutBegin {
   bool descendant_row = 14;
   // Optional pre-encoded packed units covering 0..chain_pages (and row when set).
   PackedOffer packed = 15;
+  // Optional bounded handoff lease in milliseconds (clamped by the manager to
+  // 0..=60000 ms). While active, the committed DRAM record is protected from
+  // arena eviction until its reference-counted Claims complete or the lease expires.
+  uint32 handoff_lease_ms = 16;
+  // When true, the record is a volatile consume-once handoff record: stored
+  // strictly in DRAM (never written to NVMe), excluded from general Lookup
+  // replies, claimable only via direct manager Claim with consume_ephemeral,
+  // and deleted on first completion or lease expiry.
+  bool ephemeral = 17;
 }
 
 message PutAccept {

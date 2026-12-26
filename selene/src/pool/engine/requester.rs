@@ -119,6 +119,7 @@ const CLAIM_RETRY: Duration = Duration::from_millis(250);
 
 struct Restore {
     fetch: FetchPart,
+    page_tokens: u64,
     expected: Vec<ExpectedRecord>,
     claim: Option<u64>,
     deadline: Instant,
@@ -210,6 +211,10 @@ struct Claim {
     wants_row: bool,
     pages: Vec<PageId>,
     slot: Option<StateSlotId>,
+    direct_history: Option<std::sync::Arc<dyn crate::History + Send + Sync>>,
+    begin_tokens: u64,
+    endpoint: PrefixKey,
+    page_tokens: u64,
     granted: bool,
     released: bool,
     terminal: Option<wire::ClaimTerminal>,
@@ -405,8 +410,25 @@ impl Engine {
             ));
         }
         let part = &fetch.part;
-        let expected = expected_records(fetch.page_tokens, &part.part, &part.candidate.plan.nodes)
-            .ok_or_else(|| Error::new("a part's chain does not match its pages"))?;
+        let expected = if part.direct_history.is_some() {
+            if fetch.page_tokens == 0
+                || part.part.end.consumed_tokens == 0
+                || part.part.begin_tokens > part.part.end.consumed_tokens
+            {
+                return Err(Error::new("invalid direct manager restore range"));
+            }
+            let expected_pages = (part.part.end.consumed_tokens / fetch.page_tokens)
+                .saturating_sub(part.part.begin_tokens / fetch.page_tokens);
+            if part.part.pages as u64 != expected_pages {
+                return Err(Error::new(
+                    "direct manager restore page count does not match token range",
+                ));
+            }
+            Vec::new()
+        } else {
+            expected_records(fetch.page_tokens, &part.part, &part.candidate.plan.nodes)
+                .ok_or_else(|| Error::new("a part's chain does not match its pages"))?
+        };
         if part.pages.len() != part.part.pages || part.part.row != part.slot.is_some() {
             return Err(Error::new("a part's destination does not match its plan"));
         }
@@ -418,6 +440,7 @@ impl Engine {
             };
         Ok(Restore {
             fetch: part.clone(),
+            page_tokens: fetch.page_tokens,
             expected,
             claim: None,
             deadline: now + transfer_timeout(RESTORE_DEADLINE, bytes),
@@ -453,9 +476,19 @@ impl Engine {
                 wire::CopyMode::SharedWindows
             } as i32,
             deadline_ms: CLAIM_DEADLINE_MS,
+            consume_ephemeral: fetch.consume_ephemeral,
         };
         let expected = part.expected.clone();
-        let total_pages = expected.iter().map(|r| u64::from(r.pages)).sum::<u64>();
+        let direct_history = fetch
+            .direct_history
+            .as_ref()
+            .map(|h| std::sync::Arc::clone(&h.0));
+        let total_pages = if direct_history.is_some() {
+            p.pages as u64
+        } else {
+            expected.iter().map(|r| u64::from(r.pages)).sum::<u64>()
+        };
+        let page_tokens = part.page_tokens;
         self.requester.claims.insert(
             id,
             Claim {
@@ -466,6 +499,10 @@ impl Engine {
                 wants_row: p.row,
                 pages: fetch.pages.clone(),
                 slot: fetch.slot,
+                direct_history,
+                begin_tokens: p.begin_tokens,
+                endpoint: p.end,
+                page_tokens,
                 granted: false,
                 released: false,
                 terminal: None,
@@ -507,26 +544,46 @@ impl Engine {
             } else {
                 "the grant names a data channel, which this session does not use"
             })
-        } else if !records_match(&claim.coverage.expected, &granted.records)
-            || granted.total_pages != claim.total_pages
-            || granted.row != claim.wants_row
-        {
+        } else if granted.total_pages != claim.total_pages || granted.row != claim.wants_row {
             Err("the granted records do not match the plan")
         } else {
-            claim.coverage.channel_rank = (via_channel && self.ranks.is_some()).then_some(0);
-            let geometry = &self.st.scope.geometry;
-            claim
-                .coverage
-                .select_packed(&granted.records, caps, geometry.page_tokens, || {
-                    geometry
-                        .ranks
-                        .iter()
-                        .map(|r| crate::record::RankSizes {
-                            planes: r.plane_bytes.clone(),
-                            row_bytes: r.row_bytes,
-                        })
-                        .collect()
+            let direct_check = if let Some(history) = claim.direct_history.as_ref() {
+                validate_direct_grant(
+                    history.as_ref(),
+                    claim.endpoint,
+                    claim.begin_tokens,
+                    claim.page_tokens,
+                    claim.total_pages,
+                    claim.wants_row,
+                    &granted.records,
+                )
+                .map(|expected| {
+                    claim.coverage = Coverage::new(expected);
                 })
+            } else if records_match(&claim.coverage.expected, &granted.records) {
+                Ok(())
+            } else {
+                Err("the granted records do not match the plan")
+            };
+            direct_check.and_then(|()| {
+                claim.coverage.channel_rank = (via_channel && self.ranks.is_some()).then_some(0);
+                let geometry = &self.st.scope.geometry;
+                claim.coverage.select_packed(
+                    &granted.records,
+                    caps,
+                    geometry.page_tokens,
+                    || {
+                        geometry
+                            .ranks
+                            .iter()
+                            .map(|r| crate::record::RankSizes {
+                                planes: r.plane_bytes.clone(),
+                                row_bytes: r.row_bytes,
+                            })
+                            .collect()
+                    },
+                )
+            })
         };
         match verdict {
             Err(why) => {
@@ -1166,12 +1223,21 @@ impl Engine {
         if let Some(channel) = &claim.channel {
             channel.stop();
         }
-        let (restore, verdict_ok) = (claim.restore, claim.verdict_sent && claim.bad.is_none());
+        let (restore, verdict_ok, is_direct_handoff) = (
+            claim.restore,
+            claim.verdict_sent && claim.bad.is_none(),
+            claim.direct_history.is_some(),
+        );
         let retry = !claim.granted
-            && matches!(
-                wire::ClaimReason::try_from(terminal.reason),
-                Ok(wire::ClaimReason::RegionsHeld | wire::ClaimReason::SourceLimit)
-            );
+            && match wire::ClaimReason::try_from(terminal.reason) {
+                Ok(wire::ClaimReason::RegionsHeld | wire::ClaimReason::SourceLimit) => true,
+                Ok(
+                    wire::ClaimReason::NoWindows
+                    | wire::ClaimReason::ClaimLimit
+                    | wire::ClaimReason::NoHeadroom,
+                ) => is_direct_handoff,
+                _ => false,
+            };
         if retry && let Some(run) = self.requester.restores.get_mut(&restore) {
             // Wait for capacity without extending this restore's deadline.
             run.claim = None;
@@ -1329,7 +1395,6 @@ impl Engine {
                 restore.fetch.candidate.tier,
             )
         });
-        eprintln!("warning: restore {id} failed: {error}");
         restore.failure.get_or_insert(FetchFailure {
             error,
             source,
@@ -1581,6 +1646,69 @@ fn records_match(expected: &[ExpectedRecord], granted: &[wire::Record]) -> bool 
         })
 }
 
+fn validate_direct_grant(
+    history: &dyn crate::History,
+    endpoint: PrefixKey,
+    begin_tokens: u64,
+    page_tokens: u64,
+    total_pages: u64,
+    wants_row: bool,
+    granted: &[wire::Record],
+) -> Result<Vec<ExpectedRecord>, &'static str> {
+    if granted.is_empty()
+        || granted.len() > crate::shared::MAX_CHAIN_NODES as usize
+        || page_tokens == 0
+    {
+        return Err("the direct grant record chain is empty or oversized");
+    }
+    let mut cursor_page = begin_tokens / page_tokens;
+    let end_page = endpoint.consumed_tokens / page_tokens;
+    let mut sum_pages = 0u64;
+    let mut expected = Vec::with_capacity(granted.len());
+    for (idx, rec) in granted.iter().enumerate() {
+        let last = idx + 1 == granted.len();
+        let Some(rec_key) = rec.key.as_ref().and_then(codec::key_from) else {
+            return Err("direct grant contains malformed record key");
+        };
+        if history.key_at(rec_key.consumed_tokens) != Some(rec_key) {
+            return Err("direct grant record key does not match prefix history");
+        }
+        if last {
+            if rec_key != endpoint || rec.row != wants_row {
+                return Err("direct grant endpoint key or row disagrees with request");
+            }
+        } else if rec.row || rec.pages == 0 || rec_key.consumed_tokens >= endpoint.consumed_tokens {
+            return Err("direct grant non-terminal record is invalid");
+        }
+        if idx > 0 && rec.first_page != 0 {
+            return Err("direct grant non-initial record has nonzero first_page");
+        }
+        let rec_end_page = rec_key.consumed_tokens / page_tokens;
+        let Some(next_cursor) = cursor_page.checked_add(u64::from(rec.pages)) else {
+            return Err("direct grant page arithmetic overflow");
+        };
+        let Some(rec_total_pages) = u64::from(rec.first_page).checked_add(u64::from(rec.pages))
+        else {
+            return Err("direct grant record page arithmetic overflow");
+        };
+        if next_cursor != rec_end_page || rec_total_pages > rec_end_page {
+            return Err("direct grant records do not contiguously cover requested pages");
+        }
+        cursor_page = next_cursor;
+        sum_pages = sum_pages.saturating_add(u64::from(rec.pages));
+        expected.push(ExpectedRecord {
+            key: rec_key,
+            first_page: rec.first_page,
+            pages: rec.pages,
+            row: rec.row,
+        });
+    }
+    if sum_pages != total_pages || cursor_page != end_page {
+        return Err("direct grant page total disagrees with request");
+    }
+    Ok(expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::wire::server_message::M as In;
@@ -1717,6 +1845,10 @@ mod tests {
             wants_row: false,
             pages: Vec::new(),
             slot: None,
+            direct_history: None,
+            begin_tokens: 0,
+            endpoint: PrefixKey::default(),
+            page_tokens: 64,
             granted: true,
             released: false,
             terminal: None,
@@ -2009,5 +2141,101 @@ mod tests {
             ],
         );
         assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+    }
+
+    #[test]
+    fn direct_grant_validates_history_keys_delta_and_zero_page_rows() {
+        use crate::History as _;
+        use crate::testing::TestHistory;
+
+        let mut history = TestHistory::new([5; 32]);
+        history
+            .append(&(1..=300u32).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let k_short = history.key_at(12).unwrap();
+        let k1 = history.key_at(128).unwrap();
+        let k2 = history.key_at(256).unwrap();
+
+        // 0-page row-only grant succeeds.
+        let got = validate_direct_grant(
+            &history,
+            k_short,
+            0,
+            64,
+            0,
+            true,
+            &[wire::Record {
+                key: Some(codec::key_to(k_short)),
+                first_page: 0,
+                pages: 0,
+                row: true,
+                packed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].pages, 0);
+        assert!(got[0].row);
+
+        // Multi-record chain starting mid-record (begin = 64 -> skip 1 page of k1) succeeds.
+        let got = validate_direct_grant(
+            &history,
+            k2,
+            64,
+            64,
+            3,
+            true,
+            &[
+                wire::Record {
+                    key: Some(codec::key_to(k1)),
+                    first_page: 1,
+                    pages: 1,
+                    row: false,
+                    packed: None,
+                },
+                wire::Record {
+                    key: Some(codec::key_to(k2)),
+                    first_page: 0,
+                    pages: 2,
+                    row: true,
+                    packed: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 2);
+
+        // Forged ancestor digest is rejected before any copy.
+        let forged = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0xaa; 16],
+        };
+        assert!(
+            validate_direct_grant(
+                &history,
+                k2,
+                0,
+                64,
+                4,
+                true,
+                &[
+                    wire::Record {
+                        key: Some(codec::key_to(forged)),
+                        first_page: 0,
+                        pages: 2,
+                        row: false,
+                        packed: None,
+                    },
+                    wire::Record {
+                        key: Some(codec::key_to(k2)),
+                        first_page: 0,
+                        pages: 2,
+                        row: true,
+                        packed: None,
+                    },
+                ],
+            )
+            .is_err()
+        );
     }
 }

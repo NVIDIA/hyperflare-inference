@@ -186,6 +186,7 @@ impl Core {
                 row: entry.row,
                 tier,
                 bytes: entry.bytes,
+                ephemeral: entry.ephemeral,
             }
         };
         let Some(state) = self.scopes.get_mut(&scope) else {
@@ -482,6 +483,31 @@ impl Core {
         let descendant_row = m.descendant_row;
         let row = m.row;
         let packed = m.packed;
+        let ephemeral = m.ephemeral;
+        if ephemeral && !row {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "ephemeral put requires a state row",
+            );
+            return Ok(());
+        }
+        if (ephemeral || m.handoff_lease_ms > 0) && packed.is_some() {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "handoff puts do not support packed records",
+            );
+            return Ok(());
+        }
+        let handoff_lease_ms = if ephemeral && m.handoff_lease_ms == 0 {
+            flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS
+        } else {
+            m.handoff_lease_ms
+                .min(flare_selene::shared::MAX_HANDOFF_LEASE_MS)
+        };
         if packed.is_some() && self.sessions[&sid].codec.is_none() {
             self.put_refusal(
                 sid,
@@ -514,6 +540,8 @@ impl Core {
             next_child,
             row,
             packed,
+            handoff_lease_ms,
+            ephemeral,
             events,
             reply,
         });
@@ -1270,6 +1298,7 @@ impl Core {
         skip_pages: u32,
         pages: u64,
         row: bool,
+        consume_ephemeral: bool,
     ) -> Result<(), v2::ClaimReason> {
         let process = (key.0, key.1);
         if !self.claims.contains_key(&key) {
@@ -1303,6 +1332,7 @@ impl Core {
             skip_pages,
             expected_pages: expected,
             row,
+            consume_ephemeral,
             events,
             reply,
         });
@@ -1915,7 +1945,7 @@ mod tests {
             starts: vec![0],
         });
         core.claims.insert(claim_key, claim);
-        core.manager_get(claim_key, vec![rec_key], 0, 2, true)
+        core.manager_get(claim_key, vec![rec_key], 0, 2, true, false)
             .unwrap();
 
         let put_transfer = core.puts[&(instance, nonce, 1)].transfer;

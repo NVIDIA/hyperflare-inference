@@ -453,6 +453,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "prefill_servers"): '["http://127.0.0.1:8001", "http://127.0.0.1:8002"]',
+        ("server", "prefill_handoff_policy"): '"strict"',
+        ("server", "prefill_api_key_file"): '"/tmp/prefill.key"',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",
@@ -508,6 +511,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
     assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
     assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("server.prefill_servers") == Setting(
+        ["http://127.0.0.1:8001", "http://127.0.0.1:8002"], "[server]"
+    )
+    assert loaded.get("server.prefill_handoff_policy") == Setting("strict", "[server]")
+    assert loaded.get("server.prefill_api_key_file") == Setting("/tmp/prefill.key", "[server]")
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
@@ -536,6 +544,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     for bad_origin in ('["*"]', '["null"]', '["http://localhost:3000/path"]', '["http://[fe80::1%eth0]:8000"]', '[123]'):
         with pytest.raises(UsageError, match="allowed_origins"):
             load(tmp_path, f'[server]\nallowed_origins = {bad_origin}\n')
+    for bad_prefill in ('["unix:/tmp/p.sock"]', '["http://"]', '["127.0.0.1:8001"]', '[123]'):
+        with pytest.raises(UsageError, match="prefill_servers"):
+            load(tmp_path, f'[server]\nprefill_servers = {bad_prefill}\n')
+    with pytest.raises(UsageError, match="prefill_handoff_policy"):
+        load(tmp_path, '[server]\nprefill_handoff_policy = "local"\n')
     with pytest.raises(UsageError, match="limit and reserve"):
         load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
     with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):

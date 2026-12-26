@@ -1545,6 +1545,8 @@ mod tests {
                     next_child: None,
                     row: false,
                     packed: None,
+                    handoff_lease_ms: 0,
+                    ephemeral: false,
                     source: PutSource::Host(Box::new(GatedPut {
                         started: Some(started_tx),
                         gate: Some(gate_rx),

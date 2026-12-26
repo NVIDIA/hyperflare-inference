@@ -142,8 +142,16 @@ impl PoolBuilder<'_> {
             Some(kind) => crate::Error::caused_by(error.to_string(), std::io::Error::from(*kind)),
             None => error,
         };
+        let address = pool_address(&options.address)?;
+        // Cap active UDS claims per client so granted claims * WINDOW_CREDITS stays
+        // within the per-rank copier QUEUE_DEPTH (16) and never starves tail claims past
+        // Selene's progress timeout under CopyEngineGate contention.
+        let claim_slots = match address {
+            super::PoolAddress::Unix(_) => 4,
+            super::PoolAddress::Tcp(_) | super::PoolAddress::TcpPlaintext(_) => 4,
+        };
         let config = PoolConfig {
-            address: pool_address(&options.address)?,
+            address,
             ca: options.ca.clone(),
             cert: options.cert.clone(),
             key: options.key.clone(),
@@ -153,7 +161,7 @@ impl PoolBuilder<'_> {
                 .as_ref()
                 .map_or(gpu_uuids, |peers| peers.gpu_uuids.clone()),
             export_slots: 2,
-            claim_slots: 8,
+            claim_slots,
 
             registration_context,
             approve: Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
@@ -299,14 +307,23 @@ impl PreparedPool {
         local: Option<Box<dyn crate::store::TierStore>>,
         drain_on_shutdown: std::time::Duration,
     ) -> Result<Box<dyn HostStore>> {
-        self.attach_inner(local, drain_on_shutdown, false)
+        self.attach_inner(local, drain_on_shutdown, false, false)
+    }
+
+    pub(crate) fn attach_with_compression(
+        self,
+        local: Option<Box<dyn crate::store::TierStore>>,
+        drain_on_shutdown: std::time::Duration,
+        compression_enabled: bool,
+    ) -> Result<Box<dyn HostStore>> {
+        self.attach_inner(local, drain_on_shutdown, false, compression_enabled)
     }
 
     pub(crate) fn attach_direct(
         self,
         drain_on_shutdown: std::time::Duration,
     ) -> Result<Box<dyn HostStore>> {
-        self.attach_inner(None, drain_on_shutdown, true)
+        self.attach_inner(None, drain_on_shutdown, true, false)
     }
 
     fn attach_inner(
@@ -314,7 +331,9 @@ impl PreparedPool {
         local: Option<Box<dyn crate::store::TierStore>>,
         drain_on_shutdown: std::time::Duration,
         direct_gpu_put: bool,
+        compression_enabled: bool,
     ) -> Result<Box<dyn HostStore>> {
+        let multi_host_ranks = self.peer_count > 0;
         let mut store = PooledStore::new(
             super::local::Tiers::new(local),
             self.client
@@ -325,6 +344,8 @@ impl PreparedPool {
         if direct_gpu_put {
             store.enable_direct_gpu_put();
         }
+        store.set_compression_enabled(compression_enabled);
+        store.set_multi_host_ranks(multi_host_ranks);
         store.decode = self
             .copier
             .lock()

@@ -23,12 +23,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+type ScopeProvider = Arc<dyn Fn() -> Option<super::runtime::PoolScopeInfo> + Send + Sync>;
+
 pub(super) struct ModelCatalog {
     card: Value,
     model_info: Value,
     names: HashSet<String>,
     ollama_model: Value,
     ollama_info: Value,
+    scope_provider: Option<ScopeProvider>,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
@@ -374,7 +377,16 @@ impl ModelCatalog {
             names,
             ollama_model,
             ollama_info,
+            scope_provider: None,
         }
+    }
+
+    pub(super) fn with_scope_provider(
+        mut self,
+        provider: impl Fn() -> Option<super::runtime::PoolScopeInfo> + Send + Sync + 'static,
+    ) -> Self {
+        self.scope_provider = Some(Arc::new(provider));
+        self
     }
 
     pub(super) fn accepts(&self, name: &str) -> bool {
@@ -498,8 +510,36 @@ async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [&catalog.card]}))
 }
 
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"data": [&catalog.model_info]}))
+    let mut entry = catalog.model_info.clone();
+    if let Some(provider) = catalog.scope_provider.clone()
+        && let Ok(Some(scope)) = tokio::task::spawn_blocking(move || provider()).await
+        && let Some(object) = entry.as_object_mut()
+    {
+        object.insert(
+            "flare".into(),
+            json!({
+                "selene": {
+                    "attached": scope.selene_attached,
+                    "ready": scope.selene_ready,
+                    "scope_id": scope.selene_scope_id.as_ref().map(|id| format_hex_bytes(id)),
+                    "offload_identity": scope.offload_identity.as_ref().map(|id| format_hex_bytes(id)),
+                    "compression": super::prefill_grpc::compression_label(scope.compression),
+                }
+            }),
+        );
+    }
+    Json(json!({"data": [entry]}))
 }
 
 pub(super) fn model_not_found_body(model: &str) -> Value {

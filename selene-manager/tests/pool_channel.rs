@@ -344,6 +344,8 @@ async fn d6_a_put_whose_writer_dies_mid_window_fails_and_the_same_record_stores_
             published_tail_pages: 32,
             mode: v2::CopyMode::DataChannel as i32,
             packed: None,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -506,6 +508,7 @@ async fn d9_the_data_channel_needs_a_listener() {
         want_row: true,
         mode: v2::CopyMode::DataChannel as i32,
         deadline_ms: 0,
+        consume_ephemeral: false,
     };
     session.claim(claim.clone()).await;
     assert_eq!(

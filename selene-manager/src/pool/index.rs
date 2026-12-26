@@ -36,6 +36,7 @@ pub struct Entry {
     pub row: bool,
     pub tier: Tier,
     pub bytes: u64,
+    pub ephemeral: bool,
 }
 
 /// Where an entry lives, as a lookup finds it.
@@ -335,6 +336,7 @@ mod tests {
             row: true,
             tier,
             bytes: 10,
+            ephemeral: false,
         }
     }
 

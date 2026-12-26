@@ -123,16 +123,22 @@ async fn l0_03_accept_shapes_and_present() {
     );
     let mut c = host.client().await;
     let mut open = Vec::new();
-    for tokens in [640, 768, 896, 1024] {
-        let (id, start) = c.start_put(key(tokens), None).await;
-        assert!(
-            matches!(start, PutStart::Accepted(_)),
-            "{tokens}: {start:?}"
-        );
+    let max_open = flare_selene::shared::MAX_OPEN_PUTS;
+    for i in 0..max_open {
+        let k = selene_manager::Key {
+            consumed_tokens: 64,
+            digest: (10_000u128 + u128::from(i)).to_le_bytes(),
+        };
+        let (id, start) = c.start_put(k, None).await;
+        assert!(matches!(start, PutStart::Accepted(_)), "{i}: {start:?}");
         open.push(id);
     }
+    let overflow = selene_manager::Key {
+        consumed_tokens: 64,
+        digest: (10_000u128 + u128::from(max_open)).to_le_bytes(),
+    };
     assert_eq!(
-        c.put(key(1152), None, PutOptions::default()).await,
+        c.put(overflow, None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Queue as u8)
     );
     for id in open {

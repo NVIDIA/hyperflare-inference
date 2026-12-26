@@ -65,6 +65,89 @@ pub struct Prompt {
     /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
     /// split overhead exceeds the newly added prefix's marginal prefill duration.
     pub defer_uneconomical_anchor: bool,
+    /// Disaggregated prefill handoff options for a `prefill_only` request on a Prefill server.
+    pub handoff_put: Option<HandoffPut>,
+    /// Verified disaggregated prefix handoff descriptor attached by a Decode server.
+    pub prefix_handoff: Option<PrefixHandoff>,
+    /// Pre-derived cache salt supplied verbatim across the internal `PrefillService`
+    /// boundary so Prefill computes the exact `PrefixHistory` prepared by Decode without
+    /// double-escaping reserved namespace prefixes.
+    pub(crate) prederived_cache_salt: Option<String>,
+}
+
+/// Disaggregated prefill handoff publication options attached to a `prefill_only`
+/// prompt executed on a Prefill server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffPut {
+    pub lease_ms: u32,
+    pub ephemeral: bool,
+}
+
+/// Verified disaggregated prefix handoff descriptor attached by a Decode server
+/// after a Prefill server confirmed Selene durability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixHandoff {
+    pub key: crate::cache::PrefixKey,
+    pub scope_id: [u8; 32],
+    pub ephemeral: bool,
+    /// Per-request random 128-bit salt minted for `Cache-Control: no-store`
+    /// handoffs so transient GPU checkpoints on Prefill and Decode cannot collide
+    /// with unrelated requests while active.
+    pub ephemeral_salt: Option<String>,
+    /// False (`fallback`): fall back to local prefill on Selene miss or failure.
+    /// True (`strict`): fail closed with `AdmissionError::Unavailable` (HTTP 503).
+    pub strict: bool,
+}
+
+/// Result returned by [`ModelRuntime::prefill_handoff`] once the prompt-end
+/// checkpoint is durable in the shared Selene pool under a handoff lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffStored {
+    pub key: crate::cache::PrefixKey,
+    pub scope_id: [u8; 32],
+    pub reused_prompt_tokens: u64,
+    pub stored_bytes: u64,
+}
+
+/// Static offload metadata captured when the runtime opens a host prefix store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffloadScopeMeta {
+    pub offload_identity: [u8; 32],
+    pub layout_fingerprint: [u8; 16],
+    pub compression: crate::offload::KvCompression,
+}
+
+/// Point-in-time Selene pool and model scope state exposed to `PrefillService`
+/// and `GET /v1/model/info`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolScopeInfo {
+    pub model_identity: [u8; 32],
+    pub offload_identity: Option<[u8; 32]>,
+    pub layout_fingerprint: Option<[u8; 16]>,
+    pub selene_attached: bool,
+    pub selene_ready: bool,
+    pub selene_scope_id: Option<[u8; 32]>,
+    pub compression: crate::offload::KvCompression,
+    pub is_sleeping: bool,
+}
+
+/// Async waiter returned by [`ModelRuntime::prefill_handoff`]. Dropping it
+/// cancels the in-flight prefill or pending handoff put.
+pub struct HandoffWaiter {
+    reply: oneshot::Receiver<Result<HandoffStored>>,
+    _generation: Generation,
+}
+
+impl HandoffWaiter {
+    pub async fn wait(self) -> Result<HandoffStored> {
+        match self.reply.await {
+            Ok(result) => result,
+            Err(_) => Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prefill handoff aborted before Selene confirmation",
+            )),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -80,6 +163,7 @@ pub struct ReasoningCut {
 
 const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
+pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
 
 fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -109,7 +193,9 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
 /// internal namespace prefix, matching `Prompt::derive_cache_salt` for text prompts.
 pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
     let salt = salt.filter(|s| !s.is_empty())?;
-    if salt.starts_with(SPEECH_CACHE_SALT_PREFIX) || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+    if salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
+        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+        || salt.starts_with(EPHEMERAL_HANDOFF_SALT_PREFIX)
     {
         Some(std::borrow::Cow::Owned(format!(
             "{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"
@@ -130,6 +216,21 @@ impl Prompt {
     /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
     /// without allocating.
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
+        if let Some(salt) = self
+            .prederived_cache_salt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return Some(salt.to_owned());
+        }
+        if let Some(salt) = self
+            .prefix_handoff
+            .as_ref()
+            .and_then(|handoff| handoff.ephemeral_salt.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(salt.to_owned());
+        }
         if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
             return match escape_raw_cache_salt(self.cache_salt()) {
                 Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
@@ -190,7 +291,6 @@ impl Prompt {
         Some(out)
     }
 
-    #[cfg(test)]
     pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self.derive_cache_salt() {
             Some(derived) => Some(std::borrow::Cow::Owned(derived)),
@@ -468,6 +568,7 @@ pub struct Generation {
     // Finished responses still consume host admission capacity until their reader
     // releases them. GPU request slots and cache pages have a separate lifetime.
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    _handoff_pipeline: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     admission: oneshot::Receiver<Result<()>>,
     admission_resolved: bool,
     /// Completes before stop matching or decoding can hide the first token,
@@ -522,6 +623,13 @@ pub(super) async fn await_admission(generations: &mut [Generation]) -> Result<()
 }
 
 impl Generation {
+    pub(super) fn attach_handoff_pipeline(
+        &mut self,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        self._handoff_pipeline = Some(permit);
+    }
+
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -698,6 +806,13 @@ struct Incoming {
     /// Non-empty when this request is the prefill leader for an intra-batch
     /// shared-prompt fan-out group. Cleared once its prompt-end state is ready.
     fanout_leader: Option<u64>,
+    /// Completion channel resolved once a `prefill_handoff` request's prompt-end
+    /// checkpoint is durable in Selene (or fails/cancels before durability).
+    handoff_reply: Mutex<Option<oneshot::Sender<Result<HandoffStored>>>>,
+    /// Ephemeral branch salt registered with `Worker::ephemeral_branches` on enqueue,
+    /// consumed once when this request exits so transient `no-store` GPU checkpoints
+    /// are evicted immediately after the final choice sharing the salt completes.
+    ephemeral_branch_salt: Option<String>,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -978,6 +1093,17 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        if let Some(reply) = self
+            .handoff_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prefill handoff cancelled",
+            )));
+        }
         let _ = self
             .outcome
             .state
@@ -1011,6 +1137,17 @@ impl Incoming {
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
     fn record_cancelled(&self) {
+        if let Some(reply) = self
+            .handoff_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prefill handoff cancelled",
+            )));
+        }
         self.outcome.record_cancelled();
     }
     #[cfg(test)]
@@ -1087,6 +1224,14 @@ impl Incoming {
         *failure = Some(error.clone());
         self.outcome.record_failed();
         self.notify_admission(Err(error.clone()));
+        if let Some(reply) = self
+            .handoff_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err(error.clone()));
+        }
         if let Some(sender) = self.first_token.take() {
             let _ = sender.send(Err(error.clone()));
         }
@@ -1365,6 +1510,14 @@ enum AdminCommand {
         reply: mpsc::SyncSender<Result<SleepReport>>,
     },
     Wake(mpsc::SyncSender<Result<WakeReport>>),
+    HasReadyPrefix {
+        tokens: Vec<u32>,
+        conditioning: Vec<ConditioningEvent>,
+        core_parameters: crate::model::CoreParameters,
+        cache_salt: Option<String>,
+        reply: mpsc::SyncSender<Result<bool>>,
+    },
+    PoolScopeInfo(mpsc::SyncSender<Result<PoolScopeInfo>>),
 }
 
 enum WorkerMessage {
@@ -1841,7 +1994,7 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
-                let store = manifest
+                let (store, offload_meta) = match manifest
                     .offload
                     .as_ref()
                     .and_then(|binding| {
@@ -1851,7 +2004,13 @@ impl ModelRuntime {
                             .take()
                             .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
+                {
+                    Some((prepared, gpu_cubins, copy_gate, gpu_codecs)) => {
+                        let meta = OffloadScopeMeta {
+                            offload_identity: prepared.identity,
+                            layout_fingerprint: prepared.fingerprint,
+                            compression: prepared.resolved.compression,
+                        };
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1860,14 +2019,16 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open_with_shared_gpu_codecs(
+                        let store = crate::offload::open_with_shared_gpu_codecs(
                             prepared,
                             gpu_cubins,
                             copy_gate,
                             gpu_codecs,
-                        )
-                    })
-                    .transpose()?;
+                        )?;
+                        (Some(store), Some(meta))
+                    }
+                    None => (None, None),
+                };
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
@@ -1882,7 +2043,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
-                Ok((executor, store))
+                Ok((executor, store, offload_meta))
             },
         )
     }
@@ -1917,7 +2078,49 @@ impl ModelRuntime {
             None,
             false,
             None,
-            move |manifest, _| Ok((make_executor(manifest)?, None)),
+            move |manifest, _| Ok((make_executor(manifest)?, None, None)),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_executor_and_store<E, F>(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        make_executor: F,
+    ) -> std::result::Result<Self, super::StartFailure>
+    where
+        E: RuntimeExecutor,
+        F: FnOnce(
+                ExecutionManifest,
+            ) -> Result<(
+                E,
+                Option<Box<dyn flare_selene::HostStore>>,
+                Option<OffloadScopeMeta>,
+            )>
+            + Send
+            + 'static,
+    {
+        Self::start_with_runtime_executor(
+            manifest,
+            config,
+            queue_capacity,
+            event_capacity,
+            frontend,
+            policy,
+            diffusion_policy,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            None,
+            move |manifest, _| make_executor(manifest),
         )
     }
 
@@ -1943,7 +2146,11 @@ impl ModelRuntime {
         F: FnOnce(
                 ExecutionManifest,
                 &super::metrics::Metrics,
-            ) -> Result<(E, Option<Box<dyn flare_selene::HostStore>>)>
+            ) -> Result<(
+                E,
+                Option<Box<dyn flare_selene::HostStore>>,
+                Option<OffloadScopeMeta>,
+            )>
             + Send
             + 'static,
     {
@@ -2019,7 +2226,7 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
+                let (mut executor, store, offload_meta) = match make_executor(manifest, &worker_metrics) {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
@@ -2218,6 +2425,7 @@ impl ModelRuntime {
                     worker.attach_cost_cache(cache);
                 }
                 worker.attach_store(store);
+                worker.offload_meta = offload_meta;
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
@@ -2581,6 +2789,27 @@ impl ModelRuntime {
     pub fn wake_up(&self) -> Result<WakeReport> {
         self.admin_request(AdminCommand::Wake)
     }
+    /// Read-only check whether `prompt` already has its exact full prefix resident
+    /// in this runtime's local GPU cache.
+    pub fn has_ready_prefix(&self, prompt: &Prompt) -> bool {
+        if !self.healthy() || self.sleep_status().is_sleeping {
+            return false;
+        }
+        let cache_salt = prompt.effective_cache_salt().map(|s| s.into_owned());
+        self.admin_request(|reply| AdminCommand::HasReadyPrefix {
+            tokens: prompt.tokens.clone(),
+            conditioning: prompt.conditioning.clone(),
+            core_parameters: prompt.core_parameters.clone(),
+            cache_salt,
+            reply,
+        })
+        .unwrap_or(false)
+    }
+    /// Returns the runtime's model identity, offload identity, and shared Selene
+    /// pool scope status.
+    pub fn pool_scope_info(&self) -> Result<PoolScopeInfo> {
+        self.admin_request(AdminCommand::PoolScopeInfo)
+    }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
@@ -2607,7 +2836,36 @@ impl ModelRuntime {
         prompt.logprobs = false;
         prompt.logprob_token_ids.clear();
         prompt.prompt_logprobs = false;
+        prompt.handoff_put = None;
+        prompt.prefix_handoff = None;
         self.generate(prompt)
+    }
+
+    /// Prefill `prompt` without decoding tokens, push the prompt-end checkpoint to
+    /// the shared Selene pool under `handoff`, and resolve once Selene confirms
+    /// `Stored` or `Present`.
+    pub fn prefill_handoff(&self, mut prompt: Prompt, handoff: HandoffPut) -> Result<HandoffWaiter> {
+        prompt.max_new_tokens = 0;
+        prompt.prefill_only = true;
+        prompt.preserve_message_anchor = true;
+        prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+        prompt.reasoning_cut = None;
+        prompt.grammar = None;
+        prompt.tml_guard = None;
+        prompt.stop_sequences.clear();
+        prompt.stop_strings.clear();
+        prompt.logprobs = false;
+        prompt.logprob_token_ids.clear();
+        prompt.prompt_logprobs = false;
+        prompt.handoff_put = Some(handoff);
+        prompt.prefix_handoff = None;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut group =
+            self.enqueue_many_with_handoff(vec![prompt], None, false, Some(reply_tx))?;
+        Ok(HandoffWaiter {
+            reply: reply_rx,
+            _generation: group.remove(0),
+        })
     }
 
     #[cfg(test)]
@@ -2637,6 +2895,16 @@ impl ModelRuntime {
         prompts: Vec<Prompt>,
         observation: Option<bool>,
         defer_completion: bool,
+    ) -> Result<Vec<Generation>> {
+        self.enqueue_many_with_handoff(prompts, observation, defer_completion, None)
+    }
+
+    fn enqueue_many_with_handoff(
+        &self,
+        prompts: Vec<Prompt>,
+        observation: Option<bool>,
+        defer_completion: bool,
+        mut handoff_reply: Option<oneshot::Sender<Result<HandoffStored>>>,
     ) -> Result<Vec<Generation>> {
         if !self.healthy() {
             return Err(Error::admission(
@@ -2733,6 +3001,8 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                handoff_reply: Mutex::new(handoff_reply.take()),
+                ephemeral_branch_salt: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -2741,6 +3011,7 @@ impl ModelRuntime {
             generations.push(Generation {
                 events: receiver,
                 _capacity: Some(capacity.clone()),
+                _handoff_pipeline: None,
                 admission: admitted,
                 admission_resolved: false,
                 first_token: Some(first_token_ready),
@@ -2994,6 +3265,35 @@ impl CopyoutResources {
     }
 }
 
+struct PendingHandoffPut {
+    checkpoint: crate::cache::CheckpointId,
+    key: crate::cache::PrefixKey,
+    options: flare_selene::HandoffPutOptions,
+    history: crate::cache::PrefixHistory,
+    retained_parent_tokens: u64,
+    reused_prompt_tokens: u64,
+    reply: oneshot::Sender<Result<HandoffStored>>,
+    started: std::time::Instant,
+    cancelled: Arc<AtomicBool>,
+    retry_reason: Option<flare_selene::StoreReason>,
+    retry_at: Option<std::time::Instant>,
+    retry_backoff: std::time::Duration,
+}
+
+const HANDOFF_RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
+const HANDOFF_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl PendingHandoffPut {
+    fn schedule_retry(&mut self, reason: flare_selene::StoreReason, now: std::time::Instant) {
+        self.retry_reason = Some(reason);
+        self.retry_at = Some(now + self.retry_backoff);
+        self.retry_backoff = self
+            .retry_backoff
+            .saturating_mul(2)
+            .min(HANDOFF_RETRY_MAX_BACKOFF);
+    }
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -3018,8 +3318,15 @@ struct Worker<'a> {
     audio_outputs: Vec<crate::model::AudioOutputVariant>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    offload_meta: Option<OffloadScopeMeta>,
     store_pooled: bool,
     store_in_flight: bool,
+    pending_handoff_puts: VecDeque<PendingHandoffPut>,
+    active_handoff_puts: HashMap<crate::cache::CheckpointId, Vec<PendingHandoffPut>>,
+    /// Reference-counted ephemeral salts (`Cache-Control: no-store` handoffs) so
+    /// transient GPU checkpoints are evicted immediately when the last choice
+    /// sharing a salt finishes or cancels.
+    ephemeral_branches: HashMap<String, (usize, Option<crate::cache::PrefixHistory>)>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
@@ -3190,8 +3497,12 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
+            offload_meta: None,
             store_pooled: false,
             store_in_flight: false,
+            pending_handoff_puts: VecDeque::new(),
+            active_handoff_puts: HashMap::new(),
+            ephemeral_branches: HashMap::new(),
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
@@ -3259,8 +3570,10 @@ impl<'a> Worker<'a> {
                 ..
             })
         );
-        let outbound_active =
-            self.store_outbound_in_flight > 0 || !self.exports.is_empty() || bg_kv_mig_active;
+        let outbound_active = self.store_outbound_in_flight > 0
+            || !self.exports.is_empty()
+            || !self.active_handoff_puts.is_empty()
+            || bg_kv_mig_active;
         let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
             matches!(
                 reason,
@@ -3268,6 +3581,8 @@ impl<'a> Worker<'a> {
             )
         });
         let trigger = !self.exports.is_empty()
+            || !self.active_handoff_puts.is_empty()
+            || !self.pending_handoff_puts.is_empty()
             || store_backpressure
             || !self.deferred_copyouts.is_empty()
             || self.scheduler.has_pinned_eviction_pressure()
@@ -3570,6 +3885,45 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::HasReadyPrefix {
+                tokens,
+                conditioning,
+                core_parameters,
+                cache_salt,
+                reply,
+            } => {
+                let ready = if self.sleeping_level().is_some() {
+                    false
+                } else {
+                    self.scheduler.has_ready_full_prefix(
+                        &tokens,
+                        &conditioning,
+                        &core_parameters,
+                        cache_salt.as_deref(),
+                    )
+                };
+                let _ = reply.send(Ok(ready));
+                Ok(())
+            }
+            AdminCommand::PoolScopeInfo(reply) => {
+                let info = PoolScopeInfo {
+                    model_identity: self.config.identity,
+                    offload_identity: self.offload_meta.map(|meta| meta.offload_identity),
+                    layout_fingerprint: self.offload_meta.map(|meta| meta.layout_fingerprint),
+                    selene_attached: self.store.as_ref().is_some_and(|store| store.pooled()),
+                    selene_ready: self.store.as_ref().is_some_and(|store| store.pool_ready()),
+                    selene_scope_id: self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.pool_scope_id()),
+                    compression: self
+                        .offload_meta
+                        .map_or(crate::offload::KvCompression::Off, |meta| meta.compression),
+                    is_sleeping: self.sleeping_level().is_some(),
+                };
+                let _ = reply.send(Ok(info));
+                Ok(())
+            }
         }
     }
 
@@ -3785,6 +4139,8 @@ impl<'a> Worker<'a> {
                 let has_pending = self.scheduler.has_pending_publications()
                     || !self.deferred_stores.is_empty()
                     || !self.deferred_copyouts.is_empty()
+                    || !self.pending_handoff_puts.is_empty()
+                    || !self.active_handoff_puts.is_empty()
                     || stats.outbound_in_flight > 0;
                 if !has_pending {
                     break;
@@ -3808,6 +4164,21 @@ impl<'a> Worker<'a> {
                 thread::sleep(std::time::Duration::from_millis(1));
             }
             self.draining_for_sleep = true;
+            // Fail and unpin any still-pending handoff puts before draining so
+            // `reset_prefix_cache` does not observe lingering handoff pins.
+            while let Some(entry) = self.pending_handoff_puts.pop_front() {
+                let _ = self.scheduler.unpin_checkpoint(entry.checkpoint);
+                self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                let _ = entry.reply.send(Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "server is entering sleep before handoff put completed",
+                )));
+                if entry.options.ephemeral {
+                    let _ = self
+                        .scheduler
+                        .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                }
+            }
             // Discard pending/deferred outbound publications before draining so in-flight
             // completions never trigger new outbound store submissions during sleep drain.
             let _ = self.scheduler.take_publications();
@@ -4031,6 +4402,8 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || !self.pending_handoff_puts.is_empty()
+            || !self.active_handoff_puts.is_empty()
             || self.preparing_image.is_some()
             || self.scheduler.stats().inbound_waiting > 0
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
@@ -4100,6 +4473,8 @@ impl<'a> Worker<'a> {
         self.store.is_some()
             && (self.store_pooled
                 || self.store_in_flight
+                || !self.pending_handoff_puts.is_empty()
+                || !self.active_handoff_puts.is_empty()
                 || !self.exports.is_empty()
                 || !self.deferred_stores.is_empty()
                 || !self.deferred_copyouts.is_empty()
@@ -4175,9 +4550,140 @@ impl<'a> Worker<'a> {
     /// their first live request when the scheduler has snapshot capacity, and
     /// starting pool lookups for eligible entries.
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
+        for incoming in &mut requests {
+            if let Some(salt) = incoming
+                .prompt
+                .prefix_handoff
+                .as_ref()
+                .and_then(|handoff| handoff.ephemeral_salt.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                incoming.ephemeral_branch_salt = Some(salt.to_owned());
+                self.ephemeral_branches
+                    .entry(salt.to_owned())
+                    .or_default()
+                    .0 += 1;
+            }
+        }
         self.group_fanout_batch(&mut requests);
         self.begin_pool_lookups(&mut requests);
         self.pending.extend(requests);
+    }
+
+    fn release_ephemeral_branch(&mut self, salt: Option<String>) {
+        let Some(salt) = salt else {
+            return;
+        };
+        let remove = if let Some((count, _)) = self.ephemeral_branches.get_mut(&salt) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove
+            && let Some((_, Some(history))) = self.ephemeral_branches.remove(&salt)
+        {
+            let _ = self.scheduler.evict_prefix_branch(&[history], 0);
+            self.flush_store_evictions();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_handoff_put(
+        &mut self,
+        published_checkpoint: Option<crate::cache::CheckpointId>,
+        put: HandoffPut,
+        history: crate::cache::PrefixHistory,
+        retained_parent_tokens: u64,
+        reused_prompt_tokens: u64,
+        prompt_tokens: usize,
+        reply: oneshot::Sender<Result<HandoffStored>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let reject = |this: &mut Self,
+                      reply: oneshot::Sender<Result<HandoffStored>>,
+                      history: crate::cache::PrefixHistory,
+                      error: Error| {
+            this.metrics.handoff_prefill(false, put.ephemeral);
+            let _ = reply.send(Err(error));
+            if put.ephemeral {
+                let _ = this
+                    .scheduler
+                    .evict_prefix_branch(&[history], retained_parent_tokens);
+                this.flush_store_evictions();
+            }
+        };
+        if self.store.as_ref().is_none_or(|store| !store.pooled()) {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "shared Selene pool is not attached for prefill handoff",
+                ),
+            );
+            return Ok(());
+        }
+        let Some(checkpoint) = published_checkpoint else {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prefill handoff did not publish a prompt-end checkpoint",
+                ),
+            );
+            return Ok(());
+        };
+        let Ok(node) = self.scheduler.cache().checkpoint(checkpoint) else {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prefill handoff prompt-end checkpoint is no longer resident",
+                ),
+            );
+            return Ok(());
+        };
+        let key = node.prefix();
+        if key.consumed_tokens != prompt_tokens as u64 {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    format!(
+                        "prefill handoff checkpoint depth {} did not match prompt length {prompt_tokens}",
+                        key.consumed_tokens
+                    ),
+                ),
+            );
+            return Ok(());
+        }
+        self.scheduler.pin_checkpoint(checkpoint)?;
+        self.pending_handoff_puts.push_back(PendingHandoffPut {
+            checkpoint,
+            key,
+            options: flare_selene::HandoffPutOptions {
+                lease_ms: put.lease_ms,
+                ephemeral: put.ephemeral,
+            },
+            history,
+            retained_parent_tokens,
+            reused_prompt_tokens,
+            reply,
+            started: std::time::Instant::now(),
+            cancelled,
+            retry_reason: None,
+            retry_at: None,
+            retry_backoff: HANDOFF_RETRY_INITIAL_BACKOFF,
+        });
+        Ok(())
     }
 
     /// Groups identical multi-token prompts arriving in the same batch so one leader
@@ -4220,7 +4726,9 @@ impl<'a> Worker<'a> {
                 requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
                 continue;
             }
-            if requests[i].prompt.cache_write_policy.allows_gpu_checkpoints() {
+            if requests[i].prompt.cache_write_policy.allows_gpu_checkpoints()
+                || requests[i].prompt.prefix_handoff.is_some()
+            {
                 bucket.push((i, None));
             }
         }
@@ -4348,7 +4856,8 @@ impl<'a> Worker<'a> {
                     Err(error) => {
                         self.preparing_image = None;
                         self.scheduler.cancel(handle)?;
-                        let active = self.clear_active_slot(slot).unwrap();
+                        let mut active = self.clear_active_slot(slot).unwrap();
+                        self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
                         active
                             .incoming
                             .fail(classify_image_preparation_error(error));
@@ -4396,10 +4905,14 @@ impl<'a> Worker<'a> {
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
         let mut progress = self.complete_image_preparation()?;
-        self.pending.retain(|request| {
+        let mut released_salts = Vec::new();
+        self.pending.retain_mut(|request| {
             let cancelled = request.cancelled.load(Ordering::Acquire);
             if cancelled {
                 request.record_cancelled();
+                if let Some(salt) = request.ephemeral_branch_salt.take() {
+                    released_salts.push(salt);
+                }
                 progress = true;
             }
             !cancelled
@@ -4417,29 +4930,44 @@ impl<'a> Worker<'a> {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    for salt in released_salts {
+                        self.release_ephemeral_branch(Some(salt));
+                    }
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
             }
         }
-        self.parked.retain(|(incoming, parked)| {
+        self.parked.retain_mut(|(incoming, parked)| {
             let cancelled = incoming.cancelled.load(Ordering::Acquire);
             if cancelled {
                 incoming.finish_cancelled(parked.carried);
+                if let Some(salt) = incoming.ephemeral_branch_salt.take() {
+                    released_salts.push(salt);
+                }
                 progress = true;
             }
             !cancelled
         });
+        for salt in released_salts {
+            self.release_ephemeral_branch(Some(salt));
+        }
         for slot in 0..self.active.len() {
             if self.active[slot]
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                let active = self.clear_active_slot(slot).unwrap();
+                let mut active = self.clear_active_slot(slot).unwrap();
                 let live = self.scheduler.request(active.request)?;
                 let generated = active
                     .pending_one_shot_park
                     .as_ref()
                     .map_or(live.generated_tokens, |park| park.emitted);
+                let handoff_ephemeral = active
+                    .incoming
+                    .prompt
+                    .handoff_put
+                    .filter(|put| put.ephemeral)
+                    .map(|_| (live.history().clone(), live.reused_prompt_tokens()));
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
                     generated_tokens: active.carried.generated_tokens + generated,
@@ -4452,8 +4980,33 @@ impl<'a> Worker<'a> {
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
+                self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
+                if let Some((history, retained_parent)) = handoff_ephemeral {
+                    let _ = self
+                        .scheduler
+                        .evict_prefix_branch(&[history], retained_parent);
+                    self.flush_store_evictions();
+                }
                 progress = true;
             }
+        }
+        if !self.pending_handoff_puts.is_empty() {
+            let mut kept = VecDeque::with_capacity(self.pending_handoff_puts.len());
+            while let Some(entry) = self.pending_handoff_puts.pop_front() {
+                if entry.cancelled.load(Ordering::Acquire) || entry.reply.is_closed() {
+                    let _ = self.scheduler.unpin_checkpoint(entry.checkpoint);
+                    if entry.options.ephemeral {
+                        let _ = self
+                            .scheduler
+                            .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                        self.flush_store_evictions();
+                    }
+                    progress = true;
+                } else {
+                    kept.push_back(entry);
+                }
+            }
+            self.pending_handoff_puts = kept;
         }
         if let Some(omni) = self.omni.as_mut() {
             progress |= super::diffusion_runtime::reap_cancelled_diffusion(
@@ -4594,7 +5147,8 @@ impl<'a> Worker<'a> {
             };
             // Peek candidate Selene inbound restore so `inbound.pages` is budgeted into
             // `demote_need` before `admit_with_host_store` allocates writable pages.
-            let inbound_probe = if incoming.allows_host_lookup()
+            let inbound_probe = if (incoming.allows_host_lookup()
+                || incoming.prompt.prefix_handoff.is_some())
                 && !spec.prompt_logprobs
                 && plan.resident_tokens() < plan.history().token_count()
                 && let Some(store) = self.store.as_mut()
@@ -4856,10 +5410,12 @@ impl<'a> Worker<'a> {
                 } else {
                     incoming.record_cancelled();
                 }
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
                 incoming.reject_admission("logprobs are not available in this model core".into());
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 continue;
             }
             if incoming.prompt.data.audio_reference.is_some()
@@ -4937,9 +5493,10 @@ impl<'a> Worker<'a> {
                 .derived_cache_salt
                 .as_deref()
                 .or_else(|| incoming.prompt.cache_salt());
-            let admission = if let Some(store) =
-                self.store.as_mut().filter(|_| incoming.allows_host_lookup() && !spec.prompt_logprobs)
-            {
+            let wants_host =
+                (incoming.allows_host_lookup() || incoming.prompt.prefix_handoff.is_some())
+                    && !spec.prompt_logprobs;
+            let admission = if let Some(store) = self.store.as_mut().filter(|_| wants_host) {
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
@@ -4953,12 +5510,35 @@ impl<'a> Worker<'a> {
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
                         accounting: checkpoint_accounting,
+                        prefix_handoff: incoming.prompt.prefix_handoff.as_ref(),
                     },
                     self.prefill_rate,
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
                 )
+            } else if let Some(handoff) = incoming.prompt.prefix_handoff.as_ref() {
+                if handoff.strict {
+                    self.metrics
+                        .handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "shared Selene pool is not attached for strict prefill handoff",
+                    ))
+                } else {
+                    self.metrics
+                        .handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                    self.metrics
+                        .handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                    admit_with_checkpoint_accounting(
+                        &mut self.scheduler,
+                        spec,
+                        &incoming.prompt.core_parameters,
+                        effective_cache_salt,
+                        checkpoint_accounting,
+                    )
+                    .map(|handle| HostAdmission::Admitted(handle, None))
+                }
             } else {
                 admit_with_checkpoint_accounting(
                     &mut self.scheduler,
@@ -4996,14 +5576,23 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => {
                     incoming.reject_admission(error);
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     continue;
                 }
             };
             incoming.blocked = None;
+            if let Some(salt) = incoming.ephemeral_branch_salt.as_deref()
+                && let Some((_, history_slot)) = self.ephemeral_branches.get_mut(salt)
+                && history_slot.is_none()
+            {
+                *history_slot = Some(self.scheduler.request(handle)?.history().clone());
+            }
             if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
                 self.store_in_flight = true;
             }
-            if incoming.fanout_leader.is_some() {
+            if incoming.fanout_leader.is_some()
+                && incoming.prompt.cache_write_policy.allows_gpu_checkpoints()
+            {
                 self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
             }
             if incoming.prompt.defer_uneconomical_anchor {
@@ -5020,6 +5609,7 @@ impl<'a> Worker<'a> {
                 .set_prefill_spans(handle, &incoming.prompt.data.spans)
             {
                 self.scheduler.cancel(handle)?;
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 incoming.fail(error);
                 continue;
             }
@@ -5033,6 +5623,7 @@ impl<'a> Worker<'a> {
                             None => self.pending.insert(position, incoming),
                         }
                     } else {
+                        self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                         incoming.fail(error);
                     }
                     continue;
@@ -5064,6 +5655,7 @@ impl<'a> Worker<'a> {
                         None => self.pending.insert(position, incoming),
                     }
                 } else {
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     incoming.fail(error);
                 }
                 continue;
@@ -5084,6 +5676,7 @@ impl<'a> Worker<'a> {
                 Ok(admission) => admission,
                 Err(error) => {
                     self.scheduler.cancel(handle)?;
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     incoming.fail(error);
                     progress = true;
                     continue;
@@ -5099,6 +5692,7 @@ impl<'a> Worker<'a> {
                         Ok(stops) => stops,
                         Err(error) => {
                             self.scheduler.cancel(handle)?;
+                            self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                             incoming.fail(error);
                             progress = true;
                             continue;
@@ -5119,6 +5713,7 @@ impl<'a> Worker<'a> {
                             }
                             Err(error) => {
                                 self.scheduler.cancel(handle)?;
+                                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                                 incoming.fail(error);
                                 progress = true;
                                 continue;
@@ -5147,6 +5742,7 @@ impl<'a> Worker<'a> {
             if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
                 self.admissions[slot] = None;
                 self.scheduler.cancel(handle)?;
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 incoming.fail(error);
                 progress = true;
                 continue;
@@ -5160,6 +5756,7 @@ impl<'a> Worker<'a> {
                 {
                     self.admissions[slot] = None;
                     self.scheduler.cancel(handle)?;
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     incoming.fail(error);
                     progress = true;
                     continue;
@@ -6098,7 +6695,11 @@ impl<'a> Worker<'a> {
                             active.async_grammar = false;
                             active.incoming.fail(error);
                             self.scheduler.cancel(next_handle)?;
-                            self.clear_active_slot(slot);
+                            if let Some(mut removed) = self.clear_active_slot(slot) {
+                                self.release_ephemeral_branch(
+                                    removed.incoming.ephemeral_branch_salt.take(),
+                                );
+                            }
                             progress = true;
                             continue;
                         }
@@ -6118,7 +6719,11 @@ impl<'a> Worker<'a> {
                             .incoming
                             .fail(ExecutionError::Device { code: error }.into());
                         self.scheduler.finish(handle)?;
-                        self.clear_active_slot(slot);
+                        if let Some(mut removed) = self.clear_active_slot(slot) {
+                            self.release_ephemeral_branch(
+                                removed.incoming.ephemeral_branch_salt.take(),
+                            );
+                        }
                     } else {
                         let tokens = live.tokens()[..park.exact_len].to_vec();
                         self.park_with_tokens(
@@ -6176,7 +6781,11 @@ impl<'a> Worker<'a> {
                                         let handle = request.request;
                                         request.incoming.fail(error);
                                         self.scheduler.cancel(handle)?;
-                                        self.clear_active_slot(slot);
+                                        if let Some(mut removed) = self.clear_active_slot(slot) {
+                                            self.release_ephemeral_branch(
+                                                removed.incoming.ephemeral_branch_salt.take(),
+                                            );
+                                        }
                                         progress = true;
                                         continue;
                                     }
@@ -6195,7 +6804,11 @@ impl<'a> Worker<'a> {
                                         .into(),
                                     );
                                     self.scheduler.cancel(handle)?;
-                                    self.clear_active_slot(slot);
+                                    if let Some(mut removed) = self.clear_active_slot(slot) {
+                                        self.release_ephemeral_branch(
+                                            removed.incoming.ephemeral_branch_salt.take(),
+                                        );
+                                    }
                                     progress = true;
                                     continue;
                                 }
@@ -6261,7 +6874,11 @@ impl<'a> Worker<'a> {
                             if abandon {
                                 let handle = request.request;
                                 self.scheduler.cancel(handle)?;
-                                self.clear_active_slot(slot);
+                                if let Some(mut removed) = self.clear_active_slot(slot) {
+                                    self.release_ephemeral_branch(
+                                        removed.incoming.ephemeral_branch_salt.take(),
+                                    );
+                                }
                                 progress = true;
                                 continue;
                             }
@@ -6288,7 +6905,11 @@ impl<'a> Worker<'a> {
                                     let handle = request.request;
                                     request.incoming.fail(error);
                                     self.scheduler.cancel(handle)?;
-                                    self.clear_active_slot(slot);
+                                    if let Some(mut removed) = self.clear_active_slot(slot) {
+                                        self.release_ephemeral_branch(
+                                            removed.incoming.ephemeral_branch_salt.take(),
+                                        );
+                                    }
                                     progress = true;
                                     continue;
                                 }
@@ -6346,14 +6967,83 @@ impl<'a> Worker<'a> {
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
-                            self.clear_active_slot(slot);
+                            if let Some(mut removed) = self.clear_active_slot(slot) {
+                                self.release_ephemeral_branch(
+                                    removed.incoming.ephemeral_branch_salt.take(),
+                                );
+                            }
                             progress = true;
                             continue;
                         }
                     }
                     let handle = request.request;
-                    self.scheduler.finish(handle)?;
-                    self.clear_active_slot(slot);
+                    let (
+                        handoff_put,
+                        handoff_history,
+                        handoff_retained_parent,
+                        handoff_reused,
+                        handoff_prompt_tokens,
+                        had_error,
+                    ) = {
+                        let live = self.scheduler.request(handle)?;
+                        let had_error = live.error_code.is_some();
+                        if let Some(put) = request.incoming.prompt.handoff_put {
+                            (
+                                Some(put),
+                                Some(live.history().clone()),
+                                live.reused_prompt_tokens(),
+                                request
+                                    .carried
+                                    .reused_prompt_tokens
+                                    .unwrap_or_else(|| live.reused_prompt_tokens()),
+                                live.prompt_tokens,
+                                had_error,
+                            )
+                        } else {
+                            (None, None, 0, 0, 0, had_error)
+                        }
+                    };
+                    let published_checkpoint = self.scheduler.finish(handle)?;
+                    let removed = self.clear_active_slot(slot);
+                    if let Some(mut removed) = removed {
+                        self.release_ephemeral_branch(
+                            removed.incoming.ephemeral_branch_salt.take(),
+                        );
+                        if let Some(put) = handoff_put {
+                            let history = handoff_history.expect("handoff history captured");
+                            let reply = removed
+                                .incoming
+                                .handoff_reply
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if had_error {
+                                if put.ephemeral {
+                                    let _ = self.scheduler.evict_prefix_branch(
+                                        &[history],
+                                        handoff_retained_parent,
+                                    );
+                                    self.flush_store_evictions();
+                                }
+                            } else if let Some(reply) = reply {
+                                self.enqueue_handoff_put(
+                                    published_checkpoint,
+                                    put,
+                                    history,
+                                    handoff_retained_parent,
+                                    handoff_reused,
+                                    handoff_prompt_tokens,
+                                    reply,
+                                    removed.incoming.cancelled.clone(),
+                                )?;
+                            } else if put.ephemeral {
+                                let _ = self
+                                    .scheduler
+                                    .evict_prefix_branch(&[history], handoff_retained_parent);
+                                self.flush_store_evictions();
+                            }
+                        }
+                    }
                     progress = true;
                 }
             }
@@ -6841,29 +7531,99 @@ impl<'a> Worker<'a> {
                 StoreEvent::Stored {
                     checkpoint, result, ..
                 } => {
+                    let handoff_waiters = self.active_handoff_puts.remove(&checkpoint);
+                    let all_ephemeral = handoff_waiters
+                        .as_ref()
+                        .is_some_and(|w| !w.is_empty() && w.iter().all(|e| e.options.ephemeral));
                     match &result {
                         Ok(bytes) => {
-                            self.scheduler.mark_checkpoint_host_resident(
-                                checkpoint,
-                                Some(estimate_restore_ns(*bytes)),
-                            );
+                            if !all_ephemeral {
+                                self.scheduler.mark_checkpoint_host_resident(
+                                    checkpoint,
+                                    Some(estimate_restore_ns(*bytes)),
+                                );
+                            }
                         }
                         Err(error) => {
-                            eprintln!(
-                                "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
-                                checkpoint.value()
-                            );
+                            if !super::dashboard::is_visible() {
+                                eprintln!(
+                                    "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                    checkpoint.value()
+                                );
+                            }
                         }
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
+                    if let Some(waiters) = handoff_waiters {
+                        let scope_id = store.pool_scope_id();
+                        if result.is_ok() && waiters.iter().any(|w| !w.options.ephemeral) {
+                            self.scheduler.mark_offered_publication(checkpoint);
+                        }
+                        for waiter in waiters {
+                            self.metrics.handoff_store_wait(waiter.started.elapsed());
+                            match (&result, scope_id) {
+                                (Ok(bytes), Some(scope_id)) => {
+                                    self.metrics.handoff_prefill(true, waiter.options.ephemeral);
+                                    let _ = waiter.reply.send(Ok(HandoffStored {
+                                        key: waiter.key,
+                                        scope_id,
+                                        reused_prompt_tokens: waiter.reused_prompt_tokens,
+                                        stored_bytes: *bytes,
+                                    }));
+                                }
+                                (Ok(_), None) => {
+                                    self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                    let _ = waiter.reply.send(Err(Error::admission(
+                                        AdmissionError::Unavailable,
+                                        "shared Selene pool scope_id unavailable",
+                                    )));
+                                }
+                                (Err(error), _) => {
+                                    self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                    let _ = waiter.reply.send(Err(Error::admission(
+                                        AdmissionError::Unavailable,
+                                        format!("Selene handoff store failed: {error}"),
+                                    )));
+                                }
+                            }
+                            if waiter.options.ephemeral {
+                                let _ = self.scheduler.evict_prefix_branch(
+                                    &[waiter.history],
+                                    waiter.retained_parent_tokens,
+                                );
+                            }
+                        }
+                    }
                 }
                 StoreEvent::Deferred { checkpoint, reason } => {
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
-                    if let Some((_, existing)) = self
+                    if let Some(waiters) = self.active_handoff_puts.remove(&checkpoint) {
+                        for mut waiter in waiters {
+                            if !waiter.cancelled.load(Ordering::Acquire)
+                                && !waiter.reply.is_closed()
+                                && self.scheduler.pin_checkpoint(waiter.checkpoint).is_ok()
+                            {
+                                waiter.schedule_retry(reason, std::time::Instant::now());
+                                self.pending_handoff_puts.push_back(waiter);
+                            } else {
+                                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Err(Error::admission(
+                                    AdmissionError::Unavailable,
+                                    "prefill handoff deferred and checkpoint evicted",
+                                )));
+                                if waiter.options.ephemeral {
+                                    let _ = self.scheduler.evict_prefix_branch(
+                                        &[waiter.history],
+                                        waiter.retained_parent_tokens,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some((_, existing)) = self
                         .deferred_stores
                         .iter_mut()
                         .find(|(id, _)| *id == checkpoint)
@@ -6876,8 +7636,37 @@ impl<'a> Worker<'a> {
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
                     let split_fetch = self.scheduler.is_split_inbound(&key);
-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+                    let was_ephemeral = self.scheduler.is_ephemeral_inbound(&key);
+                    let handoff_waiter_count = if result.is_ok() {
+                        self.active
+                            .iter()
+                            .flatten()
+                            .filter(|active| {
+                                active
+                                    .incoming
+                                    .prompt
+                                    .prefix_handoff
+                                    .as_ref()
+                                    .is_some_and(|handoff| handoff.key == key)
+                                    && self
+                                        .scheduler
+                                        .request(active.request)
+                                        .is_ok_and(|live| live.phase == RequestPhase::Inbound)
+                            })
+                            .count()
+                    } else {
+                        0
+                    };
+                    let requeued_here = self.scheduler.finish_inbound(key, result.is_ok())?;
+                    if result.is_ok() && requeued_here.is_empty() {
+                        for _ in 0..handoff_waiter_count {
+                            self.metrics
+                                .handoff_restore(super::metrics::HandoffRestoreOutcome::Hit);
+                        }
+                    }
+                    requeued.extend(requeued_here);
                     if let Ok(bytes) = result
+                        && !was_ephemeral
                         && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
                         && (!split_fetch
                             || self
@@ -6888,6 +7677,9 @@ impl<'a> Worker<'a> {
                     {
                         self.scheduler
                             .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                        if handoff_waiter_count > 0 && store.stats().slots_total == 0 {
+                            self.scheduler.suppress_pending_publication(id);
+                        }
                     }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -7012,6 +7804,186 @@ impl<'a> Worker<'a> {
                 self.requeue(handle, false);
             }
             return Ok(progress);
+        }
+        // Pump interactive disaggregated prefill handoff puts ahead of background
+        // publications so they receive priority for Selene's open-put slots.
+        if !self.pending_handoff_puts.is_empty() {
+            const HANDOFF_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+            let now = std::time::Instant::now();
+            let mut remaining = VecDeque::new();
+            while let Some(mut entry) = self.pending_handoff_puts.pop_front() {
+                if entry.cancelled.load(Ordering::Acquire) || entry.reply.is_closed() {
+                    self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                    if entry.options.ephemeral {
+                        let _ = self
+                            .scheduler
+                            .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                    }
+                    progress = true;
+                    continue;
+                }
+                if let Some(active_waiters) = self.active_handoff_puts.get_mut(&entry.checkpoint) {
+                    if !entry.options.ephemeral
+                        && active_waiters.iter().all(|w| !w.options.ephemeral)
+                    {
+                        // Piggyback onto the identical in-flight non-ephemeral handoff put.
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        active_waiters.push(entry);
+                        progress = true;
+                    } else {
+                        remaining.push_back(entry);
+                    }
+                    continue;
+                }
+                let backoff_due = entry.retry_at.is_some_and(|at| now >= at);
+                if entry.retry_reason.is_some() && !retry && !backoff_due {
+                    if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                        let _ = entry.reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "timed out waiting for Selene handoff put capacity",
+                        )));
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    } else {
+                        remaining.push_back(entry);
+                    }
+                    continue;
+                }
+                let Some(mut publication) = self.scheduler.publication(entry.checkpoint) else {
+                    self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                    self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                    let _ = entry.reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "prefill handoff checkpoint unavailable for publication",
+                    )));
+                    if entry.options.ephemeral {
+                        let _ = self
+                            .scheduler
+                            .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                    }
+                    progress = true;
+                    continue;
+                };
+                let c = publication.key.consumed_tokens;
+                publication.prefill_saved_ns = estimated_prefill_saved_ns(
+                    &self.scheduler,
+                    c as usize,
+                    0,
+                    c,
+                    false,
+                    &[],
+                    &[],
+                    self.prefill_rate,
+                );
+                for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                    store.compacted(evicted, publication.key);
+                }
+                // `entry` already holds one checkpoint pin from `enqueue_handoff_put`.
+                match store.store_handoff(&publication, entry.options) {
+                    Ok(StoreOutcome::Queued) => {
+                        self.active_handoff_puts
+                            .entry(entry.checkpoint)
+                            .or_default()
+                            .push(entry);
+                        self.store_outbound_in_flight += 1;
+                        progress = true;
+                    }
+                    Ok(StoreOutcome::Present) => {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        if !entry.options.ephemeral {
+                            self.scheduler.mark_offered_publication(entry.checkpoint);
+                        }
+                        self.metrics.handoff_store_wait(entry.started.elapsed());
+                        if let Some(scope_id) = store.pool_scope_id() {
+                            self.metrics.handoff_prefill(true, entry.options.ephemeral);
+                            let _ = entry.reply.send(Ok(HandoffStored {
+                                key: entry.key,
+                                scope_id,
+                                reused_prompt_tokens: entry.reused_prompt_tokens,
+                                stored_bytes: 0,
+                            }));
+                        } else {
+                            self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                            let _ = entry.reply.send(Err(Error::admission(
+                                AdmissionError::Unavailable,
+                                "shared Selene pool scope_id unavailable",
+                            )));
+                        }
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    }
+                    Ok(StoreOutcome::Retry(reason)) => {
+                        if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
+                            self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                            self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                            let _ = entry.reply.send(Err(Error::admission(
+                                AdmissionError::Unavailable,
+                                "timed out retrying Selene handoff put",
+                            )));
+                            if entry.options.ephemeral {
+                                let _ = self.scheduler.evict_prefix_branch(
+                                    &[entry.history],
+                                    entry.retained_parent_tokens,
+                                );
+                            }
+                            progress = true;
+                        } else {
+                            entry.schedule_retry(reason, now);
+                            remaining.push_back(entry);
+                        }
+                    }
+                    Ok(StoreOutcome::Oversize | StoreOutcome::Unprofitable) => {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                        let _ = entry.reply.send(Err(Error::admission(
+                            AdmissionError::Capacity,
+                            "Selene pool rejected handoff checkpoint as oversize or unprofitable",
+                        )));
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    }
+                    Err(error) => {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                        let _ = entry.reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            format!("Selene handoff put failed: {error}"),
+                        )));
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    }
+                }
+            }
+            self.pending_handoff_puts = remaining;
+        }
+        // Flush any GPU evictions produced by ephemeral handoff cleanup above.
+        for evicted in self.scheduler.take_evictions() {
+            store.evicted(evicted.key, evicted.heir.as_ref());
+        }
+        if self.scheduler.take_evictions_lost() {
+            store.evictions_lost();
         }
         let mut pending = Pending::new();
         for publication in self.scheduler.take_publications() {
@@ -7268,7 +8240,9 @@ impl<'a> Worker<'a> {
             if !matches!(outcome, Ok(StoreOutcome::Queued)) {
                 self.scheduler.unpin_checkpoint(publication.id)?;
             }
-            if let Err(error) = &outcome {
+            if let Err(error) = &outcome
+                && !super::dashboard::is_visible()
+            {
                 eprintln!(
                     "HOST_CACHE_STORE_SUBMIT_ERROR checkpoint={} error={error}",
                     publication.id.value()
@@ -7443,6 +8417,26 @@ impl<'a> Worker<'a> {
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
+        if !host_lookup
+            && let Some(handoff) = incoming.prompt.prefix_handoff.take()
+        {
+            if handoff.strict {
+                self.metrics
+                    .handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
+                incoming.fail(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prefill handoff restore from Selene failed under strict policy",
+                ));
+                return;
+            }
+            self.metrics
+                .handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+            self.metrics
+                .handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+            self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
+            incoming.derived_cache_salt = incoming.prompt.derive_cache_salt();
+        }
         incoming.host_lookup = host_lookup && incoming.prompt.cache_write_policy.allows_gpu_checkpoints();
         if !incoming.host_lookup {
             incoming.clear_pool_lookup();
@@ -7506,6 +8500,17 @@ impl<'a> Worker<'a> {
         for request in &self.pending {
             request.fail(error.clone());
         }
+        while let Some(entry) = self.pending_handoff_puts.pop_front() {
+            self.metrics.handoff_prefill(false, entry.options.ephemeral);
+            let _ = entry.reply.send(Err(error.clone()));
+        }
+        for (_, waiters) in self.active_handoff_puts.drain() {
+            for waiter in waiters {
+                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                let _ = waiter.reply.send(Err(error.clone()));
+            }
+        }
+        self.ephemeral_branches.clear();
         if let Some(omni) = self.omni.as_mut() {
             super::diffusion_runtime::fail_diffusion_queues(
                 &mut omni.waiting,
@@ -7621,7 +8626,17 @@ fn begin_pool_lookup(
     store: &mut dyn flare_selene::HostStore,
     incoming: &mut Incoming,
 ) -> bool {
-    if !incoming.allows_host_lookup() || incoming.prompt_scored < incoming.prompt_score_end {
+    if incoming.prompt.prefix_handoff.is_some()
+        || !incoming.allows_host_lookup()
+        || incoming.prompt_scored < incoming.prompt_score_end
+        || (incoming
+            .prompt
+            .handoff_put
+            .is_some_and(|put| put.ephemeral)
+            && incoming
+                .effective_cache_salt()
+                .is_some_and(|salt| salt.starts_with(EPHEMERAL_HANDOFF_SALT_PREFIX)))
+    {
         return false;
     }
     let retry = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
@@ -7780,6 +8795,7 @@ struct HostAdmissionProbe<'a> {
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
+    prefix_handoff: Option<&'a PrefixHandoff>,
 }
 
 struct HostCandidate {
@@ -7833,6 +8849,24 @@ fn peek_inbound_for_migration(
     prefill_rate: f64,
     row_restore_latency: &RowRestoreLatency,
 ) -> Option<crate::scheduler::InboundRequest> {
+    if let Some(handoff) = incoming.prompt.prefix_handoff.as_ref() {
+        if plan.resident_tokens() >= handoff.key.consumed_tokens {
+            return None;
+        }
+        let hit = store.direct_manager_hit(
+            Arc::new(plan.history().clone()),
+            handoff.key,
+            plan.resident_tokens(),
+            handoff.ephemeral,
+        )?;
+        return Some(crate::scheduler::InboundRequest {
+            key: hit.key,
+            consumed_tokens: hit.consumed_tokens,
+            pages: hit.pages,
+            split_child: None,
+            ephemeral: handoff.ephemeral || !spec.cache_write_policy.allows_gpu_checkpoints(),
+        });
+    }
     let conditioned_inputs =
         conditioned_inputs_from_images(&incoming.prompt.conditioned_inputs);
     let mut before = u64::MAX;
@@ -7866,6 +8900,7 @@ fn peek_inbound_for_migration(
                 consumed_tokens: hit.consumed_tokens,
                 pages: hit.pages,
                 split_child,
+                ephemeral: false,
             });
         }
         before = hit.consumed_tokens;
@@ -7894,6 +8929,7 @@ fn admit_with_host_store(
         queued_plan,
         plan_refreshed,
         accounting,
+        prefix_handoff,
     } = probe;
     let plan = match (queued_plan, plan_refreshed) {
         (Some(plan), true) => plan.clone(),
@@ -7913,6 +8949,137 @@ fn admit_with_host_store(
         .flatten();
     let result = (|| {
         use crate::offload::LookupOutcome;
+        if let Some(handoff) = prefix_handoff {
+            if plan.resident_tokens() >= handoff.key.consumed_tokens {
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::GpuResident);
+                return Ok(HostAdmission::Admitted(handle, None));
+            }
+            let scope_ok = store.pool_scope_id() == Some(handoff.scope_id)
+                && plan.history().key_at(handoff.key.consumed_tokens) == Some(handoff.key);
+            if !scope_ok {
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "prefill handoff scope or prefix key does not match Decode runtime",
+                    ));
+                }
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ScopeMismatch);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                return Ok(HostAdmission::Admitted(handle, None));
+            }
+            let Some(hit) = store.direct_manager_hit(
+                Arc::new(plan.history().clone()),
+                handoff.key,
+                plan.resident_tokens(),
+                handoff.ephemeral,
+            ) else {
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "shared Selene pool is unavailable for strict prefill handoff",
+                    ));
+                }
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                return Ok(HostAdmission::Admitted(handle, None));
+            };
+            if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
+                if store.inbound_in_flight() > 0 {
+                    return Ok(HostAdmission::DeferredStoreInbound);
+                }
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "shared Selene pool cannot fetch strict prefill handoff",
+                    ));
+                }
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                return Ok(HostAdmission::Admitted(handle, None));
+            }
+            let inbound = crate::scheduler::InboundRequest {
+                key: hit.key,
+                consumed_tokens: hit.consumed_tokens,
+                pages: hit.pages,
+                split_child: None,
+                ephemeral: handoff.ephemeral || !spec.cache_write_policy.allows_gpu_checkpoints(),
+            };
+            let admitted = scheduler.admit_planned_with_checkpoint_accounting(
+                spec.clone(),
+                plan,
+                Some(inbound),
+                accounting.clone(),
+            )?;
+            let Some(ticket) = admitted.ticket else {
+                return Ok(HostAdmission::Admitted(
+                    admitted.handle,
+                    Some(LookupOutcome::Admitted),
+                ));
+            };
+            let key = ticket.key;
+            let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+            if store.fetch(hit, ticket).is_err() {
+                scheduler.finish_inbound(key, false)?;
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "Selene fetch enqueue failed for strict prefill handoff",
+                    ));
+                }
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                return admit_with_checkpoint_accounting(
+                    scheduler,
+                    spec,
+                    core_parameters,
+                    cache_salt,
+                    Some(admitted_accounting),
+                )
+                .map(|handle| {
+                    HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected))
+                });
+            }
+            return Ok(HostAdmission::Admitted(
+                admitted.handle,
+                Some(LookupOutcome::Admitted),
+            ));
+        }
         if plan.resident_tokens() == plan.history().token_count() {
             return Ok(HostAdmission::Admitted(
                 scheduler.admit_planned_with_checkpoint_accounting(
@@ -8045,6 +9212,7 @@ fn admit_with_host_store(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
             split_child,
+            ephemeral: false,
         };
         let admitted = match scheduler.admit_planned_with_checkpoint_accounting(
             spec.clone(),
@@ -8498,6 +9666,9 @@ mod tests {
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
                 cache_write_policy: Default::default(),
+                handoff_put: None,
+                prefix_handoff: None,
+                prederived_cache_salt: None,
             },
             derived_cache_salt: None,
             events,
@@ -8523,12 +9694,15 @@ mod tests {
             restore_wait: RestoreWait::default(),
             one_shot_mask: None,
             fanout_leader: None,
+            handoff_reply: Mutex::new(None),
+            ephemeral_branch_salt: None,
         };
         (
             incoming,
             Generation {
                 events: receiver,
                 _capacity: None,
+                _handoff_pipeline: None,
                 admission: admitted,
                 admission_resolved: false,
                 first_token: Some(first_token_ready),

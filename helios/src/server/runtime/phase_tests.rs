@@ -28,6 +28,10 @@ mod responses_websocket_tests;
 #[path = "grpc_server_tests.rs"]
 mod grpc_server_tests;
 
+#[cfg(unix)]
+#[path = "disagg_tests.rs"]
+mod disagg_tests;
+
 struct Fixture {
     config: ModelConfig,
     frontend: Frontend,
@@ -247,6 +251,9 @@ impl Fixture {
             cache_salt: None,
             grammar: None,
             tml_guard: None,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         }
     }
 
@@ -294,10 +301,13 @@ impl Fixture {
                 restore_wait: RestoreWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                handoff_reply: Mutex::new(None),
+                ephemeral_branch_salt: None,
             },
             Generation {
                 events: receiver,
                 _capacity: None,
+                _handoff_pipeline: None,
                 admission: admitted,
                 admission_resolved: false,
                 first_token: Some(first_token_ready),
@@ -2455,6 +2465,11 @@ struct FakeStore {
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
     inbound_rate: f64,
     active_inbound_rate: f64,
+    scope_id: Option<[u8; 32]>,
+    pool_ready: bool,
+    handoff_puts: Vec<(flare_selene::PublishedCheckpoint, flare_selene::HandoffPutOptions)>,
+    direct_hits: Vec<(crate::cache::PrefixKey, u64, bool)>,
+    direct_hit: Option<flare_selene::HostHit>,
 }
 
 impl FakeStore {
@@ -2498,11 +2513,44 @@ impl FakeStore {
             retry_slabs_ready: None,
             inbound_rate: 0.0,
             active_inbound_rate: 0.0,
+            scope_id: None,
+            pool_ready: false,
+            handoff_puts: Vec::new(),
+            direct_hits: Vec::new(),
+            direct_hit: None,
         }
     }
 }
 
 impl flare_selene::HostStore for FakeStore {
+    fn pool_scope_id(&self) -> Option<[u8; 32]> {
+        self.scope_id
+    }
+    fn pool_ready(&self) -> bool {
+        self.pool_ready
+    }
+    fn store_handoff(
+        &mut self,
+        checkpoint: &flare_selene::PublishedCheckpoint,
+        options: flare_selene::HandoffPutOptions,
+    ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+        self.handoff_puts.push((checkpoint.clone(), options));
+        self.store(checkpoint)
+    }
+    fn direct_manager_hit(
+        &mut self,
+        history: Arc<dyn flare_selene::History + Send + Sync>,
+        key: crate::cache::PrefixKey,
+        resident: u64,
+        ephemeral: bool,
+    ) -> Option<flare_selene::HostHit> {
+        self.direct_hits.push((key, resident, ephemeral));
+        self.direct_hit.clone().filter(|hit| {
+            hit.key == key
+                && history.key_at(hit.consumed_tokens) == Some(key)
+                && hit.consumed_tokens > resident
+        })
+    }
     fn reused(&mut self, key: crate::cache::PrefixKey) {
         self.reused.push(key);
     }
@@ -5420,6 +5468,7 @@ fn http_state_for_manifest(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -8199,6 +8248,9 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
     };
     let _generation = runtime.generate(prompt).unwrap();
 
@@ -8601,6 +8653,7 @@ fn unpinned_checkpoint(
                 consumed_tokens: end as u64,
                 pages,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();
@@ -8765,6 +8818,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
                 consumed_tokens: 64,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();
@@ -16459,6 +16513,15 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
+                }
             }
         }
     });
@@ -16510,6 +16573,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16814,6 +16878,15 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
+                }
             }
         }
     });
@@ -16865,6 +16938,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -17286,6 +17360,15 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
+                }
             }
         }
     });
@@ -17367,6 +17450,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let idle_state = state.clone();
@@ -17595,6 +17679,15 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
+                }
             }
         }
     });
@@ -17695,6 +17788,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -17884,6 +17978,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     tokio::time::timeout(
@@ -18497,6 +18592,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -19038,6 +19134,15 @@ impl ControlledWakeHarness {
                         });
                         let _ = reply.send(result);
                     }
+                    AdminCommand::HasReadyPrefix { reply, .. } => {
+                        let _ = reply.send(Ok(false));
+                    }
+                    AdminCommand::PoolScopeInfo(reply) => {
+                        let _ = reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "pool scope unavailable in stub admin worker",
+                        )));
+                    }
                 }
             }
         });
@@ -19119,6 +19224,7 @@ impl ControlledWakeHarness {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -22238,6 +22344,9 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
     };
 
     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
@@ -23034,4 +23143,327 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
     assert!(exec.started.is_empty());
     assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
     assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
+}
+
+#[test]
+fn prefill_handoff_awaits_stored_tracks_ancestors_and_evicts_ephemeral() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let scope_id = [0xA5u8; 32];
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pool_ready = true;
+    store.scope_id = Some(scope_id);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // 1. Turn 1 non-ephemeral handoff put: must wait for StoreEvent::Stored, unpin,
+    //    and mark offered so Turn 2 lists Turn 1 in Publication::ancestors.
+    let turn1_tokens: Vec<u32> = (1..=64).collect();
+    let (mut inc1, _gen1) = fixture.incoming_for(
+        turn1_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..turn1_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; turn1_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc1.prompt.prefill_only = true;
+    inc1.prompt.preserve_message_anchor = true;
+    inc1.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    inc1.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: false,
+    });
+    let (reply1_tx, mut reply1_rx) = oneshot::channel();
+    *inc1.handoff_reply.lock().unwrap() = Some(reply1_tx);
+
+    sender.send(WorkerMessage::Text(vec![inc1])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, None);
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    worker.publish().unwrap();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).handoff_puts.len(), 1);
+    let (pub1, opts1) = fake_store(&mut worker).handoff_puts[0].clone();
+    assert_eq!(opts1, flare_selene::HandoffPutOptions { lease_ms: 15_000, ephemeral: false });
+    assert_eq!(pins(&worker, pub1.id), 1);
+    assert!(reply1_rx.try_recv().is_err(), "reply must wait for StoreEvent::Stored");
+
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: pub1.id,
+            key: pub1.key,
+            result: Ok(4096),
+        });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, pub1.id), 0);
+    let stored1 = reply1_rx.try_recv().unwrap().unwrap();
+    assert_eq!(stored1.key, pub1.key);
+    assert_eq!(stored1.scope_id, scope_id);
+    assert_eq!(stored1.stored_bytes, 4096);
+
+    // 2. Turn 2 extends Turn 1: its handoff put must list Turn 1 in `ancestors`
+    //    so Selene transfers only the incremental Turn 2 delta.
+    let turn2_tokens: Vec<u32> = (1..=128).collect();
+    let (mut inc2, _gen2) = fixture.incoming_for(
+        turn2_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..turn2_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; turn2_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc2.prompt.prefill_only = true;
+    inc2.prompt.preserve_message_anchor = true;
+    inc2.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    inc2.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: false,
+    });
+    let (reply2_tx, mut reply2_rx) = oneshot::channel();
+    *inc2.handoff_reply.lock().unwrap() = Some(reply2_tx);
+    sender.send(WorkerMessage::Text(vec![inc2])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Restore, 4, None);
+    advance(&mut worker, GraphKind::Prefill, 5, None);
+    advance(&mut worker, GraphKind::Snapshot, 6, None);
+    worker.publish().unwrap();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).handoff_puts.len(), 2);
+    let (pub2, _) = fake_store(&mut worker).handoff_puts[1].clone();
+    assert_eq!(pub2.ancestors, vec![pub1.key]);
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: pub2.id,
+            key: pub2.key,
+            result: Ok(4096),
+        });
+    assert!(worker.service_store().unwrap());
+    assert!(reply2_rx.try_recv().unwrap().is_ok());
+
+    // 3. Ephemeral no-store handoff put: must evict its GPU checkpoint immediately
+    //    after StoreEvent::Stored unpins it.
+    let eph_tokens: Vec<u32> = (200..264).collect();
+    let (mut inc3, _gen3) = fixture.incoming_for(
+        eph_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..eph_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; eph_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc3.prompt.prefill_only = true;
+    inc3.prompt.preserve_message_anchor = true;
+    inc3.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    inc3.prompt.prederived_cache_salt = Some(format!("{EPHEMERAL_HANDOFF_SALT_PREFIX}0123456789abcdef0123456789abcdef"));
+    inc3.derived_cache_salt = inc3.prompt.derive_cache_salt();
+    inc3.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: true,
+    });
+    let (reply3_tx, mut reply3_rx) = oneshot::channel();
+    *inc3.handoff_reply.lock().unwrap() = Some(reply3_tx);
+    let checkpoints_before = worker.scheduler.stats().cached_checkpoints;
+    sender.send(WorkerMessage::Text(vec![inc3])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 7, None);
+    advance(&mut worker, GraphKind::Prefill, 8, None);
+    advance(&mut worker, GraphKind::Snapshot, 9, None);
+    worker.publish().unwrap();
+    assert!(worker.service_store().unwrap());
+    let (pub3, opts3) = fake_store(&mut worker).handoff_puts[2].clone();
+    assert!(opts3.ephemeral);
+    assert_eq!(worker.scheduler.stats().cached_checkpoints, checkpoints_before + 1);
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: pub3.id,
+            key: pub3.key,
+            result: Ok(4096),
+        });
+    assert!(worker.service_store().unwrap());
+    assert!(reply3_rx.try_recv().unwrap().is_ok());
+    assert_eq!(
+        worker.scheduler.stats().cached_checkpoints,
+        checkpoints_before,
+        "ephemeral handoff checkpoint must be evicted immediately after StoreEvent::Stored"
+    );
+}
+
+#[test]
+fn prefix_handoff_direct_claim_bypasses_worth_restore_and_enforces_policy() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 1_000_000);
+    let scope_id = [0x7Bu8; 32];
+
+    // 1. Short 0-page NoStore prompt with ephemeral_salt and high estimated_seconds:
+    //    must skip LookupTicket, bypass worth_restore, restore via direct_manager_hit,
+    //    and evict its transient GPU checkpoint immediately on cancel/finish.
+    let short_tokens: Vec<u32> = (10..22).collect();
+    let eph_salt = format!("{EPHEMERAL_HANDOFF_SALT_PREFIX}fedcba9876543210fedcba9876543210");
+    let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+        fixture.config.identity,
+        std::iter::empty(),
+        Some(eph_salt.as_str()),
+    );
+    history.append(&short_tokens, &[]).unwrap();
+    let short_key = history.key_at(short_tokens.len() as u64).unwrap();
+
+    let mut direct_hit = host_hit(&history, short_tokens.len() as u64);
+    direct_hit.pooled = true;
+    direct_hit.estimated_seconds = 100.0; // Far above worth_restore threshold.
+
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pool_ready = true;
+    store.scope_id = Some(scope_id);
+    store.direct_hit = Some(direct_hit.clone());
+    worker.attach_store(Some(Box::new(store)));
+
+    let (mut inc, gen1) = fixture.incoming_for(
+        short_tokens.clone(),
+        2,
+        PromptData {
+            positions: (0..short_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; short_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    inc.prompt.prefix_handoff = Some(PrefixHandoff {
+        key: short_key,
+        scope_id,
+        ephemeral: true,
+        ephemeral_salt: Some(eph_salt.clone()),
+        strict: true,
+    });
+    inc.derived_cache_salt = inc.prompt.derive_cache_salt();
+    inc.host_lookup = false;
+
+    sender.send(WorkerMessage::Text(vec![inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).begun.is_empty(), "direct handoff must skip LookupTicket");
+    assert_eq!(fake_store(&mut worker).direct_hits, vec![(short_key, 0, true)]);
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(
+        worker.scheduler.request(worker.active[0].as_ref().unwrap().request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: short_key,
+            result: Ok(128),
+        });
+    assert!(worker.service_store().unwrap());
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let restored_cp = worker.scheduler.request(handle).unwrap().prefix().unwrap();
+    assert!(!worker.scheduler.cache().checkpoint(restored_cp).unwrap().offloadable());
+    assert_eq!(worker.scheduler.request(handle).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+
+    // Cancelling the NoStore handoff request must immediately evict its transient checkpoint.
+    drop(gen1);
+    let _ = worker.drain_and_reap().unwrap();
+    assert_eq!(
+        worker.scheduler.stats().cached_checkpoints,
+        0,
+        "transient NoStore handoff checkpoint must evict immediately when request exits"
+    );
+
+    // 2. Claim failure under strict policy returns AdmissionError::Unavailable (no local prefill).
+    let fail_tokens: Vec<u32> = (30..94).collect();
+    let mut fail_hist = crate::cache::PrefixHistory::new(fixture.config.identity);
+    fail_hist.append(&fail_tokens, &[]).unwrap();
+    let fail_key = fail_hist.key_at(64).unwrap();
+    let mut fail_hit = host_hit(&fail_hist, 64);
+    fail_hit.pooled = true;
+    fake_store(&mut worker).direct_hit = Some(fail_hit);
+
+    let (mut strict_inc, strict_gen) = fixture.incoming_for(
+        fail_tokens.clone(),
+        2,
+        PromptData {
+            positions: (0..fail_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; fail_tokens.len()],
+            ..Default::default()
+        },
+    );
+    strict_inc.prompt.prefix_handoff = Some(PrefixHandoff {
+        key: fail_key,
+        scope_id,
+        ephemeral: false,
+        ephemeral_salt: None,
+        strict: true,
+    });
+    sender.send(WorkerMessage::Text(vec![strict_inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: fail_key,
+            result: Err("claim expired".into()),
+        });
+    assert!(worker.service_store().unwrap());
+    assert!(worker.parked.is_empty(), "strict failure must not requeue for local prefill");
+    assert!(matches!(
+        strict_gen.failure(),
+        Error::Admission(AdmissionError::Unavailable(_))
+    ));
+
+    // 3. Same claim failure under fallback policy requeues without handoff and runs local prefill.
+    let (mut fb_inc, _fb_gen) = fixture.incoming_for(
+        fail_tokens.clone(),
+        2,
+        PromptData {
+            positions: (0..fail_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; fail_tokens.len()],
+            ..Default::default()
+        },
+    );
+    fb_inc.prompt.prefix_handoff = Some(PrefixHandoff {
+        key: fail_key,
+        scope_id,
+        ephemeral: false,
+        ephemeral_salt: None,
+        strict: false,
+    });
+    sender.send(WorkerMessage::Text(vec![fb_inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: fail_key,
+            result: Err("claim expired".into()),
+        });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.parked.len(), 1, "fallback must requeue for local prefill");
+    assert!(worker.parked[0].0.prompt.prefix_handoff.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let fb_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(
+        worker.scheduler.request(fb_handle).unwrap().phase,
+        RequestPhase::Initialize
+    );
+
+    let prom = worker.metrics.render();
+    assert!(prom.contains("flare_handoff_restore_total{outcome=\"hit\"} 1"));
+    assert!(prom.contains("flare_handoff_restore_total{outcome=\"strict_failed\"} 1"));
+    assert!(prom.contains("flare_handoff_restore_total{outcome=\"fallback\"} 1"));
+    assert!(prom.contains("flare_handoff_fallback_total{reason=\"claim_failed\"} 1"));
 }

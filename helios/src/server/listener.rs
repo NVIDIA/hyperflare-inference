@@ -192,7 +192,7 @@ impl TrackedStream {
                     self.write_deadline = None;
                     if !self.timed_out {
                         self.timed_out = true;
-                        if self.log_to_stderr {
+                        if self.log_to_stderr && !super::dashboard::is_visible() {
                             eprintln!(
                                 "closing stalled HTTP connection to {}: response write made no progress for {}s",
                                 self.peer,
@@ -355,6 +355,7 @@ impl Listener for HttpListener {
                 Ok(()) => {
                     if let Err(error) = configure_tcp_timeouts(&stream, self.write_timeout)
                         && self.log_to_stderr
+                        && !super::dashboard::is_visible()
                     {
                         eprintln!(
                             "warning: HTTP connection from {peer}: cannot configure TCP timeouts: {error}"
@@ -374,7 +375,7 @@ impl Listener for HttpListener {
                     );
                 }
                 Err(error) => {
-                    if self.log_to_stderr {
+                    if self.log_to_stderr && !super::dashboard::is_visible() {
                         eprintln!(
                             "rejecting HTTP connection from {peer}: cannot set TCP_NODELAY: {error}"
                         );

@@ -14,6 +14,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ignition.errors import UsageError
 from ignition.parameters import AUTOTUNE_EFFORTS
@@ -25,7 +26,8 @@ _SECTIONS = {
     "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
-               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
+               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
+               "prefill_servers": list, "prefill_handoff_policy": str, "prefill_api_key_file": str},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
     "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
                "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
@@ -54,6 +56,9 @@ _BUILT_IN = {
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
+    "server.prefill_servers": (),
+    "server.prefill_handoff_policy": "fallback",
+    "server.prefill_api_key_file": "",
     "defaults.embedding_table_storage": "auto",
     "memory.reserve": "0",
     "memory.limit": "",
@@ -481,6 +486,26 @@ class Configuration:
                     if type(origin) is not str:
                         raise UsageError(f"{path}: allowed_origins in [{section}] must contain strings")
                     _validate_browser_origin(origin, f"{path}: allowed_origins in [{section}]")
+            if key == "prefill_servers":
+                for entry in value:
+                    if type(entry) is not str:
+                        raise UsageError(f"{path}: prefill_servers in [{section}] must contain strings")
+                    trimmed = entry.strip()
+                    try:
+                        parsed = urlsplit(trimmed)
+                        _ = parsed.port
+                    except ValueError as error:
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: {error}"
+                        ) from error
+                    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} must be an http:// or https:// URL with a host"
+                        )
+            if key == "prefill_handoff_policy" and value.strip().lower() not in ("", "fallback", "strict"):
+                raise UsageError(
+                    f"{path}: prefill_handoff_policy in [{section}] must be fallback or strict"
+                )
             if key == "devices":
                 if len(value) > _MAX_ROCE_DEVICES:
                     raise UsageError(f"{path}: devices in [{section}] names {len(value)} devices; "

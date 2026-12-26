@@ -59,7 +59,7 @@ gif = { version = "0.14.2", default-features = false, features = ["std"], option
 turbojpeg = { version = "=1.5.1", default-features = false, features = ["cmake"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio", "multipart", "ws"], optional = true }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio", "server-auto", "service"], optional = true }
-tonic = { version = "0.14", default-features = false, features = ["router", "codegen"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["channel", "router", "codegen"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "macros"], optional = true }
 async-stream = { version = "0.3.6", optional = true }

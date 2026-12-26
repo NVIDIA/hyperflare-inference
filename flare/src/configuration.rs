@@ -50,6 +50,9 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub prefill_servers: Vec<String>,
+    pub prefill_handoff_policy: Option<String>,
+    pub prefill_api_key_file: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -165,6 +168,8 @@ impl Configuration {
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
         configuration.allowed_origins()?;
+        configuration.prefill_servers()?;
+        configuration.prefill_handoff_policy()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
             parse_embedding_storage(value, "defaults.embedding_table_storage")?;
         }
@@ -334,6 +339,69 @@ impl Configuration {
                 });
         }
         Ok(self.server.api_key.clone().unwrap_or_default())
+    }
+
+    pub fn prefill_servers(&self) -> Result<Vec<String>, Failure> {
+        let mut servers = Vec::with_capacity(self.server.prefill_servers.len());
+        for raw in &self.server.prefill_servers {
+            let trimmed = raw.trim();
+            let parsed = url::Url::parse(trimmed).map_err(|error| {
+                format!("server.prefill_servers entry {trimmed:?} is not a valid URL: {error}")
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!(
+                    "server.prefill_servers entry {trimmed:?} must be an http:// or https:// URL with a host"
+                )
+                .into());
+            }
+            servers.push(trimmed.to_owned());
+        }
+        Ok(servers)
+    }
+
+    pub fn prefill_handoff_policy(
+        &self,
+    ) -> Result<Option<flare_helios::server::HandoffPolicy>, Failure> {
+        let Some(raw) = nonempty(self.server.prefill_handoff_policy.as_deref()) else {
+            return Ok(None);
+        };
+        raw.parse::<flare_helios::server::HandoffPolicy>()
+            .map(Some)
+            .map_err(|error| format!("server.prefill_handoff_policy: {error}").into())
+    }
+
+    pub fn prefill_api_key_with_home(
+        &self,
+        file: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Result<Option<String>, Failure> {
+        if let Some(path) = file {
+            return fs::read_to_string(path)
+                .map(|value| Some(value.trim().to_owned()))
+                .map_err(|error| {
+                    format!(
+                        "cannot read prefill API key file {}: {error}",
+                        path.display()
+                    )
+                    .into()
+                });
+        }
+        if let Some(configured) = nonempty(self.server.prefill_api_key_file.as_deref()) {
+            let expanded = match home {
+                Some(h) => expand(h, Path::new(configured.trim())),
+                None => PathBuf::from(configured.trim()),
+            };
+            return fs::read_to_string(&expanded)
+                .map(|value| Some(value.trim().to_owned()))
+                .map_err(|error| {
+                    format!(
+                        "cannot read prefill API key file {}: {error}",
+                        expanded.display()
+                    )
+                    .into()
+                });
+        }
+        Ok(None)
     }
 
     pub fn scheduler_policy(&self) -> Result<Option<&str>, Failure> {
