@@ -172,8 +172,8 @@ impl RankExecutorInner {
     }
 
     #[cfg(feature = "server")]
-    fn coordinates_wake_tuning(&self) -> bool {
-        matches!(self, Self::Parallel(_)) && self.manifest().async_transfers.is_some()
+    fn is_multi_host(&self) -> bool {
+        matches!(self, Self::Parallel(_))
     }
 
     fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
@@ -372,8 +372,13 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn is_multi_host(&self) -> bool {
+        self.inner.is_multi_host()
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn coordinates_wake_tuning(&self) -> bool {
-        self.inner.coordinates_wake_tuning()
+        self.is_multi_host() && self.manifest().async_transfers.is_some()
     }
 
     #[cfg(feature = "server")]

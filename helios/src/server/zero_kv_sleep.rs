@@ -375,7 +375,10 @@ impl<T> ZeroKvSleepHandles<T> {
     ) -> Result<super::runtime::WakeReport> {
         let controller = require_sleep_controller(&self.sleep_controller)?;
         let Some(current_level) = self.sleeping_level() else {
-            return Ok(super::runtime::WakeReport { restored_bytes: 0 });
+            return Ok(super::runtime::WakeReport {
+                restored_bytes: 0,
+                progressive: None,
+            });
         };
         super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
         if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
@@ -427,7 +430,10 @@ impl<T> ZeroKvSleepHandles<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .accepting = true;
-        Ok(super::runtime::WakeReport { restored_bytes })
+        Ok(super::runtime::WakeReport {
+            restored_bytes,
+            progressive: None,
+        })
     }
 
     pub(crate) fn finish_admin_reply<R: Clone>(
