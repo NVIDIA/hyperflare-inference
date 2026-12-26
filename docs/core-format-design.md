@@ -348,7 +348,9 @@ least-common-multiple (LCM) weight sharing:
   `weights/shard-XX/engram-*-{weights,scales}.safetensors`, single-TP replicated
   atoms pack into `weights/tpW/shared/group-*.safetensors`, and opaque or
   diverged views route to `weights/tpW/rank-r/group-*.safetensors`
-  (`--fail-on-divergence` rejects unexpected divergence).
+  (`--fail-on-divergence` rejects unexpected divergence). LCM assembly preserves
+  each rank's `PreparedWeightCatalog` across plain and strided initializer
+  rewriting so unified multi-TP cores remain valid inputs to `ignition rebuild`.
 - Keyless relocation (`ignition relocate-weights` / `relocate_locations` in
   `helios/src/core/conversion.rs`) rewrites only unsigned `flare.locations` to
   point weight companions at a pinned `ExternalRepositoryHint`

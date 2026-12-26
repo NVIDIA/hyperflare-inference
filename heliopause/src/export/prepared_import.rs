@@ -916,12 +916,177 @@ fn select_deployment_index(
     )))
 }
 
+fn engram_encoding_name(encoding: i32) -> Result<&'static str> {
+    match pwire::engram_table::Encoding::try_from(encoding) {
+        Ok(pwire::engram_table::Encoding::Fp8E4m3E8m0) => Ok("FP8_E4M3_E8M0"),
+        Ok(pwire::engram_table::Encoding::Nvfp4E4m3Global) => Ok("NVFP4_E4M3_GLOBAL"),
+        Ok(pwire::engram_table::Encoding::Bf16) => Ok("BF16"),
+        Ok(pwire::engram_table::Encoding::Fp8E4m3Global) => Ok("FP8_E4M3_GLOBAL"),
+        _ => Err(invalid(format!("unsupported engram table encoding {encoding}"))),
+    }
+}
+
+fn engram_hash_method_name(method: i32) -> Result<&'static str> {
+    match pwire::engram_hash::Method::try_from(method) {
+        Ok(pwire::engram_hash::Method::XorModulo) => Ok("XOR_MODULO"),
+        Ok(pwire::engram_hash::Method::EosXorModulo) => Ok("EOS_XOR_MODULO"),
+        Ok(pwire::engram_hash::Method::Identity) => Ok("IDENTITY"),
+        _ => Err(invalid(format!("unsupported engram hash method {method}"))),
+    }
+}
+
+fn resolve_engram_plane_span(
+    verified: &protection::VerifiedCore,
+    resolved_locations: &BTreeMap<Vec<u8>, (PathBuf, u64, u64)>,
+    usage: Option<&pwire::PayloadUse>,
+) -> Result<Value> {
+    let slice = usage
+        .and_then(|u| u.slice.as_ref())
+        .ok_or_else(|| invalid("engram plane has no payload slice"))?;
+    verified.catalog().check_slice(slice)?;
+    let (path, payload_offset, payload_len) = resolved_locations
+        .get(&slice.payload_id)
+        .ok_or_else(|| invalid("engram plane payload location was not resolved"))?;
+    let abs_offset = payload_offset
+        .checked_add(slice.offset)
+        .ok_or_else(|| invalid("engram plane file offset overflow"))?;
+    let end = slice
+        .offset
+        .checked_add(slice.nbytes)
+        .ok_or_else(|| invalid("engram plane extent overflow"))?;
+    if end > *payload_len {
+        return Err(invalid("engram plane slice exceeds payload tensor"));
+    }
+    Ok(json!({
+        "path": path.display().to_string(),
+        "offset": abs_offset,
+        "nbytes": slice.nbytes,
+    }))
+}
+
+fn collect_engram_plane_id(
+    verified: &protection::VerifiedCore,
+    usage: Option<&pwire::PayloadUse>,
+    plane_ids: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let slice = usage
+        .and_then(|u| u.slice.as_ref())
+        .ok_or_else(|| invalid("engram plane has no payload slice"))?;
+    verified.catalog().check_slice(slice)?;
+    plane_ids.insert(slice.payload_id.clone());
+    Ok(())
+}
+
+fn build_engram_manifest(
+    metadata: &reader::Metadata,
+    verified: &protection::VerifiedCore,
+    engram: &pwire::Engram,
+    needed_payloads: &mut BTreeSet<Vec<u8>>,
+    include_for_verify: bool,
+) -> Result<Value> {
+    let mut plane_ids = BTreeSet::<Vec<u8>>::new();
+    for table in &engram.tables {
+        let has_scales = schema::engram_encoding_has_scales(table.encoding)?;
+        if table.shards.is_empty() {
+            collect_engram_plane_id(verified, table.weights.as_ref(), &mut plane_ids)?;
+            if has_scales {
+                collect_engram_plane_id(verified, table.scales.as_ref(), &mut plane_ids)?;
+            }
+        } else {
+            for shard in &table.shards {
+                collect_engram_plane_id(verified, shard.weights.as_ref(), &mut plane_ids)?;
+                if has_scales {
+                    collect_engram_plane_id(verified, shard.scales.as_ref(), &mut plane_ids)?;
+                }
+            }
+        }
+    }
+    if include_for_verify {
+        needed_payloads.extend(plane_ids.iter().cloned());
+    }
+    let resolved_locations = metadata.payload_locations(
+        verified.catalog(),
+        plane_ids.iter().map(Vec::as_slice),
+    )?;
+
+    let mut tables = Vec::with_capacity(engram.tables.len());
+    for table in &engram.tables {
+        let encoding = engram_encoding_name(table.encoding)?;
+        let has_scales = schema::engram_encoding_has_scales(table.encoding)?;
+        let hash = table
+            .hash
+            .as_ref()
+            .ok_or_else(|| invalid("engram table is missing hash metadata"))?;
+        let hash_json = json!({
+            "method": engram_hash_method_name(hash.method)?,
+            "orders": hash.orders,
+            "multipliers": hash.multipliers,
+            "primes": hash.primes,
+            "offsets": hash.offsets,
+        });
+        let mut entry = json!({
+            "layer": table.layer,
+            "rows": table.rows,
+            "embedding_width": table.embedding_width,
+            "scale_block": table.scale_block,
+            "encoding": encoding,
+            "global_scale": table.global_scale,
+            "hash": hash_json,
+        });
+        let obj = entry.as_object_mut().expect("json object");
+        if table.shards.is_empty() {
+            let w = resolve_engram_plane_span(verified, &resolved_locations, table.weights.as_ref())?;
+            obj.insert("weights".to_owned(), json!([w]));
+            if has_scales {
+                let s = resolve_engram_plane_span(
+                    verified,
+                    &resolved_locations,
+                    table.scales.as_ref(),
+                )?;
+                obj.insert("scales".to_owned(), json!([s]));
+            }
+        } else {
+            let mut shards = Vec::with_capacity(table.shards.len());
+            for shard in &table.shards {
+                let w = resolve_engram_plane_span(
+                    verified,
+                    &resolved_locations,
+                    shard.weights.as_ref(),
+                )?;
+                let mut shard_obj = serde_json::Map::new();
+                shard_obj.insert("rank".to_owned(), json!(shard.rank));
+                shard_obj.insert("first_row".to_owned(), json!(shard.first_row));
+                shard_obj.insert("rows".to_owned(), json!(shard.rows));
+                shard_obj.insert("weights".to_owned(), json!([w]));
+                if has_scales {
+                    let s = resolve_engram_plane_span(
+                        verified,
+                        &resolved_locations,
+                        shard.scales.as_ref(),
+                    )?;
+                    shard_obj.insert("scales".to_owned(), json!([s]));
+                }
+                shards.push(Value::Object(shard_obj));
+            }
+            obj.insert("shards".to_owned(), Value::Array(shards));
+        }
+        tables.push(entry);
+    }
+    Ok(json!({
+        "token_map": engram.token_map,
+        "pad_token_id": engram.pad_token_id,
+        "compressed_vocabulary": engram.compressed_vocabulary,
+        "tables": tables,
+    }))
+}
+
 struct PreparedCoreInner {
     source_path: PathBuf,
     verified: protection::VerifiedCore,
     deployment: pwire::DeploymentBody,
     tensor_parallel: u32,
     preparation: Option<rwire::PreparationManifest>,
+    engram_manifest: Option<Value>,
     ranks: BTreeMap<u32, ValidatedRank>,
     payloads: Option<reader::PayloadFiles>,
     _entry: Option<cache::Entry>,
@@ -1035,6 +1200,17 @@ impl PreparedCoreInner {
             }
         }
 
+        let engram_manifest = match deployment_body.engram.as_ref() {
+            Some(engram) if load_payloads => Some(build_engram_manifest(
+                &metadata,
+                &verified,
+                engram,
+                &mut needed_payloads,
+                verify_payloads,
+            )?),
+            _ => None,
+        };
+
         let payloads = if load_payloads {
             let files = metadata.payloads(
                 verified.catalog(),
@@ -1054,6 +1230,7 @@ impl PreparedCoreInner {
             deployment: deployment_body,
             tensor_parallel: effective_tp,
             preparation,
+            engram_manifest,
             ranks,
             payloads,
             _entry: entry,
@@ -1199,6 +1376,11 @@ impl PreparedCoreInner {
             ));
         }
         Ok(())
+    }
+
+    fn engram_manifest(&self) -> Result<Option<&Value>> {
+        self.require_payloads()?;
+        Ok(self.engram_manifest.as_ref())
     }
 
     fn metadata_json(&self) -> Result<Value> {
@@ -1359,12 +1541,19 @@ impl PreparedCoreInner {
                             .collect()
                     })
                     .unwrap_or_default();
+                let tuning_graphs: Vec<String> = self
+                    .verified
+                    .rank(rank_entry.rank)
+                    .and_then(|body| body.execution.as_ref())
+                    .map(|exec| exec.tuning_graphs.iter().map(|g| g.name.clone()).collect())
+                    .unwrap_or_default();
                 json!({
                     "rank": rank_entry.rank,
                     "version": rank_entry.catalog_version,
                     "views": views,
                     "unavailable": rank_entry.unavailable,
                     "external_extents": external_extents,
+                    "tuning_graphs": tuning_graphs,
                 })
             })
             .collect();
@@ -1466,6 +1655,19 @@ impl NativePreparedCore {
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         serde_json::to_string(&value)
             .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn engram_manifest(&self) -> PyResult<Option<String>> {
+        let inner = self.active()?;
+        let manifest = inner
+            .engram_manifest()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        match manifest {
+            Some(value) => serde_json::to_string(value)
+                .map(Some)
+                .map_err(|error| PyValueError::new_err(error.to_string())),
+            None => Ok(None),
+        }
     }
 
     fn read_view<'py>(&self, py: Python<'py>, rank: u32, name: String) -> PyResult<Bound<'py, PyBytes>> {
@@ -3472,5 +3674,287 @@ mod tests {
             err.to_string().contains("envelope digest"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn engram_manifest_and_tuning_graphs_expose_verified_spans_and_names() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("engram-core");
+        let scratch = tempfile::tempdir().unwrap();
+        let (key, profiles, pub_bytes) = test_signer();
+        let w_bytes: Vec<u8> = (0u8..32).collect();
+        let engram_w_bytes: Vec<u8> = (0u8..64).map(|b| b.wrapping_mul(3)).collect();
+        let engram_s_bytes: Vec<u8> = (0u8..16).map(|b| b.wrapping_add(7)).collect();
+        let pin = |name: &str, data: &[u8]| -> (PayloadId, payload_export::PayloadSource) {
+            let p = scratch.path().join(name);
+            std::fs::write(&p, data).unwrap();
+            let id = PayloadId::of(data);
+            let src = payload_export::pin_file(&p, data.len() as u64)
+                .unwrap()
+                .into();
+            (id, src)
+        };
+        let (w_id, w_src) = pin("w.bin", &w_bytes);
+        let (ew_id, ew_src) = pin("ew.bin", &engram_w_bytes);
+        let (es_id, es_src) = pin("es.bin", &engram_s_bytes);
+        let graph_path = scratch.path().join("g.bin");
+        std::fs::write(&graph_path, b"dummy-graph").unwrap();
+
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "dep-0".into(),
+            context: Some(rwire::Context::default()),
+            allocations: vec![pwire::Allocation {
+                name: "a0".into(),
+                nbytes: w_bytes.len() as u64,
+                alignment: 16,
+                address: Some(0x0800_0000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: None,
+                relocations: vec![],
+            }],
+            initializers: vec![pwire::Initializer {
+                allocation: "a0".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: w_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: w_bytes.len() as u64,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            graphs: vec![pwire::Graph {
+                name: "decode".into(),
+                flags: 0,
+                resource: 0,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            payloads: vec![pwire::PayloadDescriptor {
+                id: w_id.as_bytes().to_vec(),
+                nbytes: w_bytes.len() as u64,
+            }],
+            prepared_weights: Some(pwire::PreparedWeightCatalog {
+                version: 1,
+                views: vec![pwire::PreparedWeightView {
+                    name: "w.proj".into(),
+                    group: "misc".into(),
+                    dtype: "uint8".into(),
+                    element_bytes: 1,
+                    shape: vec![w_bytes.len() as u64],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: w_bytes.len() as u64,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                }],
+                unavailable: vec![],
+            }),
+            execution: Some(rwire::Execution {
+                tuning_graphs: vec![rwire::TuningGraph {
+                    name: "w4a8_resident_repack".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut deployment = base_deployment("dep-0", 1, base_preparation_manifest(4, false));
+        deployment.payloads = vec![
+            pwire::PayloadDescriptor {
+                id: ew_id.as_bytes().to_vec(),
+                nbytes: engram_w_bytes.len() as u64,
+            },
+            pwire::PayloadDescriptor {
+                id: es_id.as_bytes().to_vec(),
+                nbytes: engram_s_bytes.len() as u64,
+            },
+        ];
+        deployment.engram = Some(pwire::Engram {
+            token_map: vec![0, 1, 2, 3],
+            pad_token_id: 2,
+            compressed_vocabulary: 4,
+            tables: vec![pwire::EngramTable {
+                layer: 1,
+                rows: 4,
+                embedding_width: 16,
+                scale_block: 4,
+                encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                global_scale: 1.0,
+                weight_buffer: "engram_w".into(),
+                scale_buffer: "engram_s".into(),
+                hash_buffer: "engram_h".into(),
+                hash: Some(pwire::EngramHash {
+                    method: pwire::engram_hash::Method::XorModulo as i32,
+                    orders: vec![2],
+                    multipliers: vec![17],
+                    primes: vec![3],
+                    offsets: vec![0],
+                }),
+                weights: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: ew_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: engram_w_bytes.len() as u64,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                scales: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: es_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: engram_s_bytes.len() as u64,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                ..Default::default()
+            }],
+        });
+
+        let core_id = [0x55; 32];
+        let request = payload_export::PublishRequest {
+            core: pwire::CoreBody {
+                format_version: 2,
+                core_id: core_id.to_vec(),
+                model_identity: "test-org/engram-model".into(),
+                hardware_identity: "sm121".into(),
+                publisher: Some(pwire::PublisherMetadata {
+                    namespace: "test-org".into(),
+                    official_source: "https://huggingface.co/test-org/engram-model".into(),
+                    development: false,
+                    license_name: "Apache-2.0".into(),
+                    license_link: "https://apache.org/licenses/LICENSE-2.0".into(),
+                    ranks: 1,
+                }),
+                frontend: Some(rwire::FrontendSettings {
+                    eos_token_ids: vec![1],
+                    ..Default::default()
+                }),
+                sampling_defaults: Some(rwire::DefaultSamplingParameters {
+                    seed: Some(0),
+                    temperature: Some(1.0),
+                    top_k: Some(-1),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                    repetition_penalty: Some(1.0),
+                    presence_penalty: Some(0.0),
+                    frequency_penalty: Some(0.0),
+                    ranges: None,
+                }),
+                payloads: vec![],
+                assets: vec![],
+                deployments: vec![],
+            },
+            payloads: vec![],
+            deployments: vec![payload_export::PublishDeployment {
+                body: deployment,
+                payloads: vec![
+                    payload_export::PublishPayload {
+                        role: pwire::PayloadRole::Weights,
+                        relative: "weights/engram-w.safetensors".into(),
+                        source: ew_src,
+                        id: ew_id,
+                        tensor: None,
+                    },
+                    payload_export::PublishPayload {
+                        role: pwire::PayloadRole::Weights,
+                        relative: "weights/engram-s.safetensors".into(),
+                        source: es_src,
+                        id: es_id,
+                        tensor: None,
+                    },
+                ],
+                ranks: vec![payload_export::PublishRank {
+                    body: rank,
+                    payloads: vec![payload_export::PublishPayload {
+                        role: pwire::PayloadRole::Weights,
+                        relative: "weights/w.safetensors".into(),
+                        source: w_src,
+                        id: w_id,
+                        tensor: None,
+                    }],
+                    resources: vec![payload_export::PublishResource {
+                        kind: pwire::ExecutableKind::Graph,
+                        path: graph_path,
+                        nbytes: 11,
+                    }],
+                }],
+            }],
+            core_id,
+            public_key: pub_bytes,
+            accepted: "test-org".into(),
+            no_weights: false,
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        payload_export::publish(&request, &key, payload_export::Destination::Directory(&dir))
+            .unwrap();
+
+        let opened = PreparedCoreInner::open(
+            dir.to_str().unwrap(),
+            &profiles,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        let meta = opened.metadata_json().unwrap();
+        assert_eq!(meta["ranks"][0]["tuning_graphs"], json!(["w4a8_resident_repack"]));
+
+        let manifest = opened
+            .engram_manifest()
+            .unwrap()
+            .expect("engram manifest");
+        assert_eq!(manifest["pad_token_id"], json!(2));
+        assert_eq!(manifest["compressed_vocabulary"], json!(4));
+        assert_eq!(manifest["token_map"], json!([0, 1, 2, 3]));
+        let table = &manifest["tables"][0];
+        assert_eq!(table["encoding"], json!("FP8_E4M3_E8M0"));
+        assert_eq!(table["hash"]["method"], json!("XOR_MODULO"));
+        for (field, expected) in [("weights", &engram_w_bytes), ("scales", &engram_s_bytes)] {
+            let span = &table[field][0];
+            let path = span["path"].as_str().unwrap();
+            let offset = span["offset"].as_u64().unwrap();
+            let nbytes = span["nbytes"].as_u64().unwrap();
+            assert_eq!(nbytes, expected.len() as u64);
+            let mut file = std::fs::File::open(path).unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            let mut actual = vec![0u8; nbytes as usize];
+            file.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, *expected);
+        }
+
+        // Metadata-only handles (load_payloads=false) fail explicitly on engram_manifest()
+        // rather than silently reporting None.
+        let metadata_only = PreparedCoreInner::open(
+            dir.to_str().unwrap(),
+            &profiles,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(metadata_only.engram_manifest().is_err());
     }
 }

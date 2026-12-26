@@ -67,6 +67,34 @@ def _add_shared_preparation_arguments(
         subparser.set_defaults(roce_ring=False, roce_chain=False)
 
 
+def _add_multi_host_arguments(
+    subparser: argparse.ArgumentParser,
+    *,
+    transfer_streams_help: str,
+    ranks_help: str,
+) -> None:
+    hosts = next((g for g in subparser._action_groups if g.title == "multi-host tensor parallelism"), None)
+    if hosts is None:
+        hosts = subparser.add_argument_group("multi-host tensor parallelism")
+    hosts.add_argument(
+        "--checkpoint-token-file", type=Path, metavar="PATH",
+        help="private file holding the shared multi-host preparation token"
+             " (overrides [preparation] checkpoint_token_file)",
+    )
+    hosts.add_argument(
+        "--transfer-streams", type=int, choices=range(1, 65), metavar="N",
+        help=transfer_streams_help,
+    )
+    hosts.add_argument(
+        "--ranks", type=int, default=1, choices=range(1, 17), metavar="N",
+        help=ranks_help,
+    )
+    hosts.add_argument(
+        "--rendezvous", metavar="ADDR:PORT",
+        help="IPv4 address and port on which rank zero admits its peers",
+    )
+
+
 def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
                            recipes=(), prog="ignition", recipe=None, checkpoint=None) -> None:
     subparser.usage = "%(prog)s CORE [options]"
@@ -91,6 +119,18 @@ def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
         help="select one deployment from a multi-deployment core by tensor-parallel size",
     )
     subparser.add_argument(
+        "--tp", metavar="N[,N...]",
+        help="comma-separated tensor-parallel sizes to rebuild into one unified LCM core, e.g. 3,4",
+    )
+    subparser.add_argument(
+        "--fail-on-divergence", action="store_true",
+        help="fail unified multi-TP rebuild if any shared or partitioned tensor diverges across deployments",
+    )
+    subparser.add_argument(
+        "--reuse-weights", action="store_true",
+        help="reuse the cached default version's weight hashes and layouts without rehashing live weights",
+    )
+    subparser.add_argument(
         "--publisher-key", dest="publisher_keys", action="append", type=Path, default=[],
         help="trusted public publisher profile authenticating the source core; repeatable",
     )
@@ -102,15 +142,31 @@ def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
         "--repo-id", metavar="NAMESPACE/REPOSITORY",
         help="Hugging Face target used to organize local cache publication (default: recipe target)",
     )
+    subparser.add_argument("--_export-destination", dest="export_destination", type=Path,
+                           help=argparse.SUPPRESS)
+    subparser.add_argument("--_lcm-shards", dest="lcm_shards", type=int,
+                           help=argparse.SUPPRESS)
+    subparser.add_argument("--_lcm-atom-dir", dest="lcm_atom_dir", type=Path,
+                           help=argparse.SUPPRESS)
+    subparser.add_argument("--_rendezvous-fd", dest="rendezvous_fd", type=int,
+                           help=argparse.SUPPRESS)
+    subparser.add_argument("--_session-parent-pid", dest="session_parent_pid", type=int,
+                           help=argparse.SUPPRESS)
     _add_shared_preparation_arguments(
         subparser,
         command="rebuild",
-        include_multi_host=False,
-        gpus_help="GPU indices matching the selected deployment's tensor-parallel size (default: first GPUs that fit)",
+        include_multi_host=True,
+        gpus_help="GPU indices matching the selected deployment's tensor-parallel size;"
+                  " with --ranks > 1, names this host's single GPU (default: first GPUs that fit)",
         recipes=recipes,
         prog=prog,
         recipe=recipe,
         checkpoint=checkpoint,
+    )
+    _add_multi_host_arguments(
+        subparser,
+        transfer_streams_help="prepared-weight and export fabric TCP streams per peer, 1..64 (default: 8)",
+        ranks_help="tensor-parallel ranks, one per host; this process is rank zero (default: 1)",
     )
 
 
@@ -136,26 +192,11 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
     )
 
     if include_multi_host:
-        hosts = next((g for g in subparser._action_groups if g.title == "multi-host tensor parallelism"), None)
-        if hosts is None:
-            hosts = subparser.add_argument_group("multi-host tensor parallelism")
-        hosts.add_argument(
-            "--checkpoint-token-file", type=Path, metavar="PATH",
-            help="private file holding the shared multi-host preparation token"
-                 " (overrides [preparation] checkpoint_token_file)",
-        )
-        hosts.add_argument(
-            "--transfer-streams", type=int, choices=range(1, 65), metavar="N",
-            help="checkpoint and export fabric TCP streams per peer, 1..64 (default: 8)",
-        )
-        hosts.add_argument(
-            "--ranks", type=int, default=1, choices=range(1, 17), metavar="N",
-            help="tensor-parallel ranks, one per host; this process is rank zero (default: 1);"
-                 " an export publishes all ranks to the shared model cache on rank zero",
-        )
-        hosts.add_argument(
-            "--rendezvous", metavar="ADDR:PORT",
-            help="IPv4 address and port on which rank zero admits its peers",
+        _add_multi_host_arguments(
+            subparser,
+            transfer_streams_help="checkpoint and export fabric TCP streams per peer, 1..64 (default: 8)",
+            ranks_help="tensor-parallel ranks, one per host; this process is rank zero (default: 1);"
+                       " an export publishes all ranks to the shared model cache on rank zero",
         )
 
 
@@ -456,12 +497,17 @@ def _prescan_rebuild(
         value_flags=frozenset({
             "--deployment",
             "--tensor-parallel",
+            "--tp",
             "--publisher-key",
             "--development-publisher",
         }),
     )
     deployment = captured["--deployment"][-1] if captured["--deployment"] else None
     raw_tensor_parallel = captured["--tensor-parallel"][-1] if captured["--tensor-parallel"] else None
+    if raw_tensor_parallel is None and captured["--tp"]:
+        first_tp = captured["--tp"][-1].split(",", 1)[0].strip()
+        if first_tp.isdigit() and int(first_tp) > 0:
+            raw_tensor_parallel = first_tp
     publisher_keys = [Path(val) for val in captured["--publisher-key"]]
     development_publisher = (
         Path(captured["--development-publisher"][-1])
@@ -485,7 +531,7 @@ def _parse_rebuild_args(tokens: list[str], *, recipes: Sequence, prog: str):
     bare_root = _parser(recipes=recipes, prog=prog)
     bare_sub = _subcommand_parser(bare_root, _REBUILD_COMMAND)
     base_arities = _parser_option_arities(bare_sub)
-    recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=False)
+    recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=True)
     combined_arities = {**recipe_arities, **base_arities}
 
     (

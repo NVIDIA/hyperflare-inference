@@ -141,13 +141,53 @@ impl Metadata {
         Arc::clone(&self.primary) as Arc<dyn BodyStore>
     }
 
-    /// Open only the requested payloads, checking lengths against authenticated descriptors.
-    pub fn payloads<'a>(
+    fn resolve_payload_slice(
         &self,
         catalog: &Catalog,
-        ids: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<PayloadFiles> {
-        let locations: BTreeMap<_, _> = self
+        locations: &BTreeMap<&[u8], &wire::PayloadLocation>,
+        root: &Path,
+        containers: &mut BTreeMap<String, (PathBuf, Container)>,
+        id: &[u8],
+    ) -> Result<(PathBuf, Slice)> {
+        let expected = catalog.length(id)?;
+        let location = locations
+            .get(id)
+            .ok_or_else(|| invalid("selected deployment is missing a payload location"))?;
+        let (path, source) = if location.file.is_empty() {
+            (self.path.clone(), self.primary.tensor(&location.tensor)?)
+        } else {
+            if !containers.contains_key(&location.file) {
+                let (resolved, file) = container::open_relative(root, &location.file).map_err(
+                    |error| {
+                        if location.external_repository_id != 0 {
+                            invalid(format!(
+                                "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                                location.file, location.external_repository_id
+                            ))
+                        } else {
+                            error
+                        }
+                    },
+                )?;
+                let companion = Container::open_pinned(file)?;
+                if companion.format() != container::PAYLOAD_FORMAT {
+                    return Err(invalid("invalid payload companion format"));
+                }
+                containers.insert(location.file.clone(), (resolved, companion));
+            }
+            let (resolved, companion) = &containers[&location.file];
+            (resolved.clone(), companion.tensor(&location.tensor)?)
+        };
+        if source.len() != expected {
+            return Err(invalid(
+                "payload tensor length differs from its signed descriptor",
+            ));
+        }
+        Ok((path, source))
+    }
+
+    fn location_map(&self) -> (BTreeMap<&[u8], &wire::PayloadLocation>, &Path) {
+        let locations = self
             .locations
             .locations
             .iter()
@@ -158,48 +198,47 @@ impl Metadata {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        (locations, root)
+    }
+
+    /// Open only the requested payloads, checking lengths against authenticated descriptors.
+    pub fn payloads<'a>(
+        &self,
+        catalog: &Catalog,
+        ids: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<PayloadFiles> {
+        let (locations, root) = self.location_map();
         let mut containers = BTreeMap::new();
         let mut payloads = BTreeMap::new();
         for id in ids {
             if payloads.contains_key(id) {
                 continue;
             }
-            let expected = catalog.length(id)?;
-            let location = locations
-                .get(id)
-                .ok_or_else(|| invalid("selected deployment is missing a payload location"))?;
-            let source = if location.file.is_empty() {
-                self.primary.tensor(&location.tensor)?
-            } else {
-                if !containers.contains_key(&location.file) {
-                    let (_, file) = container::open_relative(root, &location.file).map_err(
-                        |error| {
-                            if location.external_repository_id != 0 {
-                                invalid(format!(
-                                    "external payload companion {} (repository hint {}) is not materialized locally: {error}",
-                                    location.file, location.external_repository_id
-                                ))
-                            } else {
-                                error
-                            }
-                        },
-                    )?;
-                    containers.insert(location.file.clone(), Container::open_pinned(file)?);
-                }
-                let companion = &containers[&location.file];
-                if companion.format() != container::PAYLOAD_FORMAT {
-                    return Err(invalid("invalid payload companion format"));
-                }
-                companion.tensor(&location.tensor)?
-            };
-            if source.len() != expected {
-                return Err(invalid(
-                    "payload tensor length differs from its signed descriptor",
-                ));
-            }
+            let (_, source) =
+                self.resolve_payload_slice(catalog, &locations, root, &mut containers, id)?;
             payloads.insert(id.to_vec(), source);
         }
         Ok(PayloadFiles { payloads })
+    }
+
+    /// Resolve a batch of signed payload descriptors to canonical on-disk `(path, offset, nbytes)`.
+    pub fn payload_locations<'a>(
+        &self,
+        catalog: &Catalog,
+        ids: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, (PathBuf, u64, u64)>> {
+        let (locations, root) = self.location_map();
+        let mut containers = BTreeMap::new();
+        let mut resolved = BTreeMap::new();
+        for id in ids {
+            if resolved.contains_key(id) {
+                continue;
+            }
+            let (path, source) =
+                self.resolve_payload_slice(catalog, &locations, root, &mut containers, id)?;
+            resolved.insert(id.to_vec(), (path, source.offset(), source.len()));
+        }
+        Ok(resolved)
     }
 }
 
@@ -777,6 +816,89 @@ mod tests {
         assert_eq!(
             crate::runtime_core::core_companions(&directory.0).unwrap(),
             vec!["weights/tp4/rank-0/layer.safetensors"]
+        );
+    }
+
+    #[test]
+    fn payload_locations_resolves_primary_and_companion_spans_and_rejects_missing() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let directory = Directory::new();
+        let primary_bytes = b"primary engram payload".to_vec();
+        let companion_bytes = b"companion engram scale bytes".to_vec();
+        let primary_id = PayloadId::of(&primary_bytes);
+        let companion_id = PayloadId::of(&companion_bytes);
+        let missing_id = PayloadId::of(b"not-located");
+
+        let companion_path = directory.0.join("engram.safetensors");
+        write(
+            &companion_path,
+            vec![(container::COMPANION_TENSOR, companion_bytes.clone())],
+        );
+        let primary_path = directory.0.join("model.safetensors");
+        primary(
+            &primary_path,
+            vec![
+                wire::PayloadLocation {
+                    payload_id: primary_id.as_bytes().to_vec(),
+                    file: String::new(),
+                    tensor: "weights.layer-000".into(),
+                    external_repository_id: 0,
+                },
+                wire::PayloadLocation {
+                    payload_id: companion_id.as_bytes().to_vec(),
+                    file: "engram.safetensors".into(),
+                    tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
+                },
+            ],
+            Some(primary_bytes.clone()),
+        );
+
+        let metadata = Metadata::open(&directory.0).unwrap();
+        let mut catalog = Catalog::new();
+        for (id, bytes) in [(&primary_id, &primary_bytes), (&companion_id, &companion_bytes)] {
+            catalog
+                .insert(&wire::PayloadDescriptor {
+                    id: id.as_bytes().to_vec(),
+                    nbytes: bytes.len() as u64,
+                })
+                .unwrap();
+        }
+        catalog
+            .insert(&wire::PayloadDescriptor {
+                id: missing_id.as_bytes().to_vec(),
+                nbytes: 11,
+            })
+            .unwrap();
+
+        let resolved = metadata
+            .payload_locations(
+                &catalog,
+                [
+                    primary_id.as_bytes().as_slice(),
+                    companion_id.as_bytes().as_slice(),
+                    companion_id.as_bytes().as_slice(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(resolved.len(), 2);
+
+        for (id, expected_bytes) in [(&primary_id, &primary_bytes), (&companion_id, &companion_bytes)]
+        {
+            let (path, offset, nbytes) = &resolved[id.as_bytes().as_slice()];
+            assert_eq!(*nbytes, expected_bytes.len() as u64);
+            let mut f = fs::File::open(path).unwrap();
+            f.seek(SeekFrom::Start(*offset)).unwrap();
+            let mut actual = vec![0u8; *nbytes as usize];
+            f.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, *expected_bytes);
+        }
+
+        assert!(
+            metadata
+                .payload_locations(&catalog, [missing_id.as_bytes().as_slice()])
+                .is_err()
         );
     }
 }

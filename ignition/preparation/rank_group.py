@@ -303,6 +303,27 @@ class PreparedRankGroup:
         self.close()
 
 
+def rebuild_group(importer, config, rebuild_rank, *, progress=None, core_storage=None, ranks=None):
+    """Rebuild every rank from `importer` before returning a root-owned native handoff.
+
+    For multi-host TP (`ranks is not None`), streams each peer's verified spans from
+    rank zero over `HostRendezvous.rebuild`. For local multi-GPU TP (`ranks is None`),
+    spawns local rank processes that open rank-scoped importers from `importer.source`.
+    """
+    if ranks is not None:
+        return ranks.rebuild(
+            importer, config, rebuild_rank, progress=progress, core_storage=core_storage,
+        )
+    return _prepare_local_group(
+        importer,
+        importer.source,
+        config,
+        rebuild_rank,
+        progress=progress,
+        core_storage=core_storage,
+    )
+
+
 def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None, ranks=None, checkpoint=None):
     """Prepare every rank before returning a root-owned native handoff.
 
@@ -311,11 +332,16 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
     `ranks` is rank zero's rendezvous when every rank runs on its own host; its
     peers resolve `checkpoint` locally and, for export, prepare into their own core storage.
     """
-    import flare_heliopause
-
     if ranks is not None:
         return ranks.prepare(snapshot, config, prepare, checkpoint=checkpoint, progress=progress,
                              core_storage=core_storage)
+    return _prepare_local_group(
+        snapshot, snapshot, config, prepare, progress=progress, core_storage=core_storage,
+    )
+
+
+def _prepare_local_group(root_input, peer_input, config, prepare, *, progress=None, core_storage=None):
+    import flare_heliopause
 
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")
@@ -325,16 +351,25 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
     from .prepared_weights import PreparedWeightImporter
     from .source_identity import current_source_roots
 
-    if isinstance(snapshot, PreparedWeightImporter):
-        snapshot._ensure_open()
-        worker_snapshot = snapshot.source
+    if isinstance(root_input, PreparedWeightImporter):
+        import dataclasses
+
+        root_input._ensure_open()
+        # Rank zero already authenticated and SHA-256-verified payloads before spawning
+        # local peers; skip redundant per-rank payload re-hashing (including multi-hundred-GiB
+        # Engram tables) while preserving envelope-digest authentication on reopen.
+        worker_snapshot = (
+            dataclasses.replace(root_input.source, verify_payloads=False)
+            if root_input._load_payloads and root_input.source.verify_payloads
+            else root_input.source
+        )
         snapshot_options = {
-            "open_rank": snapshot._open_rank,
-            "load_payloads": snapshot._load_payloads,
-            "load_ranks": snapshot._load_ranks,
+            "open_rank": root_input._open_rank,
+            "load_payloads": root_input._load_payloads,
+            "load_ranks": root_input._load_ranks,
         }
     else:
-        worker_snapshot = snapshot
+        worker_snapshot = peer_input
         snapshot_options = None
     extra_roots = current_source_roots()
     initial_options = _OPTIONS.get()
@@ -381,7 +416,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             dist.init_process_group("gloo", init_method=address, rank=0, world_size=len(config.devices),
                                     timeout=_PREPARATION_TIMEOUT)
         with bind_compile_gpus(compile_gpus), local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
-            model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
+            model = prepare(root_input, config, rank=0, group=dist.group.WORLD, progress=progress,
                             **({} if core_storage is None else {"core_storage": core_storage}))
         if getattr(config, "retain_graphs", False):
             model.export_manifest()
