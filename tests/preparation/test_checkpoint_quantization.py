@@ -10,7 +10,14 @@ import struct
 import pytest
 
 from ignition.preparation.checkpoint import CheckpointError, inspect_indexed_checkpoint
-from ignition.preparation.quantization import projection_group_format, quantized_layers
+from ignition.preparation.quantization import (
+    MXFP8QuantizedLayers,
+    expert_format,
+    linear_format,
+    projection_group_format,
+    quantized_layers,
+    weight_scale_name,
+)
 
 
 def _write_indexed(directory, total_size):
@@ -312,3 +319,160 @@ def test_projection_group_format_allows_uniform_tensor_fp8_and_rejects_mixed():
         projection_group_format(layers, ("q", "nv"))
     with pytest.raises(ValueError, match="nonempty"):
         projection_group_format(layers, ())
+
+
+def _mxfp8_config(**overrides):
+    quant = {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "mxfp8",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.layers.0.self_attn.indexer.weights_proj",
+            "model.language_model.layers.3.mlp.gate",
+            "model.language_model.layers.78.eh_proj",
+            "model.visual",
+            "*layernorm*",
+            "re:^model\\.language_model\\.loop_damp_gates\\.[0-9]+$",
+        ],
+    } | overrides
+    return {"quantization_config": quant}
+
+
+def test_quantized_layers_accepts_native_mxfp8_and_applies_exclusions():
+    layers = quantized_layers(_mxfp8_config())
+    assert isinstance(layers, MXFP8QuantizedLayers)
+    assert bool(layers) is True
+    assert weight_scale_name(layers) == "weight_scale_inv"
+    assert weight_scale_name({"q": {"quant_algo": "MXFP8", "group_size": 32}}, "q") == "weight_scale"
+    assert weight_scale_name({"q": {"weight_scale_name": "scale_inv"}}, "q") == "scale_inv"
+
+    # Non-excluded decoder, indexer, absorbed kv_b_proj, and expert projections resolve to MXFP8.
+    quantized_prefixes = (
+        "model.language_model.layers.0.self_attn.q_a_proj",
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa",
+        "model.language_model.layers.0.self_attn.kv_b_proj",
+        "model.language_model.layers.0.self_attn.indexer.wk",
+        "model.language_model.layers.0.self_attn.indexer.wq_b",
+        "model.language_model.layers.3.mlp.gate_proj",
+        "model.language_model.layers.3.mlp.experts.0.down_proj",
+    )
+    for prefix in quantized_prefixes:
+        assert prefix in layers
+        assert layers[prefix] == {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
+        assert linear_format(layers, prefix) == "mxfp8"
+
+    assert projection_group_format(
+        layers,
+        (
+            "model.language_model.layers.0.self_attn.q_a_proj",
+            "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa",
+        ),
+    ) == "mxfp8"
+    assert expert_format(layers, "model.language_model.layers.3.mlp.experts.0.gate_proj") == ("mxfp8", "a8")
+
+    # Exact, dotted-parent-prefix, glob, and regex exclusions resolve as unquantized.
+    excluded_prefixes = (
+        "lm_head",
+        "model.language_model.embed_tokens",
+        "model.language_model.layers.0.self_attn.indexer.weights_proj",
+        "model.language_model.layers.3.mlp.gate",
+        "model.language_model.layers.3.mlp.gate.e_score_correction_bias",
+        "model.language_model.layers.78.eh_proj",
+        "model.visual",
+        "model.visual.blocks.0.attn.qkv",
+        "model.language_model.layers.0.input_layernorm",
+        "model.language_model.loop_damp_gates.0",
+    )
+    for prefix in excluded_prefixes:
+        assert prefix not in layers
+        assert layers.get(prefix) is None
+        with pytest.raises(ValueError, match="missing quantized_layers declaration"):
+            linear_format(layers, prefix)
+
+    # Empty and non-string keys are never quantized; is_excluded handles them safely; enumeration fails closed.
+    assert "" not in layers
+    assert None not in layers
+    assert layers.is_excluded("") is False
+    assert layers.is_excluded(None) is False
+    with pytest.raises(TypeError, match="cannot be enumerated"):
+        dict(layers)
+    with pytest.raises(TypeError, match="no fixed length"):
+        len(layers)
+
+    # Parent-module glob and regex exclusions match descendants without false-matching sibling prefixes.
+    hierarchical = quantized_layers(
+        _mxfp8_config(
+            modules_to_not_convert=[
+                "model.language_model.layers.*.mlp.experts",
+                r"re:model\.language_model\.layers\.[0-9]+\.mlp\.gate",
+                r"re:^model\.language_model\.layers\.78\.self_attn$",
+            ]
+        )
+    )
+    assert "model.language_model.layers.3.mlp.experts" not in hierarchical
+    assert "model.language_model.layers.3.mlp.experts.0.up_proj" not in hierarchical
+    assert "model.language_model.layers.3.mlp.gate" not in hierarchical
+    assert "model.language_model.layers.3.mlp.gate.e_score_correction_bias" not in hierarchical
+    # fullmatch prevents re:...\mlp\.gate from falsely excluding gate_proj.
+    assert "model.language_model.layers.3.mlp.gate_proj" in hierarchical
+    assert "model.language_model.layers.78.self_attn.q_a_proj" not in hierarchical
+    assert "model.language_model.layers.0.self_attn.q_a_proj" in hierarchical
+
+    # Omitted or None modules_to_not_convert accepts every nonempty prefix.
+    for omitted in ({}, {"modules_to_not_convert": None}):
+        cfg = _mxfp8_config()
+        if not omitted:
+            del cfg["quantization_config"]["modules_to_not_convert"]
+        else:
+            cfg["quantization_config"].update(omitted)
+        all_layers = quantized_layers(cfg)
+        assert "lm_head" in all_layers
+        assert linear_format(all_layers, "lm_head") == "mxfp8"
+
+
+@pytest.mark.parametrize(
+    "override, match",
+    [
+        ({"kv_cache_quant_algo": "FP8"}, "unquantized KV"),
+        ({"kv_cache_scheme": "fp8"}, "unquantized KV"),
+        ({"fmt": "e5m2"}, "unsupported mxfp8 fmt"),
+        ({"fmt": None}, "unsupported mxfp8 fmt"),
+        ({"scale_fmt": "e4m3"}, "unsupported mxfp8 scale_fmt"),
+        ({"scale_fmt": None}, "unsupported mxfp8 scale_fmt"),
+        ({"weight_block_size": [128, 128]}, "unsupported mxfp8 weight_block_size"),
+        ({"weight_block_size": [1, 16]}, "unsupported mxfp8 weight_block_size"),
+        ({"weight_block_size": [True, 32]}, "unsupported mxfp8 weight_block_size"),
+        ({"weight_block_size": (1, 32)}, "unsupported mxfp8 weight_block_size"),
+        ({"activation_scheme": "static"}, "unsupported mxfp8 activation_scheme"),
+        ({"activation_scheme": None}, "unsupported mxfp8 activation_scheme"),
+        ({"group_size": 16}, "unsupported mxfp8 group_size"),
+        ({"group_size": True}, "unsupported mxfp8 group_size"),
+        ({"quant_algo": "NVFP4"}, "unsupported mxfp8 quant_algo"),
+        ({"weight_scale_encoding": "csf"}, "unsupported mxfp8 weight_scale_encoding"),
+        ({"modules_to_not_convert": "lm_head"}, "must be a list"),
+        ({"modules_to_not_convert": [""]}, "nonempty string"),
+        ({"modules_to_not_convert": [123]}, "nonempty string"),
+        ({"modules_to_not_convert": ["re:"]}, "regex must not be empty"),
+        ({"modules_to_not_convert": ["re:[unclosed"]}, "invalid mxfp8 modules_to_not_convert regex"),
+    ],
+)
+def test_quantized_layers_rejects_invalid_mxfp8_config(override, match):
+    with pytest.raises(ValueError, match=match):
+        quantized_layers(_mxfp8_config(**override))
+
+
+def test_weight_scale_name_rejects_invalid_entry_value():
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="invalid weight_scale_name"):
+        weight_scale_name({"proj": {"weight_scale_name": ""}}, "proj")
+    with pytest.raises(ValueError, match="invalid weight_scale_name"):
+        weight_scale_name({"proj": {"weight_scale_name": 42}}, "proj")
+    with pytest.raises(ValueError, match="invalid weight_scale_name"):
+        weight_scale_name(SimpleNamespace(weight_scale_name=""))
+    with pytest.raises(ValueError, match="invalid weight_scale_name"):
+        weight_scale_name(SimpleNamespace(weight_scale_name=42))
