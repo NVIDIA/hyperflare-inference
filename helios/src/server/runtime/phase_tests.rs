@@ -200,7 +200,7 @@ impl Fixture {
             receiver,
             admin_rx,
             Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            Arc::new(Mutex::new(SleepRuntimeState::default())),
             4,
         );
         worker.inputs = Some(
@@ -2257,7 +2257,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -4790,8 +4790,9 @@ fn group_runtime(
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller: Arc::new(Mutex::new(None)),
-            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
             config: Arc::new(fixture.config.clone()),
             diffusion_catalog: None,
             event_capacity: 16,
@@ -5381,8 +5382,9 @@ fn http_state_for_manifest(
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -7687,6 +7689,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 &mut executor,
                 crate::execution::SleepLevel::Level1,
                 Duration::from_secs(5),
+                None,
             )
             .unwrap();
         completer.join().unwrap();
@@ -7741,6 +7744,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 &mut executor,
                 crate::execution::SleepLevel::Level1,
                 Duration::from_secs(5),
+                None,
             )
             .unwrap_err();
         assert!(
@@ -7818,6 +7822,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 &mut executor,
                 crate::execution::SleepLevel::Level1,
                 Duration::from_secs(5),
+                None,
             )
             .unwrap_err();
         assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
@@ -8390,7 +8395,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -10547,7 +10552,7 @@ fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -12063,7 +12068,7 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     assert_eq!(
@@ -13013,7 +13018,7 @@ fn worker_for_http_state<'a>(
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
@@ -16249,8 +16254,9 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
 
     let (sender, _rx) = mpsc::sync_channel(4);
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
-    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let sleep_transitioning = Arc::new(AtomicBool::new(false));
+    let promotion_epoch = Arc::new(AtomicU64::new(0));
     let model = ModelRuntime {
         sender,
         admin_tx,
@@ -16259,6 +16265,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: sleep_state.clone(),
         sleep_transitioning: sleep_transitioning.clone(),
+        promotion_epoch: promotion_epoch.clone(),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 16,
@@ -16274,13 +16281,30 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         has_grammar_delivery: false,
     };
 
+    // Intentional PromotionEpochGuard (odd epoch) tolerates Draining/Idle without setting
+    // sleep_or_transitioning() (so requests still queue) while keeping fatal faults fatal.
+    state.store(ChannelState::Idle as u32, Ordering::Release);
+    assert!(!model.healthy());
+    {
+        let _promo_guard = PromotionEpochGuard::new(Some(&promotion_epoch));
+        assert_eq!(promotion_epoch.load(Ordering::Acquire) & 1, 1);
+        assert!(model.healthy());
+        assert!(!model.sleep_or_transitioning());
+        state.store(ChannelState::FailedDrain as u32, Ordering::Release);
+        assert!(!model.healthy());
+        state.store(ChannelState::Stopped as u32, Ordering::Release);
+        assert!(!model.healthy());
+    }
+    assert_eq!(promotion_epoch.load(Ordering::Acquire) & 1, 0);
+    state.store(ChannelState::Running as u32, Ordering::Release);
+
     // Running is healthy in both awake and paused checks.
     assert!(check_async_transfers_health(&fixture.metrics).is_ok());
     assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
     assert!(model.healthy());
 
     // Draining and Idle fail the awake check but stay healthy while sleep_transitioning is set
-    // (before sleep_state.is_sleeping becomes true) and while is_sleeping is true.
+    // (before the worker publishes sleep) and while is_sleeping is true.
     for paused_state in [ChannelState::Draining, ChannelState::Idle] {
         state.store(paused_state as u32, Ordering::Release);
         assert!(check_async_transfers_health(&fixture.metrics).is_err());
@@ -16299,9 +16323,9 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
             );
         }
         assert!(!model.healthy());
-        sleep_state.lock().unwrap().is_sleeping = true;
+        sleep_state.lock().unwrap().sleep.is_sleeping = true;
         assert!(model.healthy());
-        sleep_state.lock().unwrap().is_sleeping = false;
+        sleep_state.lock().unwrap().sleep.is_sleeping = false;
     }
 
     // Stopped and FailedDrain fail both checks even during sleep or transition.
@@ -16316,7 +16340,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
     // A latched fatal error fails both checks even if state reports Idle while sleeping.
     state.store(ChannelState::Idle as u32, Ordering::Release);
     fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
-    sleep_state.lock().unwrap().is_sleeping = true;
+    sleep_state.lock().unwrap().sleep.is_sleeping = true;
     assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
     assert!(!model.healthy());
 }
@@ -16410,7 +16434,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     let (admin_tx, admin_rx) = mpsc::sync_channel(4);
     let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
         Arc::new(Mutex::new(None));
-    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let mock_sleep = Arc::new(MockSleep::new());
     let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
     let state_for_worker = sleep_state.clone();
@@ -16433,11 +16457,18 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                 AdminCommand::Sleep {
                     level,
                     timeout: _,
+                    host_vmm_chunk_bytes,
                     reply,
                 } => {
-                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                    let result = match host_vmm_chunk_bytes {
+                        Some(chunk_bytes) => {
+                            controller_for_worker.sleep_with_host_vmm(level, chunk_bytes)
+                        }
+                        None => controller_for_worker.sleep(level),
+                    }
+                    .map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
                         SleepReport {
                             level: outcome.level,
                             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -16449,12 +16480,14 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
-                    let result = controller_for_worker.wake().map(|outcome| {
+                AdminCommand::Wake { mode, reply } => {
+                    let result = controller_for_worker.wake_with_mode(mode).map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
+                        let progressive = controller_for_worker.progressive_status();
                         WakeReport {
                             restored_bytes: outcome.restored_bytes,
+                            progressive: progressive.active.then_some(progressive),
                         }
                     });
                     let _ = reply.send(result);
@@ -16482,6 +16515,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -16764,7 +16798,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let (sender, _receiver) = mpsc::sync_channel(4);
     let (admin_tx, admin_rx) = mpsc::sync_channel(4);
     let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> = Arc::new(Mutex::new(None));
-    let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let faulty = Arc::new(FaultySleep {
         status: Mutex::new(SleepStatus::default()),
         next_sleep_error: Mutex::new(Some(AdmissionError::Conflict(Failure::new(
@@ -16790,10 +16824,11 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 AdminCommand::Sleep {
                     level,
                     timeout: _,
+                    host_vmm_chunk_bytes: _,
                     reply,
                 } => {
                     let result = ctrl_worker.sleep(level).map(|outcome| {
-                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        state_worker.lock().unwrap().sleep = ctrl_worker.status();
                         SleepReport {
                             level: outcome.level,
                             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -16805,11 +16840,12 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
+                AdminCommand::Wake { mode: _, reply } => {
                     let result = ctrl_worker.wake().map(|outcome| {
-                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        state_worker.lock().unwrap().sleep = ctrl_worker.status();
                         WakeReport {
                             restored_bytes: outcome.restored_bytes,
+                            progressive: None,
                         }
                     });
                     let _ = reply.send(result);
@@ -16837,6 +16873,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -16980,12 +17017,15 @@ fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
             graph.estimated_duration_ns = 1000;
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
-        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus {
-            is_sleeping: true,
-            level: Some(1),
-            reclaimed_bytes: 1 << 30,
-            kept_mapped_bytes: 0,
-            host_backup_bytes: 1 << 30,
+        let sleep_state = Arc::new(Mutex::new(SleepRuntimeState {
+            sleep: crate::execution::SleepStatus {
+                is_sleeping: true,
+                level: Some(1),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 1 << 30,
+            },
+            ..Default::default()
         }));
         Worker::new(
             &fixture.config,
@@ -17037,12 +17077,17 @@ fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
     let (sender, receiver) = mpsc::channel();
     let (admin_tx, admin_rx) = mpsc::channel();
     let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
-    admin_tx.send(AdminCommand::Wake(reply_tx)).unwrap();
+    admin_tx
+        .send(AdminCommand::Wake {
+            mode: crate::execution::WakeMode::Blocking,
+            reply: reply_tx,
+        })
+        .unwrap();
     let mut worker = make_worker(receiver, admin_rx);
     let mut handled = false;
     let flow = worker
         .poll_sleep_channels(|_, command| {
-            assert!(matches!(command, AdminCommand::Wake(_)));
+            assert!(matches!(command, AdminCommand::Wake { .. }));
             handled = true;
             Ok(())
         })
@@ -17071,10 +17116,11 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
         http_alive: Arc::new(AtomicBool::new(true)),
     };
 
+    let sleep_state = &state.runtime.as_text().unwrap().sleep_state;
     // Enter sleeping state with sleep-owned admission pause.
     *state.accepting.lock().unwrap() = false;
     state.sleep_paused_admission.store(true, Ordering::Release);
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus {
         is_sleeping: true,
         level: Some(1),
         reclaimed_bytes: 4 << 30,
@@ -17099,7 +17145,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     );
 
     // Completing wake restores admission because resume_admission requested it.
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus::default();
     super::super::restore_sleep_paused_admission(&state);
     let awake_snap = server.snapshot();
     assert!(awake_snap.healthy);
@@ -17109,7 +17155,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
     *state.accepting.lock().unwrap() = false;
     state.sleep_paused_admission.store(true, Ordering::Release);
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus {
         is_sleeping: true,
         level: Some(1),
         reclaimed_bytes: 4 << 30,
@@ -17117,7 +17163,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
         host_backup_bytes: 2 << 30,
     };
     server.pause_admission();
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus::default();
     super::super::restore_sleep_paused_admission(&state);
     let paused_snap = server.snapshot();
     assert!(paused_snap.healthy);
@@ -17165,6 +17211,7 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
 }
+
 
 #[tokio::test]
 async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_default_level() {
@@ -17237,7 +17284,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
     let (admin_tx, admin_rx) = mpsc::sync_channel(4);
     let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
         Arc::new(Mutex::new(None));
-    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let mock_sleep = Arc::new(CoalescedSleepMock {
         integrated: true,
         wake_calls: AtomicUsize::new(0),
@@ -17260,11 +17307,12 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 AdminCommand::Sleep {
                     level,
                     timeout: _,
+                    host_vmm_chunk_bytes: _,
                     reply,
                 } => {
                     let result = controller_for_worker.sleep(level).map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
                         SleepReport {
                             level: outcome.level,
                             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -17276,12 +17324,13 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
+                AdminCommand::Wake { reply, .. } => {
                     let result = controller_for_worker.wake().map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
                         WakeReport {
                             restored_bytes: outcome.restored_bytes,
+                            progressive: None,
                         }
                     });
                     let _ = reply.send(result);
@@ -17312,6 +17361,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17477,7 +17527,7 @@ fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
         rx,
         arx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     let mut store = FakeStore::new(None);
@@ -17554,7 +17604,10 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         kept_mapped_bytes: 0,
         host_backup_bytes: 0,
     };
-    let sleep_state = Arc::new(Mutex::new(initial_status));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState {
+        sleep: initial_status,
+        ..Default::default()
+    }));
     let mock_sleep = Arc::new(WsSleepMock {
         wake_calls: AtomicUsize::new(0),
         state: Mutex::new(initial_status),
@@ -17574,7 +17627,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 }
                 AdminCommand::Sleep { level, reply, .. } => {
                     let result = controller_for_worker.sleep(level).map(|o| {
-                        *state_for_worker.lock().unwrap() = controller_for_worker.status();
+                        state_for_worker.lock().unwrap().sleep = controller_for_worker.status();
                         SleepReport {
                             level: o.level,
                             reclaimed_bytes: o.reclaimed_bytes,
@@ -17586,11 +17639,12 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
+                AdminCommand::Wake { reply, .. } => {
                     let result = controller_for_worker.wake().map(|o| {
-                        *state_for_worker.lock().unwrap() = controller_for_worker.status();
+                        state_for_worker.lock().unwrap().sleep = controller_for_worker.status();
                         WakeReport {
                             restored_bytes: o.restored_bytes,
+                            progressive: None,
                         }
                     });
                     let _ = reply.send(result);
@@ -17640,6 +17694,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17815,8 +17870,9 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17976,7 +18032,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
         rx,
         arx,
         Arc::new(Mutex::new(Some(mock.clone()))),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.attach_health(&health);
@@ -18031,6 +18087,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -18046,6 +18103,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level2,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -18058,7 +18116,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
     // Recoverable wake OOM leaves worker healthy and sleeping, and retry succeeds.
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(&mut executor, AdminCommand::Wake { mode: crate::execution::WakeMode::Blocking, reply: reply_tx })
         .unwrap();
     let oom_err = reply_rx.recv().unwrap().unwrap_err();
     assert!(matches!(oom_err, Error::Admission(AdmissionError::Capacity(_))));
@@ -18067,7 +18125,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(&mut executor, AdminCommand::Wake { mode: crate::execution::WakeMode::Blocking, reply: reply_tx })
         .unwrap();
     let woken = reply_rx.recv().unwrap().unwrap();
     assert_eq!(woken.restored_bytes, expected_reclaimed);
@@ -18238,7 +18296,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
         rx,
         arx,
         Arc::new(Mutex::new(Some(mock.clone()))),
-        Arc::new(Mutex::new(SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.attach_health(&health);
@@ -18258,6 +18316,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -18269,7 +18328,13 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     log.lock().unwrap().clear();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap();
     let oom = reply_rx.recv().unwrap().unwrap_err();
     assert!(matches!(oom, Error::Admission(AdmissionError::Capacity(_))));
@@ -18281,7 +18346,13 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     log.lock().unwrap().clear();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap();
     let woken = reply_rx.recv().unwrap().unwrap();
     assert_eq!(woken.restored_bytes, 5 << 30);
@@ -18300,6 +18371,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -18308,7 +18380,13 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     executor.fail_replay_tuning = true;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let fatal = worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap_err();
     assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
     let reply_err = reply_rx.recv().unwrap().unwrap_err();
@@ -18318,7 +18396,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
 
     // 5. Partial sleep failure on rank 0 after peers slept fails closed without calling wake_peers.
     health.store(true, Ordering::Release);
-    worker.set_sleep_status(SleepStatus::default());
+    worker.set_sleep_and_progressive_status(SleepStatus::default(), Default::default());
     *mock.state.lock().unwrap() = SleepStatus::default();
     mock.fail_next_sleep_oom.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -18329,6 +18407,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -18340,7 +18419,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
 
     // 6. Mismatched wake-tuning deferral rejects sleep (Admission::Invalid) and fails closed on wake.
     health.store(true, Ordering::Release);
-    worker.set_sleep_status(SleepStatus::default());
+    worker.set_sleep_and_progressive_status(SleepStatus::default(), Default::default());
     *mock.state.lock().unwrap() = SleepStatus::default();
     mock.defers_wake_tuning.store(false, Ordering::Release);
     log.lock().unwrap().clear();
@@ -18351,6 +18430,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -18363,14 +18443,23 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     assert!(log.lock().unwrap().is_empty());
     assert!(health.load(Ordering::Acquire));
 
-    worker.set_sleep_status(SleepStatus {
-        is_sleeping: true,
-        level: Some(1),
-        ..Default::default()
-    });
+    worker.set_sleep_and_progressive_status(
+        SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            ..Default::default()
+        },
+        Default::default(),
+    );
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let mismatch_wake = worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap_err();
     assert!(matches!(mismatch_wake, Error::Execution(_)), "{mismatch_wake:?}");
     let _ = reply_rx.recv().unwrap().unwrap_err();
@@ -18427,8 +18516,9 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -18985,7 +19075,7 @@ impl ControlledWakeHarness {
         let (release_tx, release_rx) = mpsc::sync_channel(8);
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
             Arc::new(Mutex::new(None));
-        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
         let mock = Arc::new(ControlledWakeMock {
             wake_calls: AtomicUsize::new(0),
             sleep_calls: AtomicUsize::new(0),
@@ -19012,11 +19102,12 @@ impl ControlledWakeHarness {
                     AdminCommand::Sleep {
                         level,
                         timeout: _,
+                        host_vmm_chunk_bytes: _,
                         reply,
                     } => {
                         let result = controller_for_worker.sleep(level).map(|outcome| {
                             let status = controller_for_worker.status();
-                            *state_for_worker.lock().unwrap() = status;
+                            state_for_worker.lock().unwrap().sleep = status;
                             SleepReport {
                                 level: outcome.level,
                                 reclaimed_bytes: outcome.reclaimed_bytes,
@@ -19028,12 +19119,13 @@ impl ControlledWakeHarness {
                         });
                         let _ = reply.send(result);
                     }
-                    AdminCommand::Wake(reply) => {
+                    AdminCommand::Wake { mode: _, reply } => {
                         let result = controller_for_worker.wake().map(|outcome| {
                             let status = controller_for_worker.status();
-                            *state_for_worker.lock().unwrap() = status;
+                            state_for_worker.lock().unwrap().sleep = status;
                             WakeReport {
                                 restored_bytes: outcome.restored_bytes,
+                                progressive: None,
                             }
                         });
                         let _ = reply.send(result);
@@ -19064,6 +19156,7 @@ impl ControlledWakeHarness {
             sleep_controller,
             sleep_state,
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            promotion_epoch: Arc::new(AtomicU64::new(0)),
             config: Arc::new(fixture.config),
             diffusion_catalog: None,
             event_capacity: 64,
@@ -20562,7 +20655,7 @@ fn intra_batch_fanout_reuses_prompt_checkpoint_across_anchor_budget_and_failure_
             receiver,
             admin_rx,
             Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            Arc::new(Mutex::new(SleepRuntimeState::default())),
             4,
         );
         worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -22477,7 +22570,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
         rx,
         arx,
         Arc::new(Mutex::new(Some(sleep_ctrl))),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
 
@@ -22609,6 +22702,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
                 reply: reply_tx,
             },
         )
@@ -23034,4 +23128,902 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
     assert!(exec.started.is_empty());
     assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
     assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
+}
+
+mod progressive_promotion {
+    use super::*;
+    use crate::execution::{
+        DEFAULT_PROGRESSIVE_CHUNK_BYTES, ProgressivePromotionStatus, PromotionStepOutcome,
+        SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeMode, WakeOutcome,
+    };
+
+    struct ProgressiveMockExecutor {
+        manifest: ExecutionManifest,
+        multi_host: bool,
+        outstanding: usize,
+        sync_calls: AtomicUsize,
+    }
+
+    impl RuntimeExecutor for ProgressiveMockExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(
+            &self,
+            _graph: usize,
+            _requires_empty_queue: bool,
+            _blocks_following: bool,
+        ) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _requires_empty_queue: bool,
+            _blocks_following: bool,
+        ) -> Result<Option<crate::cache::Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.outstanding
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            self.multi_host
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn synchronize_idle(&self) -> Result<()> {
+            self.sync_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    struct MockProgressiveController {
+        status: Mutex<SleepStatus>,
+        progressive: Mutex<ProgressivePromotionStatus>,
+        host_vmm_chunk_bytes_seen: Mutex<Option<usize>>,
+        wake_mode_seen: Mutex<Option<WakeMode>>,
+        fail_next_promote_oom: AtomicBool,
+        fail_next_promote_fatal: AtomicBool,
+        promote_calls: AtomicUsize,
+    }
+
+    impl MockProgressiveController {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                status: Mutex::new(SleepStatus::default()),
+                progressive: Mutex::new(ProgressivePromotionStatus::default()),
+                host_vmm_chunk_bytes_seen: Mutex::new(None),
+                wake_mode_seen: Mutex::new(None),
+                fail_next_promote_oom: AtomicBool::new(false),
+                fail_next_promote_fatal: AtomicBool::new(false),
+                promote_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl SleepController for MockProgressiveController {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn validate_with_backing(
+            &self,
+            level: SleepLevel,
+            host_vmm_chunk_bytes: Option<usize>,
+        ) -> Result<()> {
+            if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+                crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
+            }
+            self.validate(level)
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 64 * 1024 * 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 64 * 1024 * 1024,
+            };
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 64 * 1024 * 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 64 * 1024 * 1024,
+            })
+        }
+        fn sleep_with_host_vmm(
+            &self,
+            level: SleepLevel,
+            chunk_bytes: usize,
+        ) -> Result<SleepOutcome> {
+            *self.host_vmm_chunk_bytes_seen.lock().unwrap() = Some(chunk_bytes);
+            self.sleep(level)
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            *self.status.lock().unwrap() = SleepStatus::default();
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 64 * 1024 * 1024,
+            })
+        }
+        fn wake_with_mode(&self, mode: WakeMode) -> Result<WakeOutcome> {
+            *self.wake_mode_seen.lock().unwrap() = Some(mode);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            if matches!(mode, WakeMode::ProgressiveHostVmm { .. }) {
+                *self.progressive.lock().unwrap() = ProgressivePromotionStatus {
+                    active: true,
+                    total_chunks: 3,
+                    device_chunks: 0,
+                    host_chunks: 3,
+                    total_bytes: 3 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                    device_bytes: 0,
+                    host_bytes: 3 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                };
+                Ok(WakeOutcome { restored_bytes: 0 })
+            } else {
+                self.wake()
+            }
+        }
+        fn progressive_status(&self) -> ProgressivePromotionStatus {
+            *self.progressive.lock().unwrap()
+        }
+        fn promote_budget_bytes(&self, budget_bytes_per_rank: usize) -> Result<PromotionStepOutcome> {
+            self.promote_calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                budget_bytes_per_rank,
+                crate::execution::DEFAULT_IDLE_PROMOTION_BUDGET_BYTES
+            );
+            if self.fail_next_promote_fatal.swap(false, Ordering::AcqRel) {
+                return Err(Error::execution(
+                    ExecutionError::Worker,
+                    "simulated fatal promotion poison",
+                ));
+            }
+            if self.fail_next_promote_oom.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "simulated transient VRAM OOM during chunk promotion",
+                ));
+            }
+            let mut st = self.progressive.lock().unwrap();
+            if st.host_chunks == 0 {
+                st.active = false;
+                return Ok(PromotionStepOutcome {
+                    promoted_chunks: 0,
+                    promoted_bytes: 0,
+                    remaining_chunks: 0,
+                    remaining_bytes: 0,
+                    complete: true,
+                });
+            }
+            let step = DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64;
+            st.host_chunks -= 1;
+            st.device_chunks += 1;
+            st.host_bytes = st.host_bytes.saturating_sub(step);
+            st.device_bytes = st.device_bytes.saturating_add(step);
+            st.active = st.host_chunks > 0;
+            Ok(PromotionStepOutcome {
+                promoted_chunks: 1,
+                promoted_bytes: step,
+                remaining_chunks: st.host_chunks,
+                remaining_bytes: st.host_bytes,
+                complete: st.host_chunks == 0,
+            })
+        }
+    }
+
+    fn executor(fixture: &Fixture) -> ProgressiveMockExecutor {
+        ProgressiveMockExecutor {
+            manifest: crate::model::testing::manifest(&fixture.config),
+            multi_host: false,
+            outstanding: 0,
+            sync_calls: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn promotion_waits_for_cancelled_image_work_and_outstanding_frames() {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let controller = MockProgressiveController::new();
+        controller
+            .wake_with_mode(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+            })
+            .unwrap();
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        worker.set_progressive_status(controller.progressive_status());
+        worker.progressive_promotion_active = true;
+        let mut exec = executor(&fixture);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let undrained = Arc::new(AtomicBool::new(false));
+        worker.image_preparation = Some(ImagePreparation {
+            sender: None,
+            receiver: Some(result_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            undrained: undrained.clone(),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        worker.scheduler.cancel(handle).unwrap();
+        worker.clear_active_slot(0).unwrap();
+        assert!(worker.active[0].is_none());
+        assert_eq!(worker.preparing_image, Some(handle));
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        result_tx
+            .send((
+                handle,
+                Err(Error::execution(ExecutionError::Drain, "undrained image stream")),
+            ))
+            .unwrap();
+        assert!(worker.complete_image_preparation().unwrap());
+        assert!(worker.preparing_image.is_none());
+        assert!(worker.has_undrained_image_preparation());
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        undrained.store(false, Ordering::Release);
+        exec.outstanding = 1;
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), 0);
+
+        exec.outstanding = 0;
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.active_progressive_status().unwrap().host_chunks, 2);
+    }
+
+    #[test]
+    fn sleep_status_snapshot_excludes_promotion_during_sleep_and_publishes_wake_together() {
+        let fixture = Fixture::new();
+        let (runtime, receiver) = group_runtime(&fixture, 1);
+        let controller = MockProgressiveController::new();
+        let mut worker = fixture.worker(receiver);
+        worker.sleep_state = runtime.sleep_state.clone();
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        let mut exec = executor(&fixture);
+        let sleep = |worker: &mut Worker<'_>, exec: &mut ProgressiveMockExecutor| {
+            worker
+                .handle_sleep(
+                    exec,
+                    SleepLevel::Level1,
+                    std::time::Duration::from_secs(5),
+                    Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+                )
+                .unwrap();
+        };
+        sleep(&mut worker, &mut exec);
+        let asleep = controller.status();
+        assert!(asleep.is_sleeping);
+        assert_eq!(runtime.sleep_status_snapshot(), (asleep, None));
+
+        worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        let awake = SleepStatus::default();
+        let promotion = controller.progressive_status();
+        assert!(promotion.active);
+        assert_eq!(runtime.sleep_status_snapshot(), (awake, Some(promotion)));
+        assert_eq!(runtime.progressive_promotion_status(), Some(promotion));
+        sleep(&mut worker, &mut exec);
+        assert_eq!(runtime.sleep_status_snapshot(), (asleep, None));
+        assert_eq!(
+            runtime.sleep_state.lock().unwrap().progressive,
+            ProgressivePromotionStatus::default()
+        );
+
+        // Even a stale promotion record must be hidden while the model is asleep.
+        worker.set_progressive_status(promotion);
+        assert_eq!(runtime.sleep_status_snapshot(), (asleep, None));
+        assert_eq!(runtime.progressive_promotion_status(), None);
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..1024 {
+                    let pair = runtime.sleep_status_snapshot();
+                    assert!(pair == (asleep, None) || pair == (awake, Some(promotion)), "{pair:?}");
+                }
+            });
+            start.wait();
+            for _ in 0..512 {
+                worker.set_sleep_and_progressive_status(awake, promotion);
+                worker.set_sleep_and_progressive_status(asleep, Default::default());
+            }
+        });
+    }
+
+    #[test]
+    fn worker_progressive_host_vmm_sleep_wake_and_idle_promotion_lifecycle() {
+        let fixture = Fixture::new();
+        let (_sender, receiver) = mpsc::channel();
+        let controller = MockProgressiveController::new();
+        let health = AtomicBool::new(true);
+        let mut worker = fixture.worker(receiver);
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        worker.attach_health(&health);
+        let mut multi_host_exec = executor(&fixture);
+        multi_host_exec.multi_host = true;
+        // Multi-host must reject both backing=host_vmm sleep and mode=progressive wake.
+        assert!(matches!(
+            worker.handle_sleep(
+                &mut multi_host_exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+            ),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            worker.handle_wake(
+                &mut multi_host_exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            ),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+
+        let mut exec = executor(&fixture);
+
+        // 1. Sleep with Host-VMM backing -> invokes sleep_with_host_vmm with exact chunk_bytes.
+        let sleep_report = worker
+            .handle_sleep(
+                &mut exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(8 * 1024 * 1024),
+            )
+            .unwrap();
+        assert_eq!(sleep_report.level, 1);
+        assert_eq!(
+            *controller.host_vmm_chunk_bytes_seen.lock().unwrap(),
+            Some(8 * 1024 * 1024)
+        );
+        assert!(!worker.sleep_state.lock().unwrap().progressive.active);
+
+        // The worker publishes the controller's active promotion on wake.
+        let wake_report = worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *controller.wake_mode_seen.lock().unwrap(),
+            Some(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: 8 * 1024 * 1024,
+            })
+        );
+        let prog = wake_report.progressive.expect("progressive status must be active");
+        assert!(prog.active);
+        assert_eq!(prog.host_chunks, 3);
+        assert_eq!(worker.active_progressive_status().unwrap().host_chunks, 3);
+
+        // 3. First idle promotion step promotes chunk 1 of 3.
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        let progress = worker.active_progressive_status().unwrap();
+        assert_eq!(progress.host_chunks, 2);
+        assert_eq!(progress.device_chunks, 1);
+
+        // 4. Transient VRAM OOM backs off cleanly without poisoning or killing worker health.
+        controller.fail_next_promote_oom.store(true, Ordering::Release);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(health.load(Ordering::Acquire));
+        assert!(worker.progressive_promotion_active);
+        assert!(worker.promotion_retry_after.is_some());
+        // During backoff window, promote is skipped cleanly.
+        let calls_before = controller.promote_calls.load(Ordering::Relaxed);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), calls_before);
+
+        assert_eq!(worker.promotion_oom_failures, 1);
+        // Clear backoff and promote remaining 2 chunks to completion (progress resets failure count).
+        worker.promotion_retry_after = None;
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(worker.promotion_oom_failures, 0);
+        assert_eq!(worker.active_progressive_status().unwrap().host_chunks, 1);
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(!worker.progressive_promotion_active);
+        let completed = worker.sleep_state.lock().unwrap().progressive;
+        assert!(!completed.active);
+        assert_eq!(completed.device_chunks, 3);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        // 4b. Persistent no-progress VRAM OOM applies exponential backoff and halts on the
+        // PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES-th failure without poisoning worker health.
+        worker
+            .handle_sleep(
+                &mut exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+            )
+            .unwrap();
+        worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        assert!(worker.progressive_promotion_active);
+        let mut prev_delay = std::time::Duration::ZERO;
+        for attempt in 1..PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES {
+            worker.promotion_retry_after = None;
+            controller.fail_next_promote_oom.store(true, Ordering::Release);
+            let before = std::time::Instant::now();
+            assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+            assert_eq!(worker.promotion_oom_failures, attempt);
+            assert!(worker.progressive_promotion_active);
+            assert!(health.load(Ordering::Acquire));
+            let deadline = worker.promotion_retry_after.expect("backoff deadline set");
+            let observed = deadline.saturating_duration_since(before);
+            assert!(
+                observed >= prev_delay,
+                "backoff must be non-decreasing on attempt {attempt}: {observed:?} < {prev_delay:?}"
+            );
+            prev_delay = observed;
+        }
+        // 6th consecutive no-progress failure halts background retries cleanly while serving stays healthy.
+        worker.promotion_retry_after = None;
+        controller.fail_next_promote_oom.store(true, Ordering::Release);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(!worker.progressive_promotion_active);
+        assert!(worker.promotion_retry_after.is_none());
+        let halted = worker
+            .active_progressive_status()
+            .expect("halted promotion with remaining host chunks must remain visible");
+        assert!(!halted.active);
+        assert!(halted.host_chunks > 0);
+        assert!(halted.host_bytes > 0);
+        assert!(health.load(Ordering::Acquire));
+        let calls_at_halt = controller.promote_calls.load(Ordering::Relaxed);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), calls_at_halt);
+
+        // 5. Fatal ExecutionError during promotion fails closed and clears worker_health.
+        worker
+            .handle_sleep(
+                &mut exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+            )
+            .unwrap();
+        worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        controller.fail_next_promote_fatal.store(true, Ordering::Release);
+        let err = worker.maybe_step_progressive_promotion(&mut exec).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "expected fatal ExecutionError, got {err:?}");
+        assert!(!health.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn progressive_promotion_oom_backoff_schedule_is_exponential_and_bounded() {
+    assert_eq!(progressive_promotion_oom_backoff(0), None);
+    for (idx, secs) in [1u64, 2, 4, 8, 16].into_iter().enumerate() {
+        assert_eq!(
+            progressive_promotion_oom_backoff((idx + 1) as u32),
+            Some(std::time::Duration::from_secs(secs))
+        );
+    }
+    assert_eq!(
+        progressive_promotion_oom_backoff(PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES),
+        None
+    );
+    assert_eq!(
+        progressive_promotion_oom_backoff(PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES + 1),
+        None
+    );
+}
+
+#[tokio::test]
+async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
+    use super::super::HttpState;
+    use crate::execution::{
+        DEFAULT_PROGRESSIVE_CHUNK_BYTES, ProgressivePromotionStatus, SleepController, SleepLevel,
+        SleepOutcome, SleepStatus, WakeMode, WakeOutcome,
+    };
+    use tokio::sync::Semaphore;
+
+    struct MockHttpProgressiveSleep {
+        status: Mutex<SleepStatus>,
+        level1_host_vmm: Mutex<Option<bool>>,
+        progressive: Mutex<ProgressivePromotionStatus>,
+        seen_chunk_bytes: Mutex<Option<usize>>,
+        seen_wake_mode: Mutex<Option<WakeMode>>,
+    }
+
+    impl SleepController for MockHttpProgressiveSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn validate_with_backing(
+            &self,
+            level: SleepLevel,
+            host_vmm_chunk_bytes: Option<usize>,
+        ) -> Result<()> {
+            if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+                crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
+            }
+            let st = *self.status.lock().unwrap();
+            if st.is_sleeping
+                && st.level == Some(1)
+                && level == SleepLevel::Level1
+                && *self.level1_host_vmm.lock().unwrap() != Some(host_vmm_chunk_bytes.is_some())
+            {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "server is already sleeping at level 1 with a different backing; wake before changing level-1 backing",
+                ));
+            }
+            self.validate(level)
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            let outcome = SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 32 * 1024 * 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 32 * 1024 * 1024,
+            };
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: outcome.reclaimed_bytes,
+                kept_mapped_bytes: outcome.kept_mapped_bytes,
+                host_backup_bytes: outcome.host_backup_bytes,
+            };
+            *self.level1_host_vmm.lock().unwrap() = (level == SleepLevel::Level1).then_some(false);
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(outcome)
+        }
+        fn sleep_with_host_vmm(
+            &self,
+            level: SleepLevel,
+            chunk_bytes: usize,
+        ) -> Result<SleepOutcome> {
+            *self.seen_chunk_bytes.lock().unwrap() = Some(chunk_bytes);
+            let outcome = self.sleep(level)?;
+            *self.level1_host_vmm.lock().unwrap() = Some(true);
+            Ok(outcome)
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            *self.status.lock().unwrap() = SleepStatus::default();
+            *self.level1_host_vmm.lock().unwrap() = None;
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 32 * 1024 * 1024,
+            })
+        }
+        fn wake_with_mode(&self, mode: WakeMode) -> Result<WakeOutcome> {
+            *self.seen_wake_mode.lock().unwrap() = Some(mode);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            *self.level1_host_vmm.lock().unwrap() = None;
+            if matches!(mode, WakeMode::ProgressiveHostVmm { .. }) {
+                *self.progressive.lock().unwrap() = ProgressivePromotionStatus {
+                    active: true,
+                    total_chunks: 2,
+                    device_chunks: 0,
+                    host_chunks: 2,
+                    total_bytes: 2 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                    device_bytes: 0,
+                    host_bytes: 2 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                };
+                Ok(WakeOutcome { restored_bytes: 0 })
+            } else {
+                self.wake()
+            }
+        }
+        fn progressive_status(&self) -> ProgressivePromotionStatus {
+            *self.progressive.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mock = Arc::new(MockHttpProgressiveSleep {
+        status: Mutex::new(SleepStatus::default()),
+        level1_host_vmm: Mutex::new(None),
+        progressive: Mutex::new(ProgressivePromotionStatus::default()),
+        seen_chunk_bytes: Mutex::new(None),
+        seen_wake_mode: Mutex::new(None),
+    });
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel::<AdminCommand>(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
+    let ctrl_worker: Arc<dyn SleepController> = mock.clone();
+    let state_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(cmd) = admin_rx.recv() {
+            match cmd {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    host_vmm_chunk_bytes,
+                    reply,
+                } => {
+                    let result = match host_vmm_chunk_bytes {
+                        Some(cb) => ctrl_worker.sleep_with_host_vmm(level, cb),
+                        None => ctrl_worker.sleep(level),
+                    }
+                    .map(|outcome| {
+                        *state_worker.lock().unwrap() = SleepRuntimeState {
+                            sleep: ctrl_worker.status(),
+                            progressive: ProgressivePromotionStatus::default(),
+                        };
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake { mode, reply } => {
+                    let result = ctrl_worker.wake_with_mode(mode).map(|outcome| {
+                        let prog = ctrl_worker.progressive_status();
+                        *state_worker.lock().unwrap() = SleepRuntimeState {
+                            sleep: ctrl_worker.status(),
+                            progressive: prog,
+                        };
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                            progressive: prog.active.then_some(prog),
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state: sleep_state.clone(),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+        has_grammar_delivery: false,
+    });
+    model.attach_sleep_controller(mock.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: super::super::ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        allowed_origins: Vec::new(),
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
+        continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+        served_names: Vec::new(),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        in_flight_wake: Mutex::new(None),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str, path: &'static str, body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // Invalid backing/mode combinations return HTTP 400.
+    let (code, _) = send("POST", "/v1/sleep", r#"{"level":2,"backing":"host_vmm"}"#).await;
+    assert_eq!(code, 400);
+    let (code, _) = send("POST", "/v1/sleep", r#"{"level":1,"backing":"host_vmm","chunk_bytes":0}"#).await;
+    assert_eq!(code, 400);
+    let (code, _) = send("POST", "/v1/wake_up", r#"{"mode":"progressive","upgrade_chunk_bytes":0}"#).await;
+    assert_eq!(code, 400);
+
+    // 1. Default GET /v1/sleep omits "progressive" when inactive.
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert!(v.get("progressive").is_none(), "{v}");
+
+    // 2. POST /v1/sleep with backing=host_vmm dispatches chunk_bytes.
+    let (code, v) = send(
+        "POST",
+        "/v1/sleep",
+        r#"{"level":1,"backing":"host_vmm","chunk_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(*mock.seen_chunk_bytes.lock().unwrap(), Some(8_388_608));
+
+    // 2b. Mismatched level-1 backing re-sleep returns HTTP 409 Conflict; matching re-sleep is idempotent.
+    let (code, v) = send("POST", "/v1/sleep", r#"{"level":1,"backing":"host_ram"}"#).await;
+    assert_eq!(code, 409, "mismatched L1 backing must return 409 Conflict: {v}");
+    let (code, v) = send(
+        "POST",
+        "/v1/sleep",
+        r#"{"level":1,"backing":"host_vmm","chunk_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "matching L1 backing re-sleep must stay idempotent: {v}");
+
+    // 3. POST /v1/wake_up with mode=progressive returns active progressive payload.
+    let (code, v) = send(
+        "POST",
+        "/v1/wake_up",
+        r#"{"mode":"progressive","upgrade_chunk_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["progressive"]["active"], true);
+    assert_eq!(v["progressive"]["host_chunks"], 2);
+    assert_eq!(
+        *mock.seen_wake_mode.lock().unwrap(),
+        Some(WakeMode::ProgressiveHostVmm {
+            upgrade_chunk_bytes: 8_388_608,
+        })
+    );
+
+    // 4. GET /v1/sleep exposes "progressive" while active, keeps it visible with active=false
+    // when halted with remaining host chunks, and omits it once completed (host_chunks == 0).
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["progressive"]["active"], true);
+    assert_eq!(v["progressive"]["host_chunks"], 2);
+
+    sleep_state.lock().unwrap().progressive.active = false;
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["progressive"]["active"], false, "{v}");
+    assert_eq!(v["progressive"]["host_chunks"], 2, "{v}");
+    assert!(v["progressive"]["host_bytes"].as_u64().unwrap_or(0) > 0, "{v}");
+
+    sleep_state.lock().unwrap().progressive = ProgressivePromotionStatus::default();
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert!(v.get("progressive").is_none(), "{v}");
+
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    drop(model);
+    worker_handle.join().unwrap();
 }

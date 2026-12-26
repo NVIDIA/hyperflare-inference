@@ -457,6 +457,7 @@ driver! {
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
     memcpy_async: "cuMemcpyAsync"(u64, u64, usize, Handle);
     upload_2d_async: "cuMemcpy2DAsync_v2"(*const Copy2D, Handle);
+    copy_dto_d: "cuMemcpyDtoD_v2"(u64, u64, usize);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
     stream_create_with_priority: "cuStreamCreateWithPriority"(*mut Handle, c_uint, c_int);
     stream_wait_event: "cuStreamWaitEvent"(Handle, Handle, c_uint);
