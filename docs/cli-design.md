@@ -947,7 +947,7 @@ core digest, GPU topology, executable, driver, resolved embedding-table storage,
 `MODEL` resolves in order: (1) existing directory, (2) `org/name[@rev]` matched
 case-insensitively against declared Hub sources, (3) alias. With
 `CheckpointOverlay(manifest, schema, assets_subdir, required_files)`
-declarations: local directories check MXFP4-CSF `manifest.json` before overlay
+declarations: local directories check CSF container `manifest.json` before overlay
 manifests; remote declared overlay repos at non-pinned revisions check their
 declared overlay manifest filenames first and match parsed manifests against
 every declared overlay sharing that filename, while undeclared repos probe root
@@ -965,7 +965,7 @@ require `schema == overlay.schema` and a nonempty `files` list of canonical
 relative paths with positive byte sizes; carrier `config.json` and the
 safetensors index read from `overlay.assets_subdir` (or checkpoint root when
 empty), `Recipe.inspect_replacement(metadata_dir, replacement)` receives
-`overlay.assets_subdir` when nonempty (matching MXFP4-CSF's `metadata/`, not
+`overlay.assets_subdir` when nonempty (matching CSF containers' `metadata/`, not
 the overlay root holding `overlay.manifest`), and conflicting `assets_subdir`,
 omitted `files`, or missing carrier metadata raises a usage error. Pre-download
 verifies manifest and carrier index metadata, while local/post-download checks
@@ -978,7 +978,7 @@ weights once per component directory without downloading tensor payloads (and
 with zero Hub size queries on warm local snapshots), validate `model_index.json`
 and any present component indexes/shards pre-download, and verify all declared
 component directories and weight-bearing shards on local or post-download
-completeness checks (overlays and MXFP4-CSF containers never fall back to
+completeness checks (overlays and CSF containers never fall back to
 `model_index.json`).
 Core Ignition passes the checkpoint root to preparation for sidecars, provides
 `read_overlay_manifest` for speculative probing, and exposes fail-closed

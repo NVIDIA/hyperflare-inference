@@ -271,7 +271,7 @@ class Recipe:
     `Checkpoint` (or `None` to keep the default scaled estimate).
     `metadata_dir` is the directory holding `config.json` (or `model_index.json`
     for plain Diffusers checkpoints without a root `config.json`): the
-    checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers,
+    checkpoint root for plain checkpoints, `metadata/` for CSF containers,
     and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
