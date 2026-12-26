@@ -363,6 +363,19 @@ enum Source {
     },
 }
 
+fn units_ordered(units: &[crate::shared::wire::PackedUnit]) -> bool {
+    units.windows(2).all(|w| {
+        (w[0].kind, w[0].logical_index, w[0].stored_rank)
+            <= (w[1].kind, w[1].logical_index, w[1].stored_rank)
+    })
+}
+
+fn any_packet_unit(units: &[crate::shared::wire::PackedUnit]) -> bool {
+    units
+        .iter()
+        .any(|u| u.representation == crate::shared::wire::packed_unit::Representation::Packet as i32)
+}
+
 fn build_packed_write_pinned(
     disk: JobId,
     temporary: PathBuf,
@@ -372,7 +385,6 @@ fn build_packed_write_pinned(
     spans: Vec<(usize, usize)>,
     row: bool,
 ) -> Result<disk::Job> {
-    use crate::shared::wire::{PackedOffer, packed_unit::Representation};
     let expected_bytes: usize = units
         .iter()
         .try_fold(0usize, |acc, u| {
@@ -387,17 +399,8 @@ fn build_packed_write_pinned(
             "pinned packed payload spans total {actual_bytes} bytes; units expect {expected_bytes}"
         )));
     }
-    let ordered = units
-        .windows(2)
-        .all(|w| (w[0].kind, w[0].logical_index, w[0].stored_rank) <= (w[1].kind, w[1].logical_index, w[1].stored_rank));
-    let any_packet = units
-        .iter()
-        .any(|u| u.representation == Representation::Packet as i32);
-    if any_packet && ordered {
-        let first_page = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
-        let packed_header = header.with_packed(PackedOffer { first_page, units })?;
+    if any_packet_unit(&units) && units_ordered(&units) {
+        let packed_header = header.with_packed_units(units)?;
         let metadata = packed_header.packed_metadata()?;
         return Ok(disk::Job::WritePacked {
             id: disk,
@@ -437,21 +440,15 @@ fn build_packed_write(
     mut slots: Vec<crate::codec_copy::CaptureSlot>,
     row: bool,
 ) -> Result<disk::Job> {
-    use crate::shared::wire::{
-        PackedOffer,
-        packed_unit::{Kind, Representation},
-    };
+    use crate::shared::wire::packed_unit::{Kind, Representation};
     slots.sort_by_key(|s| (s.unit.kind, s.unit.logical_index, s.unit.stored_rank));
     crate::codec_copy::dedup_capture_slots(&mut slots);
     let any_packet = slots
         .iter()
         .any(|s| s.unit.representation == Representation::Packet as i32);
     if any_packet {
-        let first_page = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
         let units = slots.iter().map(|s| s.unit.clone()).collect();
-        let packed_header = header.with_packed(PackedOffer { first_page, units })?;
+        let packed_header = header.with_packed_units(units)?;
         let metadata = packed_header.packed_metadata()?;
         let payloads = disk::PackedPayload::Owned(slots.into_iter().map(|s| s.bytes).collect());
         return Ok(disk::Job::WritePacked {
@@ -471,8 +468,7 @@ fn build_packed_write(
             return Err(Error::carrying(crate::shared::packed::Checksum::Stored));
         }
     }
-    let mut raw_header = header;
-    raw_header.set_replication(Default::default())?;
+    let mut raw_header = header.into_raw()?;
     let ranks = raw_header.ranks.len();
     let tail = raw_header.tail_pages as usize;
     let (page_slots, row_slots): (Vec<_>, Vec<_>) = slots
@@ -2419,6 +2415,7 @@ pub struct DiskStore {
     stats: StoreStats,
     next_job: u64,
     geometry: Vec<CacheGeometry>,
+    rank_sizes: Vec<record::RankSizes>,
     layout: Layout,
     outbound: HashMap<JobId, Outbound>,
     inbound: HashMap<JobId, Inbound>,
@@ -2453,7 +2450,13 @@ pub struct DiskStore {
     #[cfg(test)]
     pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
-    thinning: HashSet<PrefixKey>,
+    thinning: crate::shared::index::ThinningQueue,
+    /// When owned by `CompositeStore`, forward index branch collapses so both
+    /// tiers observe every `2 -> 1` collapse regardless of drain order.
+    composite_mode: bool,
+    composite_collapsed_parents: HashSet<PrefixKey>,
+    #[cfg(test)]
+    thinning_sort_count: std::cell::Cell<usize>,
     pub directory_lock: record::DirectoryLock,
 }
 
@@ -2576,6 +2579,7 @@ impl DiskStore {
             transport,
             stats: StoreStats::default(),
             next_job: 1,
+            rank_sizes: record::rank_sizes(&geometry),
             geometry,
             layout,
             outbound: HashMap::new(),
@@ -2600,7 +2604,17 @@ impl DiskStore {
             retry_after: None,
             #[cfg(test)]
             test_now: None,
-            thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
+            thinning: {
+                let mut queue = crate::shared::index::ThinningQueue::default();
+                for parent in scanned.iter().filter_map(|r| r.header.parent) {
+                    queue.queue(parent);
+                }
+                queue
+            },
+            composite_mode: false,
+            composite_collapsed_parents: HashSet::new(),
+            #[cfg(test)]
+            thinning_sort_count: std::cell::Cell::new(0),
             directory_lock,
         })
     }
@@ -3198,6 +3212,16 @@ impl DiskStore {
         row: bool,
         excluded: Option<&HashSet<PrefixKey>>,
     ) -> Result<Option<StoreOutcome>> {
+        self.store_status_with_min_record_bytes_excluding(checkpoint, row, excluded, None)
+    }
+
+    pub(crate) fn store_status_with_min_record_bytes_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        row: bool,
+        excluded: Option<&HashSet<PrefixKey>>,
+        min_record_bytes: Option<u64>,
+    ) -> Result<Option<StoreOutcome>> {
         if checkpoint.tail_pages > checkpoint.chain_pages.len() {
             return Err(invalid("published checkpoint tail exceeds its chain"));
         }
@@ -3224,33 +3248,141 @@ impl DiskStore {
             return Ok(Some(StoreOutcome::Retry(StoreReason::Queue)));
         }
         let (parent, tail) = self.plan_record_excluding(checkpoint, excluded);
-        let header = Header::new(
-            &self.geometry,
-            self.identity,
-            self.fingerprint,
-            checkpoint.key,
-            parent,
-            checkpoint.bucket,
-            tail.len() as u32,
-            SystemTime::now(),
-        )?;
-        let mut footprint = header.length(row);
+        let record_bytes = if let Some(min_bytes) = min_record_bytes {
+            min_bytes
+        } else {
+            let header = Header::new(
+                &self.geometry,
+                self.identity,
+                self.fingerprint,
+                checkpoint.key,
+                parent,
+                checkpoint.bucket,
+                tail.len() as u32,
+                SystemTime::now(),
+            )?;
+            header.length(row)
+        };
+        let footprint = record_bytes.saturating_add(self.protected_ancestor_footprint(parent));
+        Ok((footprint > self.limit).then_some(StoreOutcome::Oversize))
+    }
+
+    /// Protected on-disk byte footprint of `parent` and its ancestors.
+    pub(crate) fn protected_ancestor_footprint(&self, parent: Option<PrefixKey>) -> u64 {
+        let mut footprint = 0u64;
         let mut cursor = parent;
         while let Some(key) = cursor {
-            let node = &self.index[&key];
+            let Some(node) = self.index.node(&key) else {
+                break;
+            };
             // Admission pins the immediate parent. Older protected rows still count.
+            let protected = Some(key) == parent
+                || node.parent.is_none()
+                || node.location.header.capture_role() != crate::CaptureRole::Endpoint;
             let bytes = if Some(key) == parent && node.location.bytes != 0 {
                 node.location.bytes
+            } else if !node.ready && node.location.bytes != 0 {
+                // Parked reserved v4 records retain a raw v3 header until commit;
+                // bound their footprint by their actual reserved bytes.
+                node.location
+                    .bytes
+                    .min(node.location.header.length(node.row && protected))
             } else {
-                let protected = Some(key) == parent
-                    || node.parent.is_none()
-                    || node.location.header.capture_role() != crate::CaptureRole::Endpoint;
                 node.location.header.length(node.row && protected)
             };
             footprint = footprint.saturating_add(bytes);
             cursor = node.parent;
         }
-        Ok((footprint > self.limit).then_some(StoreOutcome::Oversize))
+        footprint
+    }
+
+    /// Exact uncompressed record file size `reserve_capture` will request for
+    /// `tail_pages`, `row`, and `replication`.
+    pub(crate) fn capture_bytes(
+        &self,
+        tail_pages: usize,
+        row: bool,
+        replication: crate::record::Replication,
+    ) -> u64 {
+        let checksum_bytes = (tail_pages as u64)
+            .saturating_mul(8)
+            .div_ceil(crate::geometry::BLOCK_BYTES)
+            .saturating_mul(crate::geometry::BLOCK_BYTES);
+        (record::HEADER_BYTES as u64)
+            .saturating_add(checksum_bytes)
+            .saturating_add(self.layout.record_bytes_with_replication(
+                tail_pages as u64,
+                row,
+                replication,
+            ))
+    }
+
+    /// Exact on-disk file length `reserve_capture_with_bytes` / `start_write`
+    /// will emit for a capture given its raw `replication` flags and optional
+    /// already-encoded `packed` directory (including the v4 directory and the
+    /// all-literal fallback to unreplicated raw v3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn planned_capture_bytes(
+        &self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+        packed: Option<&crate::memory::PackedMemory>,
+    ) -> Result<u64> {
+        let Some(packed) = packed else {
+            return Ok(self.capture_bytes(tail_pages, row, replication));
+        };
+        let has_row = row && packed.row.is_some();
+        let packet = crate::shared::wire::packed_unit::Representation::Packet as i32;
+        let any_packet = packed.pages.iter().any(|(u, _)| u.representation == packet)
+            || (has_row
+                && packed
+                    .row
+                    .as_ref()
+                    .is_some_and(|units| units.iter().any(|(u, _)| u.representation == packet)));
+        if !any_packet {
+            // All-literal fallback in `build_packed_write` emits unreplicated raw v3.
+            return Ok(self.capture_bytes(tail_pages, row, Default::default()));
+        }
+        let mut units = Vec::with_capacity(
+            packed.pages.len()
+                + if has_row {
+                    packed.row.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+        );
+        for (unit, _) in &packed.pages {
+            units.push(unit.clone());
+        }
+        if has_row && let Some(row_units) = &packed.row {
+            for (unit, _) in row_units {
+                units.push(unit.clone());
+            }
+        }
+        if !units_ordered(&units) {
+            units.sort_by_key(|u| (u.kind, u.logical_index, u.stored_rank));
+        }
+        let tail = u32::try_from(tail_pages)
+            .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
+        let packed_header = Header::from_sizes(
+            self.layout.page_tokens,
+            self.rank_sizes.clone(),
+            self.identity,
+            self.fingerprint,
+            key,
+            parent,
+            bucket,
+            tail,
+            0,
+        )?
+        .with_capture_role(capture_role)
+        .with_packed_units(units)?;
+        Ok(packed_header.length(has_row))
     }
 
     /// With `reserve=false`, index only uncharged metadata for a DRAM copy.
@@ -3261,6 +3393,7 @@ impl DiskStore {
     /// The parent is pinned while room is made, so eviction neither
     /// unlinks nor compacts it, and removing its other children never cascades
     /// into it, before the record names it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_capture(
         &mut self,
         key: PrefixKey,
@@ -3270,6 +3403,33 @@ impl DiskStore {
         row: bool,
         reserve: bool,
         capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+    ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        self.reserve_capture_with_bytes(
+            key,
+            parent,
+            bucket,
+            tail_pages,
+            row,
+            reserve,
+            capture_role,
+            replication,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_capture_with_bytes(
+        &mut self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        reserve: bool,
+        capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+        planned_bytes: Option<u64>,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
         if self.has_pending_reclaim(key) {
             return Ok(None);
@@ -3311,7 +3471,7 @@ impl DiskStore {
         }
         let tail = u32::try_from(tail_pages)
             .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
-        let header = Header::new(
+        let mut header = Header::new(
             &self.geometry,
             self.identity,
             self.fingerprint,
@@ -3322,7 +3482,18 @@ impl DiskStore {
             SystemTime::now(),
         )?
         .with_capture_role(capture_role);
-        let bytes = header.length(row);
+        let effective_replication = crate::record::Replication {
+            pages: replication.pages,
+            row: replication.row && row,
+        };
+        if effective_replication != crate::record::Replication::default() {
+            header.set_replication(effective_replication)?;
+        }
+        let bytes = if reserve {
+            planned_bytes.unwrap_or_else(|| header.length(row))
+        } else {
+            0
+        };
         if let Some(parent) = &parent {
             self.index.pin(parent)?;
         }
@@ -3349,7 +3520,6 @@ impl DiskStore {
         {
             return Ok(None);
         }
-        let bytes = if reserve { bytes } else { 0 };
         let path = self.directory().join(record::file_name(&key));
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
@@ -3456,7 +3626,7 @@ impl DiskStore {
             node.location.bytes = *bytes;
             node.row = node.location.header.row_present(*bytes);
             if let Some(parent) = node.parent {
-                self.thinning.insert(parent);
+                self.thinning.queue(parent);
             }
         }
         if let Some(old) = self.replacements.remove(&key) {
@@ -3500,6 +3670,15 @@ impl DiskStore {
             };
             self.index.set_ready(&key, ready)?;
             self.index.unpin(&key)?;
+            if ready {
+                self.thinning.wake_writing(&key);
+                if self.index.node(&key).is_some_and(|n| n.row) {
+                    self.thinning
+                        .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+                }
+            } else {
+                self.thinning.remove(&key);
+            }
             if !prior_readable {
                 self.evicted.push(key);
                 if self.index.node(&key).unwrap().children() == 0 {
@@ -3514,6 +3693,11 @@ impl DiskStore {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
                 self.index.unpin(&key)?;
+                self.thinning.wake_writing(&key);
+                if self.index.node(&key).is_some_and(|n| n.row) {
+                    self.thinning
+                        .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+                }
                 if bytes > 0 {
                     self.reserved_records -= 1;
                     self.reserved_bytes -= bytes;
@@ -3639,15 +3823,63 @@ impl DiskStore {
             .saturating_sub(self.used)
     }
 
+    pub(crate) fn set_composite_mode(&mut self, enabled: bool) {
+        self.composite_mode = enabled;
+    }
+
+    pub(crate) fn sync_thinning_from_index(&mut self) {
+        for key in self.index.drain_unpinned() {
+            self.thinning.wake_unpinned(&key);
+        }
+        let collapsed: Vec<PrefixKey> = self.index.drain_collapsed_parents().collect();
+        for parent in collapsed {
+            if self.composite_mode {
+                self.composite_collapsed_parents.insert(parent);
+            }
+            self.thinning.wake_collapsed_parent(
+                &self.index,
+                parent,
+                |node| {
+                    node.row
+                        && node.parent.is_some()
+                        && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                },
+                |node| node.ready && node.row,
+            );
+        }
+    }
+
+    pub(crate) fn drain_composite_collapsed_parents(
+        &mut self,
+    ) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.sync_thinning_from_index();
+        self.composite_collapsed_parents.drain()
+    }
+
+    pub(crate) fn pending_collapsed_parents(&self) -> impl Iterator<Item = &PrefixKey> {
+        self.composite_collapsed_parents
+            .iter()
+            .chain(self.index.collapsed_parents().iter())
+    }
+
     fn thin_rows_for(&mut self, headroom: u64) {
-        if self.free_retention_bytes() > headroom {
+        self.sync_thinning_from_index();
+        self.thinning.wake_drain_blocked();
+        if self.thinning.ready_is_empty()
+            || self.maintenance.len() >= MAINTENANCE_IN_FLIGHT
+            || self.free_retention_bytes() > headroom
+        {
             return;
         }
-        let mut queued = self.index.thinning_order(&mut self.thinning);
-        while self.maintenance.len() < MAINTENANCE_IN_FLIGHT {
-            let Some(key) = queued.next() else {
+        #[cfg(test)]
+        self.thinning_sort_count
+            .set(self.thinning_sort_count.get() + 1);
+        let mut queued = self.index.thinning_order(self.thinning.ready_mut());
+        for key in queued.by_ref() {
+            if self.maintenance.len() >= MAINTENANCE_IN_FLIGHT {
+                self.thinning.ready_mut().insert(key);
                 break;
-            };
+            }
             if self.index[&key].location.header.capture_role() != crate::CaptureRole::Endpoint
                 || !self.index.row_redundant(&key, true)
                 || !self.index[&key].row
@@ -3656,11 +3888,15 @@ impl DiskStore {
             }
             let node = &self.index[&key];
             if !self.index.has_row_below(&key, |n| n.ready && n.row) {
-                self.thinning.insert(key);
+                self.thinning.defer_waiting_row(key);
                 continue;
             }
-            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
-                self.thinning.insert(key);
+            if !node.ready {
+                self.thinning.defer_writing(key);
+            } else if node.pinned() {
+                self.thinning.defer_pinned(key);
+            } else if !self.drain_node_reclaimable(node) {
+                self.thinning.defer_drain_blocked(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
                 self.stats.rows_thinned[1] += 1;
@@ -3669,7 +3905,7 @@ impl DiskStore {
                 break;
             }
         }
-        self.thinning.extend(queued);
+        self.thinning.ready_mut().extend(queued);
     }
 
     /// Evict until `bytes` more fit under the limit; false when nothing
@@ -4113,6 +4349,7 @@ impl DiskStore {
             row,
             true,
             checkpoint.capture_role,
+            crate::record::Replication::default(),
         )?
         else {
             self.stats.store_skipped += 1;
@@ -4199,6 +4436,7 @@ impl DiskStore {
         }
         let _ = self.index.set_ready(key, false);
         self.index.drop_row(key);
+        self.thinning.remove(key);
         if let Some(node) = self.index.node_mut(key) {
             node.location.failed = true;
         }
@@ -5121,6 +5359,7 @@ mod tests {
                                 true,
                                 true,
                                 crate::CaptureRole::Endpoint,
+                                crate::record::Replication::default(),
                             )
                             .unwrap()
                             .is_some()
@@ -5159,7 +5398,7 @@ mod tests {
                         store.thinning.iter().all(|key| store.index.contains(key)),
                         "stale thinning keys after chain {salt}, removal={removal}"
                     );
-                    assert!(store.thinning.len() <= store.index.len());
+                    assert!(store.thinning.total_len() <= store.index.len());
                 }
                 assert!(store.index.is_empty());
                 assert!(store.thinning.is_empty());
@@ -5496,6 +5735,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -5916,7 +6156,8 @@ mod tests {
                     1,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6044,6 +6285,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -6393,6 +6635,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -6424,6 +6667,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -6715,7 +6959,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6732,6 +6977,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -6976,7 +7222,8 @@ mod tests {
                     10,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -6991,6 +7238,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -7039,6 +7287,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7093,7 +7342,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7149,6 +7399,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7228,7 +7479,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7284,6 +7536,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7597,6 +7850,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -10140,6 +10394,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -10583,6 +10838,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10650,6 +10906,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10821,6 +11078,7 @@ mod tests {
                     true,
                     false,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -11126,5 +11384,93 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_thinning_latch_skips_redundant_sorts_and_bypasses_during_drain() {
+        let full = history(192);
+        let mut disjoint_hist = PrefixHistory::new(IDENTITY);
+        let disjoint_tokens: Vec<u32> = (0..64u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(77))
+            .collect();
+        disjoint_hist.append(&disjoint_tokens, &[]).unwrap();
+        let headers = [
+            endpoint_header(&geometry(), &full, 64, None),
+            endpoint_header(&geometry(), &full, 128, Some(64)),
+            endpoint_header(&geometry(), &full, 192, Some(128)),
+        ];
+        let disjoint_header = endpoint_header(&geometry(), &disjoint_hist, 64, None);
+        let mut records: Vec<_> = headers
+            .iter()
+            .map(|h| scanned(&directory(), h.clone(), 0, true))
+            .collect();
+        records.push(scanned(&directory(), disjoint_header.clone(), 0, true));
+        let (mut store, log) = store_with(records, 1 << 30);
+        let mid_key = headers[1].key;
+        store.index.pin(&mid_key).unwrap();
+
+        // First pass under pressure scans once and parks pinned `mid_key` in `thinning.pinned`.
+        store.thinning_sort_count.set(0);
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 1);
+        assert!(store.index[&mid_key].row);
+
+        // Repeated calls while pinned perform zero redundant `thinning_order` sorts.
+        for _ in 0..32 {
+            store.thin_rows_for(u64::MAX);
+        }
+        assert_eq!(store.thinning_sort_count.get(), 1);
+
+        // A real fetch on a disjoint key advances `stats.progress` and releases
+        // its read pin, yet must NOT invalidate the pinned thinning queue or trigger a sort.
+        let hit = store.lookup(&disjoint_hist, 0, u64::MAX).unwrap();
+        let fetch_bytes = hit.bytes;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: disjoint_header.key,
+                    pages: pages(0..1),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let fetch_id = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fetch_id,
+                result: Ok(fetch_bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(
+            store.thinning_sort_count.get(),
+            1,
+            "disjoint-key fetch must not invalidate unrelated deferred thinning candidates"
+        );
+        assert!(store.index[&mid_key].row);
+
+        // Unpin `mid_key` while `drain_eviction` protects it: wakes `mid_key` once,
+        // defers it into `drain_blocked`, then clears drain so the next pass compacts it.
+        store.index.unpin(&mid_key).unwrap();
+        let mut protected = HashSet::new();
+        protected.insert(mid_key);
+        store.preserve_committed = true;
+        store.drain_eviction = Some(DrainEviction {
+            cutoff_accessed: u64::MAX,
+            protected,
+        });
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 2);
+        assert!(store.index[&mid_key].row);
+
+        store.drain_eviction = None;
+        store.preserve_committed = false;
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 3);
+        assert!(!store.index[&mid_key].row);
     }
 }

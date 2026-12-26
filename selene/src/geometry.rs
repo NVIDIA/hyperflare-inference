@@ -271,6 +271,32 @@ impl Layout {
             .and_then(|bytes| bytes.checked_add(if row { self.row_record_bytes } else { 0 }))
             .expect("record byte length overflow")
     }
+
+    /// Bytes a record with `pages` tail pages, optional continuation row, and
+    /// cross-rank replication flags occupies in payload segments (excluding
+    /// header and checksum blocks).
+    pub fn record_bytes_with_replication(
+        &self,
+        pages: u64,
+        row: bool,
+        replication: crate::record::Replication,
+    ) -> u64 {
+        let page_bytes = if replication.pages {
+            self.page_share(0)
+        } else {
+            self.page_record_bytes
+        };
+        let row_bytes = if row {
+            if replication.row {
+                self.row_share(0)
+            } else {
+                self.row_record_bytes
+            }
+        } else {
+            0
+        };
+        pages.saturating_mul(page_bytes).saturating_add(row_bytes)
+    }
 }
 
 /// 16-byte BLAKE2b digest over the rank count, page token count, and every
