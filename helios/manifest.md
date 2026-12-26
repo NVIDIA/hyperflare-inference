@@ -334,7 +334,10 @@ Continuation-state geometry is independent of `T`.
 Supported buffer dtypes are `bool`, `uint8`, `float8_e4m3fn`, `int32`, `int64`,
 `float32`, `float16`, and `bfloat16`. Shapes are nonempty with positive
 extents, `nbytes` equals contiguous element count times dtype size, device
-addresses and host offsets are dtype-aligned, names are nonempty and unique,
+addresses and host offsets are dtype-aligned, names are nonempty and unique
+(the canonical `-split-ctx<tokens>` suffix is reserved for long-context
+single-request prefill variants described below; orphan or non-qualifying
+graphs carrying that suffix are rejected at core load and manifest validation),
 graph handles are nonzero and unique, and registered device spans do not
 overlap. Captured weights and scratch need not appear in this I/O manifest but
 must remain in the resource owner.
@@ -363,6 +366,22 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
   `16`, or a positive multiple of `64`.
+- Single-request `prefill` and `terminal_prefill` graphs may also declare
+  long-context variants named `<base>-split-ctx<tokens>` (canonical positive
+  decimal `<tokens>` without leading zeros, and `<base>` itself may not carry a
+  `-split-ctx<tokens>` suffix), where `<base>` is an existing single-request
+  `prefill` or `terminal_prefill` graph in the manifest with the same shape,
+  `grammar_delivery` setting, audio-output-samples allowance, input/output
+  bindings (compared as unordered sets), and semantic contract plan (`inputs`,
+  `outputs`, `state`, `state_rows_per_request`, `draft_cursor`, `pending_token`,
+  and `embedding_tables`; `tuned_bindings` may differ per graph, and a base
+  graph with a `default_variant == true` bulk output cannot have a context
+  variant because contract validation allows at most one `default_variant` per
+  `OutputKind`). Scheduler shape catalogs treat the base shape once while
+  prefill cost estimation keeps separate timing models per variant threshold;
+  at submission time, a single-lane non-mixed chunk starting at position `P`
+  dispatches the matching variant with the largest `<tokens> <= P`, or `<base>`
+  when no threshold applies.
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.

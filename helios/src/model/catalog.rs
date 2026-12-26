@@ -60,6 +60,8 @@ fn validate_diffusion_inner(
         return Err("diffusion cores do not support generation logprobs".into());
     }
     config.contract.validate(manifest)?;
+    validate_context_variants(manifest)?;
+    validate_context_variant_plans(config, manifest)?;
     let bounds = config
         .contract
         .iteration_bounds
@@ -225,6 +227,8 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         return Err("model logprob capacity differs from its declared output buffers".into());
     }
     config.contract.validate(manifest)?;
+    validate_context_variants(manifest)?;
+    validate_context_variant_plans(config, manifest)?;
     config.sampling_ranges.validate(&config.sampling_defaults)?;
     if config
         .sampling_ranges
@@ -418,6 +422,283 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
     Ok(())
 }
 
+/// Long-context variant marker: a single-request `Prefill` or `TerminalPrefill` graph named
+/// `<base>-split-ctx<tokens>` is a long-context variant of the graph named `<base>`: same kind,
+/// shape, uploads, output readbacks, and grammar-delivery setting, with a different kernel plan
+/// (such as a row-split indexer). Ordinary shape selection never returns it;
+/// [`ContextVariantIndex::select`] swaps it in for a single-lane chunk that starts at `tokens` or
+/// later (see `helios/manifest.md`).
+pub const CONTEXT_VARIANT_MARK: &str = "-split-ctx";
+
+/// `(base name, minimum start position)` of a canonical context variant graph name, else `None`.
+pub fn context_variant(name: &str) -> Option<(&str, u64)> {
+    let (base, tail) = name.rsplit_once(CONTEXT_VARIANT_MARK)?;
+    if base.is_empty()
+        || tail.is_empty()
+        || tail.starts_with('0')
+        || !tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // Non-empty ASCII digits without a leading `'0'` always parse to a positive `u64`.
+    tail.parse::<u64>().ok().map(|min| (base, min))
+}
+
+/// The graph a one-lane prefill chunk starting at position `start` runs, given the graph `base`
+/// ordinary selection chose: the context variant of `base` with the largest minimum start position
+/// not above `start`, else `base` itself.
+#[cfg(test)]
+pub fn select_context_variant(manifest: &ExecutionManifest, base: usize, start: u64) -> usize {
+    let Some(chosen) = manifest.graphs.get(base) else {
+        return base;
+    };
+    if !matches!(chosen.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        || chosen.batch_capacity != 1
+    {
+        return base;
+    }
+    let mut best = (base, 0u64);
+    for (index, graph) in manifest.graphs.iter().enumerate() {
+        if let Some((name, min)) = context_variant(&graph.name)
+            && name == chosen.name
+            && min <= start
+            && min > best.1
+            && same_shape(graph, chosen)
+        {
+            best = (index, min);
+        }
+    }
+    best.0
+}
+
+/// Precomputed per-base-graph lookup table of sorted `(threshold, variant_graph_index)` entries
+/// for single-lane `Prefill` / `TerminalPrefill` context-variant dispatch. Cores without context
+/// variants keep an empty outer `Vec` with zero heap allocation.
+#[derive(Clone, Debug, Default)]
+pub struct ContextVariantIndex {
+    by_base: Vec<Vec<(u64, usize)>>,
+}
+
+impl ContextVariantIndex {
+    pub fn new(manifest: &ExecutionManifest) -> Self {
+        let mut by_base: Vec<Vec<(u64, usize)>> = Vec::new();
+        for (index, graph) in manifest.graphs.iter().enumerate() {
+            let Some(min) = context_variant_threshold(graph.kind, graph.batch_capacity, &graph.name)
+            else {
+                continue;
+            };
+            let Some((base_name, _)) = context_variant(&graph.name) else {
+                continue;
+            };
+            let Some(base_index) = manifest
+                .graphs
+                .iter()
+                .position(|candidate| candidate.name == base_name && same_shape(graph, candidate))
+            else {
+                continue;
+            };
+            if by_base.is_empty() {
+                by_base.resize_with(manifest.graphs.len(), Vec::new);
+            }
+            by_base[base_index].push((min, index));
+        }
+        for variants in &mut by_base {
+            variants.sort_unstable_by_key(|&(min, _)| min);
+        }
+        Self { by_base }
+    }
+
+    pub fn select(&self, base: usize, start: u64) -> usize {
+        let Some(variants) = self.by_base.get(base) else {
+            return base;
+        };
+        if variants.is_empty() {
+            return base;
+        }
+        match variants.partition_point(|&(min, _)| min <= start).checked_sub(1) {
+            Some(pos) => variants[pos].1,
+            None => base,
+        }
+    }
+}
+
+/// True for a context variant graph name (see [`CONTEXT_VARIANT_MARK`]).
+pub fn is_context_variant(name: &str) -> bool {
+    context_variant(name).is_some()
+}
+
+/// Minimum start-position threshold when `(kind, batch_capacity, name)` is an eligible
+/// single-lane `Prefill` / `TerminalPrefill` context variant with a non-chained base name.
+pub(crate) fn context_variant_threshold(
+    kind: GraphKind,
+    batch_capacity: usize,
+    name: &str,
+) -> Option<u64> {
+    if !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) || batch_capacity != 1 {
+        return None;
+    }
+    let (base, min) = context_variant(name)?;
+    (!is_context_variant(base)).then_some(min)
+}
+
+fn descriptor_shape(
+    g: &crate::execution::GraphDescriptor,
+) -> (GraphKind, usize, usize, usize, usize, usize, SamplingMode) {
+    (
+        g.kind,
+        g.batch_capacity,
+        g.token_capacity,
+        g.prefill_capacity,
+        g.packed_token_capacity,
+        g.draft_tokens,
+        g.sampling_mode,
+    )
+}
+
+fn same_shape(
+    a: &crate::execution::GraphDescriptor,
+    b: &crate::execution::GraphDescriptor,
+) -> bool {
+    descriptor_shape(a) == descriptor_shape(b)
+}
+
+/// Every context variant names an existing non-variant one-lane `Prefill` or `TerminalPrefill`
+/// base graph of the same shape, grammar-delivery setting, audio-output-samples allowance, output
+/// readbacks, and uploads (the runtime packs the step before selecting the variant).
+pub(crate) fn validate_context_variants(manifest: &ExecutionManifest) -> Result<()> {
+    fn uploads(graph: &crate::execution::GraphDescriptor) -> Vec<&str> {
+        let mut names: Vec<_> = graph
+            .input_bindings
+            .iter()
+            .map(|b| b.buffer_name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+    fn readbacks(graph: &crate::execution::GraphDescriptor) -> Vec<(&str, bool)> {
+        let mut names: Vec<_> = graph
+            .output_bindings
+            .iter()
+            .map(|b| (b.buffer_name.as_str(), b.rank_zero_only))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+    for (variant_idx, graph) in manifest.graphs.iter().enumerate() {
+        let Some((base, _)) = context_variant(&graph.name) else {
+            continue;
+        };
+        let ok = context_variant_threshold(graph.kind, graph.batch_capacity, &graph.name).is_some()
+            && manifest.graphs.iter().enumerate().any(|(base_idx, other)| {
+                other.name == base
+                    && same_shape(other, graph)
+                    && other.grammar_delivery == graph.grammar_delivery
+                    && manifest.allows_audio_output_samples(variant_idx)
+                        == manifest.allows_audio_output_samples(base_idx)
+                    && uploads(other) == uploads(graph)
+                    && readbacks(other) == readbacks(graph)
+            });
+        if !ok {
+            return Err(format!(
+                "context variant {} lacks a one-lane prefill base {base} with the same shape and bindings",
+                graph.name
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// A context variant's semantic input/output plan, state-access declarations, and contract
+/// metadata must match its base's: the runtime packs a step with the shape's base contract
+/// (including `GrammarMask` unconstrained-mask cache invalidation) and swaps the variant in at
+/// submit. `tuned_bindings` may differ between base and variant because each graph is validated
+/// against its own tuning descriptors.
+pub(crate) fn validate_context_variant_plans(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+) -> Result<()> {
+    let plan = |name: &str| -> Result<_> {
+        let g = config.contract.graph(name)?;
+        let mut inputs: Vec<_> = g
+            .inputs
+            .iter()
+            .map(|b| {
+                (
+                    b.buffer.clone(),
+                    b.source as i32,
+                    b.indexing as i32,
+                    b.value_offset,
+                    b.padding,
+                    b.tensor.clone(),
+                    b.parameter.clone(),
+                )
+            })
+            .collect();
+        inputs.sort();
+        // Comparing `default_variant` assumes prefill/terminal_prefill graphs with context variants
+        // do not declare a `default_variant == true` bulk output (contract validation allows at
+        // most one `default_variant` per `OutputKind` across all graphs, and frame-telemetry
+        // outputs always require `default_variant == false`).
+        let mut outputs: Vec<_> = g
+            .outputs
+            .iter()
+            .map(|o| (o.buffer.clone(), o.kind as i32, o.rate_hz, o.default_variant))
+            .collect();
+        outputs.sort();
+        let mut state: Vec<_> = g
+            .state
+            .iter()
+            .map(|s| {
+                (
+                    s.view.buffer.clone(),
+                    s.view.offset,
+                    s.view.stride,
+                    s.view.nbytes,
+                    s.access as i32,
+                )
+            })
+            .collect();
+        state.sort();
+        let draft_cursor = g.draft_cursor.as_ref().map(|c| {
+            (
+                c.state.buffer.clone(),
+                c.state.offset,
+                c.state.stride,
+                c.state.nbytes,
+                c.lag_tokens,
+            )
+        });
+        let pending_token = g.pending_token.as_ref().map(|v| {
+            (v.buffer.clone(), v.offset, v.stride, v.nbytes)
+        });
+        let mut tables = g.embedding_tables.clone();
+        tables.sort_unstable();
+        Ok((
+            inputs,
+            outputs,
+            state,
+            g.state_rows_per_request,
+            draft_cursor,
+            pending_token,
+            tables,
+        ))
+    };
+    for graph in &manifest.graphs {
+        let Some((base, _)) = context_variant(&graph.name) else {
+            continue;
+        };
+        if plan(&graph.name)? != plan(base)? {
+            return Err(format!(
+                "context variant {} binds a different contract plan than {base}",
+                graph.name
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn speculative_shape(config: &ModelConfig, batch: usize, tokens: usize) -> bool {
     (1..=config.limits.request_slots).contains(&batch)
         && config.speculative_widths.contains(&tokens)
@@ -516,14 +797,9 @@ pub fn select_shape_with_drafts(
         )
         .into());
     }
+    let target_shape = (kind, batch, tokens, prefill, packed, drafts, mode);
     let mut matches = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
-        graph.kind == kind
-            && graph.batch_capacity == batch
-            && graph.token_capacity == tokens
-            && graph.prefill_capacity == prefill
-            && graph.packed_token_capacity == packed
-            && graph.draft_tokens == drafts
-            && graph.sampling_mode == mode
+        context_variant(&graph.name).is_none() && descriptor_shape(graph) == target_shape
     });
     let (index, _) = matches.next().ok_or_else(|| {
         format!("prepared model lacks {kind:?}/{mode:?} graph with batch {batch}, tokens {tokens}")
@@ -532,4 +808,358 @@ pub fn select_shape_with_drafts(
         return Err("ambiguous prepared model graph capacity".into());
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod context_variant_tests {
+    use super::*;
+    use crate::execution::{GraphDescriptor, InputBinding, OutputReadback};
+
+    fn graph(name: &str, kind: GraphKind, tokens: usize, inputs: &[&str]) -> GraphDescriptor {
+        GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 0x5000,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            output_bindings: vec![],
+            grammar_delivery: false,
+            input_bindings: inputs
+                .iter()
+                .map(|buffer| InputBinding {
+                    buffer_name: (*buffer).into(),
+                    host_offset: 0,
+                    nbytes: 4,
+                })
+                .collect(),
+        }
+    }
+
+    fn manifest(graphs: Vec<GraphDescriptor>) -> ExecutionManifest {
+        ExecutionManifest {
+            tuning_graphs: vec![],
+            completion_token_capacity: 1,
+            engram: None,
+            grammar_delivery: None,
+            collectives: None,
+            async_transfers: None,
+            cache: None,
+            shared_host_kv: None,
+            copy_gate: None,
+            offload: None,
+            persistent_workers: vec![],
+            abi_version: crate::execution::ABI_VERSION,
+            context: 1,
+            device: 0,
+            max_active: 1,
+            input_frame_bytes: 0,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            buffers: vec![],
+            graphs,
+            peer_copy_graphs: vec![],
+            video_outputs: vec![],
+            audio_output_graphs: vec![],
+        }
+    }
+
+    fn sample_manifest() -> ExecutionManifest {
+        manifest(vec![
+            graph("prefill3584", GraphKind::Prefill, 3584, &["tokens", "positions"]),
+            graph("prefill4096", GraphKind::Prefill, 4096, &["tokens", "positions"]),
+            graph(
+                "prefill4096-split-ctx32768",
+                GraphKind::Prefill,
+                4096,
+                &["positions", "tokens"],
+            ),
+            graph("prefill18432", GraphKind::Prefill, 18432, &["tokens", "positions"]),
+            graph(
+                "prefill18432-split-ctx262144",
+                GraphKind::Prefill,
+                18432,
+                &["tokens", "positions"],
+            ),
+            graph(
+                "terminal_prefill4096",
+                GraphKind::TerminalPrefill,
+                4096,
+                &["tokens", "positions"],
+            ),
+            graph(
+                "terminal_prefill4096-split-ctx32768",
+                GraphKind::TerminalPrefill,
+                4096,
+                &["tokens", "positions"],
+            ),
+            graph(
+                "terminal_prefill4096-split-ctx262144",
+                GraphKind::TerminalPrefill,
+                4096,
+                &["tokens", "positions"],
+            ),
+        ])
+    }
+
+    #[test]
+    fn context_variant_names_parse_strictly() {
+        assert_eq!(
+            context_variant("prefill4096-split-ctx32768"),
+            Some(("prefill4096", 32768))
+        );
+        assert_eq!(
+            context_variant("prefill18432-split-ctx262144"),
+            Some(("prefill18432", 262144))
+        );
+        assert_eq!(
+            context_variant("terminal_prefill4096-no-mtp-split-ctx65536"),
+            Some(("terminal_prefill4096-no-mtp", 65536))
+        );
+        for name in [
+            "prefill4096",
+            "prefill4096-no-mtp",
+            "prefill4096-split-ctx",
+            "prefill4096-split-ctx0",
+            "prefill4096-split-ctx032768",
+            "prefill4096-split-ctx12x",
+            "-split-ctx4096",
+            "prefill4096-split-ctx-5",
+            "prefill4096-split-ctx999999999999999999999",
+        ] {
+            assert_eq!(context_variant(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn variants_are_chosen_by_start_position_and_never_by_ordinary_selection() {
+        let m = sample_manifest();
+        let index = |name: &str| m.graphs.iter().position(|g| g.name == name).unwrap();
+        let (prefill, prefill18k, terminal) = (
+            index("prefill4096"),
+            index("prefill18432"),
+            index("terminal_prefill4096"),
+        );
+        let mut config_free = m.graphs.iter().enumerate().filter(|(_, g)| {
+            g.kind == GraphKind::Prefill
+                && g.token_capacity == 4096
+                && context_variant(&g.name).is_none()
+        });
+        assert_eq!(config_free.next().map(|(i, _)| i), Some(prefill));
+        assert!(config_free.next().is_none());
+        let precomputed = ContextVariantIndex::new(&m);
+        let no_variants = ContextVariantIndex::new(&manifest(vec![graph(
+            "prefill4096",
+            GraphKind::Prefill,
+            4096,
+            &["tokens", "positions"],
+        )]));
+        assert!(no_variants.by_base.is_empty());
+        assert_eq!(no_variants.select(0, 1 << 20), 0);
+        for (start, want) in [
+            (0, "prefill4096"),
+            (32767, "prefill4096"),
+            (32768, "prefill4096-split-ctx32768"),
+            (1 << 20, "prefill4096-split-ctx32768"),
+        ] {
+            let selected = select_context_variant(&m, prefill, start);
+            assert_eq!(m.graphs[selected].name, want, "start {start}");
+            assert_eq!(precomputed.select(prefill, start), selected, "precomputed start {start}");
+        }
+        for (start, want) in [
+            (0, "prefill18432"),
+            (261_888, "prefill18432"),
+            (262_144, "prefill18432-split-ctx262144"),
+            (1_048_320, "prefill18432-split-ctx262144"),
+        ] {
+            let selected = select_context_variant(&m, prefill18k, start);
+            assert_eq!(m.graphs[selected].name, want, "start {start}");
+            assert_eq!(
+                precomputed.select(prefill18k, start),
+                selected,
+                "precomputed start {start}"
+            );
+        }
+        for (start, want) in [
+            (4096, "terminal_prefill4096"),
+            (40960, "terminal_prefill4096-split-ctx32768"),
+            (262143, "terminal_prefill4096-split-ctx32768"),
+            (262144, "terminal_prefill4096-split-ctx262144"),
+        ] {
+            assert_eq!(
+                m.graphs[select_context_variant(&m, terminal, start)].name,
+                want,
+                "start {start}"
+            );
+        }
+        let other = index("prefill3584");
+        assert_eq!(select_context_variant(&m, other, 1 << 20), other);
+        assert!(validate_context_variants(&m).is_ok());
+    }
+
+    #[test]
+    fn variants_must_match_their_base() {
+        let mut orphan = sample_manifest();
+        orphan.graphs.push(graph(
+            "prefill2048-split-ctx32768",
+            GraphKind::Prefill,
+            2048,
+            &["tokens", "positions"],
+        ));
+        assert!(validate_context_variants(&orphan).is_err());
+
+        let mut chained = sample_manifest();
+        chained.graphs.push(graph(
+            "prefill4096-split-ctx32768-split-ctx65536",
+            GraphKind::Prefill,
+            4096,
+            &["tokens", "positions"],
+        ));
+        assert!(validate_context_variants(&chained).is_err());
+
+        let mut shape = sample_manifest();
+        shape.graphs[2].token_capacity = 3584;
+        assert!(validate_context_variants(&shape).is_err());
+
+        let mut uploads = sample_manifest();
+        uploads.graphs[2].input_bindings.pop();
+        assert!(validate_context_variants(&uploads).is_err());
+
+        let mut grammar = sample_manifest();
+        grammar.graphs[2].grammar_delivery = true;
+        assert!(validate_context_variants(&grammar).is_err());
+
+        let mut audio_base_only = sample_manifest();
+        audio_base_only.audio_output_graphs = vec![1];
+        assert!(validate_context_variants(&audio_base_only).is_err());
+
+        let mut audio_variant_only = sample_manifest();
+        audio_variant_only.audio_output_graphs = vec![2];
+        assert!(validate_context_variants(&audio_variant_only).is_err());
+
+        let mut audio_both = sample_manifest();
+        audio_both.audio_output_graphs = vec![1, 2];
+        assert!(validate_context_variants(&audio_both).is_ok());
+
+        let mut readbacks = sample_manifest();
+        readbacks.graphs[2].output_bindings.push(OutputReadback {
+            buffer_name: "extra_out".into(),
+            rank_zero_only: false,
+        });
+        assert!(validate_context_variants(&readbacks).is_err());
+
+        let mut readback_rank = sample_manifest();
+        readback_rank.graphs[1].output_bindings.push(OutputReadback {
+            buffer_name: "shared_out".into(),
+            rank_zero_only: false,
+        });
+        readback_rank.graphs[2].output_bindings.push(OutputReadback {
+            buffer_name: "shared_out".into(),
+            rank_zero_only: true,
+        });
+        assert!(validate_context_variants(&readback_rank).is_err());
+
+        let mut kind_mismatch = sample_manifest();
+        kind_mismatch.graphs[2].kind = GraphKind::TerminalPrefill;
+        assert!(validate_context_variants(&kind_mismatch).is_err());
+
+        let mut decode = sample_manifest();
+        decode
+            .graphs
+            .push(graph("decode1-split-ctx32768", GraphKind::Decode, 1, &[]));
+        decode.graphs.push(graph("decode1", GraphKind::Decode, 1, &[]));
+        assert!(validate_context_variants(&decode).is_err());
+
+        let mut multi_lane = sample_manifest();
+        let mut packed_base = graph("prefill_b2", GraphKind::Prefill, 64, &["tokens"]);
+        packed_base.batch_capacity = 2;
+        packed_base.packed_token_capacity = 128;
+        let mut packed_var = graph("prefill_b2-split-ctx32768", GraphKind::Prefill, 64, &["tokens"]);
+        packed_var.batch_capacity = 2;
+        packed_var.packed_token_capacity = 128;
+        multi_lane.graphs.push(packed_base);
+        multi_lane.graphs.push(packed_var);
+        assert!(validate_context_variants(&multi_lane).is_err());
+    }
+
+    #[test]
+    fn context_variant_threshold_and_index_match_specification_across_boundaries() {
+        // Every GraphKind x batch_capacity combination must satisfy the exact eligibility predicate.
+        let all_kinds = [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+            GraphKind::Speculative,
+            GraphKind::Prefill,
+            GraphKind::TerminalPrefill,
+            GraphKind::ScoredPrefill,
+            GraphKind::Mixed,
+            GraphKind::Vision,
+            GraphKind::AudioEncode,
+            GraphKind::DiffusionEncode,
+            GraphKind::DiffusionDenoise,
+            GraphKind::DiffusionDecode,
+        ];
+        for kind in all_kinds {
+            for batch in [0usize, 1, 2, 4] {
+                let expected = matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    && batch == 1;
+                assert_eq!(
+                    context_variant_threshold(kind, batch, "base-split-ctx1"),
+                    expected.then_some(1),
+                    "{kind:?} batch={batch}"
+                );
+                assert_eq!(
+                    context_variant_threshold(kind, batch, &format!("base-split-ctx{}", u64::MAX)),
+                    expected.then_some(u64::MAX),
+                    "{kind:?} batch={batch} u64::MAX"
+                );
+                assert_eq!(
+                    context_variant_threshold(kind, batch, "base-split-ctx1-split-ctx2"),
+                    None,
+                    "chained suffix must be rejected for {kind:?} batch={batch}"
+                );
+            }
+        }
+
+        // Unsorted variant declaration order including u64::MAX must still match the linear oracle
+        // at every boundary (0, 1, t-1, t, t+1, u64::MAX-1, u64::MAX) and out-of-bounds bases.
+        let max_name = format!("prefill4096-split-ctx{}", u64::MAX);
+        let unsorted = manifest(vec![
+            graph("prefill4096", GraphKind::Prefill, 4096, &["tokens"]),
+            graph(&max_name, GraphKind::Prefill, 4096, &["tokens"]),
+            graph("prefill4096-split-ctx262144", GraphKind::Prefill, 4096, &["tokens"]),
+            graph("prefill4096-split-ctx1", GraphKind::Prefill, 4096, &["tokens"]),
+            graph("prefill4096-split-ctx32768", GraphKind::Prefill, 4096, &["tokens"]),
+        ]);
+        let index = ContextVariantIndex::new(&unsorted);
+        for start in [
+            0u64,
+            1,
+            2,
+            32767,
+            32768,
+            32769,
+            262143,
+            262144,
+            262145,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                index.select(0, start),
+                select_context_variant(&unsorted, 0, start),
+                "start={start}"
+            );
+        }
+        assert_eq!(index.select(99, u64::MAX), 99);
+    }
 }

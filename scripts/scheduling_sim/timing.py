@@ -8,7 +8,7 @@ from functools import lru_cache
 from math import exp, inf, isclose, isfinite, lgamma, log, log1p, sqrt
 from random import Random
 
-from .model import Graph
+from .model import Graph, validate_context_variant_thresholds, variant_regime_for_thresholds
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,7 @@ class GraphSpec:
     width: int = 1
     prefill_batch_capacity: int = 1
     packed_token_capacity: int = 0
+    context_variant_thresholds: tuple[int, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
@@ -43,11 +44,22 @@ class GraphSpec:
                 raise ValueError("invalid packed prefill token capacity")
         elif self.packed_token_capacity != 0:
             raise ValueError("packed_token_capacity requires prefill_batch_capacity >= 2")
+        if self.context_variant_thresholds:
+            validate_context_variant_thresholds(
+                self.context_variant_thresholds,
+                prefill_capacity=self.prefill_capacity,
+                decode_capacity=self.decode_capacity,
+                prefill_batch_capacity=self.prefill_batch_capacity,
+            )
 
     @classmethod
     def from_graph(cls, graph: Graph) -> "GraphSpec":
         return cls(graph.name, graph.prefill_capacity, graph.decode_capacity, graph.width,
-                   graph.prefill_batch_capacity, graph.packed_token_capacity)
+                   graph.prefill_batch_capacity, graph.packed_token_capacity,
+                   tuple(threshold for threshold, _ in graph.context_variants))
+
+    def variant_regime(self, start_position: int) -> int:
+        return variant_regime_for_thresholds(self.context_variant_thresholds, start_position)
 
     @property
     def family(self) -> str:
@@ -65,6 +77,7 @@ class TimingObservation:
     end_ms: float
     gpu_ms: float | None
     handoff_ms: float | None = 0.0
+    start_position: int = 0
 
     def __post_init__(self):
         if not self.graph_id or not isinstance(self.graph_id, str):
@@ -72,6 +85,8 @@ class TimingObservation:
         if (not isfinite(self.start_ms) or not isfinite(self.end_ms)
                 or self.end_ms <= self.start_ms or not isfinite(self.end_ms - self.start_ms)):
             raise ValueError("execution requires finite increasing timestamps")
+        if type(self.start_position) is not int or self.start_position < 0:
+            raise ValueError("timing observation start_position must be a nonnegative integer")
 
     @property
     def elapsed_ms(self) -> float:

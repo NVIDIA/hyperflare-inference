@@ -161,7 +161,13 @@ positive slope). Interpolated candidates compete on value rate without polluting
 normalizers, execute as bootstrap without earning/spending exploration credit,
 and suppress discretionary exploratory nominations while guarded (`ttl` and
 `jitter` retain default `"productive"`, while `"native"`/`"interpolated"` govern
-first discoveries and preserve expiry re-probing; native resolved prefill kinds,
+first discoveries and preserve expiry re-probing; solo pure-prefill graphs may
+also declare strictly increasing `context_variants` / `context_variant_thresholds`
+regimes whose per-regime estimates stay isolated from base costs, preserve
+shallow base/packed active-age cold-seed protection via an `O(1)` minimum
+measured variant threshold, discover unmeasured declared variants backed by a
+fallback prior through funded `retained-refresh` probes, and clamp analytical
+cover striding across threshold crossings; native resolved prefill kinds,
 atomic spans, checkpoint cuts, `Resume`, prompt-only vs decode-bearing `Mixed`,
 and terminal `Snapshot` lanes are covered in
 [the scheduling runtime design](scheduling-runtime-design.md)):

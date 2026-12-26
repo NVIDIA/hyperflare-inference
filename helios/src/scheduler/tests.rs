@@ -9,6 +9,9 @@ use super::*;
 pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> cost::ActionCosts {
     let mut costs = cost::ActionCosts::prepared(graphs, 16).unwrap();
     for graph in graphs {
+        if crate::model::catalog::is_context_variant(&graph.name) {
+            continue;
+        }
         costs.observe(
             &ScheduledStep { draft_tokens: graph.draft_tokens, packed_token_capacity: graph.packed_token_capacity,
                 kind: graph.kind,

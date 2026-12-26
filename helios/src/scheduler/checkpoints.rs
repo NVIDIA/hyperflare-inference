@@ -118,7 +118,7 @@ fn anchor_split_affordable(budget_base: u64, split_ns: u64, spent_ns: u64, fract
 /// Capacity-token fallback work estimate for `[left, right)` when GPU prefill durations are
 /// unmeasured: each chunk charges its padded graph capacity plus `min_cap` fixed launch overhead.
 fn unmeasured_interval_work(
-    catalog: &[PrefillCatalogCost],
+    catalog: &[PrefillCatalogCost<'_>],
     left: usize,
     right: usize,
 ) -> Option<u64> {
@@ -148,7 +148,7 @@ fn unmeasured_interval_work(
 /// unavailable because one or more required buckets are unmeasured. Returns `None` when no chunk
 /// has a measured bucket at or below its padded capacity.
 fn measured_interval_lower_bound_ns(
-    catalog: &[PrefillCatalogCost],
+    catalog: &[PrefillCatalogCost<'_>],
     left: usize,
     right: usize,
 ) -> Option<u64> {
@@ -165,10 +165,18 @@ fn measured_interval_lower_bound_ns(
             .iter()
             .find(|entry| entry.capacity >= size)
             .map_or(max_cap, |entry| entry.capacity);
-        let entry_min_ns = |entry: &PrefillCatalogCost, fill: usize| -> Option<u64> {
-            match (entry.non_terminal, entry.terminal) {
-                (Some(a), Some(b)) => Some(a.predict(fill, pos).min(b.predict(fill, pos))),
-                (Some(a), None) | (None, Some(a)) => Some(a.predict(fill, pos)),
+        let entry_min_ns = |entry: &PrefillCatalogCost<'_>, fill: usize| -> Option<u64> {
+            let non_term = entry
+                .non_terminal
+                .map(|p| p.predict(fill, pos))
+                .filter(|&ns| ns > 0);
+            let term = entry
+                .terminal
+                .map(|p| p.predict(fill, pos))
+                .filter(|&ns| ns > 0);
+            match (non_term, term) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
                 (None, None) => None,
             }
         };
@@ -223,11 +231,11 @@ fn fallback_budget_fits(used_work: u64, avail_work: u64, used_ns: u64, avail_ns:
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PrefillCatalogCost {
+pub(super) struct PrefillCatalogCost<'a> {
     pub(super) capacity: usize,
     pub(super) has_terminal: bool,
-    pub(super) non_terminal: Option<cost::PrefillPredictor>,
-    pub(super) terminal: Option<cost::PrefillPredictor>,
+    pub(super) non_terminal: Option<cost::PrefillPredictor<'a>>,
+    pub(super) terminal: Option<cost::PrefillPredictor<'a>>,
 }
 
 /// Whether `work` tokens for `nanos` cost less per token than `best`; a tie prefers more work.
@@ -263,7 +271,7 @@ struct SuffixTailEntry {
 struct IntervalPrefillPricer<'a> {
     window_ends: &'a [usize],
     prefill_spans: &'a [std::ops::Range<usize>],
-    catalog: &'a [PrefillCatalogCost],
+    catalog: &'a [PrefillCatalogCost<'a>],
     terminal_window: usize,
     has_terminal_catalog: bool,
     uniform: bool,
@@ -272,7 +280,7 @@ struct IntervalPrefillPricer<'a> {
     constant_stride: Option<(usize, u64, bool)>,
     all_affine: bool,
     all_catalog_measured: bool,
-    cover_catalog: Option<policy::PrefillCoverCatalog>,
+    cover_catalog: Option<policy::PrefillCoverCatalog<'a>>,
     cover_tail_tokens: usize,
     dp_scratch: Vec<[u64; 2]>,
     const_tail_dp: Option<Vec<[u64; 2]>>,
@@ -289,7 +297,7 @@ impl<'a> IntervalPrefillPricer<'a> {
     fn new(
         window_ends: &'a [usize],
         prefill_spans: &'a [std::ops::Range<usize>],
-        catalog: &'a [PrefillCatalogCost],
+        catalog: &'a [PrefillCatalogCost<'a>],
         terminal_window: usize,
     ) -> Self {
         let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
@@ -309,7 +317,7 @@ impl<'a> IntervalPrefillPricer<'a> {
         let constant_stride = catalog
             .iter()
             .try_fold(None, |best, entry| {
-                let nanos = entry.non_terminal?.full_chunk_affine().exact_constant_ns?;
+                let nanos = entry.non_terminal?.exact_constant_ns()?;
                 Some(if cheaper(entry.capacity, nanos, best.map(|(w, n, _)| (w, n))) {
                     Some((entry.capacity, nanos, entry.has_terminal))
                 } else {
@@ -322,7 +330,13 @@ impl<'a> IntervalPrefillPricer<'a> {
             && catalog.iter().all(|entry| entry.non_terminal.is_some());
         let all_catalog_measured = !catalog.is_empty()
             && catalog.iter().all(|entry| {
-                entry.non_terminal.is_some() && (!entry.has_terminal || entry.terminal.is_some())
+                entry
+                    .non_terminal
+                    .is_some_and(cost::PrefillPredictor::is_measured_everywhere)
+                    && (!entry.has_terminal
+                        || entry
+                            .terminal
+                            .is_some_and(cost::PrefillPredictor::is_measured_everywhere))
             });
         let max_terminal_cap = catalog
             .iter()
@@ -358,7 +372,7 @@ impl<'a> IntervalPrefillPricer<'a> {
 
     fn for_request(
         request: &'a LiveRequest,
-        catalog: &'a [PrefillCatalogCost],
+        catalog: &'a [PrefillCatalogCost<'a>],
         terminal_window: usize,
     ) -> Self {
         Self::new(
@@ -559,8 +573,13 @@ impl<'a> IntervalPrefillPricer<'a> {
                             .iter()
                             .filter(|entry| entry.capacity <= cap)
                             .all(|entry| {
-                                entry.non_terminal.is_some()
-                                    && (!entry.has_terminal || entry.terminal.is_some())
+                                entry
+                                    .non_terminal
+                                    .is_some_and(|p| p.is_measured_at(start as u64))
+                                    && (!entry.has_terminal
+                                        || entry
+                                            .terminal
+                                            .is_some_and(|p| p.is_measured_at(start as u64)))
                             })
                     }));
             if cover_ready && step_remaining <= self.cover_tail_tokens {
@@ -640,19 +659,38 @@ impl<'a> IntervalPrefillPricer<'a> {
                         }
                     }
                 } else if self.all_affine && start < bound {
-                    let mut best: Option<(usize, u64, cost::FullChunkAffine, bool)> = None;
+                    let mut best: Option<(usize, u64, cost::FullChunkAffine, Option<u64>, bool)> =
+                        None;
+                    let mut all_measured_at_start = true;
                     for entry in self.catalog {
                         if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
                             continue;
                         }
                         let pred = entry.non_terminal.unwrap();
-                        let aff = pred.full_chunk_affine();
+                        let (Some(aff), next_threshold) = pred.full_chunk_affine_at(start as u64)
+                        else {
+                            all_measured_at_start = false;
+                            break;
+                        };
                         let nanos = pred.predict(entry.capacity, start as u64);
-                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _, _)| (w, n))) {
-                            best = Some((entry.capacity, nanos, aff, entry.has_terminal));
+                        if nanos == 0 {
+                            all_measured_at_start = false;
+                            break;
+                        }
+                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _, _, _)| (w, n))) {
+                            best = Some((
+                                entry.capacity,
+                                nanos,
+                                aff,
+                                next_threshold,
+                                entry.has_terminal,
+                            ));
                         }
                     }
-                    if let Some((win_cap, _, win_aff, win_in_terminal)) = best {
+                    if all_measured_at_start
+                        && let Some((win_cap, _, win_aff, win_next_threshold, win_in_terminal)) =
+                            best
+                    {
                         let next_deferred =
                             self.has_terminal_catalog && (cur_deferred || win_in_terminal);
                         // Guard multi-chunk striding whenever this chunk transitions
@@ -664,6 +702,10 @@ impl<'a> IntervalPrefillPricer<'a> {
                             let win_intercept = win_aff.intercept_ns * win_inv_cap;
                             let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
                             let mut limit_pos = bound;
+                            if let Some(threshold) = win_next_threshold {
+                                limit_pos =
+                                    limit_pos.min(threshold.min(usize::MAX as u64) as usize);
+                            }
                             for entry in self.catalog {
                                 if entry.capacity == win_cap
                                     || (self.has_terminal_catalog
@@ -672,7 +714,15 @@ impl<'a> IntervalPrefillPricer<'a> {
                                 {
                                     continue;
                                 }
-                                let other = entry.non_terminal.unwrap().full_chunk_affine();
+                                let (other_aff, other_next_threshold) =
+                                    entry.non_terminal.unwrap().full_chunk_affine_at(start as u64);
+                                if let Some(threshold) = other_next_threshold {
+                                    limit_pos =
+                                        limit_pos.min(threshold.min(usize::MAX as u64) as usize);
+                                }
+                                let Some(other) = other_aff else {
+                                    continue;
+                                };
                                 let other_inv_cap = 1.0 / entry.capacity as f64;
                                 let other_slope = other.slope_per_pos_ns * other_inv_cap;
                                 if other_slope < win_slope {
@@ -759,13 +809,13 @@ impl<'a> IntervalPrefillPricer<'a> {
                 // Only an unmeasured pricing capacity that adds work makes the price
                 // unknown: the pricing capacity covers at least as much work, so the
                 // skip loses no capacity that could cover more.
-                let Some(predictor) = predictor else {
+                let nanos = predictor.map_or(0, |p| p.predict(work, start as u64));
+                if nanos == 0 {
                     if !adds_work || Some(entry.capacity) != eligible_pricing_capacity {
                         continue;
                     }
                     return None;
-                };
-                let nanos = predictor.predict(work, start as u64);
+                }
                 let next_deferred = if !self.has_terminal_catalog || is_terminal {
                     false
                 } else if entry.has_terminal {
@@ -869,7 +919,7 @@ impl RequestScheduler {
     /// Each prefill capacity a request can use, with its measured non-terminal and terminal
     /// costs when known and nonzero. Selection reads the costs once instead of once per chunk of
     /// every interval.
-    fn prefill_catalog_costs_for(&self, prompt_logprobs: bool) -> Vec<PrefillCatalogCost> {
+    fn prefill_catalog_costs_for(&self, prompt_logprobs: bool) -> Vec<PrefillCatalogCost<'_>> {
         let catalog = if prompt_logprobs {
             &self.scored_prefill_catalog
         } else {
@@ -896,14 +946,19 @@ impl RequestScheduler {
                     };
                 }
                 let has_terminal = self.terminal_prefill_catalog.binary_search(&capacity).is_ok();
-                let terminal = if has_terminal {
-                    self.costs
-                        .prefill_predictor(GraphKind::TerminalPrefill, capacity)
-                        .or(prefill)
-                } else {
-                    prefill
+                let raw_terminal = has_terminal
+                    .then(|| self.costs.prefill_predictor(GraphKind::TerminalPrefill, capacity))
+                    .flatten();
+                let terminal = match (raw_terminal, prefill) {
+                    (Some(term), Some(pref)) => Some(term.or_fallback_base(pref)),
+                    (Some(term), None) => Some(term),
+                    (None, pref) => pref,
                 };
-                let non_terminal = prefill.or(terminal);
+                let non_terminal = match (prefill, terminal) {
+                    (Some(pref), Some(term)) => Some(pref.or_fallback_base(term)),
+                    (Some(pref), None) => Some(pref),
+                    (None, term) => term,
+                };
                 PrefillCatalogCost {
                     capacity,
                     has_terminal,
@@ -914,14 +969,14 @@ impl RequestScheduler {
             .collect()
     }
 
-    fn prefill_catalog_costs(&self, request: &LiveRequest) -> Vec<PrefillCatalogCost> {
+    fn prefill_catalog_costs(&self, request: &LiveRequest) -> Vec<PrefillCatalogCost<'_>> {
         self.prefill_catalog_costs_for(request.prompt_logprobs)
     }
 
     #[cfg(test)]
     fn interval_prefill_ns(
         request: &LiveRequest,
-        catalog: &[PrefillCatalogCost],
+        catalog: &[PrefillCatalogCost<'_>],
         terminal_window: usize,
         start: usize,
         end: usize,
@@ -936,10 +991,10 @@ impl RequestScheduler {
         )
     }
 
-    fn interval_prefill_ns_for(
+    pub(super) fn interval_prefill_ns_for(
         window_ends: &[usize],
         prefill_spans: &[std::ops::Range<usize>],
-        catalog: &[PrefillCatalogCost],
+        catalog: &[PrefillCatalogCost<'_>],
         terminal_window: usize,
         start: usize,
         end: usize,
@@ -1025,7 +1080,7 @@ impl RequestScheduler {
     }
 
     fn span_prefill_ns_from_catalog(
-        catalog: &[PrefillCatalogCost],
+        catalog: &[PrefillCatalogCost<'_>],
         terminal_window: usize,
         start: u64,
         end: u64,
@@ -1112,7 +1167,7 @@ impl RequestScheduler {
 
     fn anchor_split_ns(
         request: &LiveRequest,
-        catalog: &[PrefillCatalogCost],
+        catalog: &[PrefillCatalogCost<'_>],
         terminal_window: usize,
         start: usize,
         end: usize,
@@ -7923,9 +7978,9 @@ mod tests {
         // Starting with 512 at pos=0 sets `cur_deferred = true`, forcing every remaining chunk
         // to use 512 (ending with terminal 512) rather than crossing over to non-terminal 256.
         let deferred_from_512 =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+            catalog[1].non_terminal.as_ref().unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
         let illegal_with_256 =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
+            catalog[1].non_terminal.as_ref().unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
         assert!(
             deferred_from_512 > illegal_with_256 + 10_000,
             "test setup must separate legal deferred-512 cost ({deferred_from_512}) from illegal 256 crossover ({illegal_with_256})"
@@ -8327,9 +8382,9 @@ mod tests {
             "transition guard should step chunk 0 once and stride [512, bound) in a single run"
         );
         let expected_dp =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+            catalog[1].non_terminal.as_ref().unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
         let illegal_with_256 =
-            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
+            catalog[1].non_terminal.as_ref().unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
         assert!(
             expected_dp > illegal_with_256 + 10_000,
             "test must separate deferred-512 ({expected_dp}) from illegal 256 ({illegal_with_256})"
@@ -8433,6 +8488,84 @@ mod tests {
                 (896, RetentionRole::Anchor),
                 (1024, RetentionRole::Endpoint),
             ]
+        );
+    }
+
+    #[test]
+    fn measured_interval_lower_bound_ignores_unmeasured_base_below_variant_threshold() {
+        let mut scheduler = super::super::tests::scheduler(2, 256, 8);
+        let mut graphs = super::super::tests::duration_graphs(2);
+        graphs.retain(|g| g.kind != GraphKind::Prefill);
+        let descriptor = |name: &str, kind: GraphKind, tokens: usize| crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            name: name.to_string(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        };
+        graphs.push(descriptor("prefill-128", GraphKind::Prefill, 128));
+        graphs.push(descriptor("prefill-512", GraphKind::Prefill, 512));
+        graphs.push(descriptor(
+            "prefill-512-split-ctx65536",
+            GraphKind::Prefill,
+            512,
+        ));
+        graphs.push(descriptor(
+            "terminal-prefill-512",
+            GraphKind::TerminalPrefill,
+            512,
+        ));
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        scheduler.prefill_graphs(&[128, 512]).unwrap();
+        scheduler.terminal_prefill_graphs(&[512]).unwrap();
+
+        // Only Prefill(512)'s >= 65536 variant is measured; all base regimes remain unmeasured.
+        observe_prefill_kind(&mut scheduler, GraphKind::Prefill, 512, 512, 65_536, 2_000_000);
+        let catalog = scheduler.prefill_catalog_costs_for(false);
+        assert_eq!(
+            measured_interval_lower_bound_ns(&catalog, 0, 512),
+            None,
+            "variant-only predictor must not contribute 0 below its threshold"
+        );
+        assert_eq!(
+            measured_interval_lower_bound_ns(&catalog, 65_536, 65_536 + 512),
+            Some(2_000_000),
+            "variant-only predictor must contribute its measured duration at/above threshold"
+        );
+
+        // Measuring Prefill(128) at base must yield its positive lower bound for [0, 512) without
+        // upper_from_larger clamping down to 0 from Prefill(512)'s unmeasured base.
+        observe_prefill_kind(&mut scheduler, GraphKind::Prefill, 128, 128, 0, 500_000);
+        let catalog = scheduler.prefill_catalog_costs_for(false);
+        assert_eq!(
+            measured_interval_lower_bound_ns(&catalog, 0, 512),
+            Some(500_000)
+        );
+
+        // Measuring TerminalPrefill(512) at base must yield its duration without
+        // non_terminal.predict(512, 0) == 0 dragging entry_min_ns down to 0.
+        observe_prefill_kind(
+            &mut scheduler,
+            GraphKind::TerminalPrefill,
+            512,
+            512,
+            0,
+            1_800_000,
+        );
+        let catalog = scheduler.prefill_catalog_costs_for(false);
+        assert_eq!(
+            measured_interval_lower_bound_ns(&catalog, 0, 512),
+            Some(1_800_000)
         );
     }
 }

@@ -2097,6 +2097,9 @@ impl ModelRuntime {
                         let mut prefill = Vec::new();
                         let mut packed = Vec::new();
                         for graph in &executor.manifest().graphs {
+                            if crate::model::catalog::is_context_variant(&graph.name) {
+                                continue;
+                            }
                             match (graph.kind, graph.batch_capacity) {
                                 (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
                                 (GraphKind::TerminalPrefill, 1) => {
@@ -3015,6 +3018,7 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    context_variants: Option<crate::model::catalog::ContextVariantIndex>,
     audio_outputs: Vec<crate::model::AudioOutputVariant>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
@@ -3206,6 +3210,7 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            context_variants: None,
             audio_outputs: Vec::new(),
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
@@ -3315,6 +3320,9 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.context_variants = Some(crate::model::catalog::ContextVariantIndex::new(
+            executor.manifest(),
+        ));
         self.audio_outputs = crate::model::CoreCapabilities::from_contract(
             &self.config.contract,
             executor.manifest(),
@@ -6666,7 +6674,7 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let graph = crate::model::catalog::select_shape_with_drafts(
+        let base_graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
             step.kind,
@@ -6677,6 +6685,20 @@ impl<'a> Worker<'a> {
             step.draft_tokens,
             SamplingMode::General,
         )?;
+        let (graph, variant_tokens) = match (step.kind, step.lanes.as_slice()) {
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, [lane])
+                if step.mixed.is_none() && step.batch_capacity == 1 =>
+            {
+                let variant = self
+                    .context_variants
+                    .get_or_insert_with(|| {
+                        crate::model::catalog::ContextVariantIndex::new(executor.manifest())
+                    })
+                    .select(base_graph, lane.start_position);
+                (variant, (variant != base_graph).then_some(lane.tokens))
+            }
+            _ => (base_graph, None),
+        };
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
         if !executor.can_submit_step(graph, empty_queue, feedback)
@@ -6780,6 +6802,9 @@ impl<'a> Worker<'a> {
         }
         if submitted? != Some(fence) {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if let Some(tokens) = variant_tokens {
+            self.scheduler.record_context_variant(tokens);
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         if step.kind.is_text_forward()

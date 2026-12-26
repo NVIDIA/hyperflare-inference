@@ -464,9 +464,17 @@ impl LoadOptions {
                     }
                     || (kind == GraphKind::Speculative && graph.token_capacity > 1 && graph.packed_token_capacity > token_capacity)
                     || !names.insert(graph.name.clone())
+                    // A context variant (`<base>-split-ctx<N>`) shares its base's shape by
+                    // design; only single-lane `Prefill` / `TerminalPrefill` graphs with a
+                    // non-chained base qualify for the duplicate-shape exemption.
                     || !variants.insert((graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
                         graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled,
-                        output_key)) {
+                        output_key,
+                        crate::model::catalog::context_variant_threshold(
+                            kind,
+                            graph.batch_capacity as usize,
+                            &graph.name,
+                        ))) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }
@@ -528,6 +536,16 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
+            // Reject orphan context variants (missing base or base dropped by active-mode
+            // filtering) before instantiating GPU graphs.
+            let retained_names: HashSet<&str> =
+                execution.graphs.iter().map(|g| g.name.as_str()).collect();
+            if execution.graphs.iter().any(|graph| {
+                crate::model::catalog::context_variant(&graph.name)
+                    .is_some_and(|(base, _)| !retained_names.contains(base))
+            }) {
+                return Err(invalid("context variant lacks a retained base graph"));
+            }
             if !saw_diffusion && !saw_text {
                 return Err(invalid(format!(
                     "rank {rank} lacks serving graphs within selected geometry"
@@ -3456,6 +3474,192 @@ mod tests {
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
+    }
+
+    #[test]
+    fn context_variant_graphs_coexist_with_base_prefill_shapes() {
+        use super::super::format::{Context, Function, Graph, Module};
+        use super::super::protobuf::wire;
+
+        let mk_graph = |name: &str, kind: &str, tokens: u64| wire::ExecutionGraph {
+            name: name.into(),
+            kind: kind.into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: tokens,
+            ..Default::default()
+        };
+        let execution = wire::Execution {
+            abi_version: crate::execution::ABI_VERSION,
+            max_active: 1,
+            input_frame_bytes: 1024,
+            completion_token_capacity: 8,
+            graphs: vec![
+                mk_graph("init_b1", "init", 1),
+                mk_graph("restore_b1", "restore", 1),
+                mk_graph("snapshot_b1", "snapshot", 1),
+                mk_graph("resume_b1", "resume", 1),
+                mk_graph("decode_b1", "decode", 1),
+                mk_graph("prefill64", "prefill", 64),
+                mk_graph("prefill64-split-ctx32768", "prefill", 64),
+                mk_graph("terminal_prefill64", "terminal_prefill", 64),
+                mk_graph("terminal_prefill64-split-ctx32768", "terminal_prefill", 64),
+            ],
+            ..Default::default()
+        };
+        let make_core = |exec: &wire::Execution| {
+            let graphs = exec
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(function, g)| Graph {
+                    name: g.name.clone(),
+                    flags: 0,
+                    resource: format!("{}.graph", g.name),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![function],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                })
+                .collect();
+            let functions = exec
+                .graphs
+                .iter()
+                .enumerate()
+                .map(|(id, g)| Function {
+                    id,
+                    module: g.name.clone(),
+                    symbol: "kernel".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect();
+            let modules = exec
+                .graphs
+                .iter()
+                .map(|g| Module {
+                    name: g.name.clone(),
+                    file: format!("{}.cubin", g.name),
+                    globals: vec![],
+                })
+                .collect();
+            Core {
+                resources: std::collections::HashMap::new(),
+                events: vec![],
+                architecture: [12, 0],
+                graphs,
+                functions,
+                modules,
+                execution: Some(exec.clone()),
+                context: Context::default(),
+                strided_initializers: vec![],
+                external_extents: vec![],
+                reservations: vec![],
+                allocations: vec![],
+            }
+        };
+        let mut ranks = [make_core(&execution)];
+        let mut cfg = serde_json::json!({
+            "page_tokens": 16,
+            "pages": 32,
+            "snapshots": 4,
+            "max_sequence_tokens": 128,
+            "prefill_chunk_size": 64,
+        });
+        assert!(LoadOptions::default().select(&mut ranks, &mut cfg).is_ok());
+        let names: Vec<_> = ranks[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert!(names.contains(&"prefill64"));
+        assert!(names.contains(&"prefill64-split-ctx32768"));
+        assert!(names.contains(&"terminal_prefill64"));
+        assert!(names.contains(&"terminal_prefill64-split-ctx32768"));
+
+        // Non-canonical leading-zero threshold is not parsed as a context variant and
+        // therefore still rejected as a duplicate shape.
+        let mut leading_zero = execution.clone();
+        leading_zero
+            .graphs
+            .push(mk_graph("prefill64-split-ctx032768", "prefill", 64));
+        let mut dup_ranks = [make_core(&leading_zero)];
+        let err = LoadOptions::default()
+            .select(&mut dup_ranks, &mut cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // Chained `-split-ctx<N>` suffixes must not qualify for the duplicate-shape exemption.
+        let mut chained = execution.clone();
+        chained.graphs.push(mk_graph(
+            "prefill64-split-ctx32768-split-ctx65536",
+            "prefill",
+            64,
+        ));
+        let mut chained_ranks = [make_core(&chained)];
+        let err = LoadOptions::default()
+            .select(&mut chained_ranks, &mut cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // Non-prefill graphs (such as `decode`) must not qualify for the `-split-ctx<N>` exemption.
+        let mut decode_var = execution.clone();
+        decode_var
+            .graphs
+            .push(mk_graph("decode_b1-split-ctx32768", "decode", 1));
+        let mut decode_ranks = [make_core(&decode_var)];
+        let err = LoadOptions::default()
+            .select(&mut decode_ranks, &mut cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // Multi-lane packed prefill (`batch_capacity >= 2`) must not qualify for the exemption.
+        let mut packed_exec = execution.clone();
+        packed_exec.max_active = 2;
+        let mut packed_base = mk_graph("prefill_b2", "prefill", 64);
+        packed_base.batch_capacity = 2;
+        packed_base.packed_token_capacity = 64;
+        packed_exec.graphs.push(packed_base.clone());
+        let mut packed_ok = [make_core(&packed_exec)];
+        assert!(LoadOptions::default().select(&mut packed_ok, &mut cfg).is_ok());
+
+        let mut packed_var = packed_base;
+        packed_var.name = "prefill_b2-split-ctx32768".into();
+        packed_exec.graphs.push(packed_var);
+        let mut packed_dup = [make_core(&packed_exec)];
+        let err = LoadOptions::default()
+            .select(&mut packed_dup, &mut cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // An orphan context variant (base missing or dropped by active-mode filtering) must fail
+        // fast during selection before GPU graph instantiation.
+        let mut orphan_exec = execution.clone();
+        orphan_exec
+            .graphs
+            .push(mk_graph("missing_prefill-split-ctx32768", "prefill", 128));
+        let mut orphan_ranks = [make_core(&orphan_exec)];
+        let err = LoadOptions::default()
+            .select(&mut orphan_ranks, &mut cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("retained base"), "{err}");
+
+        let mut filtered_base = execution.clone();
+        filtered_base
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == "prefill64")
+            .unwrap()
+            .speculation_enabled = Some(true);
+        let mut filtered_ranks = [make_core(&filtered_base)];
+        let err = LoadOptions::default()
+            .select(&mut filtered_ranks, &mut cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("retained base"), "{err}");
     }
 
 }
