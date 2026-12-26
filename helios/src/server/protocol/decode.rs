@@ -4403,6 +4403,15 @@ SOURCE: /[\s\S]+/
         let auto_grammar = auto.prompt.grammar.unwrap();
         assert!(accepts(&auto_grammar, "Tokyo is a city."));
         assert!(accepts(&auto_grammar, &format!("{thought}Checking. {call}")));
+        assert!(accepts(&auto_grammar, &format!("[THINK]Plan{call}")));
+        let call_open = frontend.tokenizer().token_to_id("[TOOL_CALLS]").unwrap();
+        let think_close = frontend.tokenizer().token_to_id("[/THINK]").unwrap();
+        let mut direct_state = auto_grammar.clone();
+        for id in frontend.encode("[THINK]Plan", false).unwrap() {
+            direct_state.advance(id).unwrap();
+        }
+        assert!(direct_state.allows(call_open));
+        assert!(direct_state.allows(think_close));
         assert!(accepts(
             &auto_grammar,
             "[TOOL_CALLS]undeclared_tool[ARGS]{\"value\":1}"
@@ -4415,6 +4424,7 @@ SOURCE: /[\s\S]+/
         let auto = prepare(weather_request(json!("auto"), true)).prompt.grammar.unwrap();
         assert!(accepts(&auto, "Tokyo is a city."));
         assert!(accepts(&auto, &format!("{thought}Checking. {call}")));
+        assert!(accepts(&auto, &format!("[THINK]Plan{call}")));
         assert!(!accepts(&auto, "Checking. [TOOL_CALLS]get_weather[ARGS]{}"));
         assert!(!accepts(&auto, "[TOOL_CALLS]undeclared_tool[ARGS]{}"));
         let mut body = weather_request(json!("auto"), true);
