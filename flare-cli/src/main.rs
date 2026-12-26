@@ -712,6 +712,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             config["wake_on_request_from_config"] = true.into();
         }
     }
+    if args.drop_hosted_tools {
+        config["drop_hosted_tools"] = true.into();
+    } else if args.no_drop_hosted_tools {
+        config["drop_hosted_tools"] = false.into();
+    }
     if let Some(name) = args.server.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }

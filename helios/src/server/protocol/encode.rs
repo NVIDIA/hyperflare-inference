@@ -53,11 +53,32 @@ fn responses_tool_entry(tool: &Tool) -> Value {
     }
     entry
 }
-fn build_responses_tools(tools: &[Tool]) -> Value {
+fn build_responses_tools(tools: &[Tool], client_tool_search: bool) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let mut namespaces: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for tool in tools {
-        let entry = responses_tool_entry(tool);
+        if tool.defer_loading {
+            continue;
+        }
+        let entry = if client_tool_search
+            && tool.namespace.is_none()
+            && !tool.custom
+            && tool.name == "tool_search"
+        {
+            let mut entry = json!({
+                "type": "tool_search",
+                "execution": "client",
+            });
+            if !tool.description.is_empty() {
+                entry["description"] = json!(tool.description);
+            }
+            if tool.declared_parameters {
+                entry["parameters"] = tool.parameters.clone();
+            }
+            entry
+        } else {
+            responses_tool_entry(tool)
+        };
         if let Some(ns) = tool.namespace.as_deref() {
             if let Some(&index) = namespaces.get(ns) {
                 out[index]["tools"].as_array_mut().unwrap().push(entry);
@@ -161,6 +182,7 @@ pub(crate) struct Encoder {
     tools: Vec<Tool>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
+    pub client_tool_search: bool,
     tool_limit_reached: Vec<bool>,
     tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
@@ -197,7 +219,7 @@ impl Encoder {
     ) -> Self {
         let choices = prompts.len() * choices_per_prompt;
         let responses_tools = if protocol == Protocol::Responses {
-            build_responses_tools(&tools)
+            build_responses_tools(&tools, false)
         } else {
             Value::Null
         };
@@ -228,6 +250,7 @@ impl Encoder {
             tools,
             tool_choice,
             parallel_tool_calls,
+            client_tool_search: false,
             tool_limit_reached: vec![false; choices],
             tool_grammars: Default::default(),
             strict_validators: Default::default(),
@@ -252,6 +275,12 @@ impl Encoder {
     }
     pub fn set_store(&mut self, store: bool) {
         self.store = store;
+    }
+    pub fn set_client_tool_search(&mut self, enabled: bool) {
+        self.client_tool_search = enabled;
+        if self.protocol == Protocol::Responses {
+            self.responses_tools = build_responses_tools(&self.tools, enabled);
+        }
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -455,7 +484,24 @@ impl Encoder {
                 ..
             } => {
                 let tool = self.tool(name);
-                if tool.is_some_and(|t| t.custom) {
+                if self.client_tool_search && name == "tool_search" {
+                    let args = if complete {
+                        serde_json::from_str::<Value>(arguments)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}))
+                    } else {
+                        json!({})
+                    };
+                    json!({
+                        "id": id,
+                        "type": "tool_search_call",
+                        "status": status,
+                        "call_id": call_id,
+                        "execution": "client",
+                        "arguments": args,
+                    })
+                } else if tool.is_some_and(|t| t.custom) {
                     let input = if complete {
                         serde_json::from_str::<Value>(arguments)
                             .ok()
@@ -547,6 +593,9 @@ impl Encoder {
                     Block::Text(_) => "response.output_text.delta",
                     Block::Reasoning(_) => "response.reasoning_text.delta",
                     Block::Tool { name, .. } => {
+                        if self.client_tool_search && name == "tool_search" {
+                            return Ok(frames);
+                        }
                         if self.tool(name).is_some_and(|t| t.custom) {
                             return Ok(frames);
                         }
@@ -604,7 +653,7 @@ impl Encoder {
                                 frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
                                 frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
                             }
-                        } else {
+                        } else if item["type"] != "tool_search_call" {
                             frames.push(self.named("response.function_call_arguments.done",json!({"item_id":self.item_id(i),"output_index":i,"arguments":item["arguments"]})));
                         }
                     }

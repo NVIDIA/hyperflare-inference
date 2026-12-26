@@ -118,7 +118,8 @@ a multi-host core, `flare run` auto-targets a sole matching saved Orbit cluster
 or paired peer set. `flare orbit run` applies serving flags to all ranks and
 rank-0 flags (`--host`, `--port`, `--served-model-name`, `--core-parameter`, `--no-advertise`,
 `--scheduler-policy`, `--sleep-on-idle`, `--sleep-on-idle-level`,
-`--wake-on-request`, `--no-wake-on-request`, and `--api-key-file` read on rank
+`--wake-on-request`, `--no-wake-on-request`, `--drop-hosted-tools`,
+`--no-drop-hosted-tools`, and `--api-key-file` read on rank
 0) to rank 0. Retired scheduler/MTP flags found in saved `orbit.toml` groups are
 warned and dropped on load/apply.
 `--transfer-streams N` (`1..=64`, default `8` or saved group value) sets
@@ -396,6 +397,17 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `[server] wake_on_request = false` is explicitly set (used by Orbit
   multi-standby GPU sharing). `flare orbit run` forwards these flags to rank
   zero.
+- **Hosted tool compatibility.** `--drop-hosted-tools` /
+  `--no-drop-hosted-tools` (`[server] drop_hosted_tools`, default `false`)
+  controls how `/v1/messages` and `/v1/responses` handle known hosted tool
+  declarations (such as `web_search_20250305`, `web_search`, or server
+  `tool_search`). By default, hosted declarations return HTTP 400. When
+  enabled, known hosted declarations and hosted history blocks are dropped
+  (with unknown or malformed type values still rejected with HTTP 400), and a
+  named `tool_choice` targeting a dropped hosted tool downgrades to `auto`
+  unless a surviving client tool shares that name. `flare orbit run` forwards
+  explicit CLI flags to rank zero without inheriting the controller host's
+  `[server] drop_hosted_tools`.
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
@@ -739,7 +751,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `drop_hosted_tools` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

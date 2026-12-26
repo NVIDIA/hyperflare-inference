@@ -185,10 +185,14 @@ pub struct Request {
     pub tools: Vec<Tool>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: bool,
+    pub client_tool_search: bool,
     pub choices: usize,
 }
 impl Request {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_prior_loaded(false)
+    }
+    pub(crate) fn validate_with_prior_loaded(&self, has_prior_loaded: bool) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         for tool in &self.tools {
             if tool.name.is_empty()
@@ -206,7 +210,11 @@ impl Request {
                 );
             }
         }
-        if !self.tools.is_empty() && self.tools.iter().all(|tool| tool.defer_loading) {
+        if !self.tools.is_empty()
+            && !has_prior_loaded
+            && self.tools.iter().all(|tool| tool.defer_loading)
+            && self.activated_deferred_tools().is_empty()
+        {
             return Err("at least one tool must have defer_loading set to false".into());
         }
         if self.tool_choice == ToolChoice::Required && self.tools.is_empty() {
@@ -594,7 +602,9 @@ pub(super) fn append_system_instruction(
     if let Some(message) = messages.first_mut().filter(|m| m["role"] == "system") {
         match &mut message["content"] {
             Value::String(text) => {
-                text.push_str("\n\n");
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
                 text.push_str(instruction);
             }
             Value::Array(parts) => parts.push(json!({"type":"text","text":instruction})),

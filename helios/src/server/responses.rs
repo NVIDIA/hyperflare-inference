@@ -40,6 +40,10 @@ pub(super) struct CachedResponse {
     /// Canonical conversation items through this response's output, excluding
     /// top-level `instructions` (which remain per-request).
     pub conversation: Vec<inference::Message>,
+    /// Client tools discovered via `tool_search_output` through this response,
+    /// retained so `previous_response_id` continuations preserve schemas,
+    /// strict raw parameters, and conflict checks without re-declaring them.
+    pub discovered_tools: Vec<inference::Tool>,
     /// Verified rendered prompt prefix handle for incremental delta tokenization.
     pub prefix: Option<Arc<RenderedPrefix>>,
     /// Serialized Responses object returned by `GET /v1/responses/{id}` when
@@ -52,17 +56,20 @@ impl CachedResponse {
     pub fn new(
         id: String,
         conversation: Vec<inference::Message>,
+        discovered_tools: Vec<inference::Tool>,
         prefix: Option<Arc<RenderedPrefix>>,
         response: Option<Value>,
     ) -> Self {
         let estimated_bytes = std::mem::size_of::<Self>()
             + id.len()
             + estimate_messages_bytes(&conversation)
+            + discovered_tools.iter().map(estimate_tool_bytes).sum::<usize>()
             + prefix.as_ref().map_or(0, |p| p.estimated_bytes())
             + response.as_ref().map_or(0, estimate_json_bytes);
         Self {
             id,
             conversation,
+            discovered_tools,
             prefix,
             response,
             estimated_bytes,
@@ -79,6 +86,17 @@ fn estimate_messages_bytes(messages: &[inference::Message]) -> usize {
                 + message.parts.iter().map(estimate_part_bytes).sum::<usize>()
         })
         .sum()
+}
+
+fn estimate_tool_bytes(tool: &inference::Tool) -> usize {
+    std::mem::size_of::<inference::Tool>()
+        + tool.name.len()
+        + tool.namespace.as_ref().map_or(0, String::len)
+        + tool.namespace_description.as_ref().map_or(0, String::len)
+        + tool.description.len()
+        + estimate_json_bytes(&tool.parameters)
+        + tool.raw_parameters.as_ref().map_or(0, String::len)
+        + tool.grammar.as_ref().map_or(0, |g| g.syntax.len() + g.source.len())
 }
 
 fn estimate_part_bytes(part: &inference::Part) -> usize {
@@ -350,6 +368,7 @@ mod tests {
                 parts: vec![inference::Part::Text(text.to_owned())],
                 phase: None,
             }],
+            Vec::new(),
             None,
             Some(json!({"id": id, "object": "response", "text": text})),
         ))
@@ -361,6 +380,7 @@ mod tests {
         let without_resp = Arc::new(CachedResponse::new(
             "r1".to_owned(),
             with_resp.conversation.clone(),
+            Vec::new(),
             None,
             None,
         ));
@@ -441,5 +461,46 @@ mod tests {
         // Delete on an expired entry reports false.
         assert!(store.insert_at(sample_entry("r3", "c"), t0 + Duration::from_secs(11)));
         assert!(!store.delete_at("r3", t0 + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn cached_response_byte_estimate_includes_discovered_tools() {
+        let tool = inference::Tool {
+            name: "discovered".into(),
+            namespace: Some("db".into()),
+            namespace_description: Some("Database helpers".into()),
+            description: "Look up rows".into(),
+            parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
+            raw_parameters: Some(r#"{"type":"object"}"#.into()),
+            declared_parameters: true,
+            strict: true,
+            custom: true,
+            defer_loading: false,
+            grammar: Some(inference::ToolGrammar {
+                syntax: "regex".into(),
+                source: "[a-z]+".into(),
+            }),
+        };
+        let message = inference::Message {
+            role: inference::Role::System,
+            parts: vec![inference::Part::ToolReference(tool.native_name())],
+            phase: None,
+        };
+        assert!(estimate_tool_bytes(&tool) > 0);
+
+        let cached_with = CachedResponse::new(
+            "resp_1".into(),
+            vec![message.clone()],
+            vec![tool.clone()],
+            None,
+            None,
+        );
+        let cached_without =
+            CachedResponse::new("resp_1".into(), vec![message], Vec::new(), None, None);
+        assert_eq!(
+            cached_with.estimated_bytes - cached_without.estimated_bytes,
+            estimate_tool_bytes(&tool)
+        );
+        assert!(cached_with.estimated_bytes > cached_without.estimated_bytes);
     }
 }
