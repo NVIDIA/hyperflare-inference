@@ -4468,6 +4468,38 @@ impl NativeModel {
         // preserve the mandatory footprint of every pool.
         let mut agreed_pools = Vec::new();
         let mut device_pool_integrated_bytes = 0u64;
+        let lending = if let Some(reserve) = options.kv_vram_lending {
+            if zero_kv || self.cluster().is_some() || device_pool_names.len() != 1 {
+                return Err(invalid(
+                    "KV lending requires local ranks, paged KV and one dynamic device pool",
+                ));
+            }
+            let mut ceiling = u64::MAX;
+            for (i, core) in cores.iter().enumerate() {
+                let exec = core
+                    .execution
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing execution contract"))?;
+                if exec.async_transfers.len() != 1
+                    || exec.async_transfers[0].device_pool != device_pool_names[0]
+                    || !exec.persistent_workers.is_empty()
+                {
+                    return Err(invalid(
+                        "KV lending requires an exclusive async transfer pool without persistent workers on each rank",
+                    ));
+                }
+                if let Some(limit) = options.pool_vram_limit {
+                    ceiling = ceiling.min(limit.cap_bytes(
+                        available[i].saturating_sub(min_kv_reserve[i]),
+                        observations[i].total,
+                    ));
+                }
+            }
+            let floor = minimum_kv_pages(active as u64, page_tokens, None)?;
+            Some((u64::from(reserve).max(floor), ceiling))
+        } else {
+            None
+        };
         if !device_pool_names.is_empty() {
             let per_pool_bounds = collect_device_pool_bounds(cores, &device_pool_names)?;
             let integrated_min = self
@@ -4822,6 +4854,7 @@ impl NativeModel {
                     execution,
                     &limiting,
                     host_ram_avail,
+                    lending,
                 )?
             }
         };
@@ -4925,6 +4958,7 @@ impl NativeModel {
         execution: u64,
         limiting: &str,
         host_ram_avail: u64,
+        lending: Option<(u64, u64)>,
     ) -> Result<PendingCapacityPublication> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
@@ -4981,6 +5015,45 @@ impl NativeModel {
             ));
         }
         let mut aliases = vec![u32::MAX..0; snapshots as usize];
+        if let Some((reserve, ceiling)) = lending {
+            if local_device_pages != pages {
+                return Err(invalid("KV lending requires a device-only KV cache"));
+            }
+            let mut handles = planned;
+            let mut plans = Vec::with_capacity(cores.len());
+            for (i, core) in cores.iter().enumerate() {
+                let pool = core
+                    .allocations
+                    .iter()
+                    .find(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 2))
+                    .ok_or_else(|| invalid("missing dynamic device pool"))?;
+                let g = &geometry[i];
+                let readers = |address| {
+                    self.ranks[i]
+                        .peer_readers
+                        .get(&address)
+                        .map_or(1, |r| r.len() as u64)
+                };
+                let row = readers(g.row.address);
+                let planes: Vec<_> = g.planes.iter().map(|p| readers(p.address)).collect();
+                let layout = &mut layouts[i];
+                let before = layout.handle_charge(row, &planes)?;
+                let plan = super::lending::Plan::new(pool, g, layout, reserve, ceiling)?;
+                handles = handles.saturating_add(layout.handle_charge(row, &planes)? - before);
+                plans.push(plan);
+            }
+            if super::cache_memory::local_handle_limit(std::env::consts::OS, false)
+                .is_some_and(|limit| handles >= limit)
+            {
+                return Err(invalid(
+                    "KV lending exceeds the device mapping handle budget",
+                ));
+            }
+            super::lending::Plan::agree(&mut plans)?;
+            for (rank, plan) in self.ranks.iter_mut().zip(plans) {
+                rank.lending = Some(std::sync::Arc::new(plan));
+            }
+        }
         for layout in &layouts {
             for (union, range) in aliases.iter_mut().zip(&layout.aliases) {
                 if !range.is_empty() {

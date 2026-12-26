@@ -373,6 +373,8 @@ impl std::fmt::Debug for CollectiveHandle {
 #[derive(Clone)]
 pub struct AsyncTransferHealth {
     check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+    #[cfg(feature = "runtime-core")]
+    pub(crate) lending: Option<crate::runtime_core::lending::Binding>,
 }
 
 impl AsyncTransferHealth {
@@ -382,14 +384,16 @@ impl AsyncTransferHealth {
     pub fn with_pause_mode(
         check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
     ) -> Self {
-        Self { check }
+        Self {
+            check,
+            #[cfg(feature = "runtime-core")]
+            lending: None,
+        }
     }
 
     /// Construct a health check that runs the same predicate in awake and paused modes.
     pub fn new(check: std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>) -> Self {
-        Self {
-            check: std::sync::Arc::new(move |_allow_paused| check()),
-        }
+        Self::with_pause_mode(std::sync::Arc::new(move |_allow_paused| check()))
     }
 
     pub fn check(&self) -> crate::Result<()> {

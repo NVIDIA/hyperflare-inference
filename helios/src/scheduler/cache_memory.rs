@@ -689,6 +689,104 @@ fn page_pressure_victim_priority(
 }
 
 impl RequestScheduler {
+    /// Ask for the smallest backed prefix that could satisfy mandatory demand
+    /// after eviction and fence retirement. A loan excludes device-only pages,
+    /// so each returned page is writable, even when snapshot ids are unordered.
+    pub(super) fn request_backing(&mut self, pages: usize, snapshots: usize) -> bool {
+        if self.backed_pages == self.limits.pages {
+            return false;
+        }
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available = self.fill_pending_backing(&self.cache.reclaimable(&[]), &mut scratch);
+        let backed = self.backed_pages as usize;
+        let mut low = backed + pages.saturating_sub(available);
+        let mut high = self.limits.pages as usize;
+        if snapshots > 0 {
+            // More backing can only add choices. Do not resize for a missing
+            // snapshot id or a conflict that even full backing cannot solve.
+            let mut fits = |limit: usize| {
+                scratch.available[backed..].fill(false);
+                scratch.available[backed..limit].fill(true);
+                self.projected_fits_from_scratch(
+                    &mut scratch,
+                    available + limit - backed,
+                    pages,
+                    snapshots,
+                )
+            };
+            if !fits(high) {
+                return false;
+            }
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if fits(mid) {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+        }
+        let through = low.min(self.limits.pages as usize) as u32;
+        if through <= self.backed_pages {
+            return false;
+        }
+        self.reclaim_through = self.reclaim_through.max(through);
+        true
+    }
+
+    #[cfg(any(test, feature = "server"))]
+    pub(crate) fn pending_backing(&self) -> u32 {
+        self.reclaim_through
+    }
+
+    /// Lowest page above all live, reserved, pinned, retired and snapshot-backed pages.
+    #[cfg(any(test, all(feature = "runtime-core", feature = "server")))]
+    pub(crate) fn free_suffix(&self) -> u32 {
+        let mut first = self.backed_pages;
+        for &PageId(id) in self.free_pages.iter().rev() {
+            if id + 1 != first {
+                break;
+            }
+            first = id;
+        }
+        first
+    }
+
+    /// Remove the loan from every allocation path before moving backing. Only
+    /// expose returned pages after the mapping and directory fences succeeded.
+    #[cfg(any(test, all(feature = "runtime-core", feature = "server")))]
+    pub(crate) fn resize_backing(
+        &mut self,
+        limit: u32,
+        resize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.submitted != self.completed
+            || self.device_pages != self.limits.pages
+            || limit > self.limits.pages
+            || limit < self.reclaim_through
+            || (limit < self.backed_pages && limit < self.free_suffix())
+        {
+            return Err("KV backing change conflicts with a page owner or outstanding step".into());
+        }
+        let old = self.backed_pages;
+        if limit == old {
+            return Ok(());
+        }
+        if limit < old {
+            let withheld = self.free_pages.split_off(&PageId(limit));
+            self.free_device_pages -= withheld.len();
+            self.backed_pages = limit;
+        }
+        resize()?;
+        if limit > old {
+            self.backed_pages = limit;
+            self.extend_free_pages((old..limit).map(PageId));
+            self.reclaim_through = 0;
+            self.refill_reservations()?;
+        }
+        Ok(())
+    }
+
     pub fn share_snapshot_pages(&mut self, ranges: &[std::ops::Range<u32>]) -> Result<()> {
         if self.submitted != Fence(0)
             || self.slots.iter().any(|s| s.request.is_some())
@@ -904,7 +1002,18 @@ impl RequestScheduler {
     pub(super) fn apply_fresh_snapshot_quote(
         &mut self,
         quote: &SnapshotQuote,
-    ) -> Result<Vec<SnapshotId>> {
+    ) -> Result<Option<Vec<SnapshotId>>> {
+        // Optional captures may recycle cold rows but should not displace
+        // a prompt anchor just because the rest of the cache is on loan.
+        if self.backed_pages < self.limits.pages
+            && quote.victims.iter().any(|&id| {
+                self.cache
+                    .checkpoint(id)
+                    .is_ok_and(|node| node.retention_rank().role == RetentionRole::Anchor)
+            })
+        {
+            return Ok(None);
+        }
         debug_assert!(
             !quote.victims.is_empty()
                 || quote
@@ -938,7 +1047,7 @@ impl RequestScheduler {
             self.free_writable_page_count(),
             quote.keep_pages
         );
-        Ok(quote.snapshots.clone())
+        Ok(Some(quote.snapshots.clone()))
     }
 
     pub(super) fn apply_snapshot_quote(
@@ -958,7 +1067,7 @@ impl RequestScheduler {
         {
             return Ok(None);
         }
-        self.apply_fresh_snapshot_quote(quote).map(Some)
+        self.apply_fresh_snapshot_quote(quote)
     }
 
     /// Atomically reserve an immediately usable snapshot row for early finish or
@@ -981,8 +1090,7 @@ impl RequestScheduler {
         };
         Ok(self
             .apply_fresh_snapshot_quote(&quote)?
-            .first()
-            .copied())
+            .and_then(|rows| rows.first().copied()))
     }
 
     /// Populate `scratch` with pages free now or once every retired owner and `extra`
@@ -1499,7 +1607,10 @@ mod tests {
 
         assert!(s.quote_snapshots(2, 2, capture_rank()).is_none());
         let quote = s.quote_snapshots(1, 2, capture_rank()).unwrap();
-        assert_eq!(s.apply_fresh_snapshot_quote(&quote).unwrap(), [SnapshotId(1)]);
+        assert_eq!(
+            s.apply_fresh_snapshot_quote(&quote).unwrap(),
+            Some(vec![SnapshotId(1)])
+        );
         assert_eq!(s.free_writable_page_count(), 2);
     }
 
@@ -2745,6 +2856,38 @@ mod tests {
             )
             .unwrap()
             .id()
+    }
+
+    #[test]
+    fn lending_recycles_cold_endpoints_but_skips_replacing_prompt_anchors() {
+        for role in [RetentionRole::Endpoint, RetentionRole::Anchor] {
+            let mut s = super::super::tests::scheduler(1, 8, 1);
+            s.share_snapshot_pages(std::slice::from_ref(&(2..4))).unwrap();
+            s.resize_backing(4, || Ok(())).unwrap();
+            let row = s.reserve_snapshot(0).unwrap();
+            let page = s.pop_free_page().unwrap();
+            let id = publish_at(
+                &mut s,
+                &history_fill(1, 64),
+                None,
+                64,
+                vec![page],
+                row,
+                role,
+                1,
+            );
+            let rank = RetentionRank {
+                use_epoch: 2,
+                role: RetentionRole::Endpoint,
+                consumed_tokens: 128,
+            };
+            let quote = s.quote_snapshots(1, 0, rank).unwrap();
+            assert_eq!(quote.victims, [id]);
+            let rows = s.apply_snapshot_quote(&quote).unwrap();
+            assert_eq!(rows.is_some(), role == RetentionRole::Endpoint);
+            assert_eq!(s.cache.checkpoint(id).is_ok(), role == RetentionRole::Anchor);
+            assert_eq!(s.pending_backing(), 0);
+        }
     }
 
     #[test]

@@ -19,6 +19,9 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
 mod cost_cache;
 
+#[cfg(feature = "runtime-core")]
+use crate::runtime_core::lending::{IdleLoan, Resize};
+
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
     cache::{ConditioningEvent, PrefixCacheWritePolicy},
@@ -1648,6 +1651,13 @@ pub(super) fn apply_sleep_undrained_shutdown(
 }
 
 pub(super) fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
+    #[cfg(feature = "runtime-core")]
+    if metrics
+        .lending()
+        .is_some_and(|b| b.plan.resizing.load(Ordering::Acquire))
+    {
+        return check_async_transfers_fatal_only(metrics);
+    }
     for health in &metrics.async_transfer_health {
         health.check()?;
     }
@@ -2227,10 +2237,23 @@ impl ModelRuntime {
                 // shared KV-codec and disk threads), and image preparation have started
                 // so background workers keep the full process cpuset.
                 flare_eos::prefer_high_capacity_cpus();
-                worker.update_metrics();
-                worker_health.store(true, Ordering::Release);
-                let _ = ready_tx.send(Ok(()));
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(feature = "runtime-core")]
+                    if let Some(binding) = worker_metrics.lending() {
+                        worker.resize_kv_backing(Resize::Startup)?;
+                        if log_to_stderr {
+                            eprintln!(
+                                "KV lending: {} free pages, {} bytes lent to {}, {} pool bytes",
+                                worker.scheduler.free_page_count(),
+                                binding.plan.metrics().0,
+                                binding.plan.pool,
+                                binding.plan.pool_bytes(),
+                            );
+                        }
+                    }
+                    worker.update_metrics();
+                    worker_health.store(true, Ordering::Release);
+                    let _ = ready_tx.send(Ok(()));
                     worker.run(&mut executor)
                 }));
                 worker_health.store(false, Ordering::Release);
@@ -3312,6 +3335,48 @@ impl<'a> Worker<'a> {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
+    #[cfg(feature = "runtime-core")]
+    fn resize_kv_backing(&mut self, reason: Resize) -> Result<()> {
+        let Some(binding) = self.metrics.lending() else {
+            return Ok(());
+        };
+        let plan = &binding.plan;
+        let Some((count, limit)) = plan.resize_target(&self.scheduler, reason) else {
+            return Ok(());
+        };
+        self.scheduler
+            .resize_backing(limit, || {
+                let _transition = SleepTransitionGuard::new(Some(&plan.resizing));
+                let bindings = self
+                    .metrics
+                    .async_transfer_health
+                    .iter()
+                    .map(|health| health.lending.as_ref().ok_or("missing KV lending rank"))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                crate::runtime_core::lending::Binding::resize(&bindings, count)
+            })
+            .map_err(|e| {
+                Error::execution(
+                    ExecutionError::Worker,
+                    format!("KV backing transition failed: {e}"),
+                )
+            })
+    }
+
+    fn poll_completions<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        let mut progress = false;
+        while let Some(completion) = executor.poll()? {
+            if self.scheduler.is_diffusion_submission(completion.fence) {
+                self.complete_diffusion(completion)?;
+            } else {
+                let kind = executor.manifest().graphs[completion.graph_index].kind;
+                self.complete(kind, completion)?;
+            }
+            progress = true;
+        }
+        Ok(progress)
+    }
+
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
@@ -3328,7 +3393,13 @@ impl<'a> Worker<'a> {
         let (covers_standard, covers_scored) = async_grammar_coverage(executor.manifest());
         self.async_grammar_covers_standard = covers_standard;
         self.async_grammar_covers_scored = covers_scored;
+        #[cfg(feature = "runtime-core")]
+        let mut idle_loan = IdleLoan::default();
         while !self.stop.load(Ordering::Acquire) {
+            // Only consecutive idle timeouts carry the timer forward.
+            // In particular, admin, sleep and demand paths can continue early.
+            #[cfg(feature = "runtime-core")]
+            let last_idle = std::mem::take(&mut idle_loan);
             if self.sleeping_level().is_some() {
                 self.proactive_demotion_exhausted = false;
                 if self.sleep_step(executor)?.is_break() {
@@ -3344,15 +3415,7 @@ impl<'a> Worker<'a> {
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
                 return Ok(());
             };
-            while let Some(completion) = executor.poll()? {
-                if self.scheduler.is_diffusion_submission(completion.fence) {
-                    self.complete_diffusion(completion)?;
-                } else {
-                    let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
-                }
-                progress = true;
-            }
+            progress |= self.poll_completions(executor)?;
             progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
@@ -3360,6 +3423,16 @@ impl<'a> Worker<'a> {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            #[cfg(feature = "runtime-core")]
+            if self.scheduler.pending_backing() > 0 {
+                if executor.outstanding() == 0 {
+                    self.resize_kv_backing(Resize::Demand)?;
+                    self.update_metrics();
+                } else if !executor.park() {
+                    thread::yield_now();
+                }
+                continue;
+            }
             if progress {
                 self.proactive_demotion_exhausted = false;
             }
@@ -3449,6 +3522,23 @@ impl<'a> Worker<'a> {
                             self.enqueue_message(message);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            #[cfg(feature = "runtime-core")]
+                            if self.metrics.lending().is_some()
+                                && !self.stop.load(Ordering::Acquire)
+                                && !self.has_live_work()
+                                && !self.has_undrained_image_preparation()
+                                && self.exports.is_empty()
+                                && !self.store.as_ref().is_some_and(|store| {
+                                    let stats = store.stats();
+                                    stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0
+                                })
+                            {
+                                idle_loan = last_idle;
+                                if idle_loan.due(std::time::Instant::now()) {
+                                    self.resize_kv_backing(Resize::Idle)?;
+                                    self.update_metrics();
+                                }
+                            }
                             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                             self.maybe_flush_cost_cache_idle();
                         }
@@ -3490,6 +3580,23 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         command: AdminCommand,
     ) -> Result<()> {
+        #[cfg(feature = "runtime-core")]
+        if matches!(
+            command,
+            AdminCommand::CacheReset(_) | AdminCommand::EvictPrefixBranch { .. }
+        ) && self.sleeping_level().is_none()
+            && self
+                .metrics
+                .lending()
+                .is_some_and(|b| b.plan.metrics().0 > 0)
+        {
+            while executor.outstanding() > 0 {
+                if !self.poll_completions(executor)? && !executor.park() {
+                    thread::yield_now();
+                }
+            }
+            self.resize_kv_backing(Resize::Restore)?;
+        }
         match command {
             AdminCommand::CacheReset(reply) => {
                 if self.sleeping_level().is_some() {
@@ -3577,6 +3684,19 @@ impl<'a> Worker<'a> {
         self.image_preparation
             .as_ref()
             .is_some_and(ImagePreparation::has_undrained_work)
+    }
+
+    fn has_live_work(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
+            || self.preparing_image.is_some()
+            || self.kv_migration.is_some()
     }
 
     fn handle_sleep<E: RuntimeExecutor>(
@@ -3695,18 +3815,7 @@ impl<'a> Worker<'a> {
         controller.validate(level)?;
         let started = std::time::Instant::now();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
-        while !self.pending.is_empty()
-            || !self.parked.is_empty()
-            || self.active.iter().any(Option::is_some)
-            || self.omni.as_ref().is_some_and(|omni| {
-                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
-            })
-            || self.scheduler.diffusion_active_count() > 0
-            || self.scheduler.diffusion_retiring_count() > 0
-            || self.preparing_image.is_some()
-            || executor.outstanding() > 0
-            || self.kv_migration.is_some()
-        {
+        while self.has_live_work() || executor.outstanding() > 0 {
             if self.stop.load(Ordering::Acquire) {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
@@ -3725,20 +3834,21 @@ impl<'a> Worker<'a> {
                     "native model runtime is stopping",
                 ));
             };
-            while let Some(completion) = executor.poll()? {
-                if self.scheduler.is_diffusion_submission(completion.fence) {
-                    self.complete_diffusion(completion)?;
-                } else {
-                    let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
-                }
-                progress = true;
-            }
+            progress |= self.poll_completions(executor)?;
             progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             progress |= self.service_store()?;
             // Skip tier migration while draining requests right before unmapping the KV cache.
             progress |= self.admit_waiting::<E>(None)?;
+            #[cfg(feature = "runtime-core")]
+            if self.scheduler.pending_backing() > 0 {
+                if executor.outstanding() == 0 {
+                    self.resize_kv_backing(Resize::Restore)?;
+                } else if !executor.park() {
+                    thread::yield_now();
+                }
+                continue;
+            }
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if let Some(step) = step {
@@ -3772,6 +3882,8 @@ impl<'a> Worker<'a> {
         // Validate peer ranks once idle BEFORE draining Selene / evicting GPU KV cache or
         // unmapping any memory.
         executor.validate_peers_sleep(level)?;
+        #[cfg(feature = "runtime-core")]
+        self.resize_kv_backing(Resize::Restore)?;
         // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
@@ -8056,8 +8168,9 @@ fn admit_with_host_store(
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
                 // Resource holders may release snapshot backing without another admission.
                 // Bound that wait by the same restore advantage used for fetch gating.
-                if scheduler.resources_in_flight()
-                    && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
+                if scheduler.pending_backing() > 0
+                    || scheduler.resources_in_flight()
+                        && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
                 {
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }

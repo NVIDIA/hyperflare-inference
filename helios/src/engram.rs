@@ -361,7 +361,8 @@ pub fn format_promotion_threshold(bytes: u64) -> String {
 }
 
 /// Summary of whole-table RAM promotion across local auxiliary embedding rank groups.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(any(feature = "frontend", feature = "runtime-core"), derive(serde::Serialize))]
 pub struct EngramPromotionSummary {
     /// Number of auxiliary embedding tables kept fully in RAM across local rank groups.
     pub resident_tables: usize,

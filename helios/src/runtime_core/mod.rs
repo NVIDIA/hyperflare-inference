@@ -91,6 +91,7 @@ pub use protection::{
 use std::path::Path;
 mod selection;
 mod sleep;
+pub(crate) use sleep::lending;
 mod stack_limit;
 pub use stack_limit::{
     SHT_CUDA_GLOBAL, SHT_CUDA_LOCAL, SHT_CUDA_RESERVED_SHARED, SHT_CUDA_SHARED, SHT_NOBITS,
@@ -400,6 +401,7 @@ pub struct NativeResources {
     grammar_delivery: Option<crate::grammar_delivery::Binding>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
+    lending: Option<Arc<lending::Plan>>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
 }
@@ -1708,6 +1710,7 @@ impl NativeResources {
                 grammar_delivery: None,
                 applied_stack_limit: None,
                 shared_cache_plan: None,
+                lending: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
             };
@@ -3690,6 +3693,9 @@ impl NativeResources {
         };
         if execution.async_transfers.is_empty() {
             return Ok(0);
+        }
+        if self.lending.is_some() {
+            self.validate_pool_initializer(files, core)?;
         }
         let mut remaining_host = planned_host_cap;
         let mut total_extent_bytes = 0u64;

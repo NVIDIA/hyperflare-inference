@@ -407,10 +407,11 @@ impl ControlRegionGuard {
         control_bytes: usize,
         ring_capacity: u32,
         completion_slots: u32,
+        pool_bytes: u64,
     ) -> Result<()> {
         let guard = self
             .access
-            .read()
+            .write()
             .unwrap_or_else(|poison| poison.into_inner());
         if !matches!(*guard, ControlAccess::Live) {
             return Err(Error::execution(
@@ -444,18 +445,16 @@ impl ControlRegionGuard {
                     "async transfer command ring byte size overflow",
                 )
             })?;
-        // SAFETY: Holding the shared read guard guarantees `self.address..+control_bytes` stays
-        // mapped, and the caller holds `AsyncTransferRuntime.inner` while in `ChannelState::Idle`
-        // with no live worker thread or active GPU graphs accessing the ring. Cache line 0
-        // (startup geometry) and cumulative cache-line-3 lifetime counters stay untouched while
-        // resetting the `active_inflight` gauge.
+        // SAFETY: The exclusive guard excludes telemetry and invalidation. The caller holds
+        // the idle worker lock with all producer graphs drained. Preserve lifetime counters.
         unsafe {
             std::ptr::write_bytes((self.address + HEADER_BYTES) as *mut u8, 0, ring_bytes);
             let host_comp_base = (self.address + host_comp_offset as usize) as *const AtomicU64;
             for slot in 0..completion_slots as usize {
                 (&*host_comp_base.add(slot)).store(0, Ordering::Release);
             }
-            let header = &*(self.address as *const ControlHeader);
+            let header = &mut *(self.address as *mut ControlHeader);
+            header.device_pool_bytes = pool_bytes;
             header.cmd_tail.store(0, Ordering::Release);
             header.active_epoch.store(0, Ordering::Release);
             header.cmd_head.store(0, Ordering::Release);
@@ -587,6 +586,7 @@ unsafe impl Send for WorkerStateInner {}
 /// Thread-safe runtime owner for one stateless `AsyncTransfer` channel.
 pub struct AsyncTransferRuntime {
     config: ChannelConfig,
+    pool_bytes: AtomicU64,
     cuda: WorkerCudaOps,
     driver: Option<Arc<Driver>>,
     context: Handle,
@@ -786,6 +786,7 @@ impl AsyncTransferRuntime {
 
         let control = ControlRegionGuard::new(config.control_address);
         Ok(Arc::new(Self {
+            pool_bytes: AtomicU64::new(config.device_pool_bytes),
             config,
             cuda,
             driver: Some(driver),
@@ -834,7 +835,11 @@ impl AsyncTransferRuntime {
     }
 
     pub fn device_pool_bytes(&self) -> u64 {
-        self.config.device_pool_bytes
+        self.pool_bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_borrowed_backing(&self) -> bool {
+        self.device_pool_bytes() != self.config.device_pool_bytes
     }
 
     /// Device virtual address and byte length of VRAM completion slots, if configured.
@@ -851,6 +856,20 @@ impl AsyncTransferRuntime {
     /// paused in `ChannelState::Idle` so a woken channel starts from clean zeroed state while
     /// preserving startup geometry and lifetime telemetry counters.
     pub fn reset_control_for_wake(&self) -> Result<()> {
+        self.reset_control(self.config.device_pool_bytes)
+    }
+
+    /// Publish the backed byte prefix to both the producer and the worker before restart.
+    pub(crate) fn reset_control(&self, pool_bytes: u64) -> Result<()> {
+        if pool_bytes < self.config.device_pool_bytes
+            || !(pool_bytes - self.config.device_pool_bytes)
+                .is_multiple_of(crate::runtime_core::lending::BLOCK)
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "device pool extension must consist of complete KV blocks",
+            ));
+        }
         let inner = self
             .inner
             .lock()
@@ -877,7 +896,10 @@ impl AsyncTransferRuntime {
             self.config.control_bytes,
             self.config.ring_capacity,
             self.config.completion_slots,
-        )
+            pool_bytes,
+        )?;
+        self.pool_bytes.store(pool_bytes, Ordering::Release);
+        Ok(())
     }
 
     /// Drain active control-header readers, capture final telemetry counters, and prevent
@@ -947,8 +969,11 @@ impl AsyncTransferRuntime {
         inner.drain_mode.store(DRAIN_NONE, Ordering::Release);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
 
+        let mut config = self.config.clone();
+        config.device_pool_bytes = self.device_pool_bytes();
         let args = WorkerThreadArgs {
-            config: self.config.clone(),
+            fixed_pool_bytes: self.config.device_pool_bytes,
+            config,
             cuda: self.cuda,
             driver: self.driver.clone(),
             context: self.context as usize,
@@ -1200,7 +1225,7 @@ impl AsyncTransferRuntime {
             name: self.config.name.clone(),
             rank: self.config.rank,
             state: self.state(),
-            device_pool_bytes: self.config.device_pool_bytes,
+            device_pool_bytes: self.device_pool_bytes(),
             host_pool_bytes: self.config.host_pool_bytes,
             extent_count: self.config.extents.len() as u32,
             submitted_cmds: counters.submitted_cmds,
@@ -1275,6 +1300,41 @@ impl WorkerCudaOps {
     }
 }
 
+fn device_span(fixed: u64, offset: u64, bytes: usize) -> usize {
+    use crate::runtime_core::lending::BLOCK;
+    let remaining = if offset < fixed {
+        fixed - offset
+    } else {
+        BLOCK - (offset - fixed) % BLOCK
+    };
+    bytes.min(remaining as usize)
+}
+
+fn copy_device_spans(
+    bytes: usize,
+    fixed_pool_bytes: u64,
+    device_offset: u64,
+    mut copy: impl FnMut(usize, usize) -> i32,
+    drain: impl FnOnce(),
+) -> i32 {
+    let mut offset = 0;
+    loop {
+        let span = device_span(fixed_pool_bytes, device_offset + offset as u64, bytes - offset);
+        let status = copy(offset, span);
+        if status != 0 {
+            if offset != 0 {
+                // A fragment is already in flight. Drain it before recycling the range.
+                drain();
+            }
+            return status;
+        }
+        offset += span;
+        if offset == bytes {
+            return 0;
+        }
+    }
+}
+
 /// Disable batched `AsyncTransfer` H2D copies on Windows and require a confirmed non-green stream
 /// elsewhere.
 fn select_h2d_memcpy_batch(
@@ -1289,6 +1349,7 @@ fn select_h2d_memcpy_batch(
 }
 
 struct WorkerThreadArgs {
+    fixed_pool_bytes: u64,
     config: ChannelConfig,
     cuda: WorkerCudaOps,
     driver: Option<Arc<Driver>>,
@@ -1432,6 +1493,11 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             gpu_ptr
         } else {
             0
+        }
+    };
+    let drain_partial = |stream| {
+        if let Some(driver) = args.driver.as_ref() {
+            unsafe { (driver.stream_sync)(stream) };
         }
     };
     let host_pool_gpu_base = pool_alias(args.host_pool_ptr, args.host_pool_len);
@@ -1975,7 +2041,13 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             BatchH2dOp {
                 dma,
                 src_host: (host + offset as usize) as *const std::ffi::c_void,
-                src_gpu: if gpu == 0 { 0 } else { gpu + offset },
+                src_gpu: if gpu == 0
+                    || device_span(args.fixed_pool_bytes, dma.device_offset, dma.nbytes as usize) != dma.nbytes as usize
+                {
+                    0
+                } else {
+                    gpu + offset
+                },
                 dst_addr: args.config.device_pool_base + dma.device_offset,
             }
         };
@@ -2128,9 +2200,17 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     continue;
                 }
                 let ev = free_events.pop().expect("event reserved for each in-flight DMA");
-                let copy_status = unsafe {
-                    (cuda.upload_async)(entry.dst_addr, entry.src_host, dma.nbytes as usize, copy_stream)
-                };
+                let copy_status = copy_device_spans(
+                    dma.nbytes as usize,
+                    args.fixed_pool_bytes,
+                    dma.device_offset,
+                    |offset, len| unsafe {
+                        (cuda.upload_async)(
+                            entry.dst_addr + offset as u64, entry.src_host.byte_add(offset), len, copy_stream,
+                        )
+                    },
+                    || drain_partial(copy_stream),
+                );
                 if copy_status != 0 {
                     free_events.push(ev);
                     if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
@@ -2175,9 +2255,15 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let ev = free_events.pop().unwrap();
             let dst_ptr = (args.host_pool_ptr + d2h.host_offset as usize) as *mut std::ffi::c_void;
             let src_addr = args.config.device_pool_base + d2h.device_offset;
-            let copy_status = unsafe {
-                (cuda.download_async)(dst_ptr, src_addr, d2h.nbytes as usize, d2h_stream)
-            };
+            let copy_status = copy_device_spans(
+                d2h.nbytes as usize,
+                args.fixed_pool_bytes,
+                d2h.device_offset,
+                |offset, len| unsafe {
+                    (cuda.download_async)(dst_ptr.byte_add(offset), src_addr + offset as u64, len, d2h_stream)
+                },
+                || drain_partial(d2h_stream),
+            );
             if copy_status != 0 {
                 free_events.push(ev);
                 if let Some(notice) = scheduler.complete_d2h(d2h.op_id, false) {
@@ -3682,6 +3768,41 @@ mod unit_tests {
     use super::*;
 
     #[test]
+    fn lending_copies_stop_at_handle_boundaries_and_drain_partial_failures() {
+        use crate::runtime_core::lending::BLOCK;
+        let start = 4 * BLOCK - 4096;
+        let bytes = BLOCK as usize + 8192;
+        let source = (0..bytes)
+            .map(|i| (i ^ (i >> 15)) as u8)
+            .collect::<Vec<_>>();
+        for fail_at in [None, Some(0), Some(4096), Some(4096 + BLOCK as usize)] {
+            let mut result = vec![0; bytes];
+            let mut drained = false;
+            let status = copy_device_spans(
+                bytes,
+                4 * BLOCK,
+                start,
+                |offset, len| {
+                    let first = start + offset as u64;
+                    assert_eq!(first / BLOCK, (first + len as u64 - 1) / BLOCK);
+                    if Some(offset) == fail_at {
+                        return 1;
+                    }
+                    let span = offset..offset + len;
+                    result[span.clone()].copy_from_slice(&source[span]);
+                    0
+                },
+                || drained = true,
+            );
+            assert_eq!(status != 0, fail_at.is_some());
+            assert_eq!(drained, fail_at.is_some_and(|n| n > 0));
+            let copied = fail_at.unwrap_or(bytes);
+            assert_eq!(result[..copied], source[..copied]);
+            assert!(result[copied..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
     fn windows_pool_oom_retains_capacity_near_the_pinning_limit() {
         let initial = (16 << 30) + (896 << 20);
         let maximum = 13 << 30;
@@ -3889,9 +4010,27 @@ mod unit_tests {
         assert_eq!(live_counters.bytes_disk_to_dev, 16384);
         assert_eq!(live_counters.last_error, ErrorCode::IoFailure as u32);
 
-        guard.invalidate();
-        assert!(!guard.is_live());
-        assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..1024 {
+                    assert_eq!(guard.read_counters(), live_counters);
+                }
+            });
+            barrier.wait();
+            guard
+                .reset_ring_and_completions(len, 8, 8, 2 << 20)
+                .unwrap();
+            assert_eq!(
+                unsafe { (*(ptr as *const ControlHeader)).device_pool_bytes },
+                2 << 20
+            );
+            guard.invalidate();
+            assert!(!guard.is_live());
+            assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
+        });
+        assert!(guard.reset_ring_and_completions(len, 8, 8, 0).is_err());
 
         // Post-munmap reads and worker_state stores must not touch unmapped memory.
         assert_eq!(guard.read_counters(), live_counters);
@@ -4308,6 +4447,7 @@ mod unit_tests {
                     extents,
                 };
                 let args = WorkerThreadArgs {
+                    fixed_pool_bytes: cfg.device_pool_bytes,
                     config: cfg,
                     cuda: fake_cuda_ops(),
                     driver: None,
@@ -4364,6 +4504,7 @@ mod unit_tests {
                 };
                 let control = ControlRegionGuard::new(config.control_address);
                 Arc::new(AsyncTransferRuntime {
+                    pool_bytes: AtomicU64::new(config.device_pool_bytes),
                     config,
                     cuda: fake_cuda_ops(),
                     driver: None,
@@ -5167,6 +5308,7 @@ mod unit_tests {
                     }],
                 };
                 let args = WorkerThreadArgs {
+                    fixed_pool_bytes: cfg.device_pool_bytes,
                     config: cfg,
                     cuda: ops,
                     driver: None,
@@ -5275,6 +5417,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,
@@ -5363,6 +5506,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,
@@ -5457,6 +5601,7 @@ mod unit_tests {
                     }],
                 };
                 let args = WorkerThreadArgs {
+                    fixed_pool_bytes: cfg.device_pool_bytes,
                     config: cfg,
                     cuda: ops,
                     driver: None,
@@ -5538,6 +5683,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,
@@ -5655,6 +5801,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,

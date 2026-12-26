@@ -260,6 +260,25 @@ directory layout inside `AsyncTransfer`; captured graphs own all slot mapping
 and policy state. In-process Python execution rejects `async_transfers`
 manifests; channels run only through exported cores served by `flare run`.
 
+With `--kv-vram-lending`, a local rank can restart its single channel at a
+drained step boundary. The pool base and reserved extent stay fixed. Between
+restarts, the worker and producer use the same backed byte prefix. On shrink,
+the worker first drains outstanding copies. Helios then resets completions,
+publishes the smaller `device_pool_bytes`, and restarts the worker. The
+retained startup producer runs before Helios unmaps any old pool backing.
+On growth, Helios maps the extension before publishing the larger prefix.
+
+Only opt in for cores whose sole referenced producer directly binds the
+channel control header and rebuilds all pool state from that header. It must
+invalidate previous owners, pending references and scratch offsets, issue
+transfers only within the new bounds, and publish status zero after rebuilding.
+Serving graphs must consume the rebuilt bindings without relying on the old
+capacity. The initializer must not touch KV state. Serving graphs may
+access KV pages and snapshot rows only through live scheduler assignments.
+Helios checks direct bindings and storage geometry. It cannot infer the
+semantics of a kernel from a pointer argument. A failed drain, rebuild or
+remap stops serving before the scheduler can issue a conflicting page.
+
 ## Asynchronous mid-graph grammar delivery
 
 `Execution.grammar_delivery` (`GrammarDelivery`, field 10 in

@@ -1527,6 +1527,19 @@ pub struct CoreOptions {
     #[arg(long, value_name = "MODE", help_heading = "Serving options")]
     pub kv_cache_extend: Option<KvCacheExtend>,
 
+    /// Let the device pool borrow unused KV memory. Reclaim can pause serving to reload the pool.
+    #[arg(long, help_heading = "Serving options")]
+    pub kv_vram_lending: bool,
+
+    /// Minimum KV pages to keep on device while lending [default: required KV floor].
+    #[arg(
+        long,
+        requires = "kv_vram_lending",
+        value_name = "PAGES",
+        help_heading = "Serving options"
+    )]
+    pub kv_vram_lending_reserve_pages: Option<u32>,
+
     /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
     /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
     /// on Windows uses at most 50% of unified memory. Greedy removes that ceiling and keeps
@@ -1881,6 +1894,12 @@ impl ServingOptions {
         if let Some(limit) = self.pool_vram {
             options.push(format!("--pool-vram={limit}"));
         }
+        if self.kv_vram_lending {
+            options.push("--kv-vram-lending".into());
+            if let Some(pages) = self.kv_vram_lending_reserve_pages {
+                options.push(format!("--kv-vram-lending-reserve-pages={pages}"));
+            }
+        }
         if let Some(limit) = self.pool_ram {
             options.push(format!("--pool-ram={limit}"));
         }
@@ -2020,6 +2039,9 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
+            kv_vram_lending: self
+                .kv_vram_lending
+                .then_some(self.kv_vram_lending_reserve_pages.unwrap_or_default()),
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
@@ -3694,6 +3716,32 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["flare", "run", "core", "--kv-cache-limit", bad]).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn kv_lending_requires_explicit_permission_and_preserves_the_page_floor() {
+        let args = ["flare", "run", "core"];
+        assert_eq!(run(&args).load_options().kv_vram_lending, None);
+        assert!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--kv-vram-lending-reserve-pages=64"])
+            )
+            .is_err()
+        );
+        let local = run(&[
+            "flare",
+            "run",
+            "core",
+            "--kv-vram-lending",
+            "--kv-vram-lending-reserve-pages=64",
+        ]);
+        let forwarded = local.rank_options();
+        let mut peer = args.to_vec();
+        peer.extend(forwarded.iter().map(String::as_str));
+        for options in [local.load_options(), run(&peer).load_options()] {
+            assert_eq!(options.kv_vram_lending, Some(64));
         }
     }
 

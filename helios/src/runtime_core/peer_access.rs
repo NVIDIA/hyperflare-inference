@@ -69,7 +69,6 @@ pub(super) fn grant_mappings_with_flags(
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) fn grant_mappings(
     owner: usize,
     name: &str,
