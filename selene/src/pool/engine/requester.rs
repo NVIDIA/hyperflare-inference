@@ -50,24 +50,28 @@ pub(crate) fn expected_records(
     part: &plan::Part,
     nodes: &[plan::ChainNode],
 ) -> Option<Vec<ExpectedRecord>> {
+    if page_tokens == 0 {
+        return None;
+    }
     let start_page = part.begin_tokens / page_tokens;
     let mut records = Vec::new();
     let mut total = 0usize;
     for (index, key) in part.chain.iter().enumerate() {
         let node = nodes.iter().find(|node| node.key == *key)?;
         let end = key.consumed_tokens / page_tokens;
-        let start = end.checked_sub(node.tail_pages as u64)?;
+        let start = end.checked_sub(u64::try_from(node.tail_pages).ok()?)?;
         let from = start.max(start_page);
         let pages = end.saturating_sub(from);
         let last = index + 1 == part.chain.len();
         if pages == 0 && !last {
             continue;
         }
-        total += pages as usize;
+        let pages_usize = usize::try_from(pages).ok()?;
+        total = total.checked_add(pages_usize)?;
         records.push(ExpectedRecord {
             key: *key,
-            first_page: (from - start) as u32,
-            pages: pages as u32,
+            first_page: u32::try_from(from - start).ok()?,
+            pages: u32::try_from(pages).ok()?,
             row: last && part.row,
         });
     }
@@ -352,7 +356,7 @@ impl Engine {
             .as_ref()
             .map_or(0, |s| s.limits.max_claims_in_flight);
         let slots = match (self.st.claim_slots, granted) {
-            (0, _) => return true,
+            (0, _) => return false,
             (own, 0) => own,
             (own, granted) => own.min(granted),
         } as usize;
@@ -399,9 +403,17 @@ impl Engine {
         if !self.ready() || self.closing || self.quarantined() {
             return Err(Error::new("the pool is not ready"));
         }
+        if self.st.claim_slots == 0 {
+            return Err(Error::new("this session has no claim slots"));
+        }
         if self.memory().is_none() {
             return Err(Error::new(
                 "this session has neither shared memory nor a data channel to copy through",
+            ));
+        }
+        if fetch.page_tokens == 0 || fetch.page_tokens != self.st.scope.geometry.page_tokens {
+            return Err(Error::new(
+                "fetch page tokens do not match the pool geometry",
             ));
         }
         let part = &fetch.part;
@@ -410,12 +422,19 @@ impl Engine {
         if part.pages.len() != part.part.pages || part.part.row != part.slot.is_some() {
             return Err(Error::new("a part's destination does not match its plan"));
         }
-        let bytes = part.part.pages as u64 * self.st.page_record_bytes()
-            + if part.part.row {
-                self.st.row_record_bytes()
-            } else {
-                0
-            };
+        let page_count = u64::try_from(part.part.pages)
+            .map_err(|_| Error::new("restore byte size overflows"))?;
+        let page_bytes = page_count
+            .checked_mul(self.st.page_record_bytes())
+            .ok_or_else(|| Error::new("restore byte size overflows"))?;
+        let row_bytes = if part.part.row {
+            self.st.row_record_bytes()
+        } else {
+            0
+        };
+        let bytes = page_bytes
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::new("restore byte size overflows"))?;
         Ok(Restore {
             fetch: part.clone(),
             expected,
@@ -429,11 +448,19 @@ impl Engine {
     }
 
     fn claim_part(&mut self, restore: u64) {
+        let Some(id) = self.requester.next_claim.checked_add(1) else {
+            self.fail_restore(
+                restore,
+                None,
+                Error::new("claim identifier exhausted"),
+                wire::CopyOutcome::CopyAbandoned,
+            );
+            return;
+        };
         let Some(part) = self.requester.restores.get_mut(&restore) else {
             return;
         };
-        self.requester.next_claim += 1;
-        let id = self.requester.next_claim;
+        self.requester.next_claim = id;
         part.claim = Some(id);
         let fetch = &part.fetch;
         let p = &fetch.part;
@@ -579,12 +606,7 @@ impl Engine {
 
     /// A window of a claim arrived over the data channel into `slot`: it is a
     /// shared window that lies in the instance's own staging.
-    pub(crate) fn on_net_window(
-        &mut self,
-        claim: u64,
-        window: frame::Window,
-        slot: u32,
-    ) {
+    pub(crate) fn on_net_window(&mut self, claim: u64, window: frame::Window, slot: u32) {
         let Some(staging) = self.net.clone() else {
             return;
         };
@@ -614,8 +636,19 @@ impl Engine {
     fn window_ready(&mut self, mut ready: wire::WindowReady, slot: Option<u32>) {
         // A multi-process instance's shared window comes with every shared rank's slice
         // sums; this rank checks its own and passes the others on to their agents.
+        let mut rank_sums_error: Option<&'static str> = None;
         let others = if self.ranks.is_some() && slot.is_none() {
             let mut all = std::mem::take(&mut ready.rank_sums);
+            let mut seen_ranks = BTreeSet::new();
+            let mut duplicate = false;
+            for sums in &all {
+                if !seen_ranks.insert(sums.rank) {
+                    duplicate = true;
+                }
+            }
+            if duplicate {
+                rank_sums_error = Some("the manager gave duplicate rank checksums");
+            }
             match all.iter().position(|sums| sums.rank == 0) {
                 Some(position) => {
                     let mine = all.remove(position);
@@ -626,13 +659,18 @@ impl Engine {
                 }
                 None => {
                     ready.page_xxh3.clear();
+                    ready.has_row = false;
+                    ready.row_xxh3 = 0;
+                    if rank_sums_error.is_none() {
+                        rank_sums_error = Some("the manager gave no checksums for rank 0");
+                    }
                     all
                 }
             }
         } else {
             Vec::new()
         };
-        let taken = self.take_window(ready, slot, others);
+        let taken = self.take_window(ready, slot, others, rank_sums_error);
         if let (false, Some(slot)) = (taken, slot) {
             self.free_slot(slot);
         }
@@ -645,6 +683,7 @@ impl Engine {
         ready: wire::WindowReady,
         slot: Option<u32>,
         others: Vec<wire::RankSums>,
+        rank_sums_error: Option<&'static str>,
     ) -> bool {
         let id = ready.claim_id;
         let Some(spec) = ready.window else {
@@ -664,6 +703,15 @@ impl Engine {
             return false;
         }
         let restore = claim.restore;
+        if slot.is_some() != claim.via_channel {
+            self.fail_restore(
+                restore,
+                Some(id),
+                Error::new("window transport does not match the granted claim mode"),
+                wire::CopyOutcome::CopyErrorOutcome,
+            );
+            return false;
+        }
         let dest = match claim.coverage.accept(&spec, page_bytes, row_bytes) {
             Ok(dest) => dest,
             Err(why) => {
@@ -689,6 +737,7 @@ impl Engine {
             },
         );
         let Some(region) = memory.as_ref().and_then(|m| m.region(spec.region())) else {
+            self.release_window(id, spec.index, Instant::now());
             self.fail_restore(
                 restore,
                 Some(id),
@@ -698,6 +747,7 @@ impl Engine {
             return true;
         };
         let Some(_) = region.bytes(spec.offset, spec.length) else {
+            self.release_window(id, spec.index, Instant::now());
             self.fail_restore(
                 restore,
                 Some(id),
@@ -705,6 +755,23 @@ impl Engine {
                 wire::CopyOutcome::CopyErrorOutcome,
             );
             return true;
+        };
+        let count = spec.page_count as usize;
+        let dest = match usize::try_from(dest)
+            .ok()
+            .and_then(|d| d.checked_add(count).map(|end| (d, end)))
+        {
+            Some((d, end)) if end <= claim.pages.len() => d,
+            _ => {
+                self.release_window(id, spec.index, Instant::now());
+                self.fail_restore(
+                    restore,
+                    Some(id),
+                    Error::new("window destination pages out of range"),
+                    wire::CopyOutcome::CopyErrorOutcome,
+                );
+                return true;
+            }
         };
         if let Some(manifest) = &spec.packed {
             let bytes = region
@@ -714,10 +781,23 @@ impl Engine {
                 &spec,
                 manifest,
                 bytes,
-                &claim.pages[dest as usize..],
+                &claim.pages[dest..],
                 claim.slot,
                 self.ranks.is_some().then_some(0),
             );
+            let Some(jobs_len) = u32::try_from(jobs.len())
+                .ok()
+                .filter(|&n| claim.jobs_outstanding.checked_add(n).is_some())
+            else {
+                self.release_window(id, spec.index, Instant::now());
+                self.fail_restore(
+                    restore,
+                    Some(id),
+                    Error::new("window job count overflows"),
+                    wire::CopyOutcome::CopyErrorOutcome,
+                );
+                return true;
+            };
             let forward: Vec<_> = claim
                 .peers
                 .iter()
@@ -725,9 +805,9 @@ impl Engine {
                 .map(|p| (p.rank, p.xfer))
                 .collect();
             let window = claim.windows.get_mut(&spec.index).expect("inserted");
-            window.jobs_left = jobs.len() as u32;
+            window.jobs_left = jobs_len;
             window.peers_left = forward.iter().map(|p| p.0).collect();
-            claim.jobs_outstanding += jobs.len() as u32;
+            claim.jobs_outstanding += jobs_len;
             claim.note_window_dispatched(spec.index, Instant::now());
             for job in jobs {
                 self.queue_job(
@@ -760,8 +840,18 @@ impl Engine {
             }
             return true;
         }
-        let count = spec.page_count as usize;
+        if let Some(why) = rank_sums_error {
+            self.release_window(id, spec.index, Instant::now());
+            self.fail_restore(
+                restore,
+                Some(id),
+                Error::new(why),
+                wire::CopyOutcome::CopyErrorOutcome,
+            );
+            return true;
+        }
         if ready.page_xxh3.len() != count || ready.has_row != spec.row {
+            self.release_window(id, spec.index, Instant::now());
             self.fail_restore(
                 restore,
                 Some(id),
@@ -788,18 +878,20 @@ impl Engine {
         let base = region
             .address(spec.offset, spec.length)
             .expect("checked above");
+        let Some(row_addr) = count
+            .checked_mul(stride)
+            .and_then(|bytes| base.checked_add(bytes))
+        else {
+            self.release_window(id, spec.index, Instant::now());
+            self.fail_restore(
+                restore,
+                Some(id),
+                Error::new("window address arithmetic overflows"),
+                wire::CopyOutcome::CopyErrorOutcome,
+            );
+            return true;
+        };
         let claim = self.requester.claims.get_mut(&id).expect("present");
-        let dest = dest as usize;
-        let jobs = super::super::agent::jobs_of(
-            Direction::In,
-            spec.index,
-            count,
-            spec.row,
-            |i| claim.pages[dest + i],
-            claim.slot,
-            |i| base + i * stride,
-            base + count * stride,
-        );
         // The shared-memory peers copy their own slices of this window in step.
         let mut forward = Vec::new();
         let mut missing = None;
@@ -809,10 +901,43 @@ impl Engine {
                 None => missing = Some(peer.rank),
             }
         }
+        if let Some(rank) = missing {
+            self.release_window(id, spec.index, Instant::now());
+            self.fail_restore(
+                restore,
+                Some(id),
+                Error::new(format!("the manager gave no checksums for rank {rank}")),
+                wire::CopyOutcome::CopyErrorOutcome,
+            );
+            return true;
+        }
+        let jobs = super::super::agent::jobs_of(
+            Direction::In,
+            spec.index,
+            count,
+            spec.row,
+            |i| claim.pages[dest + i],
+            claim.slot,
+            |i| base + i * stride,
+            row_addr,
+        );
+        let Some(jobs_len) = u32::try_from(jobs.len())
+            .ok()
+            .filter(|&n| claim.jobs_outstanding.checked_add(n).is_some())
+        else {
+            self.release_window(id, spec.index, Instant::now());
+            self.fail_restore(
+                restore,
+                Some(id),
+                Error::new("window job count overflows"),
+                wire::CopyOutcome::CopyErrorOutcome,
+            );
+            return true;
+        };
         let window = claim.windows.get_mut(&spec.index).expect("inserted");
-        window.jobs_left = jobs.len() as u32;
+        window.jobs_left = jobs_len;
         window.peers_left = forward.iter().map(|(rank, _, _)| *rank).collect();
-        claim.jobs_outstanding += jobs.len() as u32;
+        claim.jobs_outstanding += jobs_len;
         claim.note_window_dispatched(spec.index, Instant::now());
         for job in jobs {
             self.queue_job(
@@ -822,15 +947,6 @@ impl Engine {
                     window: spec.index,
                 },
             );
-        }
-        if let Some(rank) = missing {
-            self.fail_restore(
-                restore,
-                Some(id),
-                Error::new(format!("the manager gave no checksums for rank {rank}")),
-                wire::CopyOutcome::CopyErrorOutcome,
-            );
-            return true;
         }
         for (rank, xfer, sums) in forward {
             let sent = self.ranks.as_mut().is_some_and(|ranks| {
@@ -1149,11 +1265,16 @@ impl Engine {
         let id = terminal.claim_id;
         let Some(claim) = self.requester.claims.get_mut(&id) else {
             // Unknown here (released, restarted, never heard of): there is
-            // nothing of ours to drain.
+            // nothing of ours to drain unless this client is quarantined.
             if terminal.fence_required {
+                let outcome = if self.quarantined() {
+                    wire::FenceOutcome::Quarantined
+                } else {
+                    wire::FenceOutcome::Drained
+                };
                 self.emit(Out::FenceAck(wire::FenceAck {
                     subject: Some(wire::fence_ack::Subject::ClaimId(id)),
-                    outcome: wire::FenceOutcome::Drained as i32,
+                    outcome: outcome as i32,
                 }));
             }
             return;
@@ -1220,7 +1341,11 @@ impl Engine {
                     outcome: wire::FenceOutcome::Drained as i32,
                 }));
             }
-        } else if !claim.verdict_sent && claim.granted && !claim.released {
+        } else if !claim.verdict_sent
+            && claim.granted
+            && !claim.released
+            && claim.peers.iter().all(|p| p.done.is_some())
+        {
             let outcome = if let Some(bad) = claim.bad {
                 Some(bad)
             } else if claim.coverage.complete()
@@ -1501,21 +1626,25 @@ impl Engine {
         }
     }
 
-    /// The session is gone: every restore fails; claims are treated as ended by
-    /// the requester's loss, and each is fenced once its copies drain (the
-    /// acknowledgment is owed to the next session).
-    pub(crate) fn requester_lost(&mut self) {
+    fn fail_waiting(&mut self, message: &'static str) {
         for (fetch, _, _) in std::mem::take(&mut self.requester.waiting) {
             self.event(PoolEvent::Fetched {
                 id: fetch.id,
                 result: Err(FetchFailure {
-                    error: Error::new("the pool session was lost"),
+                    error: Error::new(message),
                     source: None,
                     no_headroom: false,
                 }),
                 excluded_wait: Duration::ZERO,
             });
         }
+    }
+
+    /// The session is gone: every restore fails; claims are treated as ended by
+    /// the requester's loss, and each is fenced once its copies drain (the
+    /// acknowledgment is owed to the next session).
+    pub(crate) fn requester_lost(&mut self) {
+        self.fail_waiting("the pool session was lost");
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
         let granted: Vec<u64> = self.requester.claims.keys().copied().collect();
         for id in granted {
@@ -1526,7 +1655,7 @@ impl Engine {
                     claim_id: id,
                     state: wire::ClaimState::Failed as i32,
                     reason: wire::ClaimReason::RequesterLost as i32,
-                    fence_required: claim.granted,
+                    fence_required: true,
                 });
             }
         }
@@ -1546,6 +1675,7 @@ impl Engine {
     }
 
     pub(crate) fn requester_close(&mut self) {
+        self.fail_waiting("the pool client is closing");
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
         for id in ids {
             self.fail_restore(
@@ -1558,6 +1688,7 @@ impl Engine {
     }
 
     pub(crate) fn requester_quarantine(&mut self) {
+        self.fail_waiting("a copy could not be drained; memory is quarantined");
         let ids: Vec<u64> = self.requester.claims.keys().copied().collect();
         for id in ids {
             self.emit(Out::FenceAck(wire::FenceAck {
@@ -2009,5 +2140,686 @@ mod tests {
             ],
         );
         assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+    }
+
+    #[test]
+    fn expected_records_rejects_zero_page_tokens_overflow_and_u32_truncation() {
+        let k1 = PrefixKey {
+            consumed_tokens: 128,
+            digest: [1; 16],
+        };
+        let nodes = vec![plan::ChainNode {
+            key: k1,
+            tail_pages: 2,
+        }];
+        let make_part = |begin_tokens: u64, end: PrefixKey, pages: usize, row: bool| {
+            let mut p = single_part().part.part;
+            p.begin_tokens = begin_tokens;
+            p.end = end;
+            p.chain = vec![end];
+            p.pages = pages;
+            p.row = row;
+            p
+        };
+        let part = make_part(0, k1, 2, true);
+        // Zero page_tokens must return None without panicking.
+        assert!(expected_records(0, &part, &nodes).is_none());
+        assert_eq!(
+            expected_records(64, &part, &nodes),
+            Some(vec![ExpectedRecord {
+                key: k1,
+                first_page: 0,
+                pages: 2,
+                row: true,
+            }])
+        );
+
+        // first_page exceeding u32::MAX must return None rather than truncating.
+        let huge_end = PrefixKey {
+            consumed_tokens: u64::from(u32::MAX) + 10,
+            digest: [2; 16],
+        };
+        let huge_nodes = vec![plan::ChainNode {
+            key: huge_end,
+            tail_pages: (u32::MAX as usize) + 5,
+        }];
+        let huge_offset_part = make_part(u64::from(u32::MAX) + 8, huge_end, 2, false);
+        assert!(expected_records(1, &huge_offset_part, &huge_nodes).is_none());
+
+        // pages exceeding u32::MAX must return None rather than truncating.
+        let huge_pages_part = make_part(5, huge_end, (u32::MAX as usize) + 5, false);
+        assert!(expected_records(1, &huge_pages_part, &huge_nodes).is_none());
+    }
+
+    #[test]
+    fn zero_claim_slots_bad_page_tokens_and_claim_id_exhaustion_fail_closed() {
+        use super::super::super::shared::Command;
+
+        // Zero claim_slots disables requester admission instead of allowing unlimited claims.
+        let mut rig = Rig::new();
+        rig.open();
+        let mut st = (*rig.engine.st).clone();
+        st.claim_slots = 0;
+        rig.engine.st = std::sync::Arc::new(st);
+        assert!(!rig.engine.claim_room());
+        let out = rig.command(Command::Fetch(single_part()));
+        assert!(out.is_empty());
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.as_ref().unwrap_err().contains("no claim slots"));
+
+        // Zero or mismatched page_tokens are rejected before expected_records().
+        let mut rig = Rig::new();
+        rig.open();
+        for bad_tokens in [0u64, 128u64] {
+            let mut fetch = single_part();
+            fetch.page_tokens = bad_tokens;
+            let out = rig.command(Command::Fetch(fetch));
+            assert!(out.is_empty());
+            let events = fetched(&rig.events());
+            assert_eq!(events.len(), 1);
+            assert!(events[0].1.as_ref().unwrap_err().contains("page tokens"));
+        }
+
+        // Byte-size multiplication overflow fails cleanly in build_restore().
+        let mut rig = Rig::new();
+        rig.open();
+        let mut st = (*rig.engine.st).clone();
+        st.scope.geometry.page_record_bytes = u64::MAX / 2;
+        rig.engine.st = std::sync::Arc::new(st);
+        let out = rig.command(Command::Fetch(single_part()));
+        assert!(out.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.as_ref().unwrap_err().contains("overflows"));
+
+        // Exhausted next_claim fails restore cleanly without wrapping to 0.
+        let mut rig = Rig::new();
+        rig.open();
+        rig.engine.requester.next_claim = u64::MAX;
+        let out = rig.command(Command::Fetch(single_part()));
+        assert!(out.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.as_ref().unwrap_err().contains("exhausted"));
+    }
+
+    #[test]
+    fn failed_claim_waits_for_peer_drain_before_sending_copy_result() {
+        use super::super::super::shared::Command;
+
+        let mut rig = Rig::new();
+        rig.open();
+        let fetch = single_part();
+        let out = rig.command(Command::Fetch(fetch.clone()));
+        let claim = out
+            .iter()
+            .find_map(|m| match &m.m {
+                Some(Out::Claim(c)) => Some(c.claim_id),
+                _ => None,
+            })
+            .unwrap();
+        rig.send(In::ClaimGranted(wire::ClaimGranted {
+            claim_id: claim,
+            records: records(&fetch),
+            total_pages: fetch.part.part.pages as u64,
+            row: fetch.part.part.row,
+            retained: true,
+            window_credits: 2,
+            ..Default::default()
+        }));
+        rig.engine
+            .requester
+            .claims
+            .get_mut(&claim)
+            .unwrap()
+            .peers
+            .push(PeerPart {
+                rank: 1,
+                xfer: 7,
+                shared: true,
+                done: None,
+                done_at: None,
+                excluded_wait: Duration::ZERO,
+                quarantined: false,
+                cancelled: false,
+            });
+        // Trigger a local failure before the peer has drained.
+        rig.engine.fail_restore(
+            fetch.id,
+            Some(claim),
+            Error::new("local failure"),
+            wire::CopyOutcome::CopyChecksum,
+        );
+        let out = rig.engine.take_out();
+        assert!(
+            !out.iter().any(|m| matches!(m.m, Some(Out::CopyResult(_)))),
+            "failure verdict must not be sent while peer copies are still undrained"
+        );
+        // Once the peer drains, CopyResult is sent with the recorded failure outcome.
+        rig.engine
+            .on_peer_done(claim, 1, Ok(()), false, Duration::ZERO);
+        let out = rig.engine.take_out();
+        let results: Vec<_> = out
+            .iter()
+            .filter_map(|m| match &m.m {
+                Some(Out::CopyResult(r)) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].claim_id, claim);
+        assert_eq!(results[0].outcome, wire::CopyOutcome::CopyChecksum as i32);
+    }
+
+    #[test]
+    fn ungranted_claim_owes_drained_fence_on_loss_and_quarantine_never_attests_drained() {
+        use super::super::super::shared::Command;
+
+        // 1. Session loss before ClaimGranted arrives conservatively owes FenceAck(Drained).
+        let mut rig = Rig::new();
+        rig.open();
+        let out = rig.command(Command::Fetch(single_part()));
+        let claim = out
+            .iter()
+            .find_map(|m| match &m.m {
+                Some(Out::Claim(c)) => Some(c.claim_id),
+                _ => None,
+            })
+            .unwrap();
+        rig.engine.session_lost(rig.now);
+        assert!(rig.engine.quiet());
+        let out = rig.open_session(Some(rig.regions.clone()));
+        let acks: Vec<_> = out
+            .iter()
+            .filter_map(|m| match &m.m {
+                Some(Out::FenceAck(a)) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks.len(), 1);
+        assert_eq!(
+            acks[0].subject,
+            Some(wire::fence_ack::Subject::ClaimId(claim))
+        );
+        assert_eq!(acks[0].outcome, wire::FenceOutcome::Drained as i32);
+
+        // 2. While quarantined, a delayed terminal for an unknown claim must not attest Drained.
+        let mut rig = Rig::new();
+        rig.open();
+        rig.engine.quarantine();
+        let _ = rig.engine.take_out();
+        rig.engine.on_claim_terminal(wire::ClaimTerminal {
+            claim_id: 999,
+            state: wire::ClaimState::Failed as i32,
+            reason: wire::ClaimReason::Deadline as i32,
+            fence_required: true,
+        });
+        let out = rig.engine.take_out();
+        let acks: Vec<_> = out
+            .iter()
+            .filter_map(|m| match &m.m {
+                Some(Out::FenceAck(a)) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].outcome, wire::FenceOutcome::Quarantined as i32);
+    }
+
+    #[test]
+    fn waiting_restores_fail_immediately_on_close_and_quarantine() {
+        use super::super::super::shared::Command;
+
+        // 1. begin_close fails queued waiting restores immediately.
+        let mut rig = Rig::new();
+        rig.open();
+        for id in 1..=3u64 {
+            let mut fetch = single_part();
+            fetch.id = id;
+            let _ = rig.command(Command::Fetch(fetch));
+        }
+        assert_eq!(rig.engine.requester.waiting.len(), 1);
+        rig.engine.begin_close(rig.now);
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        let waiting_err = events
+            .iter()
+            .find(|(id, _)| *id == 3)
+            .expect("waiting restore must fail on close");
+        assert!(waiting_err.1.as_ref().unwrap_err().contains("closing"));
+
+        // 2. quarantine fails queued waiting restores (which started no copies) while leaving
+        //    in-flight restores unreported.
+        let mut rig = Rig::new();
+        rig.open();
+        for id in 1..=3u64 {
+            let mut fetch = single_part();
+            fetch.id = id;
+            let _ = rig.command(Command::Fetch(fetch));
+        }
+        assert_eq!(rig.engine.requester.waiting.len(), 1);
+        rig.engine.quarantine();
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 3);
+        assert!(events[0].1.as_ref().unwrap_err().contains("quarantined"));
+    }
+
+    #[test]
+    fn window_validation_checks_transport_mode_releases_immediately_and_rejects_bad_rank_sums() {
+        use std::sync::Arc;
+
+        use super::super::super::{rank::memory_links, shared::Command, slice::SliceLayout};
+        use super::super::ranks::{Identity as RankIdentity, Ranks};
+
+        let start_granted = |rig: &mut Rig| -> (PoolFetch, u64) {
+            let fetch = single_part();
+            let out = rig.command(Command::Fetch(fetch.clone()));
+            let claim = out
+                .iter()
+                .find_map(|m| match &m.m {
+                    Some(Out::Claim(c)) => Some(c.claim_id),
+                    _ => None,
+                })
+                .unwrap();
+            rig.send(In::ClaimGranted(wire::ClaimGranted {
+                claim_id: claim,
+                records: records(&fetch),
+                total_pages: fetch.part.part.pages as u64,
+                row: fetch.part.part.row,
+                retained: true,
+                window_credits: 2,
+                ..Default::default()
+            }));
+            (fetch, claim)
+        };
+
+        let make_spec = |rig: &Rig, region: i32, offset: u64| {
+            let (page_bytes, _) = rig.engine.window_shape(false);
+            wire::WindowSpec {
+                index: 0,
+                region,
+                offset,
+                length: page_bytes,
+                record: 0,
+                first_page: 0,
+                page_count: 1,
+                row: false,
+                packed: None,
+            }
+        };
+
+        // 1. Transport mismatch: via_channel claim rejects control-stream WindowReady.
+        let mut rig = Rig::new();
+        rig.open();
+        let (_, claim) = start_granted(&mut rig);
+        rig.engine
+            .requester
+            .claims
+            .get_mut(&claim)
+            .unwrap()
+            .via_channel = true;
+        let spec = make_spec(&rig, wire::Region::Staging as i32, 0);
+        rig.engine.on_window_ready(wire::WindowReady {
+            claim_id: claim,
+            window: Some(spec),
+            page_xxh3: vec![0],
+            row_xxh3: 0,
+            has_row: false,
+            rank_sums: Vec::new(),
+        });
+        assert!(rig.engine.requester.claims[&claim].windows.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("window transport")
+        );
+
+        // 2. Immediate WindowReleased on unknown region, out-of-bounds window, and bad sum shape.
+        for (region, offset, page_xxh3, has_row) in [
+            (wire::Region::Unspecified as i32, 0u64, vec![0u64], false),
+            (wire::Region::Staging as i32, 1 << 21, vec![0u64], false),
+            (wire::Region::Staging as i32, 0u64, vec![], false),
+        ] {
+            let mut rig = Rig::new();
+            rig.open();
+            let (_, claim) = start_granted(&mut rig);
+            let spec = make_spec(&rig, region, offset);
+            rig.engine.on_window_ready(wire::WindowReady {
+                claim_id: claim,
+                window: Some(spec),
+                page_xxh3,
+                row_xxh3: 0,
+                has_row,
+                rank_sums: Vec::new(),
+            });
+            let out = rig.engine.take_out();
+            assert!(
+                out.iter()
+                    .any(|m| matches!(m.m, Some(Out::WindowReleased(_)))),
+                "undispatched invalid window must be released immediately"
+            );
+            assert!(rig.copier.lock().unwrap().submitted.is_empty());
+        }
+
+        // 3. Multi-process missing peer checksum releases immediately with zero copier jobs.
+        let mut rig = Rig::new();
+        rig.open();
+        let (_, claim) = start_granted(&mut rig);
+        rig.engine
+            .requester
+            .claims
+            .get_mut(&claim)
+            .unwrap()
+            .peers
+            .push(PeerPart {
+                rank: 1,
+                xfer: 11,
+                shared: true,
+                done: None,
+                done_at: None,
+                excluded_wait: Duration::ZERO,
+                quarantined: false,
+                cancelled: false,
+            });
+        let spec = make_spec(&rig, wire::Region::Staging as i32, 0);
+        let sums = rig.engine.window_sums(spec.clone(), false).unwrap();
+        rig.engine.on_window_ready(wire::WindowReady {
+            claim_id: claim,
+            window: Some(spec),
+            page_xxh3: sums.pages,
+            row_xxh3: 0,
+            has_row: false,
+            rank_sums: Vec::new(),
+        });
+        let out = rig.engine.take_out();
+        assert!(
+            out.iter()
+                .any(|m| matches!(m.m, Some(Out::WindowReleased(_)))),
+            "window with missing peer sums must be released immediately"
+        );
+        assert!(rig.copier.lock().unwrap().submitted.is_empty());
+        assert!(rig.engine.pending.is_empty());
+        assert_eq!(
+            rig.engine.next_job, 0,
+            "missing peer checksums must reject before queueing any copier job"
+        );
+
+        // 3b. Truncated claim.pages rejects out-of-range destination pages without panicking
+        //     and releases the window immediately.
+        let mut rig = Rig::new();
+        rig.open();
+        let (_, claim) = start_granted(&mut rig);
+        rig.engine
+            .requester
+            .claims
+            .get_mut(&claim)
+            .unwrap()
+            .pages
+            .clear();
+        let spec = make_spec(&rig, wire::Region::Staging as i32, 0);
+        rig.engine.on_window_ready(wire::WindowReady {
+            claim_id: claim,
+            window: Some(spec),
+            page_xxh3: vec![0],
+            row_xxh3: 0,
+            has_row: false,
+            rank_sums: Vec::new(),
+        });
+        let out = rig.engine.take_out();
+        assert!(
+            out.iter()
+                .any(|m| matches!(m.m, Some(Out::WindowReleased(_)))),
+            "out-of-range destination page window must be released immediately"
+        );
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("destination pages out of range")
+        );
+
+        // 3c. Multi-page raw window computes host addresses using base + i * stride.
+        let mut rig = Rig::new();
+        rig.open();
+        let (_, claim) = start_granted(&mut rig);
+        let (page_bytes, _) = rig.engine.window_shape(false);
+        let two_page_spec = wire::WindowSpec {
+            index: 0,
+            region: wire::Region::Staging as i32,
+            offset: 0,
+            length: page_bytes * 2,
+            record: 0,
+            first_page: 0,
+            page_count: 2,
+            row: false,
+            packed: None,
+        };
+        let two_sums = rig
+            .engine
+            .window_sums(two_page_spec.clone(), false)
+            .unwrap();
+        let base = rig.regions.staging.address(0, page_bytes * 2).unwrap();
+        rig.engine.on_window_ready(wire::WindowReady {
+            claim_id: claim,
+            window: Some(two_page_spec),
+            page_xxh3: two_sums.pages,
+            row_xxh3: 0,
+            has_row: false,
+            rank_sums: Vec::new(),
+        });
+        rig.engine.pump(rig.now);
+        let submitted = rig.copier.lock().unwrap().submitted.clone();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].pages[0].1, base);
+        assert_eq!(submitted[0].pages[1].1, base + page_bytes as usize);
+
+        // 3d. Packed window increments claim.jobs_outstanding by the queued job count.
+        let mut rig = Rig::new();
+        rig.open();
+        let (_, claim) = start_granted(&mut rig);
+        let (page_bytes, _) = rig.engine.window_shape(false);
+        let packed_offer = crate::shared::packed::literal_offer(0, page_bytes, 0, &[0u64], None);
+        let packed_units = packed_offer.units.clone();
+        let rank_sizes = vec![crate::record::RankSizes {
+            planes: rig.engine.st.scope.geometry.ranks[0].plane_bytes.clone(),
+            row_bytes: rig.engine.st.scope.geometry.ranks[0].row_bytes,
+        }];
+        let packed_layout =
+            crate::shared::packed::Layout::new(packed_offer, &rank_sizes, 0, 1).unwrap();
+        let packed_expected = vec![ExpectedRecord {
+            key: PrefixKey {
+                consumed_tokens: 64,
+                digest: [5; 16],
+            },
+            first_page: 0,
+            pages: 1,
+            row: false,
+        }];
+        {
+            let c = rig.engine.requester.claims.get_mut(&claim).unwrap();
+            c.coverage = Coverage::new(packed_expected);
+            c.coverage.set_packed_layout(0, packed_layout);
+        }
+        let packed_spec = wire::WindowSpec {
+            index: 0,
+            region: wire::Region::Staging as i32,
+            offset: 0,
+            length: page_bytes,
+            record: 0,
+            first_page: 0,
+            page_count: 1,
+            row: false,
+            packed: Some(wire::PackedWindow {
+                units: packed_units,
+            }),
+        };
+        rig.engine.on_window_ready(wire::WindowReady {
+            claim_id: claim,
+            window: Some(packed_spec),
+            page_xxh3: Vec::new(),
+            row_xxh3: 0,
+            has_row: false,
+            rank_sums: Vec::new(),
+        });
+        assert_eq!(rig.engine.requester.claims[&claim].jobs_outstanding, 1);
+
+        // 4. Multi-process raw row-only window missing rank 0 sums or carrying duplicate rank
+        //    entries must fail and release immediately rather than matching top-level row fields.
+        let mut rig = Rig::new();
+        rig.open();
+        let mut st = (*rig.engine.st).clone();
+        st.scope
+            .geometry
+            .ranks
+            .push(st.scope.geometry.ranks[0].clone());
+        st.scope.geometry.page_record_bytes *= 2;
+        st.scope.geometry.row_record_bytes *= 2;
+        let (link0, _link1) = memory_links();
+        let layout = Arc::new(SliceLayout::new(&st.scope.geometry).unwrap());
+        let mut ranks = Ranks::new(
+            vec![link0],
+            layout,
+            RankIdentity {
+                secret: [9; 32],
+                nonce: [2; 16],
+                fingerprint: st.scope.layout_fingerprint,
+                gpus: vec![[5; 16], [6; 16]],
+            },
+        )
+        .unwrap();
+        ranks.bind([7; 16]);
+        rig.engine.st = Arc::new(st);
+        rig.engine.set_ranks(ranks);
+
+        // Build a row-only claim directly to test missing rank-0 sums on a row-only window.
+        let key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [4; 16],
+        };
+        let row_only_expected = vec![ExpectedRecord {
+            key,
+            first_page: 1,
+            pages: 0,
+            row: true,
+        }];
+        let (_, row_bytes) = rig.engine.window_shape(false);
+        let row_spec = wire::WindowSpec {
+            index: 0,
+            region: wire::Region::Staging as i32,
+            offset: 0,
+            length: row_bytes,
+            record: 0,
+            first_page: 1,
+            page_count: 0,
+            row: true,
+            packed: None,
+        };
+        let row_sum = rig
+            .engine
+            .window_sums(row_spec.clone(), false)
+            .unwrap()
+            .row
+            .unwrap();
+
+        for (case_id, rank_sums, expect_err) in [
+            (
+                100u64,
+                vec![wire::RankSums {
+                    rank: 1,
+                    page_xxh3: Vec::new(),
+                    row_xxh3: row_sum,
+                    has_row: true,
+                }],
+                "no checksums for rank 0",
+            ),
+            (
+                101u64,
+                vec![
+                    wire::RankSums {
+                        rank: 0,
+                        page_xxh3: Vec::new(),
+                        row_xxh3: row_sum,
+                        has_row: true,
+                    },
+                    wire::RankSums {
+                        rank: 0,
+                        page_xxh3: Vec::new(),
+                        row_xxh3: row_sum,
+                        has_row: true,
+                    },
+                ],
+                "duplicate rank checksums",
+            ),
+        ] {
+            rig.engine.requester.restores.insert(
+                case_id,
+                Restore {
+                    fetch: single_part().part,
+                    expected: row_only_expected.clone(),
+                    claim: Some(case_id),
+                    deadline: rig.now + RESTORE_DEADLINE,
+                    failure: None,
+                    bytes: row_bytes,
+                    queue_wait: Duration::ZERO,
+                    retry: None,
+                },
+            );
+            rig.engine.requester.claims.insert(
+                case_id,
+                Claim {
+                    restore: case_id,
+                    peers: Vec::new(),
+                    total_pages: 0,
+                    wants_row: true,
+                    pages: Vec::new(),
+                    slot: Some(StateSlotId(0)),
+                    granted: true,
+                    released: false,
+                    terminal: None,
+                    coverage: Coverage::new(row_only_expected.clone()),
+                    windows: BTreeMap::new(),
+                    jobs_outstanding: 0,
+                    bad: None,
+                    verdict_sent: false,
+                    fence_sent: false,
+                    via_channel: false,
+                    channel: None,
+                    channel_open: false,
+                    ended: false,
+                    copier_wait: crate::copier::CopierWaitTracker::default(),
+                    started: Some(rig.now),
+                    local_done_at: None,
+                    collective_window_wall: WallUnion::default(),
+                },
+            );
+            rig.engine.on_window_ready(wire::WindowReady {
+                claim_id: case_id,
+                window: Some(row_spec.clone()),
+                page_xxh3: Vec::new(),
+                row_xxh3: row_sum,
+                has_row: true,
+                rank_sums,
+            });
+            let out = rig.engine.take_out();
+            assert!(
+                out.iter()
+                    .any(|m| matches!(m.m, Some(Out::WindowReleased(w)) if w.claim_id == case_id)),
+                "invalid multi-process window must be released immediately"
+            );
+            let events = fetched(&rig.events());
+            assert_eq!(events.len(), 1);
+            assert!(events[0].1.as_ref().unwrap_err().contains(expect_err));
+        }
     }
 }
