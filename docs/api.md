@@ -590,8 +590,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
   object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
   unclosed args, strict calls, and limit/stop-truncated calls never recover.
-  Literal outer closers inside non-JSON values stay argument text under the
-  `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
+  Literal outer closers inside open non-JSON values stay argument text under
+  the `1 MiB` bound. Closed non-strict GLM calls can preserve a literal
+  `</arg_value>` before a later value closer. A complete next key and value
+  opener starts another argument, and `</tool_call>` after a value closer
+  can end the call even if those tags were meant as text.
+  A closed non-strict GLM `<tool_call>...</tool_call>` with malformed argument
+  tags becomes assistant content only for unconstrained output. Strict calls
+  and requests constrained by `response_format`, `text.format`,
+  `output_config.format`, or a Lark grammar fail closed instead. Schema errors
+  and malformed calls at natural EOS never fall back to content.
+  Qwen strips one leading/trailing wrapping newline from
   parameter values; MiMo keeps values verbatim. XTML retains the original text
   of a typed argument (`number`, `boolean`, `object`, `array`, or `null`) that
   is not valid JSON as a string, while rejecting unknown `type` attributes,
