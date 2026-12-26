@@ -5431,6 +5431,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                     total_steps: 2,
                     seed,
                     core_parameters: BTreeMap::new(),
+                    partial_images: 0,
                 }])
                 .unwrap();
             rt.block_on(async {
