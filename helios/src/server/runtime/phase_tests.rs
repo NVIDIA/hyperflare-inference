@@ -663,6 +663,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
                 tools: vec![],
             },
             control_tokens: vec![(close, close_text.into())],
+            structured_allows_tools: false,
         }),
     }
 }
@@ -1016,6 +1017,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                     (text_tok, "<|content_text|>".into()),
                     (end_tok, "<|end_message|>".into()),
                 ],
+                structured_allows_tools: false,
             }),
         }
     };
@@ -10125,6 +10127,7 @@ fn reasoning_output_config(
             start,
             tools: vec![],
         },
+        structured_allows_tools: false,
     }
 }
 

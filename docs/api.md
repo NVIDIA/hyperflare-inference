@@ -624,7 +624,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   named calls during generation even for non-strict tools. Non-strict arguments
   still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
   reasoning and whitespace may precede a forced call, but prose and EOS cannot.
-  In `"auto"` mode, prose may introduce a call unless an answer format is set.
+  In `"auto"` mode, prose may introduce a call unless a JSON answer constraint
+  (`json_object` or `json_schema`) is set; Lark answer grammars on
+  `DELIMITED_ARGS_JSON` allow grammar-valid prose before a call as well as
+  tool-only and answer-only turns.
   A forced choice alone does not add a grammar for assistant continuations,
   custom token stops, `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content`
   or `OutputStart::ToolBody`), or Lark answers on Qwen/ChatML and GLM.

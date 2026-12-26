@@ -422,6 +422,20 @@ fn prepare_inference_inner(
                     .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
             });
         }
+        // JSON answers (and Lark answers without active tools or on other syntaxes) are terminal
+        // once answer text begins, so `structured` locks the parser into verbatim mode. On
+        // `DELIMITED_ARGS_JSON` with active tools, a Lark answer grammar may precede tool calls,
+        // so keep `structured` true (preserving reasoning tags verbatim once prose starts) while
+        // allowing registered `[TOOL_CALLS]` tokens to open tool parsing after prose.
+        if matches!(opts.constraint, Some(Constraint::Lark(_)))
+            && allows_any_tools
+            && !out.content.tools.is_empty()
+            && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+                *kind == crate::model::contract::ToolParserKind::DelimitedArgsJson
+            })
+        {
+            out.structured_allows_tools = true;
+        }
     }
     let has_active_strict_tool = allows_any_tools
         && request
