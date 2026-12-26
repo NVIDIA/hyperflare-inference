@@ -490,9 +490,10 @@ contiguous VMA before CUDA registration.
   restore). Recovery uses file `mtime`, so reused un-rewritten disk records may
   expire up to one `max-age` early after restart, and enabling expiry on
   existing files can expire them on the first sweep. At most once per minute,
-  model poll walks from the oldest entry, dropping up to 64 expired unpinned
-  leaves directly (never cascading them down) and pruning childless page-only
-  ancestors.
+  model poll selects up to 64 expired unpinned leaves, oldest first. Disk
+  unlinks for these leaves and their childless page-only ancestors share the
+  32 in-flight maintenance slots with eviction and row thinning. Remaining
+  unlinks wait for slots to free up.
 
 ### 2.7 Scheduler integration
 
@@ -782,7 +783,11 @@ replacement size charge until reclaimed); if all ranks fail before replacing,
 the prior record remains readable.
 
 Per-connection writer threads keep the worker nonblocking (full queues fail
-jobs). Any peer disconnect or job timeout during an outstanding job
+jobs). `DiskStore` caps in-flight maintenance truncates and unlinks at
+`shard::BACKLOG / 2` (`32` of `64` frames), deferring further row thinning,
+serving-time eviction, expiry, and retirement unlinks until queued maintenance
+completes so store and fetch traffic retain headroom in each peer's writer
+queue. Any peer disconnect or job timeout during an outstanding job
 **fail-stops** the transport and worker without reporting job failure,
 preventing in-use GPU IDs on peers from returning to free lists.
 
