@@ -4439,7 +4439,7 @@ SOURCE: /[\s\S]+/
             let text = frontend.decode(&[id], false).unwrap();
             for piece in [Input::Token(id), Input::Text(&text)] {
                 for frame in encoder.apply(0, parser.push(piece).unwrap()).unwrap() {
-                    let delta = &frame.data["choices"][0]["delta"];
+                    let delta = &frame.data.to_value()["choices"][0]["delta"];
                     if let Some(chunk) = delta["tool_calls"][0]["function"]["arguments"].as_str() {
                         arguments.push_str(chunk);
                     }
