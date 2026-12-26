@@ -32,14 +32,15 @@ def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _exact(connection, length):
-    data = bytearray()
-    while len(data) < length:
-        block = connection.recv(min(length - len(data), BLOCK_BYTES))
-        if not block:
+def _exact(connection, length, *, owned_buffer=False):
+    data = bytearray(length)
+    rest = memoryview(data)
+    while rest:
+        count = connection.recv_into(rest)
+        if not count:
             raise ConnectionError("checkpoint source disconnected")
-        data.extend(block)
-    return bytes(data)
+        rest = rest[count:]
+    return data if owned_buffer else bytes(data)
 
 
 def _packet(connection, data):
@@ -74,16 +75,26 @@ class Channel:
         self.send_role, self.receive_role = (b"root", b"peer") if server else (b"peer", b"root")
         self.sent = self.received = 0
 
+    def _signature(self, role, header, payload):
+        # Payloads can occupy a full transfer block. Hash the same wire bytes
+        # without allocating a second block for the header and payload.
+        mac = hmac.new(self.key, role + header, "sha256")
+        mac.update(payload)
+        return mac.digest()
+
     def send(self, kind, payload=b"", **fields):
         header = _json(dict(kind=kind, sequence=self.sent, bytes=len(payload), **fields))
         if len(header) > 65536 or len(payload) > BLOCK_BYTES:
             raise ValueError("checkpoint message exceeds its bounded capacity")
-        signature = hmac.digest(self.key, self.send_role + header + payload, "sha256")
+        signature = self._signature(self.send_role, header, payload)
         _packet(self.connection, header)
-        self.connection.sendall(payload + signature)
+        if payload:
+            self.connection.sendall(payload, getattr(socket, "MSG_MORE", 0))
+        self.connection.sendall(signature)
         self.sent += 1
 
     def receive(self, expected=None):
+        """Return the header and bytes, or an owned bytearray for expected data frames."""
         header = _receive(self.connection)
         if len(header) > 65536:
             raise ValueError("checkpoint message header exceeds capacity")
@@ -91,8 +102,10 @@ class Channel:
         length = message.get("bytes")
         if type(length) is not int or not 0 <= length <= BLOCK_BYTES:
             raise ValueError("invalid checkpoint payload length")
-        payload, signature = _exact(self.connection, length), _exact(self.connection, 32)
-        actual = hmac.digest(self.key, self.receive_role + header + payload, "sha256")
+        # The reader owns each data buffer through the synchronous destination copy.
+        payload = _exact(self.connection, length, owned_buffer=expected == "data")
+        signature = _exact(self.connection, 32)
+        actual = self._signature(self.receive_role, header, payload)
         if not hmac.compare_digest(signature, actual):
             raise ValueError("checkpoint message authentication failed")
         if message.get("sequence") != self.received:
@@ -246,7 +259,10 @@ class RootSource:
         if len(raw) != extent:
             raise ConnectionError("checkpoint source read was truncated")
         held.validate()
-        result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
+        if rows == 1 or width == stride:
+            result = raw
+        else:
+            result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
         release_read_pages(held.descriptor, offset, extent)
         return result
 
@@ -437,6 +453,7 @@ class RemoteSource:
         return Path(path).resolve().relative_to(self.snapshot).as_posix()
 
     def read(self, name, offset, width, rows=1, stride=0):
+        """Return the requested rows as an independently owned bytearray."""
         if self.finished:
             raise RuntimeError("checkpoint reader has already drained")
         entry = self.files[relative_name(name)]
@@ -543,5 +560,5 @@ def read_small_tensor(manifest, name, *, limit):
         raise ValueError("remote scalar exceeds its declared read budget")
     if not tensor.nbytes:
         return torch.empty(tensor.shape, dtype=tensor_dtype(tensor.dtype), device="cpu")
-    content = bytearray(source.read(source.name(manifest.snapshot / tensor.shard), tensor.offset, tensor.nbytes))
+    content = source.read(source.name(manifest.snapshot / tensor.shard), tensor.offset, tensor.nbytes)
     return torch.frombuffer(content, dtype=tensor_dtype(tensor.dtype)).reshape(tensor.shape)
