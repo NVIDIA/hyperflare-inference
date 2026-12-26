@@ -14,6 +14,7 @@
 //! hardware-hairpin pacing.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::mem::MaybeUninit;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,10 +30,10 @@ use super::abi::{
     RING_CHUNK_BYTES, RING_COMPLETION, RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE,
     ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS,
     ROCE_MAX_LANES, ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS,
-    ROCE_SEND_DEPTH, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS, ROCE_WFE_IDLE_PARKS, RingDescriptor,
-    RingMailbox, RoceBlob, RoceSeqAbi, credit_phases, kind_1hop, kind_phases, rail_stripe_packs,
-    ring_ack_offset, ring_bytes, ring_dir_shard_bounds, ring_inbox_offset, ring_outgoing_offset,
-    ring_slot, roce_layout_for_abi, shard_start,
+    ROCE_SEND_DEPTH, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS, ROCE_WFE_IDLE_PARKS,
+    ROCE_WFE_SPIN_BEFORE_PARK, RingDescriptor, RingMailbox, RoceBlob, RoceSeqAbi, credit_phases,
+    kind_1hop, kind_phases, rail_stripe_packs, ring_ack_offset, ring_bytes, ring_dir_shard_bounds,
+    ring_inbox_offset, ring_outgoing_offset, ring_slot, roce_layout_for_abi, shard_start,
 };
 use super::verbs::{
     IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_REMOTE_WRITE, IBV_WC_SUCCESS, LiveVerbs, QpConnectParams,
@@ -196,6 +197,8 @@ struct HcaState<B: VerbsBackend> {
     gid: [u8; 16],
     max_inline: u32,
     gid_index: u8,
+    writes_completed: u64,
+    bytes_posted: u64,
 }
 
 struct ProxyCore<B: VerbsBackend> {
@@ -252,6 +255,11 @@ struct ProxyCore<B: VerbsBackend> {
     relay_to: [i8; ROCE_MAX_PEERS],
     hairpin_pacing: bool,
     hairpin_peer: [bool; ROCE_MAX_PEERS],
+    ops_posted: u64,
+    writes_completed: u64,
+    ring_forwarded: u64,
+    relay_forwarded: u64,
+    counters_dirty: bool,
     #[cfg(test)]
     idle_probe: Option<Arc<IdleProbe>>,
 }
@@ -453,12 +461,16 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn load_region_flag(&self, byte_offset: u64) -> u64 {
         match self.seq_abi {
             RoceSeqAbi::V14U32 => {
-                debug_assert!(byte_offset % 4 == 0 && (byte_offset as usize) + 4 <= self.region_bytes);
+                debug_assert!(
+                    byte_offset % 4 == 0 && (byte_offset as usize) + 4 <= self.region_bytes
+                );
                 unsafe { &*(self.region.add(byte_offset as usize) as *const AtomicU32) }
                     .load(Ordering::Acquire) as u64
             }
             RoceSeqAbi::V15U64 => {
-                debug_assert!(byte_offset % 8 == 0 && (byte_offset as usize) + 8 <= self.region_bytes);
+                debug_assert!(
+                    byte_offset % 8 == 0 && (byte_offset as usize) + 8 <= self.region_bytes
+                );
                 unsafe { &*(self.region.add(byte_offset as usize) as *const AtomicU64) }
                     .load(Ordering::Acquire)
             }
@@ -548,16 +560,56 @@ impl<B: VerbsBackend> ProxyCore<B> {
         self.status.set_error(msg);
     }
 
+    /// Batch-publish thread-local counter updates into `SharedStatus`.
+    /// Callers rely on the surrounding `last_seq` / `CTRL_PIPE_DONE` / `failed` Release store
+    /// (or thread join) to establish happens-before for post-op and post-failure snapshots;
+    /// during idle or stalled waits, individual counters are published as eventually consistent
+    /// Relaxed stores.
+    #[inline]
+    fn publish_stats(&mut self) {
+        if !self.counters_dirty {
+            return;
+        }
+        self.counters_dirty = false;
+        for (h, hca) in self.hcas.iter().enumerate() {
+            self.status.hca_writes_completed[h].store(hca.writes_completed, Ordering::Relaxed);
+            self.status.hca_bytes_posted[h].store(hca.bytes_posted, Ordering::Relaxed);
+        }
+        self.status
+            .ops_posted
+            .store(self.ops_posted, Ordering::Relaxed);
+        self.status
+            .writes_completed
+            .store(self.writes_completed, Ordering::Relaxed);
+        self.status
+            .ring_forwarded
+            .store(self.ring_forwarded, Ordering::Relaxed);
+        self.status
+            .relay_forwarded
+            .store(self.relay_forwarded, Ordering::Relaxed);
+    }
+
+    /// Increment a stall-loop counter and publish batched stats every 64 stalled iterations
+    /// (skipping iteration 0 so transient back-pressure does not trigger immediate atomic stores).
+    #[inline]
+    fn publish_stats_on_stall(&mut self, stalled: &mut u64) {
+        if should_publish_on_stall(stalled) {
+            self.publish_stats();
+        }
+    }
+
     fn drain_cq(&mut self, h: usize) -> Result<(), ()> {
-        let mut wc = [WorkCompletion::default(); 32];
-        let n = match self.backend.poll_cq(self.hcas[h].cq, &mut wc) {
-            Ok(n) => n,
+        let mut wc = [MaybeUninit::<WorkCompletion>::uninit(); 32];
+        let items = match self.backend.poll_cq(self.hcas[h].cq, &mut wc) {
+            Ok([]) => return Ok(()),
+            Ok(items) => items,
             Err(code) => {
                 self.set_errno_err("ibv_poll_cq", code);
                 return Err(());
             }
         };
-        for item in &wc[..n] {
+        let mut completed = 0u64;
+        for item in items {
             let relayed = (item.wr_id & RING_COMPLETION) != 0;
             let src = ((item.wr_id >> 16) & 255) as usize;
             let slot = ((item.wr_id >> 8) & 255) as usize;
@@ -573,6 +625,11 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 ((item.wr_id >> 8) & 255) as usize
             };
             if item.status != IBV_WC_SUCCESS {
+                if completed != 0 {
+                    self.hcas[h].writes_completed += completed;
+                    self.writes_completed += completed;
+                    self.counters_dirty = true;
+                }
                 let status_str = self.backend.wc_status_str(item.status);
                 self.status.set_error(format!(
                     "RDMA write to rank {} failed: {} (vendor_err 0x{:x}, seq {})",
@@ -581,12 +638,17 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 return Err(());
             }
             self.hcas[h].outstanding[peer][lane] -= 1;
-            self.status.hca_writes_completed[h].fetch_add(1, Ordering::Relaxed);
-            self.status.writes_completed.fetch_add(1, Ordering::Relaxed);
-            if relayed {
-                self.ring_complete(src, rail, slot)?;
+            completed += 1;
+            if relayed && self.ring_complete(src, rail, slot).is_err() {
+                self.hcas[h].writes_completed += completed;
+                self.writes_completed += completed;
+                self.counters_dirty = true;
+                return Err(());
             }
         }
+        self.hcas[h].writes_completed += completed;
+        self.writes_completed += completed;
+        self.counters_dirty = true;
         Ok(())
     }
 
@@ -632,8 +694,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
     }
 
     fn reserve_limit(&mut self, h: usize, p: usize, lane: usize, limit: u32) -> Result<(), ()> {
+        let mut stalled = 0u64;
         while self.hcas[h].outstanding[p][lane] >= limit {
             self.drain_all()?;
+            self.publish_stats_on_stall(&mut stalled);
             if !self.status.running.load(Ordering::Relaxed) {
                 self.status.set_error(format!(
                     "RoCE proxy stopped with {} writes outstanding to rank {}",
@@ -666,7 +730,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
             inline: true,
             signaled: true,
         };
-        let qp = self.hcas[h].qp[previous][0].expect("connected neighbor QP").0;
+        let qp = self.hcas[h].qp[previous][0]
+            .expect("connected neighbor QP")
+            .0;
         if let Err(rc) = self.backend.post_rdma_write_chain(qp, &[op]) {
             self.set_errno_err("ring ack", rc);
             return Err(());
@@ -674,7 +740,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
         self.hcas[h].outstanding[previous][0] += 1;
         self.ring_seen[origin][rail][slot] = serial;
         self.ring_pending[origin][rail][slot] = 0;
-        self.status.ring_forwarded.fetch_add(1, Ordering::Relaxed);
+        self.ring_forwarded += 1;
+        self.counters_dirty = true;
         Ok(())
     }
 
@@ -752,7 +819,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return Err(());
         }
         self.hcas[h].outstanding[next][0] += 1;
-        self.status.hca_bytes_posted[h].fetch_add(out_desc.nbytes, Ordering::Relaxed);
+        self.hcas[h].bytes_posted += out_desc.nbytes;
+        self.counters_dirty = true;
         Ok(())
     }
 
@@ -761,7 +829,11 @@ impl<B: VerbsBackend> ProxyCore<B> {
         let pending = self.ring_pending[origin][rail][slot];
         if pending == 2 {
             let inflight = self.ring_inflight[origin][rail][slot];
-            if self.ring_ack_atomic(origin, rail, slot).load(Ordering::Acquire) == inflight {
+            if self
+                .ring_ack_atomic(origin, rail, slot)
+                .load(Ordering::Acquire)
+                == inflight
+            {
                 self.ring_complete(origin, rail, slot)?;
             }
             return Ok(false);
@@ -893,7 +965,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
         }
         self.ring_pending[origin][rail][slot] = 1;
         self.hcas[h].outstanding[target][0] += 1;
-        self.status.hca_bytes_posted[h].fetch_add(d.nbytes, Ordering::Relaxed);
+        self.hcas[h].bytes_posted += d.nbytes;
+        self.counters_dirty = true;
         Ok(false)
     }
 
@@ -917,7 +990,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     }
                     let box_ptr = self.ring_inbox_ptr(origin, rail, slot);
                     let serial = unsafe {
-                        let p = std::ptr::addr_of!((*box_ptr).descriptor.serial) as *const AtomicU64;
+                        let p =
+                            std::ptr::addr_of!((*box_ptr).descriptor.serial) as *const AtomicU64;
                         (*p).load(Ordering::Acquire)
                     };
                     if serial != self.ring_seen[origin][rail][slot] && serial > bound {
@@ -931,8 +1005,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         }
                         let box_ptr = self.ring_inbox_ptr(origin, rail, slot);
                         let serial = unsafe {
-                            let p =
-                                std::ptr::addr_of!((*box_ptr).descriptor.serial) as *const AtomicU64;
+                            let p = std::ptr::addr_of!((*box_ptr).descriptor.serial)
+                                as *const AtomicU64;
                             (*p).load(Ordering::Acquire)
                         };
                         if serial == self.ring_seen[origin][rail][slot] || serial > bound {
@@ -985,11 +1059,15 @@ impl<B: VerbsBackend> ProxyCore<B> {
             } else {
                 0
             };
-            while self.ring_ack_atomic(self.rank, rail, slot).load(Ordering::Acquire) != prior {
+            let mut stalled = 0u64;
+            while self
+                .ring_ack_atomic(self.rank, rail, slot)
+                .load(Ordering::Acquire)
+                != prior
+            {
                 self.drain_all()?;
-                if !self.status.running.load(Ordering::Relaxed)
-                    || self.load_ctrl_error() != 0
-                {
+                self.publish_stats_on_stall(&mut stalled);
+                if !self.status.running.load(Ordering::Relaxed) || self.load_ctrl_error() != 0 {
                     self.status.set_error(format!(
                         "ring stopped waiting for rank {target} via rank {next}"
                     ));
@@ -1116,7 +1194,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
         if !with_flag || flag_signaled {
             self.hcas[h].outstanding[p][lane] += 1;
         }
-        self.status.hca_bytes_posted[h].fetch_add(bytes as u64, Ordering::Relaxed);
+        self.hcas[h].bytes_posted += bytes as u64;
+        self.counters_dirty = true;
         Ok(())
     }
 
@@ -1182,8 +1261,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return false;
         }
         let total_packs = (nbytes / 16) as u64;
-        let per_rail_bytes =
-            ((total_packs + self.n_rail as u64 - 1) / self.n_rail as u64) * 16;
+        let per_rail_bytes = ((total_packs + self.n_rail as u64 - 1) / self.n_rail as u64) * 16;
         let hca_budget = (HAIRPIN_SEG_BYTES as u64) * (HAIRPIN_MAX_INFLIGHT_SEGS as u64);
         let mut hca_bytes = [0u64; ROCE_MAX_HCAS];
         for p in 0..self.world {
@@ -1192,7 +1270,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
             for k in 0..self.n_rail {
                 let h = self.rail_hca[p][k];
-                let existing = (self.hairpin_hca_outstanding(h) as u64) * (HAIRPIN_SEG_BYTES as u64);
+                let existing =
+                    (self.hairpin_hca_outstanding(h) as u64) * (HAIRPIN_SEG_BYTES as u64);
                 hca_bytes[h] += per_rail_bytes;
                 if existing + hca_bytes[h] > hca_budget {
                     return true;
@@ -1226,6 +1305,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             byte_offset[k] = (pack_offset as u64) * 16;
             pack_offset += sp;
         }
+        let mut stalled = 0u64;
         while remaining > 0 {
             let mut progressed = false;
             for k in 0..self.n_rail {
@@ -1268,6 +1348,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
             if !progressed {
                 self.drain_all()?;
+                self.publish_stats_on_stall(&mut stalled);
                 if self.load_ctrl_error() != 0 {
                     self.status.set_error(format!(
                         "RoCE paced write to rank {p} abandoned: kernel timed out"
@@ -1275,9 +1356,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     return Err(());
                 }
                 if !self.status.running.load(Ordering::Relaxed) {
-                    self.status.set_error(format!(
-                        "RoCE proxy stopped during paced write to rank {p}"
-                    ));
+                    self.status
+                        .set_error(format!("RoCE proxy stopped during paced write to rank {p}"));
                     return Err(());
                 }
             }
@@ -1297,8 +1377,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             self.region
                 .add((self.send_off + slot * self.slot_bytes) as usize)
         };
-        let remote_off = self.recv_off
-            + ((self.rank as u64) * (ROCE_SLOTS as u64) + slot) * self.slot_bytes;
+        let remote_off =
+            self.recv_off + ((self.rank as u64) * (ROCE_SLOTS as u64) + slot) * self.slot_bytes;
         let flag_off = self.flag_off
             + ((self.rank as u64) * (ROCE_SLOTS as u64) + slot)
                 * (self.n_rail as u64)
@@ -1345,7 +1425,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 }
             }
         }
-        self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
+        self.ops_posted += 1;
+        self.counters_dirty = true;
         self.drain_all()
     }
 
@@ -1420,8 +1501,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             self.region
                 .add((self.send_off + slot * self.slot_bytes) as usize)
         };
-        let remote_off = self.recv_off
-            + ((self.rank as u64) * (ROCE_SLOTS as u64) + slot) * self.slot_bytes;
+        let remote_off =
+            self.recv_off + ((self.rank as u64) * (ROCE_SLOTS as u64) + slot) * self.slot_bytes;
         let flag_off = self.flag_off
             + ((self.rank as u64) * (ROCE_SLOTS as u64) + slot)
                 * (self.n_rail as u64)
@@ -1436,7 +1517,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             flag_off,
             seq,
         )?;
-        self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
+        self.ops_posted += 1;
+        self.counters_dirty = true;
         Ok(())
     }
 
@@ -1542,7 +1624,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             (chunk as usize) % self.n_lane,
             RemoteRange::Tail,
         )?;
-        self.status.relay_forwarded.fetch_add(1, Ordering::Relaxed);
+        self.relay_forwarded += 1;
+        self.counters_dirty = true;
         Ok(())
     }
 
@@ -1596,7 +1679,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
     }
 
     fn pipe_op_release(&mut self, seq: u64, what: &str) -> Result<(), ()> {
-        self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
+        self.ops_posted += 1;
+        self.counters_dirty = true;
+        let mut stalled = 0u64;
         loop {
             self.drain_all()?;
             let mut pending = 0u32;
@@ -1610,6 +1695,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             if pending == 0 {
                 break;
             }
+            self.publish_stats_on_stall(&mut stalled);
             let err_seq = self.load_ctrl_error();
             if err_seq != 0 {
                 self.status.set_error(format!(
@@ -1623,6 +1709,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 return Err(());
             }
         }
+        self.publish_stats();
         self.store_ctrl_pipe_done(seq);
         Ok(())
     }
@@ -1653,8 +1740,16 @@ impl<B: VerbsBackend> ProxyCore<B> {
             ));
             return Err(());
         }
-        let mut rs = if (phases & PIPE_PHASE_RS) != 0 { 0 } else { chunks };
-        let mut ag = if (phases & PIPE_PHASE_AG) != 0 { 0 } else { chunks };
+        let mut rs = if (phases & PIPE_PHASE_RS) != 0 {
+            0
+        } else {
+            chunks
+        };
+        let mut ag = if (phases & PIPE_PHASE_AG) != 0 {
+            0
+        } else {
+            chunks
+        };
         let mut forwarded = [chunks; ROCE_MAX_PEERS];
         let mut forwarding = 0usize;
         for s in 0..self.world {
@@ -1707,6 +1802,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
+                self.publish_stats();
                 let err_seq = self.load_ctrl_error();
                 if err_seq != 0 {
                     self.status.set_error(format!(
@@ -1948,6 +2044,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
+                self.publish_stats();
                 let err_seq = self.load_ctrl_error();
                 if err_seq != 0 {
                     self.status.set_error(format!(
@@ -1995,8 +2092,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return Err(());
         }
         let slot = (seq & 1) as usize;
-        let row_off = self.varlen_recv_off
-            + ((slot * self.world + self.rank) as u64) * self.varlen_bytes;
+        let row_off =
+            self.varlen_recv_off + ((slot * self.world + self.rank) as u64) * self.varlen_bytes;
         let mut posted = 0u32;
         let mut idle = 0u64;
         while posted < chunks {
@@ -2052,6 +2149,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
+                self.publish_stats();
                 let err_seq = self.load_ctrl_error();
                 if err_seq != 0 {
                     self.status.set_error(format!(
@@ -2060,14 +2158,34 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     return Err(());
                 }
                 if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside variable-length op {seq}"));
+                    self.status.set_error(format!(
+                        "RoCE proxy stopped inside variable-length op {seq}"
+                    ));
                     return Err(());
                 }
             }
         }
-        self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
+        self.ops_posted += 1;
+        self.counters_dirty = true;
         self.drain_all()
+    }
+
+    fn fail(&mut self) {
+        self.publish_stats();
+        self.status.failed.store(true, Ordering::Release);
+    }
+
+    fn fail_with(&mut self, msg: String) {
+        self.status.set_error(msg);
+        self.fail();
+    }
+
+    fn idle_limits(&self) -> (u64, u64) {
+        #[cfg(test)]
+        if let Some(probe) = &self.idle_probe {
+            return (probe.spin_limit, probe.park_limit);
+        }
+        (ROCE_WFE_SPIN_BEFORE_PARK, ROCE_WFE_IDLE_PARKS)
     }
 
     fn run_loop(&mut self) {
@@ -2076,9 +2194,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
 
         let max_seq = self.seq_abi.max_seq();
         // Idle doorbell wait. A mesh transport (no CPU ring relay, no hardware-hairpin pacing) on
-        // a Linux aarch64 core with FEAT_WFxT and a generic timer of at least 1 kHz parks in WFET
-        // with the exclusive monitor armed on the doorbell word, at the doorbell's width, instead
-        // of polling it. The proxy parks between doorbell checks with a nominal 1 ms counter
+        // a Linux aarch64 core with FEAT_WFxT and a generic timer of at least 1 kHz polls through
+        // the hot-spin grace period, then parks in WFET with the exclusive monitor armed on the
+        // doorbell word at its width. Each park has a nominal 1 ms counter
         // deadline. A GPU doorbell store or a Linux event-stream event may end a park early. On
         // GB10 the `host_wait` GPU test observed candidate wakes with matching-width 32- and
         // 64-bit stream writes.
@@ -2087,53 +2205,48 @@ impl<B: VerbsBackend> ProxyCore<B> {
         // their pacing has not been measured with parking. `ring` and `hairpin_pacing` are fixed
         // before `start`: `enable_ring_mode` and `set_hairpin_peers` reject a started proxy.
         let wfe_slice = idle_park_slice(self.ring.is_none(), self.hairpin_pacing);
-        #[cfg(not(test))]
-        let park_limit = ROCE_WFE_IDLE_PARKS;
-        #[cfg(test)]
-        let park_limit = self.idle_probe.as_ref().map_or(ROCE_WFE_IDLE_PARKS, |p| p.park_limit);
+        let (spin_limit, park_limit) = self.idle_limits();
         let mut idle = 0u64;
         while self.status.running.load(Ordering::Relaxed) {
             let seq = self.load_ctrl_seq();
             if seq > max_seq {
-                self.status.set_error(format!(
+                self.fail_with(format!(
                     "RoCE sequence space exhausted at {seq}; recreate the transport"
                 ));
-                self.status.failed.store(true, Ordering::Release);
                 return;
             }
             if seq == self.last_seq {
-                idle += 1;
-                // Park until the long-idle nap; from then on poll and drain like the polling loop.
-                let parking = wfe_slice != 0 && idle <= park_limit;
+                idle = idle.saturating_add(1);
+                let action = idle_action_for(idle, wfe_slice, spin_limit, park_limit);
+                let parking = action == IdleAction::Park;
+                let napping = action == IdleAction::Nap;
                 if self.ring.is_some() {
                     let ring2_active =
                         self.last_kind == KIND_RING2_STEP1 || self.last_kind == KIND_RING2_STEP2;
                     if !ring2_active || (idle & 15) == 0 {
                         if self.ring_service().is_err() {
-                            self.status.failed.store(true, Ordering::Release);
+                            self.fail();
                             return;
                         }
                     }
                     if (idle & 15) == 0 && self.drain_cqs().is_err() {
-                        self.status.failed.store(true, Ordering::Release);
+                        self.fail();
                         return;
                     }
+                    self.publish_stats();
                 } else {
                     // A park lasts until a store to the doorbell, another wake event, or the 1 ms
-                    // deadline, far longer than a poll: drain every 8 parks instead of every 64
-                    // polls (CQ bound: the assertion next to ROCE_WFE_IDLE_PARKS).
-                    let drain_mask = if parking { 7 } else { 63 };
-                    if (idle & drain_mask) == 0 && self.drain_all().is_err() {
-                        self.status.failed.store(true, Ordering::Release);
-                        return;
+                    // deadline, far longer than a poll: drain on entering parking and every 8
+                    // parks thereafter instead of every 64 polls (CQ bound: the assertion next to
+                    // ROCE_WFE_IDLE_PARKS).
+                    if should_drain_non_ring_idle(idle, action, spin_limit) {
+                        if self.drain_all().is_err() {
+                            self.fail();
+                            return;
+                        }
+                        self.publish_stats();
                     }
                 }
-                // A long idle stretch naps: after the parks, or after ROCE_IDLE_SPINS polls.
-                let napping = if wfe_slice != 0 {
-                    idle > park_limit
-                } else {
-                    idle >= ROCE_IDLE_SPINS
-                };
                 #[cfg(test)]
                 if let Some(probe) = &self.idle_probe {
                     probe.observe(parking, napping, idle, &self.status.running);
@@ -2173,11 +2286,10 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle = 0;
             let mut pending = seq.wrapping_sub(self.last_seq);
             if pending > ROCE_SLOTS as u64 {
-                self.status.set_error(format!(
+                self.fail_with(format!(
                     "doorbell skipped {pending} ops (last {}, now {seq})",
                     self.last_seq
                 ));
-                self.status.failed.store(true, Ordering::Release);
                 return;
             }
             let mut s = self.last_seq + 1;
@@ -2218,16 +2330,18 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     Err(())
                 };
                 if res.is_err() {
-                    self.status.failed.store(true, Ordering::Release);
+                    self.fail();
                     return;
                 }
                 self.last_seq = s;
                 self.last_kind = kind;
+                self.publish_stats();
                 self.status.last_seq.store(s, Ordering::Release);
                 s += 1;
                 pending -= 1;
             }
         }
+        self.publish_stats();
     }
 }
 
@@ -2253,10 +2367,70 @@ pub(super) fn park_slice_for(mesh: bool, hairpin_pacing: bool, wfxt: bool, frequ
     frequency / 1000
 }
 
+/// Action taken by the proxy idle loop on a given idle iteration (`idle >= 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IdleAction {
+    Spin,
+    Park,
+    Nap,
+}
+
+/// Three-tier idle policy for `run_loop`:
+/// - When `wfe_slice != 0` (mesh transport on a FEAT_WFxT core): hot-spin for `spin_limit`
+///   doorbell polls to cover inter-collective gaps inside an active step, then park in `WFET` for
+///   `park_limit` iterations, then nap.
+/// - When `wfe_slice == 0`: hot-spin until `ROCE_IDLE_SPINS` polls, then nap.
+#[inline]
+pub(super) const fn idle_action_for(
+    idle: u64,
+    wfe_slice: u64,
+    spin_limit: u64,
+    park_limit: u64,
+) -> IdleAction {
+    if wfe_slice != 0 {
+        if idle <= spin_limit {
+            IdleAction::Spin
+        } else if idle <= spin_limit.saturating_add(park_limit) {
+            IdleAction::Park
+        } else {
+            IdleAction::Nap
+        }
+    } else if idle >= ROCE_IDLE_SPINS {
+        IdleAction::Nap
+    } else {
+        IdleAction::Spin
+    }
+}
+
+/// Increment a stall-loop counter and return true every 64th stalled iteration (skipping 0).
+#[inline]
+pub(super) fn should_publish_on_stall(stalled: &mut u64) -> bool {
+    *stalled = stalled.wrapping_add(1);
+    *stalled % 64 == 0
+}
+
+/// Non-ring CQ drain cadence for one idle iteration (`idle >= 1`).
+#[inline]
+pub(super) const fn should_drain_non_ring_idle(
+    idle: u64,
+    action: IdleAction,
+    spin_limit: u64,
+) -> bool {
+    match action {
+        IdleAction::Park => {
+            let park_iter = idle.saturating_sub(spin_limit);
+            park_iter == 1 || (park_iter & 7) == 0
+        }
+        IdleAction::Spin | IdleAction::Nap => (idle & 63) == 0,
+    }
+}
+
 /// Test-only view of one proxy's idle loop (see `tests.rs`): records what the proxy thread does next
 /// on a chosen idle iteration and holds it there until the test releases it or stops the proxy.
 #[cfg(test)]
 pub(super) struct IdleProbe {
+    /// Hot-spin grace iterations before parking; tests set a small value so transitions are quick.
+    pub spin_limit: u64,
     /// Idle parks before the nap; tests set a small value so the transition is reached quickly.
     pub park_limit: u64,
     pub hold_at: AtomicU64,
@@ -2268,8 +2442,9 @@ pub(super) struct IdleProbe {
 
 #[cfg(test)]
 impl IdleProbe {
-    pub fn new(park_limit: u64, hold_at: u64) -> Self {
+    pub fn new(spin_limit: u64, park_limit: u64, hold_at: u64) -> Self {
         Self {
+            spin_limit,
             park_limit,
             hold_at: AtomicU64::new(hold_at),
             held: AtomicBool::new(false),
@@ -2586,6 +2761,11 @@ impl<B: VerbsBackend> RoceProxy<B> {
             relay_to: [-1; ROCE_MAX_PEERS],
             hairpin_pacing: false,
             hairpin_peer: [false; ROCE_MAX_PEERS],
+            ops_posted: 0,
+            writes_completed: 0,
+            ring_forwarded: 0,
+            relay_forwarded: 0,
+            counters_dirty: false,
             #[cfg(test)]
             idle_probe: None,
         });
@@ -2692,6 +2872,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 gid: port.gid,
                 max_inline: u32::MAX,
                 gid_index: gid_u8,
+                writes_completed: 0,
+                bytes_posted: 0,
             };
             let mut qp_err = None;
             'peers: for p in 0..world {
@@ -2706,10 +2888,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                             break 'peers;
                         }
                     };
-                    match core
-                        .backend
-                        .create_rc_qp_init(handle, cq, ROCE_SEND_DEPTH)
-                    {
+                    match core.backend.create_rc_qp_init(handle, cq, ROCE_SEND_DEPTH) {
                         Ok(created) => {
                             if created.max_inline < seq_abi.flag_bytes() {
                                 core.backend.destroy_qp(created.handle);
@@ -2748,8 +2927,14 @@ impl<B: VerbsBackend> RoceProxy<B> {
         })
     }
 
-    fn with_idle_mut<R>(&self, f: impl FnOnce(&mut ProxyCore<B>) -> Result<R, String>) -> Result<R, String> {
-        let mut guard = self.state.lock().map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
+    fn with_idle_mut<R>(
+        &self,
+        f: impl FnOnce(&mut ProxyCore<B>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
         let ProxyRunState::Idle(ref mut core) = *guard else {
             return Err("RoCE proxy is already running".into());
         };
@@ -3146,9 +3331,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
     pub fn set_hairpin_peers(&self, peers: &[u8]) -> Result<(), String> {
         self.with_idle_mut(|c| {
             if c.started || c.ring.is_some() {
-                return Err(
-                    "hairpin peer mask requires a non-ring transport before start".into(),
-                );
+                return Err("hairpin peer mask requires a non-ring transport before start".into());
             }
             if peers.len() != c.world {
                 return Err(format!(
@@ -3169,7 +3352,10 @@ impl<B: VerbsBackend> RoceProxy<B> {
     }
 
     pub fn start(&self) -> Result<(), String> {
-        let mut guard = self.state.lock().map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
         if matches!(*guard, ProxyRunState::Running(_)) {
             return Ok(());
         }
@@ -3257,9 +3443,10 @@ impl<B: VerbsBackend> RoceProxy<B> {
         }
         core.paused_for_reset = false;
         if core.drain_all().is_err() {
-            self.status.failed.store(true, Ordering::Release);
+            core.fail();
             return Err(self.error());
         }
+        core.publish_stats();
         // Batched two-step ring writes only signal every RING2_SIGNAL_STRIDE operations.
         // Post one 0-byte signaled write on lane 0 for every (HCA, peer) that may still have
         // unsignaled ring2 work requests so all prior WQEs retire before rollover reset.
@@ -3286,7 +3473,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 let qp = core.hcas[h].qp[p][0].expect("connected peer QP").0;
                 if let Err(rc) = core.backend.post_rdma_write_chain(qp, &[op]) {
                     core.set_errno_err("ibv_post_send(ring2 flush)", rc);
-                    self.status.failed.store(true, Ordering::Release);
+                    core.fail();
                     return Err(self.error());
                 }
                 core.hcas[h].outstanding[p][0] += 1;
@@ -3297,9 +3484,10 @@ impl<B: VerbsBackend> RoceProxy<B> {
         let deadline = Instant::now() + PAUSE_DRAIN_TIMEOUT;
         loop {
             if core.drain_all().is_err() {
-                self.status.failed.store(true, Ordering::Release);
+                core.fail();
                 return Err(self.error());
             }
+            core.publish_stats();
             let any_outstanding = core.any_outstanding();
             let any_ring_pending = core.any_ring_pending();
             if !any_outstanding && !any_ring_pending {
@@ -3309,20 +3497,19 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 let msg = format!(
                     "RoCE proxy pause_and_drain timed out (outstanding={any_outstanding}, ring_pending={any_ring_pending})"
                 );
-                self.status.set_error(msg.clone());
-                self.status.failed.store(true, Ordering::Release);
+                core.fail_with(msg.clone());
                 return Err(msg);
             }
             std::thread::yield_now();
         }
+        core.publish_stats();
         if self.failed() {
             return Err(format!("RoCE proxy failed during drain: {}", self.error()));
         }
         let err_seq = core.load_ctrl_error();
         if err_seq != 0 {
             let msg = format!("RoCE collective error latched at seq {err_seq} during pause");
-            self.status.set_error(msg.clone());
-            self.status.failed.store(true, Ordering::Release);
+            core.fail_with(msg.clone());
             return Err(msg);
         }
         let observed_seq = core.load_ctrl_seq();
@@ -3331,8 +3518,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 "RoCE proxy pause observed unprocessed doorbell seq {observed_seq} (last_seq {})",
                 core.last_seq
             );
-            self.status.set_error(msg.clone());
-            self.status.failed.store(true, Ordering::Release);
+            core.fail_with(msg.clone());
             return Err(msg);
         }
         core.paused_for_reset = true;
@@ -3427,7 +3613,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
         match which {
             0 => self.status.ops_posted.load(Ordering::Relaxed),
             1 => self.status.writes_completed.load(Ordering::Relaxed),
-            2 => self.status.last_seq.load(Ordering::Relaxed),
+            2 => self.status.last_seq.load(Ordering::Acquire),
             3 => self.status.ring_forwarded.load(Ordering::Relaxed),
             4 => self.ring_peer_count.load(Ordering::Relaxed),
             5 => self.status.relay_forwarded.load(Ordering::Relaxed),
