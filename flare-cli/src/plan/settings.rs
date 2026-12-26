@@ -24,6 +24,14 @@ pub(super) struct Source {
     pub cached_tp_sizes: Vec<u32>,
     pub publisher: String,
     pub verified_weights: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_bytes_transferred: Option<u64>,
 }
 
 impl Source {
@@ -47,6 +55,31 @@ impl Source {
                 .unwrap_or_default(),
             publisher: publisher.to_owned(),
             verified_weights: args.verify_weights,
+            remote: None,
+            download_bytes: None,
+            download_files: None,
+            metadata_bytes_transferred: None,
+        }
+    }
+
+    pub fn remote(
+        remote: &flare::hub::RemoteCoreMetadata,
+        publisher: &str,
+        download_bytes: u64,
+        download_files: usize,
+    ) -> Self {
+        Self {
+            version: None,
+            repository: Some(remote.repository.clone()),
+            revision: Some(remote.revision.clone()),
+            commit: Some(remote.commit.clone()),
+            cached_tp_sizes: Vec::new(),
+            publisher: publisher.to_owned(),
+            verified_weights: false,
+            remote: Some(true),
+            download_bytes: Some(download_bytes),
+            download_files: Some(download_files),
+            metadata_bytes_transferred: Some(remote.metadata_bytes_transferred),
         }
     }
 }

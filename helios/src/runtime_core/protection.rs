@@ -447,18 +447,101 @@ fn select_deployment_index(available: &[u32], requested: Option<u32>) -> Result<
     }
 }
 
+fn effective_tp(body: &crate::core::schema::wire::DeploymentBody) -> u32 {
+    crate::core::schema::effective_tensor_parallel(body).unwrap_or(body.tensor_parallel)
+}
+
 fn select_deployment(
     verified: &payload_auth::VerifiedCore,
     tensor_parallel: Option<u32>,
 ) -> Result<usize> {
     let available = (0..verified.deployment_count())
-        .map(|index| {
-            verified
-                .deployment_body(index)
-                .map(|body| body.tensor_parallel)
-        })
+        .map(|index| verified.deployment_body(index).map(|body| effective_tp(&body)))
         .collect::<Result<Vec<_>>>()?;
     select_deployment_index(&available, tensor_parallel)
+}
+
+fn select_deployment_by_id(
+    catalog: &payload_auth::VerifiedCore,
+    deployment_id: &str,
+) -> Result<usize> {
+    let mut available = Vec::with_capacity(catalog.deployment_count());
+    let mut found = None;
+    for index in 0..catalog.deployment_count() {
+        let body = catalog.deployment_body(index)?;
+        if body.deployment_id == deployment_id {
+            found = Some(index);
+            break;
+        }
+        available.push(body.deployment_id);
+    }
+    found.ok_or_else(|| {
+        invalid(format!(
+            "core has no deployment named {deployment_id:?} (available: {available:?})"
+        ))
+    })
+}
+
+fn select_for_capabilities(
+    catalog: &payload_auth::VerifiedCore,
+    selection: &super::CapabilitySelection,
+    tensor_parallel: Option<u32>,
+    rank_u32: Option<u32>,
+) -> Result<(
+    super::SelectedDeployment,
+    Vec<super::plan::DeploymentDecision>,
+)> {
+    let mut candidates = Vec::with_capacity(catalog.deployment_count());
+    for index in 0..catalog.deployment_count() {
+        let body = catalog.deployment_body(index)?;
+        if tensor_parallel.is_some_and(|tp| effective_tp(&body) != tp) {
+            continue;
+        }
+        let verified = catalog.verify_deployment(index, rank_u32)?;
+        let deployment = verified
+            .deployment()
+            .ok_or_else(|| invalid("verified deployment lacks a body"))?;
+        candidates.push(super::DeploymentCapabilities::from_bodies(
+            index,
+            &verified.core().hardware_identity,
+            deployment,
+            verified.ranks(),
+        )?);
+    }
+    if candidates.is_empty() && tensor_parallel.is_some() {
+        let available: Vec<u32> = (0..catalog.deployment_count())
+            .map(|index| catalog.deployment_body(index).map(|b| effective_tp(&b)))
+            .collect::<Result<Vec<_>>>()?;
+        return Err(invalid(format!(
+            "core has no tensor-parallel size {} deployment (available: {available:?})",
+            tensor_parallel.unwrap()
+        )));
+    }
+    super::deployment_select::select_deployment_with_decisions(
+        &candidates,
+        tensor_parallel,
+        rank_u32,
+        selection,
+    )
+}
+
+/// Deployment selection parameters for [`VerifiedCore::open_metadata_only`].
+#[derive(Clone, Copy, Default)]
+pub struct MetadataSelection<'a> {
+    pub deployment_id: Option<&'a str>,
+    pub tensor_parallel: Option<u32>,
+    pub capability_selection: Option<&'a super::CapabilitySelection>,
+    pub rank: Option<usize>,
+}
+
+/// Companion container required by a selected payload deployment's closure.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompanionFile {
+    /// Relative companion path from `flare.locations`.
+    pub relative: String,
+    /// Optional `(repository, commit_sha)` external-repository hint.
+    /// An empty `repository` names the primary core's repository at `commit_sha`.
+    pub external_repository: Option<(String, String)>,
 }
 
 /// Position of a prepared rank id inside the verified rank list. A single-rank selection stores
@@ -1001,21 +1084,7 @@ impl VerifiedCore {
             &profiles,
             payload_auth::Selection::Catalog,
         )?;
-        let mut available = Vec::with_capacity(verified.deployment_count());
-        let mut found = None;
-        for index in 0..verified.deployment_count() {
-            let body = verified.deployment_body(index)?;
-            if body.deployment_id == deployment_id {
-                found = Some(index);
-                break;
-            }
-            available.push(body.deployment_id);
-        }
-        let deployment = found.ok_or_else(|| {
-            invalid(format!(
-                "core has no deployment named {deployment_id:?} (available: {available:?})"
-            ))
-        })?;
+        let deployment = select_deployment_by_id(&verified, deployment_id)?;
         Self::open_selected(
             path,
             &profiles,
@@ -1086,38 +1155,8 @@ impl VerifiedCore {
                     &profiles,
                     payload_auth::Selection::Catalog,
                 )?;
-                let mut candidates = Vec::with_capacity(catalog.deployment_count());
-                for index in 0..catalog.deployment_count() {
-                    let body = catalog.deployment_body(index)?;
-                    if tensor_parallel.is_some_and(|tp| body.tensor_parallel != tp) {
-                        continue;
-                    }
-                    let verified = catalog.verify_deployment(index, rank_u32)?;
-                    let deployment = verified
-                        .deployment()
-                        .ok_or_else(|| invalid("verified deployment lacks a body"))?;
-                    candidates.push(super::DeploymentCapabilities::from_bodies(
-                        index,
-                        &verified.core().hardware_identity,
-                        deployment,
-                        verified.ranks(),
-                    )?);
-                }
-                if candidates.is_empty() && tensor_parallel.is_some() {
-                    let available: Vec<u32> = (0..catalog.deployment_count())
-                        .map(|index| catalog.deployment_body(index).map(|b| b.tensor_parallel))
-                        .collect::<Result<Vec<_>>>()?;
-                    return Err(invalid(format!(
-                        "core has no tensor-parallel size {} deployment (available: {available:?})",
-                        tensor_parallel.unwrap()
-                    )));
-                }
-                let (chosen, decisions) = super::deployment_select::select_deployment_with_decisions(
-                    &candidates,
-                    tensor_parallel,
-                    rank_u32,
-                    selection,
-                )?;
+                let (chosen, decisions) =
+                    select_for_capabilities(&catalog, selection, tensor_parallel, rank_u32)?;
                 let mut opened = PayloadVerifiedCore::open(
                     path,
                     &profiles,
@@ -1129,6 +1168,106 @@ impl VerifiedCore {
                 opened.decisions = decisions;
                 Ok((Self::Payload(opened), Some(chosen)))
             }
+        }
+    }
+
+    /// Authenticate a payload-core catalog from in-memory envelope bytes and optional external
+    /// metadata bodies without opening local container files.
+    pub fn authenticate_metadata_catalog(
+        envelope: &[u8],
+        bodies: Option<Arc<dyn payload_auth::BodyStore>>,
+        publishers: &[Publisher],
+    ) -> Result<payload_auth::VerifiedCore> {
+        let profiles = payload_publisher_profiles(publishers)?;
+        payload_auth::verify_with_bodies(
+            envelope,
+            bodies,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )
+    }
+
+    /// Return the authenticated model ID and serving aliases from an already-verified catalog.
+    pub fn catalog_model_names_for(catalog: &payload_auth::VerifiedCore) -> Result<Vec<String>> {
+        if catalog.deployment_count() == 0 {
+            return Ok(vec![catalog.core().model_identity.clone()]);
+        }
+        let deployment = catalog.deployment_body(0)?;
+        let Some(contract) = deployment.contract.as_ref() else {
+            return Ok(vec![catalog.core().model_identity.clone()]);
+        };
+        Ok(std::iter::once(contract.model_id.clone())
+            .chain(contract.served_names.iter().cloned())
+            .collect())
+    }
+
+    /// Select and authenticate a payload deployment from an already-verified in-memory catalog
+    /// and `flare.locations` bytes without opening local payload companions.
+    ///
+    /// Fails closed when any required payload lacks an entry in `locations_bytes`, or when
+    /// `primary_tensors` is supplied and a primary-embedded payload is missing or has a
+    /// mismatched byte length.
+    pub fn open_metadata_only(
+        catalog: &payload_auth::VerifiedCore,
+        locations_bytes: &[u8],
+        primary_tensors: Option<&BTreeMap<String, crate::core::container::TensorSpan>>,
+        selection: MetadataSelection<'_>,
+    ) -> Result<(Self, Option<super::SelectedDeployment>)> {
+        let locations = payload_reader::decode_locations(locations_bytes)?;
+        let rank_u32 = selection
+            .rank
+            .map(|r| u32::try_from(r).map_err(|_| invalid("rank id exceeds the core rank domain")))
+            .transpose()?;
+        let (verified, decisions, selected) = if let Some(target_id) = selection.deployment_id {
+            let index = select_deployment_by_id(catalog, target_id)?;
+            let verified = catalog.verify_deployment(index, rank_u32)?;
+            if let Some(expected_tp) = selection.tensor_parallel {
+                let actual_tp = verified.deployment().map_or(0, effective_tp);
+                if actual_tp > 0 && actual_tp != expected_tp {
+                    return Err(invalid(format!(
+                        "deployment {target_id:?} has tensor-parallel size {actual_tp}, but --tensor-parallel requested {expected_tp}"
+                    )));
+                }
+            }
+            (verified, Vec::new(), None)
+        } else if let Some(cap_selection) = selection.capability_selection {
+            let (chosen, decisions) = select_for_capabilities(
+                catalog,
+                cap_selection,
+                selection.tensor_parallel,
+                rank_u32,
+            )?;
+            let verified = catalog.verify_deployment(chosen.index, rank_u32)?;
+            (verified, decisions, Some(chosen))
+        } else if let Some(tp) = selection.tensor_parallel {
+            if tp == 0 {
+                return Err(invalid("tensor-parallel size must be positive"));
+            }
+            let index = select_deployment(catalog, Some(tp))?;
+            (catalog.verify_deployment(index, rank_u32)?, Vec::new(), None)
+        } else {
+            let index = select_deployment(catalog, None)?;
+            (catalog.verify_deployment(index, rank_u32)?, Vec::new(), None)
+        };
+        let opened = PayloadVerifiedCore::open_metadata_only(
+            verified,
+            locations,
+            primary_tensors,
+            decisions,
+        )?;
+        Ok((Self::Payload(opened), selected))
+    }
+
+    /// Return the unique companion files required by the selected deployment's payload closure.
+    ///
+    /// Fails closed when any required payload lacks an entry in `flare.locations` or references an
+    /// absent external repository hint.
+    pub fn required_companions(&self) -> Result<Vec<CompanionFile>> {
+        match self {
+            Self::Legacy(_) => Err(invalid(
+                "companion closure inspection requires a payload-format core",
+            )),
+            Self::Payload(core) => core.required_companions(),
         }
     }
 
@@ -1155,16 +1294,7 @@ impl VerifiedCore {
                     &profiles,
                     payload_auth::Selection::Catalog,
                 )?;
-                if catalog.deployment_count() == 0 {
-                    return Ok(vec![catalog.core().model_identity.clone()]);
-                }
-                let deployment = catalog.deployment_body(0)?;
-                let Some(contract) = deployment.contract.as_ref() else {
-                    return Ok(vec![catalog.core().model_identity.clone()]);
-                };
-                Ok(std::iter::once(contract.model_id.clone())
-                    .chain(contract.served_names.iter().cloned())
-                    .collect())
+                Self::catalog_model_names_for(&catalog)
             }
         }
     }
@@ -2503,7 +2633,8 @@ impl super::payload::Files for PayloadSource {
 /// An authenticated payload-format core with one prepared deployment adapted for the loader.
 pub struct PayloadVerifiedCore {
     decisions: Vec<super::plan::DeploymentDecision>,
-    metadata: payload_reader::Metadata,
+    metadata: Option<payload_reader::Metadata>,
+    locations: crate::core::schema::wire::LocationSet,
     verified: payload_auth::VerifiedCore,
     cores: Vec<super::format::Core>,
     placements: BTreeMap<Vec<u8>, super::format::Placement>,
@@ -2715,7 +2846,7 @@ impl PayloadVerifiedCore {
         Ok((
             body.model_identity.clone(),
             body.hardware_identity.clone(),
-            deployment.tensor_parallel,
+            effective_tp(deployment),
             deployment.architecture.clone(),
         ))
     }
@@ -2738,11 +2869,108 @@ impl PayloadVerifiedCore {
                 std::slice::from_ref(core),
                 local,
                 self.cores.len(),
-                |span| Ok((
-                    payload_source_index(&self.files, span)?,
-                    payload_location(&self.files, span)?.1,
-                )),
+                |span| {
+                    let idx = self
+                        .placements
+                        .values()
+                        .position(|p| p.token == span.filename)
+                        .ok_or_else(|| {
+                            invalid("embedding payload is absent from the verified closure")
+                        })?;
+                    Ok((idx, span.offset))
+                },
             )
+        })
+    }
+
+    fn build_cores_and_license(
+        verified: &payload_auth::VerifiedCore,
+        placements: &BTreeMap<Vec<u8>, super::format::Placement>,
+    ) -> Result<(Vec<super::format::Core>, Option<CoreLicense>)> {
+        let deployment = verified
+            .deployment()
+            .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
+        let architecture: [i32; 2] = deployment
+            .architecture
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
+        let mut cores = Vec::with_capacity(verified.ranks().len());
+        for rank in verified.ranks() {
+            cores.push(super::protobuf::payload_rank(
+                rank,
+                architecture,
+                placements,
+            )?);
+        }
+        if cores.is_empty() {
+            return Err(invalid("payload core authenticates no rank"));
+        }
+        let license = verified
+            .core()
+            .publisher
+            .as_ref()
+            .filter(|publisher| !publisher.license_name.is_empty())
+            .map(|publisher| CoreLicense {
+                name: publisher.license_name.clone(),
+                link: publisher.license_link.clone(),
+            });
+        Ok((cores, license))
+    }
+
+    fn open_metadata_only(
+        verified: payload_auth::VerifiedCore,
+        locations: crate::core::schema::wire::LocationSet,
+        primary_tensors: Option<&BTreeMap<String, crate::core::container::TensorSpan>>,
+        decisions: Vec<super::plan::DeploymentDecision>,
+    ) -> Result<Self> {
+        let ids = payload_reader::required_payloads(&verified)?;
+        let location_map: BTreeMap<&[u8], &crate::core::schema::wire::PayloadLocation> = locations
+            .locations
+            .iter()
+            .map(|loc| (loc.payload_id.as_slice(), loc))
+            .collect();
+        let mut placements = BTreeMap::new();
+        for id in &ids {
+            let nbytes = verified.catalog().length(id)?;
+            let loc = location_map
+                .get(id.as_slice())
+                .ok_or_else(|| invalid("selected deployment is missing a payload location"))?;
+            if loc.file.is_empty()
+                && let Some(tensors) = primary_tensors
+            {
+                let span = tensors.get(&loc.tensor).ok_or_else(|| {
+                    invalid(format!(
+                        "selected deployment is missing primary payload tensor {:?}",
+                        loc.tensor
+                    ))
+                })?;
+                if span.len != nbytes {
+                    return Err(invalid(
+                        "payload tensor length differs from its signed descriptor",
+                    ));
+                }
+            }
+            placements.insert(
+                id.clone(),
+                super::format::Placement {
+                    token: hex(id),
+                    offset: 0,
+                    nbytes,
+                },
+            );
+        }
+        let (cores, license) = Self::build_cores_and_license(&verified, &placements)?;
+        Ok(Self {
+            decisions,
+            metadata: None,
+            locations,
+            verified,
+            cores,
+            placements,
+            files: BTreeMap::new(),
+            relative: BTreeMap::new(),
+            license,
         })
     }
 
@@ -2754,9 +2982,6 @@ impl PayloadVerifiedCore {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
         let verified = payload_auth::verify_metadata(&metadata, &profiles, selection)?;
-        let deployment = verified
-            .deployment()
-            .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
         let ids = payload_reader::required_payloads(&verified)?;
         preflight_open_files(&metadata, &verified, &ids)?;
         let payloads = metadata.payloads(verified.catalog(), ids.iter().map(|id| id.as_slice()))?;
@@ -2790,38 +3015,16 @@ impl PayloadVerifiedCore {
                 },
             );
         }
-        let architecture: [i32; 2] = deployment
-            .architecture
-            .as_slice()
-            .try_into()
-            .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
-        let mut cores = Vec::with_capacity(verified.ranks().len());
-        for rank in verified.ranks() {
-            cores.push(super::protobuf::payload_rank(
-                rank,
-                architecture,
-                &placements,
-            )?);
-        }
-        if cores.is_empty() {
-            return Err(invalid("payload core authenticates no rank"));
-        }
+        let (cores, license) = Self::build_cores_and_license(&verified, &placements)?;
         let mut relative = BTreeMap::new();
         for location in &metadata.locations.locations {
             relative.insert(hex(&location.payload_id), location.file.clone());
         }
-        let license = verified
-            .core()
-            .publisher
-            .as_ref()
-            .filter(|publisher| !publisher.license_name.is_empty())
-            .map(|publisher| CoreLicense {
-                name: publisher.license_name.clone(),
-                link: publisher.license_link.clone(),
-            });
+        let locations = metadata.locations.clone();
         Ok(Self {
             decisions: Vec::new(),
-            metadata,
+            metadata: Some(metadata),
+            locations,
             verified,
             cores,
             placements,
@@ -2829,6 +3032,48 @@ impl PayloadVerifiedCore {
             relative,
             license,
         })
+    }
+
+    /// Return the unique companion files required by the selected deployment's payload closure.
+    ///
+    /// Fails closed when any required payload lacks a location entry or references an absent
+    /// external repository hint.
+    pub fn required_companions(&self) -> Result<Vec<CompanionFile>> {
+        let ids = payload_reader::required_payloads(&self.verified)?;
+        let locations: BTreeMap<&[u8], &crate::core::schema::wire::PayloadLocation> = self
+            .locations
+            .locations
+            .iter()
+            .map(|loc| (loc.payload_id.as_slice(), loc))
+            .collect();
+        let ext_hints: BTreeMap<u32, (&str, &str)> = self
+            .locations
+            .external_repositories
+            .iter()
+            .map(|hint| (hint.id, (hint.repository.as_str(), hint.commit_sha.as_str())))
+            .collect();
+        let mut companions = std::collections::BTreeSet::new();
+        for id in &ids {
+            let loc = locations
+                .get(id.as_slice())
+                .ok_or_else(|| invalid("selected deployment is missing a payload location"))?;
+            if loc.file.is_empty() {
+                continue;
+            }
+            let external_repository = if loc.external_repository_id == 0 {
+                None
+            } else {
+                let (repo, commit) = ext_hints.get(&loc.external_repository_id).ok_or_else(|| {
+                    invalid("payload location references an absent external repository hint")
+                })?;
+                Some(((*repo).to_owned(), (*commit).to_owned()))
+            };
+            companions.insert(CompanionFile {
+                relative: loc.file.clone(),
+                external_repository,
+            });
+        }
+        Ok(companions.into_iter().collect())
     }
     pub fn claim(&self) -> payload_auth::Claim {
         self.verified.claim()
@@ -2869,6 +3114,11 @@ impl PayloadVerifiedCore {
     }
     /// Hash one payload by streaming it in bounded chunks, comparing with its signed descriptor.
     pub(super) fn hash_payload(&self, id: &[u8]) -> Result<()> {
+        if self.metadata.is_none() {
+            return Err(invalid(
+                "metadata-only core has no local payload files to verify",
+            ));
+        }
         let placement = self
             .placements
             .get(id)
@@ -2944,7 +3194,10 @@ impl PayloadVerifiedCore {
         #[cfg(unix)]
         let pre_snapshots: BTreeMap<Vec<u8>, (u64, u64, u64, i64, i64, i64, i64)> = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let primary = self.metadata.primary().file();
+            let metadata = self.metadata.as_ref().ok_or_else(|| {
+                invalid("metadata-only core has no local payload files to verify")
+            })?;
+            let primary = metadata.primary().file();
             let mut snapshots = BTreeMap::new();
             for id in &ids {
                 let Some(placement) = self.placements.get(id) else {
@@ -3117,6 +3370,9 @@ impl PayloadVerifiedCore {
         &self,
         options: crate::runtime_core::InspectionOptions,
     ) -> Result<serde_json::Value> {
+        let metadata = self.metadata.as_ref().ok_or_else(|| {
+            invalid("metadata-only core has no local files to describe")
+        })?;
         let core = self.verified.core();
         let deployment = self.verified.deployment();
         let selected_deployment = deployment
@@ -3127,11 +3383,10 @@ impl PayloadVerifiedCore {
             selected_deployment,
             selected_ranks,
             &self.cores,
-            &self.metadata.locations,
+            &metadata.locations,
             options,
         )?;
-        let primary_bytes = self
-            .metadata
+        let primary_bytes = metadata
             .primary()
             .file()
             .metadata()
@@ -3161,7 +3416,7 @@ impl PayloadVerifiedCore {
             let body = self.verified.deployment_body(index)?;
             deployments.push(serde_json::json!({
                 "id": body.deployment_id,
-                "tensor_parallel": body.tensor_parallel,
+                "tensor_parallel": effective_tp(&body),
                 "architecture": body.architecture,
                 "ranks": body.ranks.iter().map(|rank| rank.rank).collect::<Vec<_>>(),
                 "selected": deployment.is_some_and(|selected| selected.deployment_id == body.deployment_id),
@@ -3185,9 +3440,9 @@ impl PayloadVerifiedCore {
                 .into_iter()
                 .map(|(name, bytes)| serde_json::json!({"name": name, "bytes": bytes}))
                 .collect::<Vec<_>>(),
-            "external_repositories": super::describe::external_repositories_json(&self.metadata.locations),
+            "external_repositories": super::describe::external_repositories_json(&metadata.locations),
             "ranks": self.verified.ranks().len(),
-            "tensor_parallel": deployment.map(|deployment| deployment.tensor_parallel),
+            "tensor_parallel": deployment.map(effective_tp),
             "cluster": deployment.and_then(|deployment| deployment.cluster.as_ref()).map(|cluster| serde_json::json!({
                 "world": cluster.world,
                 "export_id": cluster.export_id,
@@ -3253,6 +3508,7 @@ impl PayloadVerifiedCore {
         let Self {
             decisions: _,
             metadata,
+            locations: _,
             verified,
             cores,
             placements,
@@ -3260,6 +3516,11 @@ impl PayloadVerifiedCore {
             relative,
             license: _,
         } = self;
+        let Some(metadata) = metadata else {
+            return Err(invalid(
+                "metadata-only core cannot be authorized for execution",
+            ));
+        };
         let mut executables = BTreeMap::new();
         for rank in verified.ranks() {
             for resource in &rank.resources {
@@ -3430,7 +3691,7 @@ impl PayloadAuthorizedCore {
         Ok((
             body.model_identity.clone(),
             body.hardware_identity.clone(),
-            deployment.tensor_parallel,
+            effective_tp(deployment),
             deployment.architecture.clone(),
         ))
     }
@@ -6749,6 +7010,359 @@ mod payload_core_tests {
                 "rank_ranges must not reread primary or companion headers"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_only_verified_core_matches_local_and_fails_closed_on_missing_locations() {
+        let (root, publishers, _) = two_deployment_core();
+        let metadata = payload_reader::Metadata::open(&root).unwrap();
+        let local =
+            VerifiedCore::open_deployment_id(&root, &publishers, "sm120-tp2", None).unwrap();
+
+        let catalog =
+            VerifiedCore::authenticate_metadata_catalog(&metadata.envelope, None, &publishers)
+                .unwrap();
+        let names = VerifiedCore::catalog_model_names_for(&catalog).unwrap();
+        assert_eq!(
+            names,
+            VerifiedCore::catalog_model_names(&root, &publishers).unwrap()
+        );
+
+        let locations_bytes = prost::Message::encode_to_vec(&metadata.locations);
+        let select_tp2 = MetadataSelection {
+            deployment_id: Some("sm120-tp2"),
+            ..Default::default()
+        };
+        let (remote, selected) = VerifiedCore::open_metadata_only(
+            &catalog,
+            &locations_bytes,
+            None,
+            select_tp2,
+        )
+        .unwrap();
+        assert!(selected.is_none());
+        assert_eq!(remote.identity().unwrap(), local.identity().unwrap());
+        assert_eq!(remote.deployment_id(), local.deployment_id());
+        assert_eq!(remote.publisher(), local.publisher());
+        assert_eq!(remote.signature_count(), local.signature_count());
+
+        let local_profile = local.serving_profile().unwrap();
+        let remote_profile = remote.serving_profile().unwrap();
+        assert_eq!(remote_profile.contract.model_id, local_profile.contract.model_id);
+        assert_eq!(remote_profile.ranks.len(), local_profile.ranks.len());
+        for (r, l) in remote_profile.ranks.iter().zip(local_profile.ranks.iter()) {
+            assert_eq!(r.architecture, l.architecture);
+            assert_eq!(r.device_bytes, l.device_bytes);
+        }
+        assert_eq!(
+            remote_profile.embedding_groups.len(),
+            local_profile.embedding_groups.len()
+        );
+
+        // Metadata-only cores must fail closed on local-only operations.
+        assert!(remote.verify_stored_data().is_err());
+        assert!(remote.describe(Default::default()).is_err());
+        assert!(remote.authorize("example", false).is_err());
+
+        // Dropping a required payload from locations must fail closed.
+        let required_id = payload_reader::required_payloads(&catalog.verify_deployment(1, None).unwrap())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut incomplete = metadata.locations.clone();
+        incomplete
+            .locations
+            .retain(|loc| loc.payload_id != required_id);
+        let incomplete_bytes = prost::Message::encode_to_vec(&incomplete);
+        let err = VerifiedCore::open_metadata_only(
+            &catalog,
+            &incomplete_bytes,
+            None,
+            select_tp2,
+        )
+        .err()
+        .expect("incomplete locations must fail closed")
+        .to_string();
+        assert!(err.contains("missing a payload location"), "{err}");
+
+        // Primary-embedded payloads must exist in primary_tensors with matching length.
+        let mut embedded = metadata.locations.clone();
+        let target_loc = embedded
+            .locations
+            .iter_mut()
+            .find(|loc| loc.payload_id == required_id)
+            .unwrap();
+        target_loc.file.clear();
+        target_loc.tensor = "embedded.tensor".into();
+        let embedded_bytes = prost::Message::encode_to_vec(&embedded);
+        let empty_tensors = BTreeMap::new();
+        let err = VerifiedCore::open_metadata_only(
+            &catalog,
+            &embedded_bytes,
+            Some(&empty_tensors),
+            select_tp2,
+        )
+        .err()
+        .expect("missing primary-embedded tensor must fail closed")
+        .to_string();
+        assert!(err.contains("missing primary payload tensor"), "{err}");
+
+        let mut wrong_len_tensors = BTreeMap::new();
+        wrong_len_tensors.insert(
+            "embedded.tensor".to_owned(),
+            crate::core::container::TensorSpan {
+                offset: 0,
+                len: 999_999_999,
+            },
+        );
+        let err = VerifiedCore::open_metadata_only(
+            &catalog,
+            &embedded_bytes,
+            Some(&wrong_len_tensors),
+            select_tp2,
+        )
+        .err()
+        .expect("mismatched primary-embedded tensor length must fail closed")
+        .to_string();
+        assert!(err.contains("length differs"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_only_required_companions_deduplicates_packed_and_external_files() {
+        let (root, publishers, _) = two_deployment_core();
+        let metadata = payload_reader::Metadata::open(&root).unwrap();
+        let catalog =
+            VerifiedCore::authenticate_metadata_catalog(&metadata.envelope, None, &publishers)
+                .unwrap();
+        let verified_dep = catalog.verify_deployment(1, None).unwrap();
+        let required = payload_reader::required_payloads(&verified_dep).unwrap();
+        let select_tp2 = MetadataSelection {
+            deployment_id: Some("sm120-tp2"),
+            ..Default::default()
+        };
+
+        // Pack two required companion payloads into one same-repo file.
+        let mut packed_locations = metadata.locations.clone();
+        let companion_indices: Vec<usize> = packed_locations
+            .locations
+            .iter()
+            .enumerate()
+            .filter(|(_, loc)| !loc.file.is_empty() && required.contains(&loc.payload_id))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(companion_indices.len() >= 3);
+        let first_file = packed_locations.locations[companion_indices[0]].file.clone();
+        packed_locations.locations[companion_indices[1]].file = first_file.clone();
+        packed_locations.locations[companion_indices[1]].tensor = "packed.second".into();
+        let packed_bytes = prost::Message::encode_to_vec(&packed_locations);
+
+        let (remote, _) =
+            VerifiedCore::open_metadata_only(&catalog, &packed_bytes, None, select_tp2).unwrap();
+        let companions = remote.required_companions().unwrap();
+        let expected_local: std::collections::BTreeSet<CompanionFile> = packed_locations
+            .locations
+            .iter()
+            .filter(|loc| !loc.file.is_empty() && required.contains(&loc.payload_id))
+            .map(|loc| CompanionFile {
+                relative: loc.file.clone(),
+                external_repository: None,
+            })
+            .collect();
+        assert_eq!(companions, expected_local.into_iter().collect::<Vec<_>>());
+
+        // External-repository closure: two payloads sharing one external companion + one in a
+        // same-repo alternate commit (`repository == ""`).
+        let mut ext_locations = metadata.locations.clone();
+        ext_locations.external_repositories = vec![
+            crate::core::schema::wire::ExternalRepositoryHint {
+                id: 1,
+                repository: "org/ext-weights".into(),
+                commit_sha: "1111111111111111111111111111111111111111".into(),
+            },
+            crate::core::schema::wire::ExternalRepositoryHint {
+                id: 2,
+                repository: String::new(),
+                commit_sha: "2222222222222222222222222222222222222222".into(),
+            },
+        ];
+        ext_locations.locations[companion_indices[0]].external_repository_id = 1;
+        ext_locations.locations[companion_indices[0]].file = "ext/shared.safetensors".into();
+        ext_locations.locations[companion_indices[0]].tensor = "t0".into();
+        ext_locations.locations[companion_indices[1]].external_repository_id = 1;
+        ext_locations.locations[companion_indices[1]].file = "ext/shared.safetensors".into();
+        ext_locations.locations[companion_indices[1]].tensor = "t1".into();
+        ext_locations.locations[companion_indices[2]].external_repository_id = 2;
+        ext_locations.locations[companion_indices[2]].file = "ext/same-repo-alt.safetensors".into();
+        ext_locations.locations[companion_indices[2]].tensor = "t2".into();
+        let ext_bytes = prost::Message::encode_to_vec(&ext_locations);
+        let (ext_remote, _) =
+            VerifiedCore::open_metadata_only(&catalog, &ext_bytes, None, select_tp2).unwrap();
+
+        let ext_companions = ext_remote.required_companions().unwrap();
+        assert!(ext_companions.contains(&CompanionFile {
+            relative: "ext/shared.safetensors".into(),
+            external_repository: Some((
+                "org/ext-weights".into(),
+                "1111111111111111111111111111111111111111".into(),
+            )),
+        }));
+        assert!(ext_companions.contains(&CompanionFile {
+            relative: "ext/same-repo-alt.safetensors".into(),
+            external_repository: Some((
+                String::new(),
+                "2222222222222222222222222222222222222222".into(),
+            )),
+        }));
+        // Shared external companion must be emitted once despite two payloads residing in it.
+        assert_eq!(
+            ext_companions
+                .iter()
+                .filter(|c| c.relative == "ext/shared.safetensors")
+                .count(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_tensor_parallel_reports_rank_count_consistently_across_verified_authorized_and_describe()
+    {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "flare-zero-tp-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let weight0 = b"rank zero weights".to_vec();
+        let weight1 = b"rank one weights".to_vec();
+        let cubin = b"fake cubin".to_vec();
+        let graph = b"fake graph".to_vec();
+        let w0_id = PayloadId::of(&weight0);
+        let w1_id = PayloadId::of(&weight1);
+        let w0_path = write(&root, "w0.prepared", &weight0);
+        let w1_path = write(&root, "w1.prepared", &weight1);
+        let cubin_path = write(&root, "k.plain", &cubin);
+        let graph_path = write(&root, "g.plain", &graph);
+        let resources = || {
+            vec![
+                PublishResource {
+                    kind: pw::ExecutableKind::Cubin,
+                    path: cubin_path.clone(),
+                    nbytes: cubin.len() as u64,
+                },
+                PublishResource {
+                    kind: pw::ExecutableKind::Graph,
+                    path: graph_path.clone(),
+                    nbytes: graph.len() as u64,
+                },
+            ]
+        };
+        #[allow(deprecated)]
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                format_version: 1,
+                core_id: [11u8; 32].to_vec(),
+                model_identity: "model".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/model".into(),
+                    development: false,
+                    license_name: "Example".into(),
+                    license_link: String::new(),
+                    ranks: 0,
+                }),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                payloads: vec![],
+                assets: vec![],
+                deployments: vec![],
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: pw::DeploymentBody {
+                    deployment_id: "sm120-implicit-tp2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 0,
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_contract: Some(crate::runtime_core::wire::ModelContract::default()),
+                        ..Default::default()
+                    }),
+                    cluster: None,
+                    rebuild: None,
+                    engram: None,
+                    payloads: vec![],
+                    ranks: vec![],
+                    preparation: None,
+                },
+                payloads: vec![],
+                ranks: vec![
+                    PublishRank {
+                        body: rank_body("sm120-implicit-tp2", 0, w0_id.as_bytes(), weight0.len() as u64),
+                        payloads: vec![PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: "weights/r0.safetensors".into(),
+                            source: crate::core::export::pin_file(&w0_path, weight0.len() as u64)
+                                .unwrap()
+                                .into(),
+                            id: w0_id,
+                            tensor: None,
+                        }],
+                        resources: resources(),
+                    },
+                    PublishRank {
+                        body: rank_body("sm120-implicit-tp2", 1, w1_id.as_bytes(), weight1.len() as u64),
+                        payloads: vec![PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: "weights/r1.safetensors".into(),
+                            source: crate::core::export::pin_file(&w1_path, weight1.len() as u64)
+                                .unwrap()
+                                .into(),
+                            id: w1_id,
+                            tensor: None,
+                        }],
+                        resources: resources(),
+                    },
+                ],
+            }],
+            core_id: [11u8; 32],
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        let out_dir = root.join("published");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        export::publish(&request, &key, Destination::Directory(&out_dir)).unwrap();
+        let publishers = vec![Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        }];
+
+        let verified = VerifiedCore::open(&out_dir, &publishers, None).unwrap();
+        assert_eq!(verified.identity().unwrap().tensor_parallel, 2);
+
+        let described = verified.describe(Default::default()).unwrap();
+        assert_eq!(described["core"]["tensor_parallel"], 2);
+        assert_eq!(described["deployments"][0]["tensor_parallel"], 2);
+
+        let authorized = verified.authorize("example", false).unwrap();
+        assert_eq!(authorized.identity().unwrap().tensor_parallel, 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

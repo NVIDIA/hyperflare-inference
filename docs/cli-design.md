@@ -821,22 +821,32 @@ flare plan model.safetensors
 flare plan model.safetensors --gpus 0,1 --max-concurrency 4 --json
 ```
 
-The command accepts local paths, installed `MODEL[@VERSION]` names and cached
-Hub repositories. It keeps the installed version, checks signed metadata and
-uses the same isolated hardware probe and deployment selector as `flare run`.
-Use `--offline` to skip online publisher checks. By default, planning verifies
-signed metadata. `--verify-weights` also reads and hashes stored payload data.
-Planning never downloads a core, changes the default version, grants execution
-trust, creates serving contexts or starts a listener. Use `flare download` for
-a missing core and `flare orbit run CORE --dry-run` for multi-host placement.
+The command accepts local paths, installed `MODEL[@VERSION]` names, cached Hub
+repositories, and uncached Hugging Face repositories (`ORG/NAME[@REVISION]`).
+For local and cached cores, it keeps the installed version, verifies signed
+metadata, and uses the same isolated hardware probe and deployment selector as
+`flare run`. For uncached Hugging Face payload-format cores, it queries the
+revision file listing and fetches only the primary container's signed metadata
+tensors using bounded HTTP `Range` requests, refusing responses that ignore
+`Range` (such as HTTP 200 OK) without downloading bulk weights or modifying the
+core cache or trust store. Use `--offline` to restrict planning to local or
+cached cores and skip online publisher checks. By default, planning verifies
+signed metadata. `--verify-weights` also reads and hashes stored payload data
+and is rejected for uncached remote repositories because weight payloads are not
+downloaded. Planning never downloads bulk weights, changes the default version,
+grants execution trust, creates serving contexts or starts a listener. Use
+`flare download` to materialize a core locally and
+`flare orbit run CORE --dry-run` for multi-host placement.
 
-The report identifies the core, its publisher, and the cached Hub revision and
-commit when recorded. It describes the selected deployment, other deployments
-the selector considered, and why they ranked lower or failed a constraint.
-Pinning a deployment bypasses that comparison. GPU ordinals follow rank order.
-For automatic placement across multiple GPUs, `used_nvlink_clique` reports
-whether all selected GPUs have direct NVLink connections. The value is null
-when the planner did not make that choice.
+The report identifies the core, its publisher, and the cached or remote Hub
+revision and commit when recorded. For uncached remote repositories, it also
+reports the selected deployment's download closure in bytes and file count. It
+describes the selected deployment, other deployments the selector considered,
+and why they ranked lower or failed a constraint. Pinning a deployment bypasses
+that comparison. GPU ordinals follow rank order. For automatic placement across
+multiple GPUs, `used_nvlink_clique` reports whether all selected GPUs have
+direct NVLink connections. The value is null when the planner did not make that
+choice.
 
 The serving section shows the scheduler, bind address, idle sleep level, wake
 policy and prefix-cache offload settings. The CLI and config lines list
@@ -848,6 +858,12 @@ For payload cores, the pre-context feasibility check estimates concurrency,
 speculative verification widths, embedding storage and cache capacity. Use
 `--json` to compare the following values across runs.
 
+- `source` identifies the publisher and cached or remote Hub origin. For
+  uncached remote repositories, it sets `remote` to `true`, reports the
+  selected deployment's download closure in `download_bytes` and
+  `download_files`, and reports the HTTP `Range` response payload bytes
+  received from the primary container in `metadata_bytes_transferred`. These
+  four fields are omitted for local and cached cores.
 - `deployment_candidates` gives the selector's outcome and reason for each
   candidate it evaluated.
 - `memory_limit` records the requested setting or `null` for automatic sizing.
