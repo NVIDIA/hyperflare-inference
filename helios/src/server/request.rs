@@ -731,6 +731,7 @@ fn prepare_inference_inner(
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
+            service_tier: opts.service_tier,
             message_boundaries,
             data,
             conditioned_inputs,
@@ -2398,6 +2399,7 @@ mod tests {
         // across choices while keeping chunks of the same clip linked within each choice.
         let base_inference = PreparedInference {
             prompt: Prompt {
+                service_tier: Default::default(),
                 tokens: prepared.tokens.clone(),
                 message_boundaries: Vec::new(),
                 data: prepared.data.clone(),

@@ -1400,6 +1400,7 @@ async fn handle_speech(
     drop(conditioned);
     drop(req.input);
     let prompt = Prompt {
+        service_tier: crate::scheduler::ServiceTier::Standard,
         tokens,
         message_boundaries: Vec::new(),
         data: PromptData {
@@ -1836,6 +1837,7 @@ mod tests {
     #[test]
     fn prompt_cache_salt_separates_raw_and_speech_namespaces_and_chunks_pcm() {
         let base_prompt = |cache_salt: Option<&str>, audio: Option<PreparedAudioInput>| Prompt {
+            service_tier: crate::scheduler::ServiceTier::Standard,
             tokens: vec![1, 2, 3],
             message_boundaries: vec![],
             data: PromptData {
@@ -2876,6 +2878,7 @@ mod tests {
             let response_model =
                 super::super::models::response_name(runtime.config(), &served_names).to_owned();
             let state = Arc::new(HttpState {
+                request_priority: false,
                 first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
                 log_to_stderr: false,
                 runtime: ServingRuntime::Text {
@@ -4034,6 +4037,7 @@ mod tests {
             super::super::models::response_name(runtime.config(), &served_names).to_owned();
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {

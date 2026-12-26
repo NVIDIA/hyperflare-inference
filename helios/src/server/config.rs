@@ -510,6 +510,18 @@ impl Bootstrap {
                         else { format!("{name} must be finite and nonnegative") })?;
             }
         }
+        if let Some(value) = object.get("scheduler_request_priority") {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_request_priority")?;
+            scheduling_policy.priority.enabled = value
+                .as_bool()
+                .ok_or("scheduler_request_priority must be a boolean")?;
+        }
+        if let Some(value) = object.get("scheduler_max_interactive_burst") {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_max_interactive_burst")?;
+            scheduling_policy.priority.max_interactive_burst = value.as_u64()
+                .and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0)
+                .ok_or("scheduler_max_interactive_burst must be a positive unsigned 32-bit integer")?;
+        }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
             reject_for_diffusion(
                 model.contract.is_diffusion_only(),
@@ -1412,6 +1424,30 @@ mod tests {
                 let mut overrides = configured.clone();
                 overrides["scheduler_checkpoint_extra_work_fraction"] = invalid;
                 assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_checkpoint_extra_work_fraction"));
+            }
+            assert!(!defaults.server.scheduling_policy.priority.enabled);
+            let key = "scheduler_request_priority";
+            let mut priority = configured.clone();
+            for enabled in [false, true] {
+                priority[key] = enabled.into();
+                let loaded = Bootstrap::load(&priority.to_string(), &manifest).unwrap();
+                assert_eq!(loaded.server.scheduling_policy.priority.enabled, enabled);
+            }
+            for invalid in [json!(1), json!(null), json!("true")] {
+                priority[key] = invalid;
+                let error = Bootstrap::load(&priority.to_string(), &manifest).err().unwrap();
+                assert!(error.to_string().contains(key), "{error}");
+            }
+            let key = "scheduler_max_interactive_burst";
+            let mut burst = configured.clone();
+            burst[key] = 3.into();
+            let loaded = Bootstrap::load(&burst.to_string(), &manifest).unwrap();
+            assert_eq!(loaded.server.scheduling_policy.priority.max_interactive_burst, 3);
+            assert!(!loaded.server.scheduling_policy.priority.enabled);
+            for invalid in [json!(0), json!(-1), json!(null), json!(1.1), json!(u64::MAX)] {
+                burst[key] = invalid;
+                let error = Bootstrap::load(&burst.to_string(), &manifest).err().unwrap();
+                assert!(error.to_string().contains(key), "{error}");
             }
             for key in ["scheduler_terminal_value", "scheduler_terminal_age_price"] {
                 for number in [0.0, 0.5, 512.0] {

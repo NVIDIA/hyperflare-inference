@@ -17,6 +17,8 @@ pub use diffusion::{
 };
 mod learning;
 mod policy;
+mod priority;
+pub use priority::{PriorityConfig, ServiceTier};
 mod refresh;
 mod service;
 mod sharing;
@@ -992,6 +994,9 @@ pub struct RequestScheduler {
     submitted: Fence,
     now_ns: u64,
     policy: PolicyConfig,
+    #[cfg(feature = "server")]
+    text_admissions: u64,
+    text_steps: u64,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
     stats: SchedulerStats,
@@ -1115,6 +1120,9 @@ impl RequestScheduler {
             submitted: Fence(0),
             now_ns: 0,
             policy: PolicyConfig::default(),
+            #[cfg(feature = "server")]
+            text_admissions: 0,
+            text_steps: 0,
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
             stats: SchedulerStats::default(),
@@ -5120,8 +5128,21 @@ impl RequestScheduler {
             step.token_capacity,
             step.packed_token_capacity,
         );
+        let is_prompt_step = self.policy.priority.enabled && step.lanes.iter().any(|lane| {
+            self.request(lane.request)
+                .ok()
+                .is_some_and(priority::is_prompt_work)
+        });
+        let dispatch = if is_prompt_step {
+            self.text_steps + 1
+        } else {
+            self.text_steps
+        };
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
+            if is_prompt_step && priority::is_prompt_work(request) {
+                request.accounting.last_dispatch = dispatch;
+            }
             let allocated: Vec<_> = (0..pages)
                 .map(|_| request.reserved_pages.pop().unwrap())
                 .collect();
@@ -5138,6 +5159,7 @@ impl RequestScheduler {
         }
         self.note_ttft_round(step);
         self.submitted = fence;
+        self.text_steps = dispatch;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
         if let PlanOrigin::RefreshStart(target) = origin {

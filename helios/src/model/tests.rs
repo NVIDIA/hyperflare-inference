@@ -4032,6 +4032,7 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
     };
     let make_prompt = |max_new_tokens: u32, prompt_logprobs: bool, prefill_only: bool| {
         crate::server::Prompt {
+            service_tier: Default::default(),
             tokens: prompt_tokens.clone(),
             message_boundaries: Vec::new(),
             data: data.clone(),

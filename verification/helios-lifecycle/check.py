@@ -448,6 +448,19 @@ def main():
             "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
+            "server::runtime::phase_tests::priority_tests::priority_cold_storm_serves_interactive_first_and_ages_all_32_under_continuous_arrivals",
+            "server::runtime::phase_tests::priority_tests::default_admission_keeps_fifo_and_the_non_omni_queue_limit",
+            "server::runtime::phase_tests::priority_tests::priority_flex_reserves_a_slot_and_ties_keep_queue_order",
+            "server::runtime::phase_tests::priority_tests::priority_window_snapshot_shortage_preserves_age_and_releases_image_slot",
+            "server::runtime::phase_tests::priority_tests::priority_aged_image_waiter_keeps_its_turn_across_decode_completions",
+            "server::runtime::phase_tests::priority_tests::priority_failed_stop_setup_does_not_spend_an_admission",
+            "server::runtime::phase_tests::priority_tests::priority_aged_cold_reservation_stops_smaller_backfill_until_pages_are_free",
+            "server::runtime::phase_tests::priority_tests::priority_aged_standard_waiter_stops_standard_backfill_after_priority_admission",
+            "server::runtime::phase_tests::priority_tests::priority_aged_interactive_waiter_keeps_turn_and_non_backfill_on_reserved_slot",
+            "server::runtime::phase_tests::priority_tests::priority_drain_and_reap_surfaces_priority_tier_behind_full_standard_pending_queue",
+            "server::runtime::phase_tests::priority_tests::priority_requeue_preserves_original_queued_at_for_aging",
+            "server::runtime::phase_tests::priority_tests::external_waiters_never_take_aged_admission_or_export_headroom",
+            "server::runtime::phase_tests::priority_tests::priority_next_admission_reserves_export_headroom_for_blocked_aged_waiter",
         ]
         if sys.platform == "linux":
             aux_tests += [

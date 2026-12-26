@@ -262,6 +262,7 @@ async fn spawn_grpc_http_server_with_admin(
     let response_model =
         crate::server::models::response_name(model.config(), &served_names).to_owned();
     let state = Arc::new(crate::server::HttpState {
+        request_priority: false,
         first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: crate::server::ServingRuntime::Text {

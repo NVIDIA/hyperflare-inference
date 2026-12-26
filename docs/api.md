@@ -160,6 +160,32 @@ and Messages reject `prompt_logprobs`.
 
 ## Transport and admission
 
+Request priority is off by default. Chat Completions, Completions and Messages
+ignore `service_tier`. Responses accepts an omitted or null tier, `"auto"` or
+`"default"`, and rejects other values. A top-level `priority` field has no
+scheduling effect. Image routes do not validate `service_tier` as a scheduling
+field.
+
+Set `scheduler_request_priority` to `true` in Helios server JSON to opt in.
+There is no `flare run` flag. The experiment changes local admission and
+prompt scheduling, not billing. With it enabled:
+
+- Chat Completions, Completions and Responses accept `"priority"` for higher
+  precedence, `"auto"` or `"default"` for ordinary work, and `"flex"` for bulk work.
+- Messages uses the Anthropic vocabulary, `"auto"` or `"standard_only"`, both
+  ordinary. It rejects the OpenAI spelling `"default"`. `/v1/messages/count_tokens`
+  validates the same values but schedules no inference.
+- On these text routes an omitted or null tier means ordinary work. Other
+  values and any non-null top-level `priority` return HTTP 400.
+- Image generation and edits have no text tier. Supplying `service_tier` at all
+  returns HTTP 400, including JSON `null` or `false` and empty multipart fields.
+  Unlike optional image controls, the field is not a switch with an off value.
+
+Tiers do not bypass ingress limits, interrupt submitted work, or reorder decode
+or terminal cleanup. There is no latency guarantee. Served workload A/B
+evaluation is deferred to the opt-in experiment. See
+[prompt priority and aging](scheduling-runtime-design.md#prompt-priority-and-aging).
+
 Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
 `invalid_request_error`; background execution, `conversation`, and hosted tools
