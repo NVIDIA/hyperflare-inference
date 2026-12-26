@@ -420,13 +420,46 @@ enum ParentChoice<'a> {
 
 impl Core {
     fn reused(&mut self, key: &PrefixKey) {
+        self.index.record_reuse(key);
+    }
+
+    fn touched(&mut self, key: &PrefixKey) {
         self.index.touch(key);
+    }
+
+    fn sync_index_units(&mut self, key: &PrefixKey) {
+        let Some((evict_units, row_units)) = self.index.node(key).map(|node| {
+            let row_slots = node.location.row.as_ref().map_or(0, Vec::len) as u64;
+            (node.location.slots() as u64, row_slots)
+        }) else {
+            return;
+        };
+        self.index.refresh_node_with_units(key, evict_units, row_units);
+    }
+
+    fn sync_eviction_eligibility(&mut self, key: &PrefixKey) {
+        if let Some(node) = self.index.node(key) {
+            self.set_eviction_eligibility(key, self.evictable(node));
+        }
+    }
+
+    fn set_eviction_eligibility(&mut self, key: &PrefixKey, evictable: bool) {
+        let node = &self.index[key];
+        let row_compactable = evictable
+            && node.parent.is_some()
+            && node.location.capture_role == crate::CaptureRole::Endpoint;
+        self.index
+            .set_eviction_eligibility(key, evictable, row_compactable);
     }
 
     fn new(identity: [u8; 32], pool: SlabPool, layout: Layout, flat: bool) -> Self {
         let pack_shares = pool.rank_parts().is_none() && layout.ranks.len() > 1;
         Self {
-            index: Index::new(layout.page_tokens),
+            index: if flat {
+                Index::new_flat(layout.page_tokens)
+            } else {
+                Index::new(layout.page_tokens)
+            },
             pool,
             clean_slots: 0,
             reclaimable_clean_slots: 0,
@@ -641,9 +674,19 @@ impl Core {
             return Ok(false);
         };
         self.index[&checkpoint.key].location.capture_role = checkpoint.capture_role;
+        self.sync_eviction_eligibility(&checkpoint.key);
+        let initial_prefill_ns = if self.flat {
+            crate::shared::index::marginal_prefill_saved_ns(
+                checkpoint.key,
+                parent,
+                checkpoint.prefill_saved_ns,
+            )
+        } else {
+            checkpoint.prefill_saved_ns
+        };
         self.update_clean_slots(&checkpoint.key, |core| {
             core.index
-                .set_prefill_saved_ns(&checkpoint.key, checkpoint.prefill_saved_ns);
+                .set_prefill_saved_ns(&checkpoint.key, initial_prefill_ns);
         });
         self.index.set_published_ancestors(&checkpoint.key, parent, &checkpoint.ancestors);
         let id = self.next_job();
@@ -746,6 +789,8 @@ impl Core {
             return Err(error);
         }
         self.record_epoch = self.record_epoch.wrapping_add(1);
+        self.sync_index_units(&key);
+        self.sync_eviction_eligibility(&key);
         // The newly inserted node starts unready (`!locally_evictable`), so its subtree is dirty.
         self.propagate_subtree_dirty(parent, 1);
         if let Some(p) = parent {
@@ -776,48 +821,65 @@ impl Core {
             }
         }
         while self.pool.free_slots() < needed.saturating_add(self.pool.intake_slots()) {
-            let candidate = self
-                .index
-                .candidate(row, |node| {
-                    (node.children() == 0
-                        || (node.parent.is_some()
-                            && node.ready_children() == 1
-                            && node.location.capture_role == crate::CaptureRole::Endpoint))
-                        && self.evictable(node)
-                })
-                .or_else(|| {
-                    allow_unpersisted
-                        .then(|| {
-                            self.index
-                                .candidate(false, |node| node.location.durable && node.children() == 0)
-                        })
-                        .flatten()
-                });
-            let Some(candidate) = candidate else {
-                return None;
+            let spill = self.spill && !allow_unpersisted;
+            let announced = &self.announced;
+            let persisted_in_pool = &self.persisted_in_pool;
+            let keep_ancestor = |node: &Node<MemoryRecord>| {
+                let needs_spill = spill
+                    && announced.contains(&node.key)
+                    && !persisted_in_pool.contains_key(&node.key)
+                    && (node.parent.is_some() || node.row);
+                !node.location.durable || needs_spill
             };
-            if self.index[&candidate].children() == 0 {
-                let spill = self.spill && !allow_unpersisted;
-                let announced = &self.announced;
-                let persisted_in_pool = &self.persisted_in_pool;
-                self.record_epoch = self.record_epoch.wrapping_add(1);
-                let Ok(nodes) = self.index.remove(&candidate, |node| {
-                    let can_persist = node.parent.is_some() || node.row;
-                    let needs_spill = spill
-                        && announced.contains(&node.key)
-                        && !persisted_in_pool.contains_key(&node.key)
-                        && can_persist;
-                    !(node.location.durable && !needs_spill)
-                }) else {
-                    return None;
-                };
-                self.stats.dropped[0] += if self.flat { 0 } else { nodes.len() as u64 };
-                self.release_removed(&nodes);
-            } else {
-                self.stats.dropped[0] += u64::from(!self.flat);
-                let dropped = self.drop_row(&candidate);
-                debug_assert!(dropped);
-            }
+            let selection = self.index.select_gdsf(
+                row,
+                |node| {
+                    debug_assert_eq!(
+                        node.evict_units(),
+                        node.location.slots() as u64,
+                        "MemoryStore index evict_units diverged from physical slots"
+                    );
+                    debug_assert_eq!(
+                        node.leaf_evictable(),
+                        self.evictable(node),
+                        "MemoryStore index leaf_evictable diverged from evictable()"
+                    );
+                    debug_assert_eq!(
+                        node.row_compactable(),
+                        self.evictable(node)
+                            && node.parent.is_some()
+                            && node.location.capture_role == crate::CaptureRole::Endpoint,
+                        "MemoryStore index row_compactable diverged from compaction eligibility"
+                    );
+                    self.evictable(node)
+                        && (node.children() == 0
+                            || (node.parent.is_some()
+                                && node.ready_children() == 1
+                                && node.location.capture_role == crate::CaptureRole::Endpoint))
+                },
+                &keep_ancestor,
+            );
+            let nodes = match selection {
+                Some(selection) if selection.is_compaction => {
+                    self.stats.dropped[0] += u64::from(!self.flat);
+                    let dropped = self.drop_row(&selection.key);
+                    debug_assert!(dropped);
+                    if dropped {
+                        self.index.note_compaction_eviction(&selection);
+                    }
+                    continue;
+                }
+                Some(selection) => self.index.remove_evicted(&selection, keep_ancestor).ok()?,
+                None if allow_unpersisted => {
+                    // Saturated retirement can shed a cold durable leaf outside the clean heaps.
+                    let key = self.index.candidate(false, |node| node.location.durable)?;
+                    self.index.remove(&key, keep_ancestor).ok()?
+                }
+                None => return None,
+            };
+            self.record_epoch = self.record_epoch.wrapping_add(1);
+            self.stats.dropped[0] += if self.flat { 0 } else { nodes.len() as u64 };
+            self.release_removed(&nodes);
         }
         self.pool.allocate(needed)
     }
@@ -838,6 +900,7 @@ impl Core {
         let addresses = self.pool.addresses(&slots);
         self.index[&key].location.row = Some(slots);
         self.record_epoch = self.record_epoch.wrapping_add(1);
+        self.sync_index_units(&key);
         let id = self.next_job();
         let mut queued = windows(
             id,
@@ -1092,6 +1155,7 @@ impl Core {
         } else {
             HashMap::with_capacity(self.index.len())
         };
+        let mut eligibility_changes = Vec::new();
         self.blocked_children.clear();
         let mut marked = HashSet::new();
         for node in self.index.nodes() {
@@ -1132,6 +1196,9 @@ impl Core {
                 };
                 !can_persist
             };
+            if node.leaf_evictable() != evictable {
+                eligibility_changes.push((node.key, evictable));
+            }
             let locally_evictable = node.ready && !node.pinned() && evictable;
             let slots = if locally_evictable {
                 node.location.slots()
@@ -1154,6 +1221,9 @@ impl Core {
                     }
                 }
             }
+        }
+        for (key, evictable) in eligibility_changes {
+            self.set_eviction_eligibility(&key, evictable);
         }
         self.clean_slots = clean_total;
         if self.flat {
@@ -1234,6 +1304,7 @@ impl Core {
         });
         let out = mutate(self);
         if let Some((before_clean, before_dirty, blocked, parent, before_can_persist)) = before {
+            self.sync_eviction_eligibility(key);
             let (after_clean, after_dirty, after_can_persist) = self
                 .index
                 .node(key)
@@ -1362,6 +1433,7 @@ impl Core {
             return;
         }
         node.location.capture_role = merged;
+        self.sync_eviction_eligibility(key);
         self.refresh_handover(key);
         self.stats.progress += 1;
         #[cfg(any(debug_assertions, test))]
@@ -1394,6 +1466,24 @@ impl Core {
 
     #[cfg(any(debug_assertions, test))]
     fn assert_clean_slots_invariant(&self) {
+        for node in self.index.nodes() {
+            let expected_leaf = self.evictable(node);
+            let expected_compact = expected_leaf
+                && node.parent.is_some()
+                && node.location.capture_role == crate::CaptureRole::Endpoint;
+            assert_eq!(
+                node.leaf_evictable(),
+                expected_leaf,
+                "leaf_evictable invariant drift on {:?}",
+                node.key
+            );
+            assert_eq!(
+                node.row_compactable(),
+                expected_compact,
+                "row_compactable invariant drift on {:?}",
+                node.key
+            );
+        }
         for (key, handover) in &self.persisted_in_pool {
             assert!(
                 self.announced.contains(key),
@@ -2030,6 +2120,7 @@ impl Core {
             if self.pack_shares && self.index[key].location.packed.is_none() {
                 self.pack_shares(key);
             }
+            self.sync_index_units(key);
             let r = self.index[key].location.replication;
             let packed_dedup = self.index[key].location.packed.as_ref().is_some_and(|p| {
                 p.pages.iter().any(|(u, _)| !u.replicas.is_empty())
@@ -2105,6 +2196,7 @@ impl Core {
         if packed {
             self.record_epoch = self.record_epoch.wrapping_add(1);
         }
+        self.sync_index_units(key);
     }
 
     /// Release an idle row without changing the record's page storage.
@@ -2129,6 +2221,7 @@ impl Core {
             if let Some(packed) = record.packed.as_mut() {
                 Arc::make_mut(packed).row = None;
             }
+            core.sync_index_units(key);
             row
         });
         if let Some(row) = row {
@@ -2754,6 +2847,7 @@ impl Core {
                             Err(msg) => {
                                 self.pool
                                     .release(self.index[&key].location.row.take().unwrap());
+                                self.sync_index_units(&key);
                                 self.stats.store_failed += 1;
                                 self.index
                                     .set_ready(&key, true)
@@ -2772,6 +2866,7 @@ impl Core {
                     }
                     self.update_clean_slots(&key, |core| {
                         core.index[&key].row = true;
+                        core.sync_index_units(&key);
                     });
                     self.stats.row_refills += 1;
                     self.stats.bytes_out += pending.bytes;
@@ -2780,6 +2875,7 @@ impl Core {
                 Some(error) => {
                     self.pool
                         .release(self.index[&key].location.row.take().unwrap());
+                    self.sync_index_units(&key);
                     self.stats.store_failed += 1;
                     Err(error)
                 }
@@ -3608,6 +3704,7 @@ impl MemoryStore {
                     }
                     self.core.update_clean_slots(&rec.key, |core| {
                         core.index[&rec.key].row = true;
+                        core.sync_index_units(&rec.key);
                     });
                     self.core.stats.row_refills += 1;
                     self.core.stats.bytes_out += rec.raw_bytes;
@@ -3616,11 +3713,13 @@ impl MemoryStore {
                 Err(msg) => {
                     if let Some(row_slots) = self.core.index[&rec.key].location.row.take() {
                         self.core.pool.release(row_slots);
+                        self.core.sync_index_units(&rec.key);
                     }
                     self.core.stats.store_failed += 1;
                     Err(invalid(msg))
                 }
             };
+            self.core.sync_index_units(&rec.key);
             let _ = self.core.index.set_ready(&rec.key, true);
             self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
             let _ = self.core.unpin_record(&rec.key);
@@ -3879,6 +3978,26 @@ impl MemoryStore {
             });
             #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
+        }
+    }
+
+    /// Set the GDSF marginal `prefill_saved_ns` on an indexed record (used by
+    /// `CompositeStore` to propagate disk-parent-relative value into flat DRAM).
+    pub(crate) fn set_prefill_saved_ns(&mut self, key: &PrefixKey, prefill_saved_ns: u64) {
+        if self.core.index.contains(key) {
+            self.core.update_clean_slots(key, |core| {
+                core.index.set_prefill_saved_ns(key, prefill_saved_ns);
+            });
+            #[cfg(any(debug_assertions, test))]
+            self.core.assert_clean_slots_invariant();
+        }
+    }
+
+    /// Propagate `capture_role` onto an indexed record (used during disk-to-DRAM promotion).
+    pub(crate) fn set_capture_role(&mut self, key: &PrefixKey, role: crate::CaptureRole) {
+        if let Some(node) = self.core.index.node_mut(key) {
+            node.location.capture_role = role;
+            self.core.sync_eviction_eligibility(key);
         }
     }
 
@@ -4316,6 +4435,10 @@ impl MemoryStore {
 impl HostStore for MemoryStore {
     fn reused(&mut self, key: PrefixKey) {
         self.core.reused(&key);
+    }
+
+    fn touched(&mut self, key: PrefixKey) {
+        self.core.touched(&key);
     }
 
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
@@ -5186,6 +5309,11 @@ mod tests {
         ));
         assert_eq!(gpu.pages.lock().unwrap()[&10], vec![3; PAGE as usize]);
         assert_eq!(gpu.rows.lock().unwrap()[&3], vec![17; ROW as usize]);
+        // Fetch settlement refreshes recency without awarding cross-request GDSF reuse credit;
+        // the caller (`reused`) decides whether a live fresh waiter earned the reuse multiplier.
+        assert!(!store.index()[&prompt.key].reused());
+        store.reused(prompt.key);
+        assert!(store.index()[&prompt.key].reused());
         store.close().unwrap();
     }
 
@@ -5598,9 +5726,11 @@ mod tests {
                     },
                 )
                 .unwrap();
-            crate::testing::poll_until(&mut store, Instant::now() + Duration::from_secs(20), |event| {
-                matches!(event, StoreEvent::Fetched { result: Ok(_), .. })
-            });
+            crate::testing::poll_until(
+                &mut store,
+                Instant::now() + Duration::from_secs(20),
+                |event| matches!(event, StoreEvent::Fetched { result: Ok(_), .. }),
+            );
             for index in 0..pages {
                 assert_eq!(
                     gpu.pages.lock().unwrap()[&(scratch + index)],
@@ -6815,7 +6945,7 @@ mod tests {
         assert!(!core.index[&middle.key].row);
         let pages = core.index[&middle.key].location.pages.clone();
         middle.capture_role = crate::CaptureRole::Message;
-        core.index[&middle.key].location.capture_role = middle.capture_role;
+        core.promote_role(&middle.key, middle.capture_role);
         assert_eq!(core.refill_row(&middle).unwrap(), StoreOutcome::Queued);
         finish(&mut core);
         let node = &core.index[&middle.key];
@@ -7906,16 +8036,18 @@ mod tests {
         let mut parent = published(&h, 2 * PT + 1, None, 0, 1);
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut store, deadline, |e| {
-            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == parent.key)
-        });
+        poll_until(
+            &mut store,
+            deadline,
+            |e| matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == parent.key),
+        );
         assert!(store.record(&parent.key).unwrap().packed.is_some());
         store.core.drop_row(&parent.key);
         assert!(!store.core.index[&parent.key].row);
 
         // Start async CPU-codec row refill on parent, then queue child while parent is unready.
         parent.capture_role = crate::CaptureRole::Message;
-        store.core.index[&parent.key].location.capture_role = parent.capture_role;
+        store.core.promote_role(&parent.key, parent.capture_role);
         assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
         assert!(!store.core.index[&parent.key].ready);
 
@@ -8065,9 +8197,11 @@ mod tests {
                 },
             )
             .unwrap();
-        poll_until(&mut store, deadline, |e| {
-            matches!(e, StoreEvent::Fetched { key, result: Ok(_) } if *key == root.key)
-        });
+        poll_until(
+            &mut store,
+            deadline,
+            |e| matches!(e, StoreEvent::Fetched { key, result: Ok(_) } if *key == root.key),
+        );
         assert_eq!(gpu.pages.lock().unwrap()[&50], vec![11u8; PAGE as usize]);
         assert_eq!(gpu.pages.lock().unwrap()[&51], vec![12u8; PAGE as usize]);
         assert_eq!(gpu.rows.lock().unwrap()[&9], vec![0x41u8; ROW as usize]);
@@ -8075,9 +8209,11 @@ mod tests {
         // Publishing a child links under retained `root` and copies only its 2-page tail.
         let child = published(&h, 4 * PT, Some(2 * PT), 0, 2);
         assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut store, deadline, |e| {
-            matches!(e, StoreEvent::Stored { key, result: Ok(_) , .. } if *key == child.key)
-        });
+        poll_until(
+            &mut store,
+            deadline,
+            |e| matches!(e, StoreEvent::Stored { key, result: Ok(_) , .. } if *key == child.key),
+        );
         assert_eq!(store.index()[&child.key].parent, Some(root.key));
         assert_eq!(store.index()[&child.key].tail_pages, 2);
         assert_eq!(
@@ -9677,5 +9813,280 @@ mod tests {
                 .contains_key(&cp_b.key)
         );
         store.close().unwrap();
+    }
+
+    #[test]
+    fn memory_gdsf_tree_mode_protects_expensive_reused_record_from_cheap_scan() {
+        // Capacity holds 2 records of 2 pages + row each (plus intake slack).
+        let mut core = store_core(6, 2, false);
+        let h_exp = history(256, 1);
+        let h_cheap = history(256, 2);
+        let h_new = history(256, 3);
+
+        let mut cp_exp = published(&h_exp, 128, None, 0, 1);
+        cp_exp.prefill_saved_ns = 400_000_000; // 400 ms (older!)
+        assert!(core.store(&cp_exp).unwrap());
+        finish(&mut core);
+        core.reused(&cp_exp.key); // demonstrated reuse -> 4x multiplier
+
+        let mut cp_cheap = published(&h_cheap, 128, None, 10, 2);
+        cp_cheap.prefill_saved_ns = 10_000_000; // 10 ms (newer!)
+        assert!(core.store(&cp_cheap).unwrap());
+        finish(&mut core);
+
+        // Fill remaining capacity so storing cp_new forces a real DRAM capacity eviction.
+        let mut cp_new = published(&h_new, 256, None, 20, 3);
+        cp_new.prefill_saved_ns = 50_000_000;
+        assert!(core.store(&cp_new).unwrap());
+        finish(&mut core);
+
+        // GDSF must evict the newer cheap record and keep the older expensive reused one!
+        assert!(
+            core.index.contains(&cp_exp.key),
+            "expensive reused record must survive"
+        );
+        assert!(
+            !core.index.contains(&cp_cheap.key),
+            "newer cheap scan record must be evicted"
+        );
+        assert!(core.index.contains(&cp_new.key));
+        assert!(core.index.inflation_l() > 0);
+        assert!(core.index.gdsf_decisions() >= 1);
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn memory_gdsf_flat_mode_prices_by_actual_physical_tail_slots_not_logical_chain() {
+        // In Composite's flat DRAM mode, a root at consumed=640 with parent=576 reports
+        // logical `tail_pages = 10` (full chain) to the index, while physically owning
+        // only 1 KV page slot + row_slots! Verify GDSF divides by actual physical slots,
+        // NOT the inflated logical 10-page chain count.
+        let row_slots = layout().row_slots();
+        // Pool fits exactly 2 records of (1 page + row_slots) + (4 pages + row_slots) -> 5 + 2*row_slots.
+        let mut core = store_core(5, 2, true);
+        let h_deep = history(640, 11);
+        let h_wide = history(256, 22);
+        let h_in = history(256, 33);
+
+        // Deep flat root: logical chain = 10 pages, physical tail = 1 page (+ row_slots).
+        // Price = 100 ms:
+        // - True physical density: 100 ms / (1 + row_slots)  [with row_slots=1 -> 50 ms/slot]
+        // - Broken logical density: 100 ms / 10 = 10 ms/slot (would lose to k_wide!)
+        let k_deep = h_deep.key_at(640).unwrap();
+        let rec_deep = core
+            .allocate_record(k_deep, h_deep.bucket_at(640).unwrap(), 1, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_deep.pages.len(), 1);
+        core.complete_record(&k_deep, true).unwrap();
+        core.index.set_prefill_saved_ns(&k_deep, 100_000_000);
+        assert_eq!(core.index[&k_deep].tail_pages, 10);
+        assert_eq!(core.index[&k_deep].location.pages.len(), 1);
+
+        // Wide flat root: logical = physical = 4 pages (+ row_slots).
+        // Price = 80 ms -> physical density = 80 ms / (4 + row_slots) [with row_slots=1 -> 16 ms/slot].
+        let k_wide = h_wide.key_at(256).unwrap();
+        let rec_wide = core
+            .allocate_record(k_wide, h_wide.bucket_at(256).unwrap(), 4, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_wide.pages.len(), 4);
+        core.complete_record(&k_wide, true).unwrap();
+        core.index.set_prefill_saved_ns(&k_wide, 80_000_000);
+        let _ = row_slots;
+
+        // Incoming 4-page record forces eviction: true physical density keeps k_deep (50 ms/slot)
+        // and evicts k_wide (16 ms/slot), whereas logical tail_pages would have evicted k_deep!
+        let k_in = h_in.key_at(256).unwrap();
+        let _ = core
+            .allocate_record(k_in, h_in.bucket_at(256).unwrap(), 4, true)
+            .unwrap()
+            .unwrap();
+        core.complete_record(&k_in, true).unwrap();
+        core.index.set_prefill_saved_ns(&k_in, 90_000_000);
+
+        assert!(
+            core.index.contains(&k_deep),
+            "deep 1-slot flat root must be priced by physical slots"
+        );
+        assert!(
+            !core.index.contains(&k_wide),
+            "lower physical-density 4-slot root must be evicted"
+        );
+        assert!(core.index.inflation_l() > 0);
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn memory_gdsf_covered_zero_slot_endpoint_does_not_poison_to_lru() {
+        // B1: a covered same-page endpoint stored with 0 slots (`row = false, tail = &[]`)
+        // must never poison priced peers in `MemoryStore` back to global LRU fallback.
+        let mut core = store_core(4, 2, false);
+        let h_exp = history(256, 101);
+        let h_cheap = history(256, 202);
+        let h_new = history(256, 303);
+
+        let mut cp_exp = published(&h_exp, 128, None, 0, 1);
+        cp_exp.prefill_saved_ns = 400_000_000; // older, expensive (2 pages)
+        assert!(core.store(&cp_exp).unwrap());
+        finish(&mut core);
+        core.reused(&cp_exp.key);
+
+        let mut cp_cheap = published(&h_cheap, 128, None, 10, 2);
+        cp_cheap.prefill_saved_ns = 10_000_000; // newer, cheap (2 pages)
+        assert!(core.store(&cp_cheap).unwrap());
+        finish(&mut core);
+
+        // Store AND complete a 0-slot covered same-page endpoint so it is ready and
+        // unpinned (eligible for eviction) during selection!
+        let mut cp_covered = published(&h_exp, 140, Some(128), 0, 1);
+        cp_covered.prefill_saved_ns = 0;
+        assert!(core
+            .start_record(&cp_covered, Some(cp_exp.key), &[], true, false)
+            .unwrap());
+        finish(&mut core);
+        assert!(core.index[&cp_covered.key].ready);
+        assert!(!core.index[&cp_covered.key].pinned());
+        assert!(
+            core.evictable(&core.index[&cp_covered.key]),
+            "0-slot covered endpoint must be genuinely evictable during selection"
+        );
+        assert_eq!(core.index[&cp_covered.key].location.slots(), 0);
+        assert_eq!(core.index[&cp_covered.key].evict_units(), 0);
+
+        // Incoming 2-page record forces eviction; covered 0-slot endpoint must clear
+        // cleanly at priority 0 without triggering LRU fallback, and GDSF must evict
+        // `cp_cheap` while keeping `cp_exp`!
+        let mut cp_new = published(&h_new, 128, None, 20, 3);
+        cp_new.prefill_saved_ns = 50_000_000;
+        assert!(core.store(&cp_new).unwrap());
+        finish(&mut core);
+
+        assert_eq!(
+            core.index.gdsf_lru_fallbacks(),
+            0,
+            "0-slot covered endpoint must never trigger LRU fallback"
+        );
+        assert!(core.index.contains(&cp_exp.key), "expensive reused record must survive");
+        assert!(!core.index.contains(&cp_cheap.key), "cheap record must be evicted");
+        assert!(core.index.contains(&cp_new.key));
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn memory_gdsf_replicated_pack_shares_prices_by_physical_slots() {
+        // SF1: on TP2+ replicated records where `pack_shares` deduplicates identical
+        // rank pages and rows into fewer slabs than `pages.len() + layout.row_slots()`,
+        // `evict_units` must track `location.slots()` (actual deduplicated physical slabs).
+        let lay = Layout::new(&[
+            geometry(PT, &[("k", 4096)], 8192),
+            geometry(PT, &[("k", 4096)], 8192),
+        ])
+        .unwrap();
+        assert_eq!(lay.row_slots(), 2); // 16 KiB raw row across 2 ranks -> 2 x 8 KiB slabs
+        let pool = SlabPool::new(lay.page_record_bytes, 6, 0).unwrap();
+        let mut core = Core::new(IDENTITY, pool, lay.clone(), false);
+        assert!(core.pack_shares);
+
+        let h_a = history(128, 71);
+        let k_a = h_a.key_at(128).unwrap();
+        let mut cp_a = published(&h_a, 128, None, 0, 1);
+        cp_a.prefill_saved_ns = 120_000_000;
+        assert!(core.store(&cp_a).unwrap());
+        // Write identical bytes across both ranks so `pack_shares` deduplicates 2:1.
+        let slot_bytes = lay.page_record_bytes as usize;
+        for addr in core.pool.addresses(&core.index[&k_a].location.pages) {
+            unsafe { std::ptr::write_bytes(addr as *mut u8, 0x5Au8, slot_bytes) };
+        }
+        if let Some(row_slots) = &core.index[&k_a].location.row {
+            for addr in core.pool.addresses(row_slots) {
+                unsafe { std::ptr::write_bytes(addr as *mut u8, 0xA5u8, slot_bytes) };
+            }
+        }
+        finish(&mut core);
+
+        let node = &core.index[&k_a];
+        let actual_slots = node.location.slots() as u64;
+        let inflated_slots = (node.location.pages.len() + lay.row_slots()) as u64;
+        assert!(
+            actual_slots < inflated_slots,
+            "pack_shares should deduplicate row slabs: actual={actual_slots}, inflated={inflated_slots}"
+        );
+        assert_eq!(
+            node.evict_units(),
+            actual_slots,
+            "SF1: evict_units must equal deduplicated physical location.slots()"
+        );
+        let sel = core.index.select_gdsf(false, |_| true, |_| false).unwrap();
+        assert_eq!(sel.reclaimed_units, actual_slots);
+        assert_eq!(
+            sel.priority,
+            Some((120_000_000u128 * crate::shared::index::GDSF_DENSITY_SCALE) / u128::from(actual_slots))
+        );
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn memory_gdsf_completion_touch_does_not_award_reuse_multiplier() {
+        let mut core = store_core(4, 2, false);
+        let h_hot = history(128, 81);
+        let h_scan = history(128, 82);
+        let h_in = history(128, 83);
+        let mut cp_hot = published(&h_hot, 128, None, 0, 1);
+        cp_hot.prefill_saved_ns = 100_000_000;
+        let mut cp_scan = published(&h_scan, 128, None, 0, 2);
+        // Slightly higher 1x cost than hot, but hot gets genuine cross-request reuse (4x).
+        cp_scan.prefill_saved_ns = 150_000_000;
+
+        assert!(core.store(&cp_hot).unwrap());
+        finish(&mut core);
+        assert!(core.store(&cp_scan).unwrap());
+        finish(&mut core);
+
+        // Genuine cross-request reuse on hot -> 4x (400M / slots).
+        core.reused(&cp_hot.key);
+        assert!(core.index[&cp_hot.key].reused());
+        // Completion recency touch on 1-shot scan -> updates LRU recency ONLY, never sets reused!
+        core.touched(&cp_scan.key);
+        assert!(
+            !core.index[&cp_scan.key].reused(),
+            "completion touch must not grant GDSF reuse multiplier to 1-shot checkpoints"
+        );
+
+        let mut cp_in = published(&h_in, 128, None, 0, 3);
+        cp_in.prefill_saved_ns = 50_000_000;
+        assert!(core.store(&cp_in).unwrap());
+        finish(&mut core);
+
+        assert!(
+            core.index.contains(&cp_hot.key),
+            "reused hot record must beat 1-shot completion-touched scan"
+        );
+        assert!(
+            !core.index.contains(&cp_scan.key),
+            "1-shot completion-touched scan must be evicted before reused hot record"
+        );
+        assert_clean_slots(&core);
+    }
+
+    #[test]
+    fn memory_gdsf_flat_parked_non_durable_stays_out_of_leaf_heap_until_durable() {
+        let mut core = store_core(6, 3, true);
+        let h_parked = history(128, 91);
+        let mut cp_parked = published(&h_parked, 128, None, 0, 1);
+        cp_parked.prefill_saved_ns = 10_000_000;
+        assert!(core.store_record(&cp_parked, None, &cp_parked.chain_pages, false).unwrap());
+        finish(&mut core);
+        assert!(!core.index[&cp_parked.key].leaf_evictable());
+        assert!(core.index.select_gdsf(false, |n| core.evictable(n), |_| false).is_none());
+        core.index.assert_evict_heaps_consistent();
+        assert_clean_slots(&core);
+
+        core.mark_durable(&cp_parked.key).unwrap();
+        assert!(core.index[&cp_parked.key].leaf_evictable());
+        let sel = core.index.select_gdsf(false, |n| core.evictable(n), |_| false).unwrap();
+        assert_eq!(sel.key, cp_parked.key);
+        core.index.assert_evict_heaps_consistent();
+        assert_clean_slots(&core);
     }
 }

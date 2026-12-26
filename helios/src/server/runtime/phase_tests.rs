@@ -2431,6 +2431,7 @@ struct FakeStore {
     /// Resident token counts `begin_lookup` received.
     begun_residents: Vec<u64>,
     reused: Vec<crate::cache::PrefixKey>,
+    touched: Vec<crate::cache::PrefixKey>,
     /// Whether each `lookup_for` call carried a ticket.
     tickets_seen: Vec<bool>,
     /// Tickets released by their request.
@@ -2483,6 +2484,7 @@ impl FakeStore {
             begun: Vec::new(),
             begun_residents: Vec::new(),
             reused: Vec::new(),
+            touched: Vec::new(),
             tickets_seen: Vec::new(),
             withdrawn: Arc::new(AtomicUsize::new(0)),
             active_lookups: Arc::new(AtomicUsize::new(0)),
@@ -2505,6 +2507,9 @@ impl FakeStore {
 impl flare_selene::HostStore for FakeStore {
     fn reused(&mut self, key: crate::cache::PrefixKey) {
         self.reused.push(key);
+    }
+    fn touched(&mut self, key: crate::cache::PrefixKey) {
+        self.touched.push(key);
     }
     fn pooled(&self) -> bool {
         self.pooled
@@ -3101,6 +3106,7 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
         fn stats(&self) -> StoreStats { self.0.stats() }
         fn close(&mut self) -> StoreResult<()> { self.0.close() }
         fn reused(&mut self, k: PrefixKey) { self.1.send(("reuse", k)).unwrap(); self.0.reused(k); }
+        fn touched(&mut self, k: PrefixKey) { self.1.send(("touch", k)).unwrap(); self.0.touched(k); }
         fn store(&mut self, p: &PublishedCheckpoint) -> StoreResult<StoreOutcome> {
             self.1.send(("store", p.key)).unwrap(); self.0.store(p)
         }
@@ -3126,8 +3132,50 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
     assert!(worker.service_store().unwrap());
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&[4; 64], &[]).unwrap();
-    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [("settled", first), ("reuse", first), ("store", history.key_at(64).unwrap())]);
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [("settled", first), ("touch", first), ("store", history.key_at(64).unwrap())]);
     assert!(worker.service_store().unwrap());
+}
+
+#[test]
+fn admission_prefix_hit_calls_reused_while_one_shot_completion_only_calls_touched() {
+    use flare_selene::{History, HostHit, HostStore, InboundTicket, PrefixKey, PublishedCheckpoint, Result as StoreResult, StoreEvent, StoreOutcome, StoreStats, memory::MemoryStore};
+    struct EventStore(MemoryStore, mpsc::Sender<(&'static str, PrefixKey)>);
+    impl HostStore for EventStore {
+        fn lookup(&mut self, h: &dyn History, r: u64, b: u64) -> Option<HostHit> { self.0.lookup(h, r, b) }
+        fn can_fetch(&self, h: &HostHit) -> bool { self.0.can_fetch(h) }
+        fn fetch(&mut self, h: HostHit, t: InboundTicket) -> StoreResult<()> { self.0.fetch(h, t) }
+        fn stats(&self) -> StoreStats { self.0.stats() }
+        fn close(&mut self) -> StoreResult<()> { self.0.close() }
+        fn reused(&mut self, k: PrefixKey) { self.1.send(("reuse", k)).unwrap(); self.0.reused(k); }
+        fn touched(&mut self, k: PrefixKey) { self.1.send(("touch", k)).unwrap(); self.0.touched(k); }
+        fn store(&mut self, p: &PublishedCheckpoint) -> StoreResult<StoreOutcome> { self.0.store(p) }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> StoreResult<()> { self.0.poll(events) }
+    }
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (log, calls) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    worker.attach_store(Some(Box::new(EventStore(two_prompt_store(fixture.config.identity), log))));
+
+    // Request 1: 1-shot prompt -> stores checkpoint, settles, completes.
+    let _first = capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap()); // submit
+    assert!(worker.service_store().unwrap()); // settle
+    assert!(worker.publish().unwrap());       // complete request 1
+    worker.service_store().unwrap();          // flush completion touch
+
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&[3; 64], &[]).unwrap();
+    let first_key = history.key_at(64).unwrap();
+    let after_one_shot: Vec<_> = calls.try_iter().collect();
+    assert_eq!(after_one_shot, [("touch", first_key)]);
+
+    // Request 2: extends the exact cached GPU prefix -> genuine cross-request admission hit.
+    let (incoming, _gen2) = fixture.incoming(vec![3; 65], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let after_hit: Vec<_> = calls.try_iter().collect();
+    assert_eq!(after_hit, [("reuse", first_key)]);
 }
 
 #[test]
@@ -18893,6 +18941,350 @@ fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
     assert!(
         fallback_hint_ns > 20_000_000 && fallback_hint_ns < 60_000_000,
         "unset active_inbound_rate should fall back to INITIAL_STAGED_DISK_RATE (~35 ms), not wall inbound_rate (~100 s), got {fallback_hint_ns} ns"
+    );
+}
+
+#[test]
+fn gdsf_parked_readmission_touches_and_gpu_only_skips_host_reuse() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Run request 1 through prefill so a resident GPU checkpoint exists for the shared prefix.
+    let prompt_tokens = vec![0u32; 70];
+    let (incoming1, _guard1) = fixture.incoming(prompt_tokens.clone(), 4);
+    sender.send(WorkerMessage::Text(vec![incoming1])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        let step = worker.plan().unwrap().0.expect("step must plan");
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = matches!(step.kind, GraphKind::Decode | GraphKind::Resume).then_some(7);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        worker.service_store().unwrap();
+        if !fake_store(&mut worker).stored.is_empty() {
+            break;
+        }
+    }
+    let stored = fake_store(&mut worker)
+        .stored
+        .pop()
+        .expect("expected checkpoint publication");
+    fake_store(&mut worker).reused.clear();
+    fake_store(&mut worker).touched.clear();
+
+    // 1. Parked readmission (`accounting: Some(...)`) with Default policy touches recency
+    // without awarding the 4x GDSF reuse multiplier.
+    let (incoming_parked, _guard_parked) = fixture.incoming(prompt_tokens.clone(), 4);
+    let parked_spec = incoming_parked.spec();
+    let mut restore_wait = RestoreWait::default();
+    let mut row_restore_latency = RowRestoreLatency::default();
+    let mut fake = FakeStore::new(None);
+    let parked_adm = admit_with_host_store(
+        &mut worker.scheduler,
+        &mut fake,
+        HostAdmissionProbe {
+            spec: parked_spec,
+            prefill_spans: &incoming_parked.prompt.data.spans,
+            conditioned_images: &incoming_parked.prompt.conditioned_inputs,
+            core_parameters: &incoming_parked.prompt.core_parameters,
+            cache_salt: None,
+            pool_lookup: None,
+            queued_plan: None,
+            plan_refreshed: false,
+            accounting: Some(crate::scheduler::CheckpointAccounting::default()),
+        },
+        worker.prefill_rate,
+        &mut row_restore_latency,
+        worker.metrics,
+        &mut restore_wait,
+    )
+    .unwrap();
+    assert!(matches!(parked_adm, HostAdmission::Admitted(..)));
+    assert!(
+        fake.reused.is_empty(),
+        "parked readmission must not notify host store reuse"
+    );
+    assert_eq!(
+        fake.touched,
+        vec![stored.key],
+        "parked readmission with Default policy must touch recency on host store"
+    );
+
+    // 2. Fresh admission with `PrefixCacheWritePolicy::GpuOnly` must send neither reuse nor touch.
+    let (mut incoming_gpu_only, _guard_gpu_only) = fixture.incoming(prompt_tokens.clone(), 4);
+    incoming_gpu_only.prompt.cache_write_policy = crate::cache::PrefixCacheWritePolicy::GpuOnly;
+    let gpu_only_spec = incoming_gpu_only.spec();
+    fake.reused.clear();
+    fake.touched.clear();
+    let gpu_only_adm = admit_with_host_store(
+        &mut worker.scheduler,
+        &mut fake,
+        HostAdmissionProbe {
+            spec: gpu_only_spec,
+            prefill_spans: &incoming_gpu_only.prompt.data.spans,
+            conditioned_images: &incoming_gpu_only.prompt.conditioned_inputs,
+            core_parameters: &incoming_gpu_only.prompt.core_parameters,
+            cache_salt: None,
+            pool_lookup: None,
+            queued_plan: None,
+            plan_refreshed: false,
+            accounting: None,
+        },
+        worker.prefill_rate,
+        &mut row_restore_latency,
+        worker.metrics,
+        &mut restore_wait,
+    )
+    .unwrap();
+    assert!(matches!(gpu_only_adm, HostAdmission::Admitted(..)));
+    assert!(
+        fake.reused.is_empty() && fake.touched.is_empty(),
+        "GpuOnly admission must not notify host store reuse or touch"
+    );
+
+    // 3. Fresh admission (`accounting: None`) with Default policy notifies host store reuse.
+    let (incoming_fresh, _guard_fresh) = fixture.incoming(prompt_tokens, 4);
+    let fresh_spec = incoming_fresh.spec();
+    let fresh_adm = admit_with_host_store(
+        &mut worker.scheduler,
+        &mut fake,
+        HostAdmissionProbe {
+            spec: fresh_spec,
+            prefill_spans: &incoming_fresh.prompt.data.spans,
+            conditioned_images: &incoming_fresh.prompt.conditioned_inputs,
+            core_parameters: &incoming_fresh.prompt.core_parameters,
+            cache_salt: None,
+            pool_lookup: None,
+            queued_plan: None,
+            plan_refreshed: false,
+            accounting: None,
+        },
+        worker.prefill_rate,
+        &mut row_restore_latency,
+        worker.metrics,
+        &mut restore_wait,
+    )
+    .unwrap();
+    assert!(matches!(fresh_adm, HostAdmission::Admitted(..)));
+    assert_eq!(
+        fake.reused,
+        vec![stored.key],
+        "fresh Default admission against a resident prefix must notify host store reuse"
+    );
+    assert!(fake.touched.is_empty());
+}
+
+#[test]
+fn gdsf_host_only_restore_reuse_credit_requires_live_fresh_waiter() {
+    use flare_selene::PrefixKey;
+    use std::sync::{Arc, Mutex};
+
+    fn test_parked<'a>() -> Parked<'a> {
+        Parked {
+            parked: None,
+            last_token: None,
+            stops: super::super::stops::TokenStops::new(Vec::new(), 1).unwrap(),
+            text_stops: None,
+            carried: Carried::default(),
+            checkpoint_accounting: crate::scheduler::CheckpointAccounting::default(),
+            held_logprobs: VecDeque::new(),
+            reasoning: None,
+        }
+    }
+
+    struct SpyMemoryStore {
+        inner: Arc<Mutex<flare_selene::memory::MemoryStore>>,
+        reused: Arc<Mutex<Vec<PrefixKey>>>,
+        touched: Arc<Mutex<Vec<PrefixKey>>>,
+    }
+    impl flare_selene::HostStore for SpyMemoryStore {
+        fn lookup(
+            &mut self,
+            h: &dyn flare_selene::History,
+            r: u64,
+            b: u64,
+        ) -> Option<flare_selene::HostHit> {
+            self.inner.lock().unwrap().lookup(h, r, b)
+        }
+        fn can_fetch(&self, h: &flare_selene::HostHit) -> bool {
+            self.inner.lock().unwrap().can_fetch(h)
+        }
+        fn fetch(
+            &mut self,
+            h: flare_selene::HostHit,
+            t: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            self.inner.lock().unwrap().fetch(h, t)
+        }
+        fn store(
+            &mut self,
+            p: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+            self.inner.lock().unwrap().store(p)
+        }
+        fn poll(&mut self, events: &mut Vec<flare_selene::StoreEvent>) -> flare_selene::Result<()> {
+            self.inner.lock().unwrap().poll(events)
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            self.inner.lock().unwrap().stats()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            self.inner.lock().unwrap().close()
+        }
+        fn reused(&mut self, key: PrefixKey) {
+            self.reused.lock().unwrap().push(key);
+            self.inner.lock().unwrap().reused(key);
+        }
+        fn touched(&mut self, key: PrefixKey) {
+            self.touched.lock().unwrap().push(key);
+            self.inner.lock().unwrap().touched(key);
+        }
+    }
+
+    // Part A: End-to-end against a real MemoryStore.
+    // Capture a prompt into MemoryStore, evict it from GPU via reset_prefix_cache so only
+    // the host copy remains, then verify a parked request restoring its own host-only prefix
+    // calls `touched` WITHOUT `reused`, while a fresh request restoring the same key calls `reused`.
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let mem = Arc::new(Mutex::new(two_prompt_store(fixture.config.identity)));
+    let reused_log = Arc::new(Mutex::new(Vec::new()));
+    let touched_log = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(SpyMemoryStore {
+        inner: Arc::clone(&mem),
+        reused: Arc::clone(&reused_log),
+        touched: Arc::clone(&touched_log),
+    })));
+
+    let _first = capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap()); // submit store
+    assert!(worker.service_store().unwrap()); // settle store
+    assert!(worker.publish().unwrap()); // complete request 1
+    let _ = worker.service_store().unwrap(); // flush completion touch
+
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&[3u32; 64], &[]).unwrap();
+    let host_key = history.key_at(64).unwrap();
+    assert!(mem.lock().unwrap().index().contains(&host_key));
+    assert!(
+        reused_log.lock().unwrap().is_empty(),
+        "initial capture and completion touch must not call store.reused"
+    );
+
+    // Clear GPU prefix cache so subsequent admissions perform a host-only restore.
+    let reset = worker.scheduler.reset_prefix_cache().unwrap();
+    assert!(reset.evicted_checkpoints >= 1);
+    assert!(worker.scheduler.cache().ready_by_prefix(&host_key).is_none());
+
+    // 1. Parked request restores its own host-only prefix -> touch only, NO reuse!
+    reused_log.lock().unwrap().clear();
+    touched_log.lock().unwrap().clear();
+    let (parked_in, _parked_guard) = fixture.incoming(vec![3u32; 70], 4);
+    worker.parked.push_back((parked_in, test_parked()));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.scheduler.has_inbound_ticket(&host_key));
+    assert!(worker.service_store().unwrap());
+    assert!(
+        reused_log.lock().unwrap().is_empty(),
+        "parked host-only restore must not call store.reused"
+    );
+    assert_eq!(
+        *touched_log.lock().unwrap(),
+        vec![host_key],
+        "parked host-only restore must refresh recency via store.touched"
+    );
+
+    // Retire the parked request and clear the restored GPU checkpoint again.
+    let parked_handle = worker.active[0].as_ref().unwrap().request;
+    worker.scheduler.cancel(parked_handle).unwrap();
+    worker.active[0] = None;
+    worker.admissions[0] = None;
+    let _ = worker.scheduler.reset_prefix_cache().unwrap();
+    assert!(worker.scheduler.cache().ready_by_prefix(&host_key).is_none());
+
+    // 2. Fresh request restores the same host-only prefix -> MUST earn reuse credit!
+    reused_log.lock().unwrap().clear();
+    touched_log.lock().unwrap().clear();
+    let (fresh_in, _fresh_guard) = fixture.incoming(vec![3u32; 70], 4);
+    sender.send(WorkerMessage::Text(vec![fresh_in])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.scheduler.has_inbound_ticket(&host_key));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        *reused_log.lock().unwrap(),
+        vec![host_key],
+        "fresh host-only restore must credit host store reuse"
+    );
+
+    // Part B: Coalesced waiters on a single in-flight host-only fetch ticket.
+    // (a) Parked starts the fetch, fresh coalesces onto the same ticket -> reuse credited.
+    let fixture_b = Fixture::new();
+    let (sender_b, receiver_b) = mpsc::channel();
+    let mut worker_b = fixture_b.worker(receiver_b);
+    let mut hist_b = crate::cache::PrefixHistory::new(fixture_b.config.identity);
+    hist_b.append(&[7u32; 70], &[]).unwrap();
+    let hit_b = host_hit(&hist_b, 70);
+    let key_b = hit_b.key;
+    worker_b.attach_store(Some(Box::new(FakeStore::new(Some(hit_b)))));
+    let (parked_b, _g1) = fixture_b.incoming(vec![7u32; 70], 4);
+    let (fresh_b, _g2) = fixture_b.incoming(vec![7u32; 70], 4);
+    worker_b.parked.push_back((parked_b, test_parked()));
+    sender_b.send(WorkerMessage::Text(vec![fresh_b])).unwrap();
+    assert_eq!(worker_b.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker_b).fetched.len(), 1);
+    fake_store(&mut worker_b)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: key_b,
+            result: Ok(1 << 20),
+        });
+    assert!(worker_b.service_store().unwrap());
+    assert_eq!(
+        fake_store(&mut worker_b).reused,
+        vec![key_b],
+        "coalesced fresh waiter on a parked-started fetch must credit reuse"
+    );
+
+    // (b) Fresh starts the fetch, parked coalesces, then the fresh client's cancellation
+    // flag flips BEFORE `service_store` (even prior to `drain_and_reap`) -> touch only.
+    let fixture_c = Fixture::new();
+    let (sender_c, receiver_c) = mpsc::channel();
+    let mut worker_c = fixture_c.worker(receiver_c);
+    let mut hist_c = crate::cache::PrefixHistory::new(fixture_c.config.identity);
+    hist_c.append(&[9u32; 70], &[]).unwrap();
+    let hit_c = host_hit(&hist_c, 70);
+    let key_c = hit_c.key;
+    worker_c.attach_store(Some(Box::new(FakeStore::new(Some(hit_c)))));
+    let (fresh_c, fresh_c_guard) = fixture_c.incoming(vec![9u32; 70], 4);
+    let (parked_c, _g4) = fixture_c.incoming(vec![9u32; 70], 4);
+    sender_c.send(WorkerMessage::Text(vec![fresh_c])).unwrap();
+    assert_eq!(worker_c.admit().unwrap(), ControlFlow::Continue(true));
+    worker_c.parked.push_back((parked_c, test_parked()));
+    assert_eq!(worker_c.admit().unwrap(), ControlFlow::Continue(true));
+    fresh_c_guard.cancelled.store(true, Ordering::Release);
+    fake_store(&mut worker_c)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: key_c,
+            result: Ok(1 << 20),
+        });
+    assert!(worker_c.service_store().unwrap());
+    assert!(
+        fake_store(&mut worker_c).reused.is_empty(),
+        "cancelling the only fresh waiter before Fetched must withhold host reuse credit"
+    );
+    assert_eq!(
+        fake_store(&mut worker_c).touched,
+        vec![key_c],
+        "remaining parked waiter must still refresh recency on Fetched"
     );
 }
 
