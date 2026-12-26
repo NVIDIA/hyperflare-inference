@@ -94,6 +94,7 @@ pub struct ModelMetadata {
     pub context_tokens: Option<u64>,
     pub parameter_count: Option<u64>,
     pub revision_bytes: Option<u64>,
+    pub downloads: Option<u64>,
     pub rank_count: Option<u32>,
 }
 #[derive(Clone, Debug, Default)]
@@ -132,6 +133,7 @@ impl From<CatalogEntry> for ModelView {
                 context_tokens: entry.context_tokens,
                 parameter_count: entry.parameter_count,
                 revision_bytes: entry.revision_bytes,
+                downloads: entry.downloads,
                 ..Default::default()
             },
             flags: 16,
@@ -1907,7 +1909,7 @@ fn catalog_with_library(
             result
         })
         .collect();
-    // Preserve Hub popularity order within each group.
+    // Preserve the shared catalog's ranking within each build group.
     results.sort_by_key(|model| match model.metadata.published_build {
         PublishedBuild::SingleGpu => 0,
         PublishedBuild::Unknown if model.flags & 1 != 0 => 0,
@@ -2054,6 +2056,46 @@ mod tests {
         let results = catalog_with_library(&catalog, &[], &[], None);
         let ids: Vec<_> = results.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["2", "4", "0", "3", "1"]);
+    }
+
+    #[test]
+    fn discovery_preserves_download_counts_and_catalog_order_within_build_groups() {
+        let builds = [
+            PublishedBuild::SingleGpu,
+            PublishedBuild::Unknown,
+            PublishedBuild::Unavailable("Other platform"),
+        ];
+        let ranked = [
+            ("popular", Some(42)),
+            ("recent", None),
+            ("earlier", None),
+            ("zero", Some(0)),
+        ];
+        let mut catalog = Vec::new();
+        for (name, downloads) in ranked {
+            for (index, published_build) in builds.into_iter().enumerate().rev() {
+                catalog.push(ModelView::from(CatalogEntry {
+                    id: format!("publisher{index}/{name}"),
+                    published_build,
+                    downloads,
+                    ..Default::default()
+                }));
+            }
+        }
+        let results = catalog_with_library(&catalog, &[], &[], None);
+        assert_eq!(results.len(), catalog.len());
+        for (group, build) in results.chunks_exact(ranked.len()).zip(builds) {
+            assert!(
+                group
+                    .iter()
+                    .all(|model| model.metadata.published_build == build)
+            );
+            let counts: Vec<_> = group
+                .iter()
+                .map(|model| (model.name.as_str(), model.metadata.downloads))
+                .collect();
+            assert_eq!(counts, ranked);
+        }
     }
 
     #[test]

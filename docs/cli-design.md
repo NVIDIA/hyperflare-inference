@@ -561,9 +561,23 @@ repository names for `flare` and `hyperflare` and queries each
 [model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
 separately. Each search returns up to 500 repositories. Flare combines
 successful searches, removes duplicates and matches the query against any
-part of the repository ID, ignoring case. It keeps up to 50 matches ranked
-by downloads before filtering by GPU. Use `flare models list` for the local
-cache.
+part of the repository ID, ignoring case. Use `flare models list` for the
+local cache.
+
+A missing or null Hub download count appears as `Downloads not tracked`
+(`"downloads": null` in JSON). Flare treats a reported zero as measured only
+when the repository root lists one of Hugging Face's default tracking files
+(`config.json`, `config.yaml`, `hyperparams.yaml`, `params.json` or
+`meta.yaml`). Otherwise the zero also appears as untracked. Measured counts,
+including `Downloads 0`, are numbers in JSON.
+
+Before GPU filtering, search selects up to 50 matches. It lists positive counts
+in descending order, then untracked repositories, then measured zeros. Within
+these groups, search breaks ties by repository update time (most recent first)
+and then by repository ID (ascending). If positive and untracked matches
+together exceed 50, search reserves up to 25 places for untracked repositories.
+Positive counts take the remaining places, and untracked repositories fill
+any places left over.
 
 By default, search uses the GPU platform detection from `flare download`
 and shows single-GPU deployments. Use `--platform` to choose a target
