@@ -528,6 +528,10 @@ impl LiveRequest {
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
     }
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn history(&self) -> &PrefixHistory {
+        &self.history
+    }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
             .saturating_sub(self.admission_reused_tokens as usize)
@@ -920,6 +924,11 @@ pub struct InboundRequest {
     /// `key`'s continuation row (`pages == 0`) and `finish_inbound` splits
     /// `split_child` in place without copying KV pages.
     pub split_child: Option<CheckpointId>,
+    /// True for consume-once disaggregated handoff restores (`Cache-Control: no-store`
+    /// or `ephemeral_prefix_cache = true`): permits `NoStore` admission while
+    /// publishing the restored GPU checkpoint with `offloadable = false` and
+    /// suppressing background host-store publication.
+    pub ephemeral: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -943,6 +952,7 @@ struct Ticket {
     demand_epoch: u64,
     role: RetentionRole,
     preserve_boundary: bool,
+    ephemeral: bool,
 }
 
 impl Ticket {
@@ -2212,6 +2222,9 @@ impl RequestScheduler {
     ) -> bool {
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = inbound {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() && !inbound.ephemeral {
+                return false;
+            }
             let consumed = inbound.consumed_tokens;
             if inbound.key.consumed_tokens != consumed
                 || consumed <= plan.lookup.consumed_tokens
@@ -3606,6 +3619,52 @@ impl RequestScheduler {
             .is_some_and(|ticket| ticket.split_child.is_some())
     }
 
+    /// True when the in-flight inbound restore for `key` is a consume-once
+    /// ephemeral handoff restore that must not be marked host-resident or
+    /// re-offloaded.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn is_ephemeral_inbound(&self, key: &PrefixKey) -> bool {
+        self.tickets
+            .get(key)
+            .is_some_and(|ticket| ticket.ephemeral)
+    }
+
+    /// Read-only check whether the exact full prompt endpoint already has a
+    /// GPU-ready checkpoint in the local prefix cache.
+    pub fn has_ready_full_prefix(
+        &self,
+        tokens: &[u32],
+        conditioning: &[ConditioningEvent],
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+    ) -> bool {
+        if tokens.is_empty() {
+            return false;
+        }
+        let parameters = &self.capabilities.core_parameters;
+        if core_parameters.len() != parameters.len()
+            || parameters
+                .iter()
+                .any(|parameter| !core_parameters.contains_key(parameter.name.as_str()))
+        {
+            return false;
+        }
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history =
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        if history.append(tokens, conditioning).is_err() {
+            return false;
+        }
+        history
+            .key_at(tokens.len() as u64)
+            .is_some_and(|key| self.cache.ready_by_prefix(&key).is_some())
+    }
+
     /// Probes compacted ancestors matching `history` strictly above
     /// `resident_tokens` and strictly below `before` in descending token order,
     /// returning the first non-`None` value produced by `accept`.
@@ -3683,7 +3742,7 @@ impl RequestScheduler {
         let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = &inbound {
-            if !spec.cache_write_policy.allows_gpu_checkpoints() {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() && !inbound.ephemeral {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Invalid,
                     "no-store requests cannot perform inbound prefix-cache restores",
@@ -3831,6 +3890,7 @@ impl RequestScheduler {
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
                         preserve_boundary: false,
+                        ephemeral: inbound.ephemeral,
                     },
                 );
                 ticket = Some(InboundTicket {
@@ -3839,11 +3899,9 @@ impl RequestScheduler {
                     slot: self.snapshot_slot(snapshot),
                 });
             } else {
-                self.tickets
-                    .get_mut(&inbound.key)
-                    .unwrap()
-                    .waiters
-                    .push((handle, fresh_admission));
+                let existing = self.tickets.get_mut(&inbound.key).unwrap();
+                existing.waiters.push((handle, fresh_admission));
+                existing.ephemeral &= inbound.ephemeral;
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
@@ -4017,6 +4075,7 @@ impl RequestScheduler {
         };
         let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
+        let offloadable = !ticket.ephemeral;
         let result = match resolved_split_child {
             Some(target_id) => self.cache.split_compacted_ancestor(
                 target_id,
@@ -4031,7 +4090,7 @@ impl RequestScheduler {
                 ticket.demand_epoch,
                 has_fresh_waiter,
                 cost,
-                true,
+                offloadable,
             ),
             None => {
                 let proposal = Publication {
@@ -4044,13 +4103,14 @@ impl RequestScheduler {
                     },
                     ready_after: self.completed,
                 };
-                self.cache.publish_with_retention_and_cost(
+                self.cache.publish_with_retention_cost_and_offloadable(
                     &ticket.history,
                     &proposal,
                     ticket.role,
                     ticket.demand_epoch,
                     has_fresh_waiter,
                     cost,
+                    offloadable,
                 )
             }
         };
@@ -4096,7 +4156,9 @@ impl RequestScheduler {
                 self.cache.touch(id, ticket.demand_epoch)?;
             }
         }
-        self.record_publication(id);
+        if offloadable {
+            self.record_publication(id);
+        }
         let snapshot = self.cache.checkpoint(id)?.snapshot();
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
@@ -4226,6 +4288,26 @@ impl RequestScheduler {
         } else {
             self.pending_reoffers.remove(&id)
         }
+    }
+
+    /// Marks a GPU checkpoint as already offered to the host store (for example,
+    /// after an explicit non-ephemeral disaggregated handoff put succeeded) so
+    /// subsequent descendants list it in `PublishedCheckpoint::ancestors` and
+    /// transfer only incremental delta pages without re-queuing a duplicate
+    /// background copy-out.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn mark_offered_publication(&mut self, id: CheckpointId) {
+        if self.cache.mark_offloadable(id).is_ok() {
+            self.offered_publications.insert(id);
+        }
+    }
+
+    /// Removes `id` from the pending background publication queue while keeping it
+    /// in `offered_publications` so pool-only restores that were just fetched from
+    /// Selene do not bounce a redundant `PutBegin -> Present` back to Selene.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn suppress_pending_publication(&mut self, id: CheckpointId) {
+        self.publications.retain(|&queued| queued != id);
     }
 
     fn record_publication(&mut self, id: CheckpointId) {

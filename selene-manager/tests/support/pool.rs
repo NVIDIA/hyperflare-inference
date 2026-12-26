@@ -532,6 +532,7 @@ impl Session {
             want_row,
             mode: v2::CopyMode::SharedWindows as i32,
             deadline_ms: 0,
+            consume_ephemeral: false,
         }
     }
 

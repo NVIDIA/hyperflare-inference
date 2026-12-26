@@ -20,6 +20,8 @@ pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
 mod observation;
+pub(crate) mod prefill_client;
+pub(crate) mod prefill_grpc;
 mod process;
 pub(crate) mod output;
 mod logprobs;
@@ -48,7 +50,11 @@ pub use diffusion_runtime::{
 };
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
-pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+pub use prefill_client::HandoffPolicy;
+pub use runtime::{
+    Generation, GenerationEvent, HandoffPut, HandoffStored, ModelRuntime, OffloadScopeMeta,
+    PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, WakeReport,
+};
 pub use crate::execution::{
     CacheEvictionReport, CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot,
     SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
@@ -171,6 +177,14 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Optional disaggregated Prefill server URLs sharing the same centralized Selene pool.
+    pub prefill_servers: Vec<String>,
+    /// Decode-side fallback behavior when a disaggregated Prefill RPC or Selene claim fails.
+    pub prefill_handoff_policy: HandoffPolicy,
+    /// Bounded Selene DRAM handoff lease requested by Decode (milliseconds; 0 uses default 15_000).
+    pub prefill_handoff_lease_ms: u32,
+    /// Optional bearer token sent to `--prefill-server` endpoints when Prefill requires an API key.
+    pub prefill_api_key: Option<String>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -194,6 +208,10 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            prefill_servers: Vec::new(),
+            prefill_handoff_policy: HandoffPolicy::Fallback,
+            prefill_handoff_lease_ms: flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            prefill_api_key: None,
         }
     }
 }
@@ -424,6 +442,7 @@ pub(crate) struct HttpState {
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
     chat_prefixes: Mutex<http::ChatPrefixCache>,
+    pub(crate) prefill_pool: std::sync::OnceLock<Arc<prefill_client::PrefillPool>>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -1036,10 +1055,17 @@ impl Server {
             None
         };
         config.validate_thinking_budget(&frontend, &model)?;
-        let ingress_capacity = config
+        let base_ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
             .ok_or("HTTP request capacity overflows")?;
+        let ingress_capacity = if config.prefill_servers.is_empty() {
+            base_ingress_capacity
+        } else {
+            base_ingress_capacity
+                .checked_add(prefill_client::handoff_slot_budget(model.limits.max_active))
+                .ok_or("HTTP request capacity overflows")?
+        };
         let max_encode_threads = config
             .frontend_workers
             .min(frontend.max_encode_threads());
@@ -1140,6 +1166,7 @@ impl Server {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -1171,6 +1198,33 @@ impl Server {
                         tokio::spawn(async move {
                             idle_sleep_loop(idle_state, idle_timeout).await;
                         });
+                    }
+                    if !config.prefill_servers.is_empty() {
+                        let model = match state.text_runtime() {
+                            Ok((model, _)) => Arc::clone(model),
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        };
+                        match prefill_client::PrefillPool::connect(
+                            model,
+                            &config.prefill_servers,
+                            config.prefill_handoff_policy,
+                            config.prefill_handoff_lease_ms,
+                            config.prefill_api_key.clone(),
+                            config.max_body_bytes,
+                        )
+                        .await
+                        {
+                            Ok(pool) => {
+                                let _ = state.prefill_pool.set(Arc::new(pool));
+                            }
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        }
                     }
                     let router = router(state, &config.served_names, config.max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
@@ -1437,12 +1491,23 @@ impl Drop for Server {
 /// and metrics expose no request content and stay unauthenticated.
 pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
-    let model_catalog = Arc::new(models::ModelCatalog::new(
-        state.runtime.config(),
-        &state.capabilities,
-        served_names,
-        state.thinking_token_budget,
-    ));
+    let scope_state = state.clone();
+    let model_catalog = Arc::new(
+        models::ModelCatalog::new(
+            state.runtime.config(),
+            &state.capabilities,
+            served_names,
+            state.thinking_token_budget,
+        )
+        .with_scope_provider(move || {
+            let (model, _) = scope_state.text_runtime().ok()?;
+            model.pool_scope_info().ok()
+        }),
+    );
+    let mut grpc_routes = tonic::service::Routes::builder();
+    grpc_routes
+        .add_service(grpc::service(state.clone()))
+        .add_service(prefill_grpc::service(state.clone()));
     let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -1493,7 +1558,7 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
         .with_state(state.clone())
-        .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router())
+        .merge(grpc_routes.routes().into_axum_router())
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let public = Router::new()
         .route("/health", get(health))
@@ -2555,6 +2620,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     }
 }
 

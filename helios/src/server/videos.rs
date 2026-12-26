@@ -2403,6 +2403,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3155,6 +3156,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let idle_state = state.clone();

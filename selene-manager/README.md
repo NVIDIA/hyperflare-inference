@@ -311,6 +311,10 @@ Non-obvious metric semantics:
 - Evaluate `selene_nvme_bytes_total` over matched windows alongside `selene_arena_only_bytes`,
   `selene_oldest_dirty_seconds`, `selene_put_writeback_waits_total`, and
   `selene_policy_{records,bytes}_total`.
+- Disaggregated handoff lease and volatile consume-once state are exposed via
+  `selene_handoff_leases_active`, `selene_handoff_leases_bytes`,
+  `selene_handoff_leases_expired_total`, `selene_ephemeral_records`,
+  `selene_ephemeral_consumed_total`, and `selene_ephemeral_expired_total`.
 
 ## Tests
 

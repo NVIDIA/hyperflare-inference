@@ -2251,3 +2251,113 @@ fn lookup_row_for_plans_and_fetches_row_only_from_pool_candidate() {
             .is_none()
     );
 }
+
+#[test]
+fn store_handoff_and_direct_manager_hit_enforce_invariants() {
+    let mut rig = rig();
+    rig.pool.lock().unwrap().ready = true;
+    let k_short = rig.key(12); // < PT = 16 -> 0-page row-only
+    let k_full = rig.key(64); // 4 pages
+
+    let cp_ephemeral = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Anchor,
+        id: CheckpointId::new(1),
+        key: k_full,
+        ancestors: Vec::new(),
+        bucket: [9; 16],
+        chain_pages: vec![PageId(1), PageId(2), PageId(3), PageId(4)],
+        tail_pages: 4,
+        slot: StateSlotId(7),
+        prefill_saved_ns: 0,
+    };
+
+    // Ephemeral handoff skips Tier::Gpu announcement and local tiers, sending PutSource::Gpu.
+    let outcome = rig
+        .store
+        .store_handoff(
+            &cp_ephemeral,
+            HandoffPutOptions {
+                lease_ms: 15_000,
+                ephemeral: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, StoreOutcome::Queued);
+    assert!(rig.local.0.lock().unwrap().stored.is_empty());
+    {
+        let pool = rig.pool.lock().unwrap();
+        assert!(pool.saved.is_empty(), "ephemeral handoff must not announce Tier::Gpu");
+        assert_eq!(pool.puts.len(), 1);
+        assert_eq!(pool.puts[0].1.handoff_lease_ms, 15_000);
+        assert!(pool.puts[0].1.ephemeral);
+        assert!(matches!(pool.puts[0].1.source, PutSource::Gpu { .. }));
+    }
+
+    // Complete direct put and verify StoreEvent::Stored fires.
+    rig.pool.lock().unwrap().events.push(PoolEvent::Put {
+        id: 1,
+        outcome: PutOutcome::Stored {
+            bytes: 20_480,
+            pages: 4,
+            linked: None,
+        },
+    });
+    let events = rig.poll();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::Stored { key, result: Ok(20_480), .. }] if *key == k_full
+    ));
+
+    // Direct manager hit works for both 0-page row-only and full/delta ranges without Lookup.
+    let history = Arc::new(rig.history.clone());
+    let short_hit = rig
+        .store
+        .direct_manager_hit(history.clone(), k_short, 0, true)
+        .expect("0-page direct manager hit");
+    assert_eq!(short_hit.pages, 0);
+    assert!(short_hit.pooled);
+    let short_ticket = rig.ticket(&short_hit);
+    assert!(short_ticket.pages.is_empty());
+    rig.store.fetch(short_hit, short_ticket).unwrap();
+    {
+        let pool = rig.pool.lock().unwrap();
+        assert_eq!(pool.fetches.len(), 1);
+        let fp = &pool.fetches[0].part;
+        assert!(fp.consume_ephemeral);
+        assert!(fp.direct_history.is_some());
+        assert!(fp.candidate.source.instance.is_empty());
+        assert_eq!(fp.part.pages, 0);
+        assert!(fp.part.row);
+    }
+
+    // Mismatched history key is rejected.
+    let bogus = PrefixKey {
+        consumed_tokens: 64,
+        digest: [0xee; 16],
+    };
+    assert!(
+        rig.store
+            .direct_manager_hit(history.clone(), bogus, 0, false)
+            .is_none()
+    );
+
+    // Compression-enabled and multi-host stores refuse disaggregated handoff.
+    rig.store.set_compression_enabled(true);
+    assert!(
+        rig.store
+            .store_handoff(&cp_ephemeral, HandoffPutOptions::default())
+            .is_err()
+    );
+    assert!(
+        rig.store
+            .direct_manager_hit(history.clone(), k_full, 0, false)
+            .is_none()
+    );
+    rig.store.set_compression_enabled(false);
+    rig.store.set_multi_host_ranks(true);
+    assert!(
+        rig.store
+            .store_handoff(&cp_ephemeral, HandoffPutOptions::default())
+            .is_err()
+    );
+}

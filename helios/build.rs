@@ -116,11 +116,12 @@ fn main() {
     #[cfg(feature = "server")]
     {
         println!("cargo:rerun-if-changed=proto/continuations.proto");
+        println!("cargo:rerun-if-changed=proto/prefill.proto");
         tonic_prost_build::configure()
             .protoc_arg("--experimental_allow_proto3_optional")
             .build_server(true)
             .build_client(true)
-            .compile_protos(&["proto/continuations.proto"], &["proto"])
-            .expect("compile continuations gRPC protobuf schema");
+            .compile_protos(&["proto/continuations.proto", "proto/prefill.proto"], &["proto"])
+            .expect("compile server gRPC protobuf schemas");
     }
 }

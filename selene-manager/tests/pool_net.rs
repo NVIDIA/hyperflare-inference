@@ -110,6 +110,7 @@ async fn a_remote_session_cannot_use_shared_windows() {
         want_row: true,
         mode: v2::CopyMode::SharedWindows as i32,
         deadline_ms: 0,
+        consume_ephemeral: false,
     };
     far.claim(claim).await;
     assert_eq!(
@@ -133,6 +134,8 @@ async fn a_remote_session_cannot_use_shared_windows() {
         published_tail_pages: 16,
         mode: v2::CopyMode::SharedWindows as i32,
         packed: None,
+        handoff_lease_ms: 0,
+        ephemeral: false,
     }))
     .await;
     let refused = far
@@ -474,6 +477,8 @@ fn mtls_authenticates_control_and_data_channels_and_fast_fails_unauthenticated_c
                 page_bytes: 8192,
                 row_bytes: 4096,
             })),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         })
         .unwrap();
     let mut events = Vec::new();
@@ -529,6 +534,8 @@ fn mtls_authenticates_control_and_data_channels_and_fast_fails_unauthenticated_c
                     part,
                     pages: (0..pages as u32).map(PageId).collect(),
                     slot: Some(StateSlotId(0)),
+                    consume_ephemeral: false,
+                    direct_history: None,
                 },
             })
             .unwrap();

@@ -44,7 +44,7 @@ const MAX_INFLIGHT_WAITERS: usize = 1024;
 /// head does not starve smaller satisfiable requests behind it.
 const WRITEBACK_WAKE_SCAN: usize = 32;
 
-pub const OPEN_GETS: usize = 8;
+pub const OPEN_GETS: usize = flare_selene::shared::MAX_CLAIMS_IN_FLIGHT as usize;
 pub const MAX_CHAIN: usize = flare_selene::shared::MAX_CHAIN_NODES as usize;
 /// Records in a chain at which a put starts a new root instead of linking. Lookups, claims
 /// and Gets accept a chain of at most `MAX_CHAIN` records and a linked put adds one record,
@@ -87,6 +87,20 @@ pub struct Location {
     pub retry: Instant,
     pub admitted: Instant,
     pub bytes: u64,
+    /// Deadline until which this DRAM record is protected from arena eviction
+    /// awaiting its disaggregated Decode consumers. Cleared when
+    /// `handoff_lease_count` drops to zero or the deadline expires.
+    pub handoff_lease_until: Option<Instant>,
+    /// Active reference count of disaggregated handoff consumers awaiting this
+    /// DRAM record. Zero for ordinary best-effort cache records.
+    pub handoff_lease_count: u32,
+    /// True for volatile consume-once handoff records: DRAM-only, never written
+    /// to NVMe, excluded from general Lookups, and deleted on first Get finish
+    /// or lease expiry.
+    pub handoff_ephemeral: bool,
+    /// Set once an ephemeral record has been consumed or expired so it leaves
+    /// the catalog immediately and is evicted once all external holds drop.
+    pub handoff_consumed: bool,
 }
 
 /// What a finished Put should do to the tree entry for its key.
@@ -98,10 +112,14 @@ enum PublishTarget {
 }
 
 impl Location {
-    /// Whether this record lost its only backing (post-rename `dir_sync` invalidation)
-    /// and remains anchored in the tree solely until outstanding pins clear.
+    /// Whether this record lost its backing or was consumed as an ephemeral
+    /// handoff record and remains anchored solely until outstanding pins clear.
     fn is_dead(&self) -> bool {
-        self.invalidated
+        self.invalidated || self.handoff_consumed
+    }
+
+    pub fn handoff_leased(&self, now: Instant) -> bool {
+        self.handoff_lease_until.is_some_and(|until| now < until)
     }
 
     /// Whether a disk job is writing or truncating this record's file.
@@ -336,6 +354,8 @@ pub struct Put {
     hold_unit: usize,
     /// Window occupying each hold slot, and the write draining it.
     hold_slots: [Option<HoldSlot>; 2],
+    handoff_lease_ms: u32,
+    ephemeral: bool,
     events: tokio::sync::mpsc::Sender<Result<PutAnswer>>,
     outbox: VecDeque<Result<PutAnswer>>,
 }
@@ -549,6 +569,9 @@ pub struct Metrics {
     pub nvme_read_bytes: u64,
     pub nvme_seconds: f64,
     pub nvme_errors: u64,
+    pub handoff_leases_expired: u64,
+    pub ephemeral_consumed: u64,
+    pub ephemeral_expired: u64,
     pub hits: HashMap<(String, &'static str), u64>,
 }
 
@@ -565,6 +588,7 @@ pub struct EntryData {
     pub tier: u8,
     pub durable: bool,
     pub bytes: u64,
+    pub ephemeral: bool,
 }
 
 struct ArenaVictim {
@@ -619,6 +643,8 @@ pub struct PutRequest {
     pub next_child: Option<Key>,
     pub row: bool,
     pub packed: Option<flare_selene::shared::wire::PackedOffer>,
+    pub handoff_lease_ms: u32,
+    pub ephemeral: bool,
 }
 
 pub struct GetRequest {
@@ -627,6 +653,7 @@ pub struct GetRequest {
     pub skip_pages: u32,
     pub expected_pages: u32,
     pub row: bool,
+    pub consume_ephemeral: bool,
 }
 
 const WRITEBACK_WORKERS: usize = 4;
@@ -653,6 +680,8 @@ pub struct Store {
     writeback: HashSet<(NamespaceId, Key)>,
     pending_former_tips: HashSet<(NamespaceId, Key)>,
     pending_invalidated: HashSet<(NamespaceId, Key)>,
+    handoff_leased: HashSet<(NamespaceId, Key)>,
+    ephemeral_records: HashSet<(NamespaceId, Key)>,
     retired_records: Vec<(NamespaceId, Key, Location)>,
     pending_puts: HashMap<u64, VecDeque<PendingPut>>,
     writeback_waiters: VecDeque<WritebackWaiter>,
@@ -824,6 +853,8 @@ impl Store {
             writeback: HashSet::new(),
             pending_former_tips: HashSet::new(),
             pending_invalidated: HashSet::new(),
+            handoff_leased: HashSet::new(),
+            ephemeral_records: HashSet::new(),
             retired_records: Vec::new(),
             pending_puts: HashMap::new(),
             writeback_waiters: VecDeque::new(),
@@ -871,6 +902,10 @@ impl Store {
                             retry: Instant::now(),
                             admitted: Instant::now(),
                             bytes,
+                            handoff_lease_until: None,
+                            handoff_lease_count: 0,
+                            handoff_ephemeral: false,
+                            handoff_consumed: false,
                         },
                     )
                     .map_err(|e| invalid(e.to_string()))?;
@@ -1087,6 +1122,14 @@ impl Store {
                 .pending_invalidated
                 .iter()
                 .any(|(id, _)| *id == namespace)
+            || self
+                .handoff_leased
+                .iter()
+                .any(|(id, _)| *id == namespace)
+            || self
+                .ephemeral_records
+                .iter()
+                .any(|(id, _)| *id == namespace)
         {
             return;
         }
@@ -1242,12 +1285,14 @@ impl Store {
         if !eligible {
             return 0;
         }
+        let now = Instant::now();
         let removed = self.namespaces.get_mut(&id).and_then(|namespace| {
             namespace
                 .tree
                 .remove(&key, |node| {
                     node.location.disk_busy()
                         || node.location.reading()
+                        || node.location.handoff_leased(now)
                         || keep_keys.contains(&node.key)
                 })
                 .ok()
@@ -1262,6 +1307,8 @@ impl Store {
             namespace.resident.remove(&node.key);
             namespace.unpromoted.remove(&(node.accessed(), node.key));
             self.writeback.remove(&(id, node.key));
+            self.handoff_leased.remove(&(id, node.key));
+            self.ephemeral_records.remove(&(id, node.key));
             if node.location.memory.is_some() || node.location.disk.is_some() {
                 self.charged = self.charged.saturating_sub(node.location.bytes);
             }
@@ -1371,6 +1418,7 @@ impl Store {
             tier: u8::from(node.location.memory.is_none()),
             durable: node.location.durable,
             bytes: node.location.bytes,
+            ephemeral: node.location.handoff_ephemeral,
         }
     }
 
@@ -1428,7 +1476,8 @@ impl Store {
         let mut keys: Vec<Key> = match touched {
             Some(key) => {
                 let became = namespace.tree.node(&key).is_some_and(|node| {
-                    node.children() > 0
+                    !node.location.handoff_ephemeral
+                        && node.children() > 0
                         && !node.location.durable
                         && node.location.disk.is_some()
                         && namespace.parent_durable(node.parent)
@@ -1436,13 +1485,24 @@ impl Store {
                 if became {
                     namespace.undurable.iter().copied().chain([key]).collect()
                 } else {
-                    namespace.undurable.insert(key);
+                    if namespace
+                        .tree
+                        .node(&key)
+                        .is_some_and(|node| !node.location.handoff_ephemeral)
+                    {
+                        namespace.undurable.insert(key);
+                    }
                     vec![key]
                 }
             }
             None => {
                 namespace.undurable.clear();
-                namespace.tree.nodes().map(|node| node.key).collect()
+                namespace
+                    .tree
+                    .nodes()
+                    .filter(|node| !node.location.handoff_ephemeral)
+                    .map(|node| node.key)
+                    .collect()
             }
         };
         keys.sort_unstable_by_key(|key| key.consumed_tokens);
@@ -1452,6 +1512,10 @@ impl Store {
                 namespace.undurable.remove(&key);
                 continue;
             };
+            if node.location.handoff_ephemeral {
+                namespace.undurable.remove(&key);
+                continue;
+            }
             let parent_ok = node
                 .parent
                 .is_none_or(|parent| namespace.tree[&parent].location.durable);
@@ -1846,7 +1910,196 @@ impl Store {
         self.charged.saturating_mul(5) >= self.config.nvme.saturating_mul(4)
     }
 
+    fn leased_arena_stats(&self, now: Instant) -> (u64, u64) {
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        for &(id, key) in &self.handoff_leased {
+            let Some(node) = self.namespaces.get(&id).and_then(|ns| ns.tree.node(&key)) else {
+                continue;
+            };
+            if node.location.memory.is_some() && node.location.handoff_leased(now) {
+                count += 1;
+                bytes = bytes.saturating_add(node.location.bytes);
+            }
+        }
+        (count, bytes)
+    }
+
+    fn inflight_handoff_lease_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for session in self.sessions.values() {
+            for open in session.ops.values() {
+                if let Operation::Put(put) = &open.operation
+                    && !put.finished
+                    && !put.terminal
+                    && put.handoff_lease_ms > 0
+                {
+                    bytes = bytes.saturating_add(put.reservation);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn can_grant_handoff_lease(&self, now: Instant, add_bytes: u64) -> bool {
+        let cap = self.memory.capacity() as u64;
+        if cap == 0 {
+            return false;
+        }
+        let (_, leased_bytes) = self.leased_arena_stats(now);
+        let inflight_bytes = self.inflight_handoff_lease_bytes();
+        // Reserve 20% of the DRAM arena for ordinary best-effort cache churn and
+        // unleased puts while allowing active handoff leases up to 80%.
+        let limit = cap.saturating_mul(8) / 10;
+        leased_bytes
+            .saturating_add(inflight_bytes)
+            .saturating_add(add_bytes)
+            <= limit
+    }
+
+    fn set_handoff_lease(
+        &mut self,
+        id: NamespaceId,
+        key: Key,
+        lease_ms: u32,
+        now: Instant,
+    ) -> bool {
+        if lease_ms == 0 {
+            return false;
+        }
+        self.expire_handoff_leases(now);
+        let Some(additional_bytes) = self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&key))
+            .filter(|node| node.location.memory.is_some() && !node.location.is_dead())
+            .map(|node| {
+                if node.location.handoff_leased(now) {
+                    0
+                } else {
+                    node.location.bytes
+                }
+            })
+        else {
+            return false;
+        };
+        if additional_bytes > 0 && !self.can_grant_handoff_lease(now, additional_bytes) {
+            return false;
+        }
+        let deadline = now + Duration::from_millis(u64::from(lease_ms));
+        if let Some(node) = self
+            .namespaces
+            .get_mut(&id)
+            .and_then(|ns| ns.tree.node_mut(&key))
+        {
+            node.location.handoff_lease_until = Some(
+                node.location
+                    .handoff_lease_until
+                    .map_or(deadline, |existing| existing.max(deadline)),
+            );
+            node.location.handoff_lease_count =
+                node.location.handoff_lease_count.saturating_add(1);
+            self.handoff_leased.insert((id, key));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_handoff_lease(&mut self, id: NamespaceId, key: Key) -> bool {
+        let Some(node) = self
+            .namespaces
+            .get_mut(&id)
+            .and_then(|ns| ns.tree.node_mut(&key))
+        else {
+            return self.handoff_leased.remove(&(id, key));
+        };
+        if node.location.handoff_lease_count > 1 {
+            node.location.handoff_lease_count -= 1;
+            return false;
+        }
+        node.location.handoff_lease_count = 0;
+        let had = node.location.handoff_lease_until.take().is_some();
+        let removed = self.handoff_leased.remove(&(id, key));
+        removed || had
+    }
+
+    fn expire_handoff_leases(&mut self, now: Instant) -> bool {
+        if self.handoff_leased.is_empty() {
+            return false;
+        }
+        let expired: Vec<(NamespaceId, Key)> = self
+            .handoff_leased
+            .iter()
+            .copied()
+            .filter(|&(id, key)| {
+                self.namespaces
+                    .get(&id)
+                    .and_then(|ns| ns.tree.node(&key))
+                    .is_none_or(|node| {
+                        node.location.memory.is_none()
+                            || node
+                                .location
+                                .handoff_lease_until
+                                .is_none_or(|until| now >= until)
+                    })
+            })
+            .collect();
+        if expired.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (id, key) in expired {
+            self.handoff_leased.remove(&(id, key));
+            let Some((had_expired, is_live_ephemeral)) = self
+                .namespaces
+                .get_mut(&id)
+                .and_then(|ns| ns.tree.node_mut(&key))
+                .map(|node| {
+                    let expired_deadline = node
+                        .location
+                        .handoff_lease_until
+                        .is_some_and(|until| now >= until);
+                    if expired_deadline || node.location.memory.is_none() {
+                        node.location.handoff_lease_until = None;
+                        node.location.handoff_lease_count = 0;
+                    }
+                    let live_ephemeral = expired_deadline
+                        && node.location.handoff_ephemeral
+                        && !node.location.handoff_consumed;
+                    if live_ephemeral {
+                        node.location.handoff_consumed = true;
+                    }
+                    (expired_deadline, live_ephemeral)
+                })
+            else {
+                continue;
+            };
+            if had_expired {
+                self.metrics.handoff_leases_expired += 1;
+                changed = true;
+            }
+            if is_live_ephemeral {
+                self.ephemeral_records.remove(&(id, key));
+                self.metrics.ephemeral_expired += 1;
+                self.delta(id, CatalogKind::Removed, key);
+                let removed = self.evict_accounted(id, key);
+                if removed == 0
+                    && self
+                        .namespaces
+                        .get(&id)
+                        .and_then(|ns| ns.tree.node(&key))
+                        .is_some()
+                {
+                    self.pending_invalidated.insert((id, key));
+                }
+            }
+        }
+        changed
+    }
+
     fn collect_arena_victims(&self, require_durable: bool, excluded: &[Key]) -> ArenaVictims {
+        let now = Instant::now();
         let shed_unpromoted = !require_durable || self.nvme_under_pressure();
         let mut entries: Vec<((u8, u64, std::cmp::Reverse<u64>), ArenaVictim, &RecordMemory)> =
             Vec::new();
@@ -1866,7 +2119,11 @@ impl Store {
                     let Some(memory) = node.location.memory.as_deref() else {
                         continue;
                     };
-                    if node.pinned() || node.location.disk_busy() || node.location.reading() {
+                    if node.pinned()
+                        || node.location.disk_busy()
+                        || node.location.reading()
+                        || node.location.handoff_leased(now)
+                    {
                         continue;
                     }
                     let durable_clean = node.location.durable;
@@ -1914,7 +2171,10 @@ impl Store {
             }
             let mut blocked_parent: HashSet<Key> = HashSet::new();
             for node in nodes {
-                let busy = node.pinned() || node.location.disk_busy() || node.location.reading();
+                let busy = node.pinned()
+                    || node.location.disk_busy()
+                    || node.location.reading()
+                    || node.location.handoff_leased(now);
                 let all_children_resident =
                     resident_children.get(&node.key).copied().unwrap_or(0) == node.children();
                 let subtree_evictable = !busy
@@ -2304,11 +2564,21 @@ impl Store {
                 .ancestor_keys
                 .windows(2)
                 .any(|keys| keys[0].consumed_tokens <= keys[1].consumed_tokens);
-        if invalid_geometry {
+        if invalid_geometry
+            || (request.ephemeral && !request.row)
+            || ((request.ephemeral || request.handoff_lease_ms > 0) && request.packed.is_some())
+        {
             self.metrics.puts_error += 1;
             self.reject_put(&pending.events, proto::Reason::Invalid as u8);
             return;
         }
+        let lease_ms = if request.ephemeral && request.handoff_lease_ms == 0 {
+            flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS
+        } else {
+            request
+                .handoff_lease_ms
+                .min(flare_selene::shared::MAX_HANDOFF_LEASE_MS)
+        };
         if self.namespaces[&id].inflight.contains(&request.key) {
             self.wait_for_inflight(pending);
             return;
@@ -2326,9 +2596,12 @@ impl Store {
         let wire_role = coverage.wire_role;
         let present = coverage.present;
         if !present
-            && initial_old
-                .as_ref()
-                .is_some_and(|node| node.pinned() || node.location.disk_busy())
+            && initial_old.as_ref().is_some_and(|node| {
+                node.pinned()
+                    || node.location.disk_busy()
+                    || node.location.handoff_ephemeral
+                    || (node.location.is_dead() && node.location.reading())
+            })
         {
             self.wait_for_inflight(pending);
             return;
@@ -2337,6 +2610,16 @@ impl Store {
             pending.longest_inflight_wait = pending.longest_inflight_wait.max(start.elapsed());
         }
         if present {
+            if lease_ms > 0
+                && initial_old
+                    .as_ref()
+                    .is_some_and(|node| node.location.memory.is_some())
+                && !self.set_handoff_lease(id, request.key, lease_ms, Instant::now())
+            {
+                self.metrics.retry_budget += 1;
+                self.reject_put(&pending.events, proto::Reason::Budget as u8);
+                return;
+            }
             self.touch_ancestors(id, request.key);
             self.put_present(&pending);
             return;
@@ -2353,7 +2636,10 @@ impl Store {
                 .iter()
                 .filter_map(|ancestor| self.namespaces[&id].tree.node(ancestor))
                 .find(|node| {
-                    node.ready && (node.location.memory.is_some() || node.location.disk.is_some())
+                    node.ready
+                        && !node.location.is_dead()
+                        && !node.location.handoff_ephemeral
+                        && (node.location.memory.is_some() || node.location.disk.is_some())
                 })
                 .filter(|node| node.chain_depth < REROOT_DEPTH)
                 .map(|node| node.key),
@@ -2449,7 +2735,9 @@ impl Store {
         // Fast-reject impossible logical record sizes before allocating window grants.
         let logical_len = child_header.length(row);
         let payload_len = logical_len.saturating_sub(child_header.page_segment);
-        if (rootless && payload_len > arena_bytes) || (!rootless && logical_len > self.config.nvme) {
+        if ((rootless || request.ephemeral) && payload_len > arena_bytes)
+            || (!rootless && logical_len > self.config.nvme)
+        {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
@@ -2463,12 +2751,21 @@ impl Store {
             0,
         );
         let selected = self.put_requirement_for_grants(&child_header, &child_grants, arena_bytes, row);
-        // Without a root there is no disk to stream to, so a record whose chunks
-        // cannot fit the arena can never be stored.
-        if rootless && selected.streaming {
+        // Without a root (or for ephemeral DRAM-only puts) there is no disk to stream
+        // to, so a record whose chunks cannot fit the arena can never be stored.
+        if (rootless || request.ephemeral) && selected.streaming {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
+        }
+        if lease_ms > 0 && !selected.streaming {
+            let now = Instant::now();
+            self.expire_handoff_leases(now);
+            if !self.can_grant_handoff_lease(now, selected.charge) {
+                self.metrics.retry_budget += 1;
+                self.reject_put(&pending.events, proto::Reason::Budget as u8);
+                return;
+            }
         }
         let selected_pins: Vec<Key> = initial_parent
             .into_iter()
@@ -2545,6 +2842,14 @@ impl Store {
                             row = request.row;
                             let charge =
                                 (record_mem.capacity() as u64).max(root_header.length(row));
+                            if lease_ms > 0
+                                && !self.can_grant_handoff_lease(Instant::now(), charge)
+                            {
+                                drop(record_mem);
+                                self.metrics.retry_budget += 1;
+                                self.reject_put(&pending.events, proto::Reason::Budget as u8);
+                                return;
+                            }
                             let requirement = PutRequirement::arena(charge);
                             memory = Some(Arc::new(record_mem));
                             let root_pins: Vec<Key> =
@@ -2703,6 +3008,8 @@ impl Store {
             staging_hold,
             hold_unit: requirement.unit as usize,
             hold_slots: [None, None],
+            handoff_lease_ms: lease_ms,
+            ephemeral: request.ephemeral,
             events: pending.events,
             outbox: VecDeque::new(),
         };
@@ -2764,6 +3071,7 @@ impl Store {
         attached: &HashSet<NamespaceId>,
         eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
     ) -> Option<(NamespaceId, Key)> {
+        let now = Instant::now();
         self.namespaces
             .iter()
             .filter_map(|(id, namespace)| {
@@ -2777,6 +3085,7 @@ impl Store {
                         && !node.pinned()
                         && !node.location.disk_busy()
                         && !node.location.reading()
+                        && !node.location.handoff_leased(now)
                         && eligible(*id, node)
                     {
                         Some((is_attached, false, accessed, node.key, *id))
@@ -2794,6 +3103,7 @@ impl Store {
                         !node.pinned()
                             && !node.location.disk_busy()
                             && !node.location.reading()
+                            && !node.location.handoff_leased(now)
                             && eligible(*id, node)
                     })
                     .map(|node| {
@@ -2816,6 +3126,7 @@ impl Store {
         &self,
         eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
     ) -> Option<(NamespaceId, Key)> {
+        let now = Instant::now();
         self.namespaces
             .iter()
             .filter_map(|(id, namespace)| {
@@ -2826,6 +3137,7 @@ impl Store {
                         !node.pinned()
                             && !node.location.disk_busy()
                             && !node.location.reading()
+                            && !node.location.handoff_leased(now)
                             && eligible(*id, node)
                     })
                     .map(move |node| (node.accessed(), node.key, *id))
@@ -2857,17 +3169,20 @@ impl Store {
             return None;
         }
         if !self.memory.can_allocate_all(&lengths) {
-            let plan = self.collect_arena_victims(require_durable, excluded);
-            let Some(chosen) = self
-                .memory
-                .plan_evictions(&lengths, &plan.ranges, &plan.spans)
-            else {
-                if require_durable {
-                    self.start_dirty_writebacks_excluding(excluded);
-                }
-                return None;
-            };
-            self.evict_planned_victims(&plan, &chosen, excluded);
+            self.expire_handoff_leases(Instant::now());
+            if !self.memory.can_allocate_all(&lengths) {
+                let plan = self.collect_arena_victims(require_durable, excluded);
+                let Some(chosen) = self
+                    .memory
+                    .plan_evictions(&lengths, &plan.ranges, &plan.spans)
+                else {
+                    if require_durable {
+                        self.start_dirty_writebacks_excluding(excluded);
+                    }
+                    return None;
+                };
+                self.evict_planned_victims(&plan, &chosen, excluded);
+            }
         }
         let Some(allocated) = self.memory.allocate_all(&lengths) else {
             if require_durable {
@@ -2965,11 +3280,13 @@ impl Store {
     }
 
     fn release_arena(&mut self, id: NamespaceId, key: Key) {
+        self.handoff_leased.remove(&(id, key));
         let namespace = self.namespaces.get_mut(&id).unwrap();
         namespace.resident.remove(&key);
         let node = &mut namespace.tree[&key];
         let bytes = node.location.header.length(node.row);
         node.location.memory = None;
+        node.location.handoff_lease_until = None;
         self.charged = self.charged - node.location.bytes + bytes;
         node.location.bytes = bytes;
         self.delta(id, CatalogKind::Changed, key);
@@ -3058,6 +3375,7 @@ impl Store {
         if self.config.root.is_none() {
             return true;
         }
+        self.expire_handoff_leases(Instant::now());
         let mut compact = true;
         let mut row_children: Option<HashMap<(NamespaceId, Key), u32>> = None;
         let attached = self.attached_namespaces();
@@ -3987,6 +4305,8 @@ impl Store {
             let record_bytes = header.length(put.row);
             let key = header.key;
             let already_terminal = put.terminal;
+            let handoff_lease_ms = put.handoff_lease_ms;
+            let ephemeral = put.ephemeral;
             put.terminal = true;
             (
                 header,
@@ -3998,10 +4318,23 @@ impl Store {
                 key,
                 already_terminal,
                 record_bytes,
+                handoff_lease_ms,
+                ephemeral,
             )
         };
-        let (header, row, memory, bytes, reservation, pins, key, already_terminal, record_bytes) =
-            prepared;
+        let (
+            header,
+            row,
+            memory,
+            bytes,
+            reservation,
+            pins,
+            key,
+            already_terminal,
+            record_bytes,
+            handoff_lease_ms,
+            ephemeral,
+        ) = prepared;
         let replace = matches!(target, PublishTarget::Replace);
         if disk.is_some() {
             let action = self
@@ -4012,6 +4345,8 @@ impl Store {
             action.0 += 1;
             action.1 += record_bytes;
         }
+        let now = Instant::now();
+        let has_dram_lease = handoff_lease_ms > 0 && memory.is_some();
         let location = Location {
             header: header.clone(),
             memory,
@@ -4021,9 +4356,14 @@ impl Store {
             invalidated: false,
             writing: false,
             job: None,
-            retry: Instant::now(),
-            admitted: Instant::now(),
+            retry: now,
+            admitted: now,
             bytes,
+            handoff_lease_until: has_dram_lease
+                .then(|| now + Duration::from_millis(u64::from(handoff_lease_ms))),
+            handoff_lease_count: u32::from(has_dram_lease),
+            handoff_ephemeral: ephemeral,
+            handoff_consumed: false,
         };
         let mut rescan = false;
         let inserted = {
@@ -4116,21 +4456,29 @@ impl Store {
             self.touch_ancestors(id, key);
         }
         self.charged = self.charged.saturating_sub(reservation) + bytes;
+        if has_dram_lease {
+            self.handoff_leased.insert((id, key));
+        }
+        if ephemeral {
+            self.ephemeral_records.insert((id, key));
+        }
         self.refresh_durability(id, (!rescan).then_some(key));
-        let mut ancestor = header.parent;
-        while let Some(key) = ancestor {
-            let node = &self.namespaces[&id].tree[&key];
-            if node.children() != 1 {
-                self.pending_former_tips.remove(&(id, key));
-                break;
-            }
-            if node.row {
-                if row && node.location.header.capture_role() == CaptureRole::Endpoint {
-                    self.prune_former_tip(id, key);
+        if !ephemeral {
+            let mut ancestor = header.parent;
+            while let Some(key) = ancestor {
+                let node = &self.namespaces[&id].tree[&key];
+                if node.children() != 1 {
+                    self.pending_former_tips.remove(&(id, key));
+                    break;
                 }
-                break;
+                if node.row {
+                    if row && node.location.header.capture_role() == CaptureRole::Endpoint {
+                        self.prune_former_tip(id, key);
+                    }
+                    break;
+                }
+                ancestor = node.parent;
             }
-            ancestor = node.parent;
         }
         self.metrics.puts_ok += 1;
         self.delta(
@@ -4170,15 +4518,20 @@ impl Store {
             || !node.row
             || node.location.header.capture_role() != CaptureRole::Endpoint
             || node.location.disk.is_some()
-            || !namespace.tree.has_row_below(&parent, |n| n.ready && n.row)
+            || node.location.handoff_ephemeral
+            || !namespace.tree.has_row_below(&parent, |n| {
+                n.ready && n.row && !n.location.handoff_ephemeral && !n.location.is_dead()
+            })
         {
             return;
         }
+        let now = Instant::now();
         let node = &mut namespace.tree[&parent];
         // A claim keeps the row shape and the extent until its last window drains.
         if node.pinned()
             || node.location.reading()
             || node.location.disk_busy()
+            || node.location.handoff_leased(now)
             || namespace.inflight.contains(&parent)
         {
             self.pending_former_tips.insert((id, parent));
@@ -4268,7 +4621,16 @@ impl Store {
             }
         }
         if let Some(key) = pages.last() {
-            self.reused(id, *key);
+            let is_ephemeral = self
+                .namespaces
+                .get(&id)
+                .and_then(|ns| ns.tree.node(key))
+                .is_some_and(|node| node.location.handoff_ephemeral);
+            if is_ephemeral {
+                self.promote_ancestors(id, *key, false);
+            } else {
+                self.reused(id, *key);
+            }
         }
         let get = Get {
             namespace: id,
@@ -4342,6 +4704,15 @@ impl Store {
                 .node(key)
                 .filter(|node| !node.location.is_dead())
                 .ok_or_else(|| invalid("Get key missing"))?;
+            if node.location.handoff_ephemeral {
+                if index + 1 != request.keys.len()
+                    || !request.consume_ephemeral
+                    || node.pinned()
+                    || node.location.reading()
+                {
+                    return Err(invalid("ephemeral Get not permitted"));
+                }
+            }
             if index > 0 {
                 let previous = request.keys[index - 1];
                 let mut parent = node.parent;
@@ -4641,11 +5012,40 @@ impl Store {
                 };
                 get.terminal = true;
                 get.finished = true;
+                get.records.clear();
                 get.outbox.push_back(Ok(GetAnswer::Done));
                 (get.namespace, std::mem::take(&mut get.pins))
             };
             self.metrics.gets_ok += 1;
+            let mut released_handoff = false;
+            for &key in &pins {
+                if self.release_handoff_lease(namespace, key) {
+                    released_handoff = true;
+                }
+                let consumed_ephemeral = self
+                    .namespaces
+                    .get_mut(&namespace)
+                    .and_then(|ns| ns.tree.node_mut(&key))
+                    .is_some_and(|node| {
+                        if node.location.handoff_ephemeral && !node.location.handoff_consumed {
+                            node.location.handoff_consumed = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if consumed_ephemeral {
+                    released_handoff = true;
+                    self.ephemeral_records.remove(&(namespace, key));
+                    self.metrics.ephemeral_consumed += 1;
+                    self.delta(namespace, CatalogKind::Removed, key);
+                    self.pending_invalidated.insert((namespace, key));
+                }
+            }
             self.release_pins(namespace, pins);
+            if released_handoff {
+                self.wake_writeback_waiters(false);
+            }
         }
     }
 
@@ -5475,6 +5875,7 @@ impl Store {
         let key = node.key;
         if namespace.inflight.contains(&key)
             || (!allow_pending_prune && self.pending_former_tips.contains(&(id, key)))
+            || node.location.handoff_ephemeral
             || node.location.memory.is_none()
             || node.location.disk_busy()
             || node.location.retry > Instant::now()
@@ -5620,22 +6021,24 @@ impl Store {
         }
         self.timeouts();
         self.expire_waiters();
-        if self.config.max_age.is_zero() {
-            return;
-        }
-        let ids: Vec<_> = self.namespaces.keys().copied().collect();
-        let mut expired_any = false;
-        for id in ids {
-            let keys = self.namespaces.get_mut(&id).unwrap().tree.expired(|node| {
-                !node.pinned() && !node.location.disk_busy() && !node.location.reading()
-            });
-            for key in keys {
-                let node = &self.namespaces[&id].tree[&key];
-                let tier = usize::from(node.location.disk.is_some());
-                let removed = self.evict_accounted(id, key);
-                self.metrics.expired[tier] += removed;
-                if removed > 0 {
-                    expired_any = true;
+        let mut expired_any = self.expire_handoff_leases(now);
+        if !self.config.max_age.is_zero() {
+            let ids: Vec<_> = self.namespaces.keys().copied().collect();
+            for id in ids {
+                let keys = self.namespaces.get_mut(&id).unwrap().tree.expired(|node| {
+                    !node.pinned()
+                        && !node.location.disk_busy()
+                        && !node.location.reading()
+                        && !node.location.handoff_leased(now)
+                });
+                for key in keys {
+                    let node = &self.namespaces[&id].tree[&key];
+                    let tier = usize::from(node.location.disk.is_some());
+                    let removed = self.evict_accounted(id, key);
+                    self.metrics.expired[tier] += removed;
+                    if removed > 0 {
+                        expired_any = true;
+                    }
                 }
             }
         }
@@ -5904,6 +6307,20 @@ impl Store {
                 self.metrics.expired[i]
             ));
         }
+        let (handoff_leases_active, handoff_leases_bytes) =
+            self.leased_arena_stats(Instant::now());
+        let ephemeral_live = self
+            .ephemeral_records
+            .iter()
+            .filter(|&&(id, key)| {
+                self.namespaces
+                    .get(&id)
+                    .and_then(|ns| ns.tree.node(&key))
+                    .is_some_and(|node| {
+                        node.location.handoff_ephemeral && !node.location.is_dead()
+                    })
+            })
+            .count() as u64;
         for (name, value) in [
             ("unknown_frames_total", self.metrics.dropped),
             ("cancels_total", self.metrics.cancels),
@@ -5922,6 +6339,21 @@ impl Store {
             ("nvme_bytes_total", self.metrics.nvme_bytes),
             ("nvme_read_bytes_total", self.metrics.nvme_read_bytes),
             ("nvme_errors_total", self.metrics.nvme_errors),
+            ("handoff_leases_active", handoff_leases_active),
+            ("handoff_leases_bytes", handoff_leases_bytes),
+            (
+                "handoff_leases_expired_total",
+                self.metrics.handoff_leases_expired,
+            ),
+            ("ephemeral_records", ephemeral_live),
+            (
+                "ephemeral_consumed_total",
+                self.metrics.ephemeral_consumed,
+            ),
+            (
+                "ephemeral_expired_total",
+                self.metrics.ephemeral_expired,
+            ),
             ("connections", self.sessions.len() as u64),
             (
                 "leases",
@@ -6259,6 +6691,8 @@ pub enum StoreCommand {
         next_child: Option<Key>,
         row: bool,
         packed: Option<flare_selene::shared::wire::PackedOffer>,
+        handoff_lease_ms: u32,
+        ephemeral: bool,
         events: tokio::sync::mpsc::Sender<Result<PutAnswer>>,
         reply: Reply<Result<()>>,
     },
@@ -6285,6 +6719,7 @@ pub enum StoreCommand {
         skip_pages: u32,
         expected_pages: u32,
         row: bool,
+        consume_ephemeral: bool,
         events: tokio::sync::mpsc::Sender<Result<GetAnswer>>,
         reply: Reply<Result<()>>,
     },
@@ -6545,6 +6980,8 @@ impl Store {
                 next_child,
                 row,
                 packed,
+                handoff_lease_ms,
+                ephemeral,
                 events,
                 reply,
             } => {
@@ -6586,6 +7023,8 @@ impl Store {
                         next_child,
                         row,
                         packed,
+                        handoff_lease_ms,
+                        ephemeral,
                     },
                     events,
                 );
@@ -6620,6 +7059,7 @@ impl Store {
                 skip_pages,
                 expected_pages,
                 row,
+                consume_ephemeral,
                 events,
                 reply,
             } => {
@@ -6653,6 +7093,7 @@ impl Store {
                         skip_pages,
                         expected_pages,
                         row,
+                        consume_ephemeral,
                     },
                     events,
                 );
@@ -6704,7 +7145,9 @@ struct PutOfferCoverage {
 
 impl PutOfferCoverage {
     fn needs_row(&self, namespace: &Namespace, request: &PutRequest, parent: Option<Key>) -> bool {
-        parent.is_none()
+        request.ephemeral
+            || request.handoff_lease_ms > 0
+            || parent.is_none()
             || self.wire_role != CaptureRole::Endpoint
             || self.children > 1
             || ((self.children == 0 || !request.descendant_row)
@@ -6713,7 +7156,9 @@ impl PutOfferCoverage {
                     parent,
                     self.role,
                     self.children,
-                    |node| node.ready,
+                    |node| {
+                        node.ready && !node.location.handoff_ephemeral && !node.location.is_dead()
+                    },
                 ))
     }
 }
@@ -6754,12 +7199,15 @@ fn put_offer_coverage(
     };
     if let Some(node) = node
         && node.bucket == request.bucket
+        && !node.location.is_dead()
+        && !node.location.handoff_ephemeral
     {
         let covers_role = node.location.header.capture_role() == role;
+        let handoff = request.ephemeral || request.handoff_lease_ms > 0;
         coverage.present = (node.location.memory.is_some() || node.location.disk.is_some())
             && (!request.row
-                || (node.row && covers_role)
-                || (!node.row && !coverage.needs_row(namespace, request, node.parent)));
+                || (node.row && (covers_role || handoff))
+                || (!handoff && !node.row && !coverage.needs_row(namespace, request, node.parent)));
     }
     coverage
 }
@@ -7068,6 +7516,8 @@ mod tests {
                         next_child: None,
                         row: true,
                 packed: None,
+                        handoff_lease_ms: 0,
+                        ephemeral: false,
                     },
                     events: events.clone(),
                 });
@@ -7279,6 +7729,10 @@ mod tests {
                 retry: now,
                 admitted: now,
                 bytes: 0,
+                handoff_lease_until: None,
+                handoff_lease_count: 0,
+                handoff_ephemeral: false,
+                handoff_consumed: false,
             },
         ));
 
@@ -7331,6 +7785,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             events,
         );
@@ -7438,6 +7893,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    handoff_lease_until: None,
+                    handoff_lease_count: 0,
+                    handoff_ephemeral: false,
+                    handoff_consumed: false,
                 },
             )
             .unwrap();
@@ -7679,6 +8138,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             events,
         );
@@ -7753,6 +8213,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: pages as u32,
                 row: true,
+                consume_ephemeral: false,
             },
             events,
         );
@@ -7818,6 +8279,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             events,
         );
@@ -7931,6 +8393,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 2,
                 row: true,
+                consume_ephemeral: false,
             },
             events,
         );
@@ -8304,6 +8767,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes: 0,
+                    handoff_lease_until: None,
+                    handoff_lease_count: 0,
+                    handoff_ephemeral: false,
+                    handoff_consumed: false,
                 },
             )
             .unwrap();
@@ -8333,6 +8800,10 @@ mod tests {
                 retry: Instant::now(),
                 admitted: Instant::now(),
                 bytes: 0,
+                handoff_lease_until: None,
+                handoff_lease_count: 0,
+                handoff_ephemeral: false,
+                handoff_consumed: false,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, parent, [0; 16], 1, true, true, location)
@@ -8480,6 +8951,8 @@ mod tests {
                 packed: None,
             events,
             reply,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         });
         store.pump();
         match receiver.try_recv().unwrap().unwrap() {
@@ -8533,6 +9006,8 @@ mod tests {
                 packed: None,
             events,
             reply,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         });
         store.pump();
         match receiver.try_recv().unwrap().unwrap() {
@@ -8630,6 +9105,8 @@ mod tests {
                 next_child: None,
                 row,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         });
@@ -8855,6 +9332,8 @@ mod tests {
                     next_child: None,
                     row: true,
                 packed: None,
+                    handoff_lease_ms: 0,
+                    ephemeral: false,
                 },
                 events,
             });
@@ -8938,6 +9417,8 @@ mod tests {
                     next_child: None,
                     row: true,
                 packed: None,
+                    handoff_lease_ms: 0,
+                    ephemeral: false,
                 },
                 events,
             });
@@ -9116,6 +9597,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    handoff_lease_until: None,
+                    handoff_lease_count: 0,
+                    handoff_ephemeral: false,
+                    handoff_consumed: false,
                 },
             )
             .unwrap();
@@ -9166,6 +9651,10 @@ mod tests {
                 retry: Instant::now(),
                 admitted: Instant::now(),
                 bytes,
+                handoff_lease_until: None,
+                handoff_lease_count: 0,
+                handoff_ephemeral: false,
+                handoff_consumed: false,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, above, [0; 16], tail as usize, true, true, location)
@@ -9193,6 +9682,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -9249,6 +9740,7 @@ mod tests {
                     skip_pages: 1,
                     expected_pages: 1,
                     row: true,
+                    consume_ephemeral: false,
                 },
             )
             .unwrap();
@@ -9268,6 +9760,7 @@ mod tests {
                         skip_pages: 0,
                         expected_pages: 2,
                         row: true,
+                        consume_ephemeral: false,
                     },
                 )
                 .err()
@@ -9296,6 +9789,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: false,
+                consume_ephemeral: false,
             },
         );
         assert!(
@@ -9416,6 +9910,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    handoff_lease_until: None,
+                    handoff_lease_count: 0,
+                    handoff_ephemeral: false,
+                    handoff_consumed: false,
                 },
             )
             .unwrap();
@@ -9481,6 +9979,7 @@ mod tests {
                 row: true,
                 events: get_events.clone(),
                 reply,
+                consume_ephemeral: false,
             });
             answer.blocking_recv().unwrap()
         };
@@ -9505,6 +10004,8 @@ mod tests {
                 packed: None,
                 events: put_events.clone(),
                 reply,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             });
             answer.blocking_recv().unwrap()
         };
@@ -9587,6 +10088,7 @@ mod tests {
                 row: true,
                 events: events.clone(),
                 reply,
+                consume_ephemeral: false,
             });
             answer.blocking_recv().unwrap()
         };
@@ -9643,6 +10145,10 @@ mod tests {
                         retry: Instant::now(),
                         admitted: Instant::now(),
                         bytes,
+                        handoff_lease_until: None,
+                        handoff_lease_count: 0,
+                        handoff_ephemeral: false,
+                        handoff_consumed: false,
                     },
                 )
                 .unwrap();
@@ -9709,6 +10215,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -9756,6 +10264,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -9816,6 +10326,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -9906,6 +10418,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             put_events,
         );
@@ -9924,6 +10438,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             get_events,
         );
@@ -9978,6 +10493,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             put_events,
         );
@@ -10018,6 +10535,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -10115,6 +10634,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -10161,6 +10682,7 @@ mod tests {
                     skip_pages: 0,
                     expected_pages: 1,
                     row: true,
+                    consume_ephemeral: false,
                 },
                 get_events.clone(),
             );
@@ -10186,6 +10708,8 @@ mod tests {
                     next_child: None,
                     row: true,
                 packed: None,
+                    handoff_lease_ms: 0,
+                    ephemeral: false,
                 },
                 put_events.clone(),
             );
@@ -10207,6 +10731,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             get_events,
         );
@@ -10244,6 +10769,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -10608,6 +11135,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -10662,6 +11191,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             put_events,
         );
@@ -10677,6 +11208,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             get_events,
         );
@@ -10750,6 +11282,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events.clone(),
         );
@@ -10777,6 +11311,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -10890,6 +11426,8 @@ mod tests {
                 next_child: None,
                 row: true,
                 packed: None,
+                handoff_lease_ms: 0,
+                ephemeral: false,
             },
             events,
         );
@@ -11015,6 +11553,7 @@ mod tests {
                         skip_pages: 0,
                         expected_pages: 1,
                         row: true,
+                        consume_ephemeral: false,
                     },
                     events,
                 );
@@ -11552,6 +12091,8 @@ mod tests {
             next_child: None,
             row: true,
             packed: None,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }
     }
 
@@ -11628,6 +12169,10 @@ mod tests {
             retry: Instant::now(),
             admitted: Instant::now(),
             bytes,
+            handoff_lease_until: None,
+            handoff_lease_count: 0,
+            handoff_ephemeral: false,
+            handoff_consumed: false,
         }
     }
 
@@ -11669,6 +12214,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             get_tx,
         );
@@ -12015,6 +12561,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 1,
                 row: true,
+                consume_ephemeral: false,
             },
             get_events,
         );
@@ -12576,6 +13123,7 @@ mod tests {
                         skip_pages: 0,
                         expected_pages: 2,
                         row: true,
+                        consume_ephemeral: false,
                     },
                 )
                 .is_err()
@@ -12590,6 +13138,7 @@ mod tests {
                         skip_pages: 0,
                         expected_pages: 3,
                         row: true,
+                        consume_ephemeral: false,
                     },
                 )
                 .is_err()
@@ -12706,6 +13255,7 @@ mod tests {
                         skip_pages: 0,
                         expected_pages: 8,
                         row: true,
+                        consume_ephemeral: false,
                     },
                 )
                 .is_ok(),
@@ -13720,6 +14270,7 @@ mod tests {
                     skip_pages: 30,
                     expected_pages: 98,
                     row: true,
+                    consume_ephemeral: false,
                 },
             )
             .unwrap();
@@ -13873,6 +14424,7 @@ mod tests {
                 skip_pages: 0,
                 expected_pages: 3,
                 row: true,
+                consume_ephemeral: false,
             },
             get_tx,
         );

@@ -294,6 +294,18 @@ impl Engine {
         self.announce
             .set_max_entries(limits.max_resync_entries as usize);
         self.shared.set_max_lookups(limits.max_concurrent_lookups);
+        // Remote TCP sessions cap concurrent puts at 4 to match their bounded
+        // `data-staging` registration budget; same-host SHM sessions use the full
+        // manager-advertised limit without additional host memory.
+        let effective_puts = if regions.is_some() {
+            limits.max_open_puts
+        } else {
+            limits.max_open_puts.min(4)
+        };
+        self.shared.set_max_open_puts(effective_puts);
+        if let Ok(scope_id) = <[u8; 32]>::try_from(opened.scope_id.as_slice()) {
+            self.shared.set_scope_id(scope_id);
+        }
         self.sess = Some(Session {
             codec: opened.codec.clone(),
             header: wire::Header {

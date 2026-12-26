@@ -26,6 +26,7 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
 | `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
+| `flare.prefill.v1.PrefillService` (HTTP/2 gRPC on the same port) | Disaggregated prefill scope verification (`GetPrefillScope`) and token-level zero-decode handoff (`PrefillHandoff`) | Internal Decode-to-Prefill handoff over centralized Selene (see [disaggregated-serving.md](disaggregated-serving.md)) |
 
 ## Tokenization
 
@@ -1236,3 +1237,33 @@ missing credentials) and advertising `"continuations-grpc"` in mDNS discovery.
 See [transactional-continuations.md](transactional-continuations.md) for the
 service contract, zero-decode `Append` anchoring, and `flare-code` client
 behavior.
+
+## Disaggregated prefill handoff (HTTP/2 gRPC)
+
+Helios mounts `flare.prefill.v1.PrefillService`
+([helios/proto/prefill.proto](../helios/proto/prefill.proto)) on the same
+HTTP/2 `tonic` router and Bearer authentication middleware as
+`ContinuationService`:
+
+- `GetPrefillScope` returns `model_id`, 32-byte `model_identity`, 32-byte
+  `offload_identity`, 16-byte `layout_fingerprint`, Selene attachment and
+  readiness flags, 32-byte `selene_scope_id`, `compression` (`off`, `cpu`, or
+  `gpu`), and `is_sleeping`. The same read-only Selene scope fields are also
+  reported under `data[0].flare.selene` in `GET /v1/model/info`.
+- `PrefillHandoff` accepts prepared token IDs, `PromptData`, conditioning
+  events, optional encoded vision images, core parameters, derived `cache_salt`,
+  `handoff_lease_ms`, and `ephemeral`; runs zero-decode `prefill_only`; pushes
+  the prompt-end checkpoint to the shared Selene pool; and returns once Selene
+  confirms `Stored` or `Present`.
+
+Decode instances configured with `--prefill-server` and Prefill instances emit
+the following Prometheus series on `GET /metrics`:
+
+- `flare_handoff_prefill_total{outcome="ok|error",ephemeral="true|false"}`
+- `flare_handoff_store_wait_seconds` (histogram)
+- `flare_handoff_rpc_seconds` (histogram)
+- `flare_handoff_restore_total{outcome="hit|gpu_resident|fallback|strict_failed"}`
+- `flare_handoff_fallback_total{reason="rpc_failed|claim_failed|scope_mismatch|unsupported_media"}`
+
+See [disaggregated-serving.md](disaggregated-serving.md) for topology,
+configuration, and privacy invariants.

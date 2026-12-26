@@ -60,6 +60,12 @@ impl Configuration {
                 if run_matches.value_source("allow_origin") != Some(ValueSource::CommandLine) {
                     run.allow_origin = self.allowed_origins()?;
                 }
+                if run_matches.value_source("prefill_server") != Some(ValueSource::CommandLine) {
+                    run.prefill_server = self.prefill_servers()?;
+                }
+                if run.prefill_handoff_policy.is_none() {
+                    run.prefill_handoff_policy = self.prefill_handoff_policy()?;
+                }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
@@ -1707,5 +1713,47 @@ embedding_table_storage = "ram"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn disaggregated_prefill_config_loads_and_cli_overrides() {
+        let toml = "[server]\n\
+             prefill_servers = [\"http://127.0.0.1:8001\"]\n\
+             prefill_handoff_policy = \"strict\"\n\
+             [prefix_cache]\n\
+             pool = \"unix:/run/selene/pool.sock\"\n";
+        let (_, run) = configured(toml, &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(run.prefill_server, vec!["http://127.0.0.1:8001"]);
+        assert_eq!(
+            run.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Strict)
+        );
+        run.validate_disaggregated().unwrap();
+
+        // Explicit CLI --prefill-server and --prefill-handoff-policy override config.
+        let (_, run_override) = configured(
+            toml,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--prefill-server",
+                "http://127.0.0.1:8009",
+                "--prefill-handoff-policy",
+                "fallback",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(run_override.prefill_server, vec!["http://127.0.0.1:8009"]);
+        assert_eq!(
+            run_override.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Fallback)
+        );
+        run_override.validate_disaggregated().unwrap();
+
+        // Invalid policy in config is rejected at parse time.
+        assert!(
+            Configuration::parse("[server]\nprefill_handoff_policy = \"bogus\"\n").is_err()
+        );
     }
 }

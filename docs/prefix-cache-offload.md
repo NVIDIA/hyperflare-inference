@@ -893,8 +893,22 @@ worker hooks:
   bounded by host budget so records can be encoded before announcing
   `PackedOffer` lengths, capping GPU page capacity so one full chain plus one
   row fits (failing `host budget cannot hold a full pool capture` if even the
-  minimum cannot fit). Up to 4 puts run concurrently while the manager accepts
-  puts; multi-host pool-only instances only restore. DRAM-to-pool shutdown
+  minimum cannot fit). `HostStore::pool_scope_id` and `HostStore::pool_ready`
+  expose the negotiated 32-byte pool `scope_id` and session readiness. For
+  disaggregated prefill/decode handoff (`--prefill-server`),
+  `HostStore::store_handoff` pushes uncompressed raw GPU checkpoints
+  (`PutSource::Gpu`, rejecting compressed pools and multi-host rank processes)
+  with `PutBegin.handoff_lease_ms` and `PutBegin.ephemeral` (skipping local
+  tiers and `Tier::Gpu` notices when `ephemeral` is true), and
+  `HostStore::direct_manager_hit` constructs a direct `SourceId::Manager` claim
+  without a prior `Lookup`, cryptographically verifying every granted record key
+  against `PrefixHistory` before starting H2D DMA. Up to 16 open puts run
+  concurrently over same-host UDS/SHM (capped to 4 open puts on remote TCP
+  sessions to keep private remote staging bounded), while each client session
+  caps active concurrent claims at 4 (`4 * WINDOW_CREDITS = 8 <= QUEUE_DEPTH`)
+  so granted claims do not starve tail windows past Selene's progress timeout
+  under `CopyEngineGate` contention; multi-host pool-only instances only
+  restore. DRAM-to-pool shutdown
   drain skips clean handed-over records, stops early when the manager cannot
   accept, and cancels unfinished puts before closing the copier.
 

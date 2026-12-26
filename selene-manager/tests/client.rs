@@ -323,6 +323,8 @@ fn fetch_for_geometry(
             part,
             pages: scratch.iter().map(|p| PageId(*p)).collect(),
             slot: Some(StateSlotId(9)),
+            consume_ephemeral: false,
+            direct_history: None,
         },
     }
 }
@@ -515,6 +517,8 @@ fn put_request(history: &TestHistory, pages: usize) -> (PutRequest, PrefixKey) {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(Bytes { data, sums, row, page_bytes: PAGE, row_bytes: ROW })),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
         key,
     )
@@ -2359,6 +2363,8 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
                 part,
                 pages: (100..164).map(PageId).collect(),
                 slot: Some(StateSlotId(9)),
+                consume_ephemeral: false,
+                direct_history: None,
             },
         })
         .unwrap();

@@ -152,6 +152,7 @@ async fn h8_scopes_never_see_each_other() {
         want_row: true,
         mode: v2::CopyMode::SharedWindows as i32,
         deadline_ms: 0,
+        consume_ephemeral: false,
     })
     .await;
     let terminal = sb.claim_terminal(1).await;

@@ -223,7 +223,7 @@ impl Core {
                 let Some(entry) = state.index.get(source, key, tier) else {
                     continue;
                 };
-                if !entry.row {
+                if entry.ephemeral || !entry.row {
                     continue;
                 }
                 let Some((mut level, source_ref)) = self.reach_cached(
@@ -549,6 +549,7 @@ mod tests {
                     bytes: 4096,
                     packed: false,
                     required_profiles: Vec::new(),
+                    ephemeral: false,
                 },
             );
         }
@@ -609,6 +610,7 @@ mod tests {
                     row: true,
                     tier,
                     bytes: 3 * 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -701,6 +703,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: u64::from(half_pages) * page_bytes + 4096,
+                ephemeral: false,
             },
         );
         index.upsert(
@@ -715,6 +718,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: u64::from(half_pages) * page_bytes + 4096,
+                ephemeral: false,
             },
         );
         index.upsert(
@@ -729,6 +733,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4 * page_bytes + 4096,
+                ephemeral: false,
             },
         );
 
@@ -777,6 +782,7 @@ mod tests {
             row: true,
             tier: Tier::Dram,
             bytes: 0,
+            ephemeral: false,
         };
         let near_max_walk = crate::pool::index::ChainWalk {
             nodes: Vec::new(),
@@ -928,6 +934,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         for i in 1..=(SCAN_BUDGET as u64 + 16) {
@@ -948,6 +955,7 @@ mod tests {
                     row: false,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -982,6 +990,7 @@ mod tests {
                     row: true,
                     tier: Tier::Dram,
                     bytes: 8192,
+                    ephemeral: false,
                 },
             );
         }
@@ -1093,6 +1102,7 @@ mod tests {
                     row: false,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1159,6 +1169,7 @@ mod tests {
                     row: true,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1223,6 +1234,7 @@ mod tests {
                 row: false,
                 tier: Tier::Nvme,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         idx3.upsert(
@@ -1237,6 +1249,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         idx3.upsert(
@@ -1251,6 +1264,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         let (st3, cands3) = core3.answer_lookup(
@@ -1418,6 +1432,7 @@ mod tests {
                 row: false,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         for i in 0..(WALK_STEP_BUDGET / 2) as u64 {
@@ -1438,6 +1453,7 @@ mod tests {
                     row: true,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1479,6 +1495,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         // Fill the same bucket with SCAN_BUDGET distinct endpoints above `before_tokens`.
@@ -1500,6 +1517,7 @@ mod tests {
                     row: true,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1588,6 +1606,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         index.upsert(
@@ -1605,6 +1624,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         for i in 0..SCAN_BUDGET as u64 {
@@ -1625,6 +1645,7 @@ mod tests {
                     row: true,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1690,6 +1711,7 @@ mod tests {
                 row: false,
                 tier: Tier::Nvme,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         idx_b.upsert(
@@ -1707,6 +1729,7 @@ mod tests {
                 row: true,
                 tier: Tier::Nvme,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         for i in 0..(WALK_STEP_BUDGET / 2) as u64 {
@@ -1727,6 +1750,7 @@ mod tests {
                     row: true,
                     tier: Tier::Nvme,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1746,6 +1770,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         let (st_b, cands_b) = core_b.answer_lookup(
@@ -1949,6 +1974,7 @@ mod tests {
                     row: true,
                     tier: Tier::Gpu,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }
@@ -1968,6 +1994,7 @@ mod tests {
                 row: true,
                 tier: Tier::Dram,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         RANKS_READY_PROBES.with(|count| count.set(0));
@@ -2018,6 +2045,7 @@ mod tests {
                 row: false,
                 tier: Tier::Nvme,
                 bytes: 4096,
+                ephemeral: false,
             },
         );
         let first_downgraded = Key {
@@ -2041,6 +2069,7 @@ mod tests {
                     row: true,
                     tier: Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
         }

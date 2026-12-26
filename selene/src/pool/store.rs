@@ -21,8 +21,9 @@ use std::{
 };
 
 use crate::{
-    Error, ExportChain, ExportId, ExportRefusal, History, HostHit, HostStore, InboundTicket,
-    PrefixKey, PublishedCheckpoint, Result, StoreEvent, StoreOutcome, StoreReason, StoreStats,
+    Error, ExportChain, ExportId, ExportRefusal, HandoffPutOptions, History, HostHit, HostStore,
+    InboundTicket, PrefixKey, PublishedCheckpoint, Result, StoreEvent, StoreOutcome, StoreReason,
+    StoreStats,
     index::Match,
     levels::{Level, Ranking},
     plan::{self, Identity, Plan, Request, SourceId},
@@ -34,7 +35,7 @@ use super::{
     client::PoolClient,
     exporter::HostPin,
     lookup::{LookupState, LookupTicket},
-    shared::{FetchPart, PoolEvent, PoolFetch, PutOutcome, PutRequest, PutSource},
+    shared::{DirectHistory, FetchPart, PoolEvent, PoolFetch, PutOutcome, PutRequest, PutSource},
     types::{PoolCandidate, SourceRef},
 };
 
@@ -55,6 +56,14 @@ pub trait PoolPort {
     fn export_refused(&mut self, export: ExportId, reason: ExportRefusal);
     /// Whether a put can be accepted now: the session is open and the manager ready.
     fn ready(&self) -> bool;
+    /// Bound 32-byte scope identity confirmed by the pool manager.
+    fn scope_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Negotiated concurrent open-put limit for this pool session.
+    fn max_open_puts(&self) -> u32 {
+        crate::shared::MAX_OPEN_PUTS
+    }
     /// Block up to `timeout` until at least one pool event is ready.
     /// Default fallback sleeps up to 1ms for test doubles without a condvar.
     fn wait_events(&self, timeout: Duration) -> bool {
@@ -111,6 +120,12 @@ impl PoolPort for PoolClient {
     fn ready(&self) -> bool {
         PoolClient::status(self) == super::shared::PoolStatus::Ready
     }
+    fn scope_id(&self) -> Option<[u8; 32]> {
+        PoolClient::scope_id(self)
+    }
+    fn max_open_puts(&self) -> u32 {
+        PoolClient::max_open_puts(self)
+    }
     fn wait_events(&self, timeout: Duration) -> bool {
         PoolClient::wait_events(self, timeout)
     }
@@ -136,6 +151,8 @@ struct Planned {
     plan: Plan,
     local: Option<HostHit>,
     candidate: PoolCandidate,
+    consume_ephemeral: bool,
+    direct_history: Option<DirectHistory>,
 }
 struct Restore {
     tier: Tier,
@@ -176,6 +193,10 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     /// When true (uncompressed single-host pool-only mode), checkpoints copy directly
     /// from GPU VRAM into pool windows via `PutSource::Gpu` with no private capture slab.
     direct_gpu_put: bool,
+    /// True when lossless KV compression (`cpu` or `gpu`) is active on this store.
+    compression_enabled: bool,
+    /// True when this pool attachment spans multiple host processes (`--rank`).
+    multi_host_ranks: bool,
     direct_puts: HashMap<u64, DirectPut>,
     direct_put_keys: HashSet<PrefixKey>,
     direct_progress: u64,
@@ -246,6 +267,8 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             puts: Vec::new(),
             cascade: Cascade::new(layout),
             direct_gpu_put: false,
+            compression_enabled: false,
+            multi_host_ranks: false,
             direct_puts: HashMap::new(),
             direct_put_keys: HashSet::new(),
             direct_progress: 0,
@@ -277,6 +300,67 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         self.direct_gpu_put = true;
     }
 
+    pub(crate) fn set_compression_enabled(&mut self, enabled: bool) {
+        self.compression_enabled = enabled;
+    }
+
+    pub(crate) fn set_multi_host_ranks(&mut self, enabled: bool) {
+        self.multi_host_ranks = enabled;
+    }
+
+    fn enqueue_direct_gpu_put(
+        &mut self,
+        checkpoint: &PublishedCheckpoint,
+        handoff_lease_ms: u32,
+        ephemeral: bool,
+    ) -> Result<StoreOutcome> {
+        if self.direct_put_keys.contains(&checkpoint.key) {
+            return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+        }
+        if self.direct_puts.len() >= self.pool.max_open_puts() as usize || !self.pool.ready() {
+            return Ok(StoreOutcome::Retry(StoreReason::Queue));
+        }
+        let request = PutRequest {
+            key: checkpoint.key,
+            parent: checkpoint.parent(),
+            ancestor_keys: checkpoint.ancestors.clone(),
+            bucket: checkpoint.bucket,
+            chain_pages: checkpoint.chain_pages.len() as u64,
+            tail_pages: checkpoint.tail_pages as u64,
+            capture_role: checkpoint.capture_role,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            handoff_lease_ms,
+            ephemeral,
+            source: PutSource::Gpu {
+                pages: checkpoint.chain_pages.clone(),
+                slot: checkpoint.slot,
+            },
+        };
+        match self.pool.put(request) {
+            Ok(id) => {
+                self.direct_put_keys.insert(checkpoint.key);
+                self.direct_puts.insert(
+                    id,
+                    DirectPut {
+                        checkpoint: checkpoint.id,
+                        key: checkpoint.key,
+                        ancestors: checkpoint.ancestors.clone(),
+                        parent: checkpoint.parent(),
+                    },
+                );
+                Ok(StoreOutcome::Queued)
+            }
+            Err(_) => {
+                self.direct_queue_full = true;
+                Ok(StoreOutcome::Retry(StoreReason::Queue))
+            }
+        }
+    }
+
     // ---- publication -----------------------------------------------------------
 
     /// Queue a copy into the first host tier, bounded by the copy queue.
@@ -285,51 +369,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     /// runs before any D2H DMA and no private capture slab pool is needed.
     fn copy_out(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         if self.direct_gpu_put {
-            if self.direct_put_keys.contains(&checkpoint.key) {
-                return Ok(StoreOutcome::Retry(StoreReason::Inflight));
-            }
-            if self.direct_puts.len() >= crate::shared::limits::MAX_OPEN_PUTS as usize
-                || !self.pool.ready()
-            {
-                return Ok(StoreOutcome::Retry(StoreReason::Queue));
-            }
-            let request = PutRequest {
-                key: checkpoint.key,
-                parent: checkpoint.parent(),
-                ancestor_keys: checkpoint.ancestors.clone(),
-                bucket: checkpoint.bucket,
-                chain_pages: checkpoint.chain_pages.len() as u64,
-                tail_pages: checkpoint.tail_pages as u64,
-                capture_role: checkpoint.capture_role,
-                child_paths: 0,
-                descendant_row: false,
-                next_child: None,
-                row: true,
-                packed: None,
-                source: PutSource::Gpu {
-                    pages: checkpoint.chain_pages.clone(),
-                    slot: checkpoint.slot,
-                },
-            };
-            match self.pool.put(request) {
-                Ok(id) => {
-                    self.direct_put_keys.insert(checkpoint.key);
-                    self.direct_puts.insert(
-                        id,
-                        DirectPut {
-                            checkpoint: checkpoint.id,
-                            key: checkpoint.key,
-                            ancestors: checkpoint.ancestors.clone(),
-                            parent: checkpoint.parent(),
-                        },
-                    );
-                    return Ok(StoreOutcome::Queued);
-                }
-                Err(_) => {
-                    self.direct_queue_full = true;
-                    return Ok(StoreOutcome::Retry(StoreReason::Queue));
-                }
-            }
+            return self.enqueue_direct_gpu_put(checkpoint, 0, false);
         }
         if self.inner.stats().outbound_in_flight >= COPY_QUEUE {
             return Ok(StoreOutcome::Retry(StoreReason::Queue));
@@ -456,8 +496,10 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         if timeout.is_zero() {
             return;
         }
-        if self.direct_gpu_put {
+        if !self.direct_puts.is_empty() {
             self.drain_direct_puts(timeout);
+        }
+        if self.direct_gpu_put {
             return;
         }
         let Some((records, bytes)) = self.inner.begin_pool_drain() else {
@@ -765,6 +807,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 plan,
                 local,
                 candidate,
+                consume_ephemeral: false,
+                direct_history: None,
             },
         );
         Some(hit)
@@ -854,6 +898,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 plan,
                 local,
                 candidate,
+                consume_ephemeral: false,
+                direct_history: None,
             },
         );
         Some(hit)
@@ -890,6 +936,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 part: planned.plan.part,
                 pages: ticket.pages.clone(),
                 slot: Some(ticket.slot),
+                consume_ephemeral: planned.consume_ephemeral,
+                direct_history: planned.direct_history,
             },
         })?;
         if !ticket.pages.is_empty() {
@@ -982,6 +1030,142 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         }
         self.cascade.pump(&mut self.inner, &mut self.pool);
         inner.and(pool)
+    }
+
+    fn pool_scope_id(&self) -> Option<[u8; 32]> {
+        self.pool.scope_id()
+    }
+
+    fn pool_ready(&self) -> bool {
+        self.pool.ready()
+    }
+
+    fn store_handoff(
+        &mut self,
+        checkpoint: &PublishedCheckpoint,
+        options: HandoffPutOptions,
+    ) -> Result<StoreOutcome> {
+        if self.compression_enabled {
+            return Err(Error::new(
+                "disaggregated handoff requires --lossless-kv-compression off",
+            ));
+        }
+        if self.multi_host_ranks {
+            return Err(Error::new(
+                "disaggregated handoff currently supports single-host instances only",
+            ));
+        }
+        if !options.ephemeral {
+            PoolPort::saved(
+                &self.pool,
+                IndexEntry {
+                    key: checkpoint.key,
+                    parent: checkpoint.parent(),
+                    bucket: checkpoint.bucket,
+                    tail_pages: checkpoint.tail_pages as u32,
+                    row: true,
+                    tier: Tier::Gpu,
+                    bytes: checkpoint.tail_pages as u64 * self.page_record_bytes
+                        + self.row_record_bytes,
+                    packed: false,
+                    required_profiles: Vec::new(),
+                },
+            );
+        }
+        self.enqueue_direct_gpu_put(checkpoint, options.lease_ms, options.ephemeral)
+    }
+
+    fn direct_manager_hit(
+        &mut self,
+        history: std::sync::Arc<dyn History + Send + Sync>,
+        key: PrefixKey,
+        resident: u64,
+        ephemeral: bool,
+    ) -> Option<HostHit> {
+        if self.compression_enabled
+            || !self.pool.ready()
+            || key.consumed_tokens == 0
+            || resident > key.consumed_tokens
+            || history.key_at(key.consumed_tokens) != Some(key)
+        {
+            return None;
+        }
+        let end_pages = key.consumed_tokens / self.page_tokens;
+        let resident_pages = resident / self.page_tokens;
+        let pages = usize::try_from(end_pages.checked_sub(resident_pages)?).ok()?;
+        let bytes = pages as u64 * self.page_record_bytes + self.row_record_bytes;
+        let level = if self.pool.remote_manager() {
+            Level::RemoteNvme
+        } else {
+            Level::HostDram
+        };
+        let part = plan::Part {
+            source: SourceId(1),
+            level,
+            begin_tokens: resident,
+            end: key,
+            first_page: 0,
+            dest_page: 0,
+            pages,
+            row: true,
+            chain: vec![key],
+        };
+        let candidate = PoolCandidate {
+            plan: plan::Candidate {
+                level,
+                source: SourceId(1),
+                key,
+                begin_tokens: resident,
+                skip_pages: 0,
+                nodes: vec![plan::ChainNode {
+                    key,
+                    tail_pages: pages,
+                }],
+            },
+            source: SourceRef {
+                instance: Vec::new(),
+                session_incarnation: 0,
+            },
+            tier: Tier::Dram,
+        };
+        let plan = Plan {
+            identity: self.identity.clone(),
+            resident,
+            part,
+        };
+        let estimated_seconds = self.active_rates.part_seconds(level, bytes);
+        let hit = HostHit {
+            key,
+            consumed_tokens: key.consumed_tokens,
+            resident_tokens: resident,
+            pages,
+            bytes,
+            tier: Tier::Dram,
+            pooled: true,
+            estimated_seconds,
+            chain: Match {
+                key,
+                consumed_tokens: key.consumed_tokens,
+                resident_tokens: resident,
+                nodes: vec![key],
+                skip_pages: 0,
+                pages,
+            },
+        };
+        if self.plans.len() >= PLANS {
+            self.plans.clear();
+        }
+        self.plans.insert(
+            (hit.key, resident),
+            Planned {
+                plan,
+                local: None,
+                candidate,
+                consume_ephemeral: ephemeral,
+                direct_history: Some(DirectHistory(history)),
+            },
+        );
+        Some(hit)
     }
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {

@@ -233,6 +233,21 @@ impl PoolClient {
         self.shared.status()
     }
 
+    /// The bound 32-byte scope identity confirmed by the pool manager.
+    pub fn scope_id(&self) -> Option<[u8; 32]> {
+        self.shared.scope_id()
+    }
+
+    /// Effective concurrent open-put limit negotiated with the pool manager.
+    pub fn max_open_puts(&self) -> u32 {
+        let limit = self.shared.max_open_puts();
+        if limit == 0 {
+            crate::shared::MAX_OPEN_PUTS
+        } else {
+            limit
+        }
+    }
+
     /// A handle for the host tiers to announce holdings from their own threads.
     pub fn announcer(&self) -> Announcer {
         self.announce.clone()

@@ -74,6 +74,10 @@ pub mod view {
     pub use {crossterm, ratatui};
 }
 
+pub(super) fn is_visible() -> bool {
+    VISIBLE.load(Ordering::Acquire)
+}
+
 pub(super) fn restore_for_exit() {
     if VISIBLE.load(Ordering::Relaxed) {
         let leave = b"\x1b[?1049l";
