@@ -652,6 +652,42 @@ def test_host_admission_uses_conservative_peer_samples_and_independent_host_budg
     assert allocate_workers(resources, [10] * 4, ["a", "b", "a", "b"]) == [1, 2, 1, 2]
 
 
+@pytest.mark.parametrize("local_jobs", [0, 2])
+def test_one_minimum_worker_serves_two_hosts_below_the_unified_memory_floor(local_jobs):
+    from ignition.preparation.compile_pool import CompilerResources, allocate_workers
+
+    resources = [CompilerResources(4, (12 << 30) - (shortfall << 20), 8, 34 << 30, 8 << 30)
+                 for shortfall in (0, 300, 300)]
+    assert allocate_workers(resources, [local_jobs, 3, 4], ["a", "b", "c"]) == [1, 0, 0]
+
+
+@pytest.mark.parametrize("local_jobs", [0, 1])
+def test_peer_work_uses_only_spare_memory_device_capacity_and_host_slots(local_jobs):
+    from ignition.preparation.compile_pool import CompilerResources, allocate_workers
+
+    # The first host fits three workers across two GPUs, the second has a two-worker CPU limit.
+    resources = [CompilerResources(capacity, free << 30, limit, 32 << 30, 8 << 30)
+                 for capacity, free, limit in [(1, 136, 8), (8, 108, 8), (8, 256, 2), (0, 256, 8)]]
+    hosts = ["a", "a", "b", "c"]
+    assert allocate_workers(resources, [local_jobs, 0, 0, 8], hosts) == [1, 2, 2, 0]
+    # Both hosts have spare capacity, but one remote job needs only one extra worker in total.
+    workers = allocate_workers(resources, [local_jobs, 0, 0, 1], hosts)
+    assert sum(workers) == local_jobs + 1 and workers[3] == 0
+    assert allocate_workers(resources, [local_jobs, 0, 0, 0], hosts) == [local_jobs, 0, 0, 0]
+
+
+def test_no_host_can_compile_reports_the_first_host_with_missing_work():
+    from ignition.preparation.compile_pool import CompilerResources, allocate_workers
+
+    resources = [CompilerResources(0, 64 << 30, 8, 32 << 30, 8 << 30),
+                 CompilerResources(4, 11 << 30, 8, 34 << 30, 8 << 30),
+                 CompilerResources(0, 64 << 30, 8, 32 << 30, 8 << 30)]
+    with pytest.raises(MemoryError) as error:
+        allocate_workers(resources, [0, 3, 2], ["cached", "first", "second"])
+    assert str(error.value) == ("host 'first' has 3 missing forwards but no capacity for a forward compiler "
+                                "(11264 MiB available host memory, 8192 MiB headroom)")
+
+
 def test_cached_host_needs_no_compiler_capacity_but_missing_work_requires_one():
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 

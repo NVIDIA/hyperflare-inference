@@ -97,6 +97,14 @@ def test_share_artifacts_resolves_relative_paths_against_each_hosts_own_root(tmp
     assert results == {0: expected, 1: expected}
 
 
+def test_shared_forward_paths_reject_absolute_paths_and_parent_traversal(tmp_path):
+    from ignition.preparation.aot import _resolve_shared_path
+
+    for name in (str(tmp_path / "outside.bin"), "cache/../outside.bin"):
+        with pytest.raises(ValueError, match="must stay relative to cache root"):
+            _resolve_shared_path(tmp_path / "forwards", name)
+
+
 def test_ranks_lend_missing_compilations_until_lending_finishes_no_sooner():
     from ignition.preparation.aot import _balance_compilations
 
@@ -405,6 +413,189 @@ def test_host_admission_lends_to_local_workers_and_reports_failures_collectively
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=30)
+
+
+def _cross_host_rank(rank, world, store, home, scenario, outcome):
+    from concurrent.futures import Future
+    from contextlib import contextmanager, nullcontext
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import torch
+    import torch.distributed as dist
+
+    from ignition import progress
+    from ignition.preparation import aot, compile_pool
+    from ignition.preparation.forward_metadata import loads
+
+    messages, counts, submitted, warmed = [], [], [], []
+    try:
+        home.mkdir(exist_ok=True)
+        os.chdir(home)
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world,
+                                timeout=timedelta(seconds=20))
+        _replace_gpu_preparation()
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            int(rank == 0), 40 << 30, 8, 32 << 30, 8 << 30)
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.device, cache.headroom_bytes, cache.options = "cpu", 0, aot.MappingProxyType({})
+        cache.compile_workers, cache.lock_gpu_clocks = None, False
+        cache.root = Path("forwards")
+        if scenario != "cached":
+            cache._forwards_root = home / "forwards"
+            cache.root = cache._forwards_root / (f"device{rank}" if scenario == "different_keys" else "device")
+            cache._namespace, cache._key_tail, cache._sources_digest = {"mode": "decode"}, (), "00" * 32
+            cache._excluded_roots = {}
+
+        # The sample and consume variants belong to ranks 0 and 1. Rank 2 owns the shared stage.
+        variant = "sample" if rank == 0 else "consume"
+        decode = _Forward(variant)
+        decode.rank = rank
+        functions = {"decode": decode}
+        expected = ["consume:1:0", "sample:0:0"]
+        if world == 3:
+            block = _Forward("block")
+            block.rank = rank
+            stage = aot.CompiledStage("block", block, writes="hidden", namespace_exclude=("mode",))
+            functions["pipeline"] = SimpleNamespace(compiled_stages=lambda: (stage,))
+            expected.insert(0, "block:cached" if scenario == "mixed_hosts" else "block:2:0")
+            if scenario == "mixed_hosts":
+                stage_path = cache._stage_path(stage)
+                stage_path.parent.mkdir(parents=True, exist_ok=True)
+                stage_path.write_text("block:cached")
+        if scenario == "cached":
+            expected[1] = "sample:cached"
+            if rank == 0:
+                cache.root.mkdir()
+                cache._path(decode, name="decode.sample", signature="decode").write_text("sample:cached")
+        if scenario == "mixed_hosts":
+            # Rank 2 owns a distinct cross-host variant while rank 1 shares host0 with rank 0.
+            extra = _Forward("remote" if rank == 2 else "local")
+            extra.rank = rank
+            functions["extra"] = extra
+            expected.extend(["local:0:0", "remote:2:0"])
+            expected.sort()
+
+        class Pool(compile_pool.CompilePool):
+            def submit_payload(self, payload, path):
+                target = loads(payload)
+                forward = target.forward if isinstance(target, aot._StageCompilePayload) else target
+                if forward.compilation_variant == "block":
+                    assert target.isolate_outputs
+                assert path.is_relative_to(cache._share_root)
+                marker = f"{forward.compilation_variant}:{forward.rank}:{rank}"
+                submitted.append(marker)
+                future = Future()
+                if scenario == "worker_failure" and forward.rank != rank:
+                    future.set_exception(RuntimeError("borrowed forward failed"))
+                else:
+                    aot._save_compiled_function(_Artifact(warmed.append, marker.encode()), path)
+                    future.set_result(None)
+                return future
+
+        def load(file):
+            payload = file.read()
+
+            def execute(owner):
+                if aot._CHECK_BINDINGS.get():
+                    raise aot._BindingsChecked
+                warmed.append(owner.compilation_variant)
+
+            artifact = _Artifact(execute, payload)
+            artifact.guard_check = lambda owner: payload.decode().split(":")[0] == owner.compilation_variant
+            return artifact
+
+        phase = progress.phase
+
+        @contextmanager
+        def observe_phase(*args, **kwargs):
+            with phase(*args, **kwargs) as active:
+                yield active
+                # Successful phase exit resets completed to total, masking any double counting.
+                if active.label == "Compile model forwards":
+                    counts.append((active.completed, active.total))
+
+        def check_artifacts():
+            assert sorted(p.read_text() for p in cache._share_root.rglob("*.bin")) == expected
+
+        progress.phase = observe_phase
+        compile_pool.CompilePool = Pool
+        torch.compiler.load_compiled_function = load
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+        hosts = ("host0", "host0", "host2") if scenario == "mixed_hosts" else tuple(f"host{i}" for i in range(world))
+        coordinator = SimpleNamespace(group=dist.group.WORLD, ranks=tuple(range(world)), spans_hosts=True,
+            hosts=hosts, local_ranks=hosts.count(hosts[rank]),
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD))
+        stream = scenario == "stream"
+        selected = cache._prepare_ranks(functions, {name: name for name in functions}, coordinator,
+            progress=messages.append, materialize=check_artifacts if stream else None,
+            warmup=nullcontext, before_run=None, stream=stream)
+        check_artifacts()
+        expected_work = (2 if rank in (0, 1) else 1) if scenario == "mixed_hosts" else 1
+        assert counts == [(expected_work, expected_work)]
+        missing = [item for item in expected if not item.endswith(":cached")]
+        assert sorted(submitted) == (missing if rank == 0 else [])
+        assert selected.keys() == functions.keys()
+        assert selected["decode"].cache_hit == (scenario == "cached" and rank == 0)
+        for bound in selected.values():
+            if stream:
+                bound = bound.materialize_for_capture()
+            bound()
+        if scenario == "mixed_hosts":
+            extra_variant = "remote" if rank == 2 else "local"
+            assert sorted(warmed) == sorted([variant, extra_variant, "block"] * 3)
+        else:
+            assert sorted(warmed) == sorted(([variant, "block"] if world == 3 else [variant]) * 3)
+        outcome.put((rank, (None, messages)))
+    except Exception:  # noqa: BLE001 - The parent inspects every rank's failure.
+        import traceback
+
+        outcome.put((rank, (traceback.format_exc(), messages)))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world,scenario,reason", [
+    (3, "regular", None),
+    (3, "stream", None),
+    (3, "mixed_hosts", None),
+    (2, "cached", None),
+    (2, "worker_failure", "[(0, 'RuntimeError: borrowed forward failed')]"),
+    (2, "different_keys", "requires matching forward cache keys"),
+])
+def test_cross_host_forward_lending(tmp_path, world, scenario, reason):
+    context = multiprocessing.get_context("fork")
+    outcome = context.Queue()
+    host_dir = lambda rank: tmp_path / ("host0" if scenario == "mixed_hosts" and rank in (0, 1) else f"host{rank}")
+    processes = [context.Process(target=_cross_host_rank,
+        args=(rank, world, tmp_path / "store", host_dir(rank), scenario, outcome)) for rank in range(world)]
+    try:
+        for process in processes:
+            process.start()
+        results = dict(outcome.get(timeout=60) for _ in processes)
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        assert set(results) == set(range(world))
+        for failure, messages in results.values():
+            if reason is None:
+                assert failure is None, failure
+            else:
+                assert failure and "RuntimeError: forward compilation failed:" in failure and reason in failure, failure
+            assert any(m.startswith("Compile model forwards complete in") for m in messages) == (reason is None)
+            assert any(m.startswith("Compile model forwards failed in") for m in messages) == (reason is not None)
+        if scenario == "different_keys":
+            assert not list(tmp_path.rglob("*.bin"))
+        if scenario != "mixed_hosts":
+            assert not list(tmp_path.rglob("lent"))
+        assert not list(tmp_path.rglob("*.forward"))
+        assert not list(tmp_path.rglob("*.tmp"))
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=10)
 
 
 def _cached_rank(rank, world, store, root, deferred, outcome):
