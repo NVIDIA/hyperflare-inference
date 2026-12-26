@@ -3664,13 +3664,14 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
                 }
             }
         ]);
-        // DSML compiles generation-time RequestGrammar when apply_patch is active (auto/required/named),
-        // and skips tool grammar when tool_choice is none or selects only the free tool.
+        // DSML compiles a generation-time RequestGrammar for active custom tool
+        // grammars and required or named selections; auto with only non-strict
+        // tools and tool_choice none leave generation unconstrained.
         for (tool_choice, expect_grammar) in [
             (json!("auto"), true),
             (json!("required"), true),
             (json!({"type": "custom", "name": "apply_patch"}), true),
-            (json!({"type": "function", "name": "exec_command"}), false),
+            (json!({"type": "function", "name": "exec_command"}), true),
             (json!("none"), false),
         ] {
             let decoded = decode(
@@ -3697,6 +3698,80 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
                 prepared.prompt.grammar.is_some(),
                 expect_grammar,
                 "DSML custom Lark tool_choice={tool_choice}"
+            );
+        }
+
+        let named_exec = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Run a command",
+                "tools": custom_tools,
+                "tool_choice": {"type": "function", "name": "exec_command"}
+            }),
+            false,
+        )
+        .unwrap();
+        let named_exec_prepared = crate::server::request::prepare_inference(
+            &ds_frontend,
+            None,
+            &ds_compiler,
+            &ds_config,
+            &named_exec.request,
+            0,
+            false,
+        )
+        .unwrap();
+        let named_grammar = named_exec_prepared.prompt.grammar.clone().unwrap();
+        let accepts = |text: &str| {
+            let mut grammar = named_grammar.clone();
+            ds_frontend
+                .encode(text, false)
+                .unwrap()
+                .into_iter()
+                .chain(ds_config.eos_token_ids.iter().copied())
+                .all(|token| grammar.advance(token).is_ok())
+        };
+        assert!(
+            accepts(
+                "Planning.</think><｜DSML｜ calls><｜DSML｜ invoke name=\"exec_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ),
+            "named exec_command selection rejected a valid DSML call"
+        );
+        assert!(
+            !accepts(
+                "Planning.</think><｜DSML｜ calls><｜DSML｜ invoke name=\"apply_patch\"><｜DSML｜ parameter name=\"input\" string=\"true\">*** Begin Patch\n*** End Patch\n</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ),
+            "named exec_command selection accepted an apply_patch call"
+        );
+        assert!(
+            !accepts("Planning.</think>No tool call."),
+            "named exec_command selection accepted plain prose without a call"
+        );
+
+        for tool_choice in [json!("auto"), json!("none")] {
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Run a command",
+                    "tools": [custom_tools[0].clone()],
+                    "tool_choice": tool_choice
+                }),
+                false,
+            )
+            .unwrap();
+            let prepared = crate::server::request::prepare_inference(
+                &ds_frontend,
+                None,
+                &ds_compiler,
+                &ds_config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert!(
+                prepared.prompt.grammar.is_none(),
+                "DSML non-strict exec_command tool_choice={tool_choice}"
             );
         }
 
