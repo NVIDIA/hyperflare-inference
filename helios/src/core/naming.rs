@@ -12,10 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Platforms a core may be named for. These are the NVIDIA device
 /// identifiers Flare uses for revisions, not SM architecture names.
-pub const PLATFORMS: [&str; 20] = [
-    "ad102", "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100", "gb102",
-    "gb10b", "gb112", "gb120", "gb202", "gb203", "gb205", "gb206", "gb207", "gb300",
+pub const PLATFORMS: [&str; 21] = [
+    "ad102", "ad104", "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10",
+    "gb100", "gb102", "gb10b", "gb112", "gb120", "gb202", "gb203", "gb205", "gb206", "gb207",
+    "gb300",
 ];
+
+/// AD104 device identifiers for the SM89 platform: RTX 4000 SFF Ada Generation (`0x27b0`).
+pub const AD104_DEVICES: [u32; 1] = [0x27b0];
 
 /// GA100 device identifiers for the SM80 platform: A100, A800, A30, AX800, and CMP 170HX.
 pub const GA100_DEVICES: [u32; 28] = [
@@ -115,6 +119,7 @@ pub const GB300_DEVICES: [u32; 9] = [
 
 const PCI_PLATFORMS: &[(&str, &[u32])] = &[
     ("ad102", &[0x2684]),
+    ("ad104", &AD104_DEVICES),
     ("ga100", &GA100_DEVICES),
     ("ga102", &GA102_DEVICES),
     ("ga103", &GA103_DEVICES),
@@ -351,6 +356,10 @@ mod tests {
     #[test]
     fn deployments_name_by_platform_and_tensor_parallel() {
         assert_eq!(
+            candidate("ad104", 1, at(1_792_228_980)).as_deref(),
+            Some("ad104-tp1-202610170923")
+        );
+        assert_eq!(
             candidate("gb202", 1, at(1_792_228_980)).as_deref(),
             Some("gb202-tp1-202610170923")
         );
@@ -384,7 +393,10 @@ mod tests {
                 );
             }
         }
-        // Representative literals across Ampere and Blackwell dies.
+        // Representative literals across Ada, Ampere, and Blackwell dies.
+        assert_eq!(platform_from_pci(0x2684_10de), Some("ad102"));
+        assert_eq!(platform_from_pci(0x27b0_10de), Some("ad104"));
+        assert_eq!(platform_from_pci(0x27b0_1af4), None);
         assert_eq!(platform_from_pci(0x20b2_10de), Some("ga100"));
         assert_eq!(platform_from_pci(0x2204_10de), Some("ga102"));
         assert_eq!(platform_from_pci(0x2230_10de), Some("ga102"));
