@@ -47,6 +47,10 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
     }
 }
 
+pub(crate) fn compiles_auto_tool_grammar(kind: ToolParserKind) -> bool {
+    matches!(kind, ToolParserKind::DelimitedArgsJson)
+}
+
 pub(crate) fn compiles_forced_tool_choice(
     kind: ToolParserKind,
     has_lark_answer: bool,
@@ -2844,6 +2848,15 @@ impl GrammarCompiler {
                 "thinking: {} thinking_body\n",
                 self.marker(open)
             ));
+            rules.push_str(&self.delimited_region(
+                "thinking_tool_body",
+                delimited.call_open.as_str(),
+                &[close, delimited.call_open.as_str()],
+            ));
+            rules.push_str(&format!(
+                "thinking_tool: {} thinking_tool_body\n",
+                self.marker(open)
+            ));
         }
         if !plan.require_call {
             if has_structured_answer {
@@ -2890,6 +2903,7 @@ impl GrammarCompiler {
             ""
         };
         let mut tool_rules = Vec::with_capacity(plan.tools.len());
+        let mut tool_tail_rules = Vec::with_capacity(plan.tools.len());
         let mut has_free_payload = false;
         for (index, tool) in plan.tools.iter().enumerate() {
             let schema = match tool.constraint {
@@ -2939,11 +2953,59 @@ impl GrammarCompiler {
             } else {
                 "@free_payload".to_owned()
             };
-            rules.push_str(&format!(
-                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws {payload_ref}\n",
+            let body = format!(
+                "{} {call_id_part}{args_tok} ws {payload_ref}",
                 serde_json::to_string(&tool.name).unwrap()
-            ));
+            );
+            rules.push_str(&format!("tool_{index}: {call_open} {body}\n"));
+            rules.push_str(&format!("tool_tail_{index}: {body}\n"));
             tool_rules.push(format!("tool_{index}"));
+            tool_tail_rules.push(format!("tool_tail_{index}"));
+        }
+        let allow_undeclared_free = plan.allow_undeclared
+            && !plan.tools.is_empty()
+            && plan
+                .tools
+                .iter()
+                .all(|tool| matches!(tool.constraint, ToolConstraint::Free));
+        if allow_undeclared_free {
+            debug_assert!(has_free_payload);
+            let excluded: Vec<String> = plan
+                .tools
+                .iter()
+                .map(|tool| serde_json::to_string(&tool.name).unwrap())
+                .chain(
+                    [
+                        Some(delimited.call_open.as_str()),
+                        Some(delimited.args_marker.as_str()),
+                        delimited.call_id_marker.as_deref(),
+                        delimited.reasoning_open.as_deref(),
+                        delimited.reasoning_close.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|marker| !marker.is_empty())
+                    .map(|marker| serde_json::to_string(marker).unwrap()),
+                )
+                .collect();
+            let other = if excluded.is_empty() {
+                "OTHER: /[^\\s]+/\n".to_owned()
+            } else {
+                format!(
+                    "OTHER: (/[^\\s]+/ & ~({}))\n",
+                    excluded.join(" | ")
+                )
+            };
+            let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
+            og.name = Some("delimited_other_name".into());
+            subgrammars.push(og);
+            let body = format!("@delimited_other_name {call_id_part}{args_tok} ws @free_payload");
+            rules.push_str(&format!(
+                "tool_undeclared: {call_open} {body}\n"
+            ));
+            rules.push_str(&format!("tool_undeclared_tail: {body}\n"));
+            tool_rules.push("tool_undeclared".into());
+            tool_tail_rules.push("tool_undeclared_tail".into());
         }
         if tool_rules.is_empty() {
             return Err(grammar_err(
@@ -2951,10 +3013,15 @@ impl GrammarCompiler {
             ));
         }
         rules.push_str(&format!("tool: {}\n", tool_rules.join(" | ")));
+        let tool_tails = tool_tail_rules.join(" | ");
         if plan.single_call {
-            rules.push_str("tools: ws tool ws\n");
+            rules.push_str(&format!(
+                "tools: ws tool ws\ntools_after_open: ws ({tool_tails}) ws\n"
+            ));
         } else {
-            rules.push_str("tools: ws tool (ws tool)* ws\n");
+            rules.push_str(&format!(
+                "tools: ws tool (ws tool)* ws\ntools_after_open: ws ({tool_tails}) (ws tool)* ws\n"
+            ));
         }
         let ending = if plan.require_call {
             "tools"
@@ -2971,11 +3038,15 @@ impl GrammarCompiler {
                         "reasoning output start requires reasoning syntax",
                     ));
                 }
-                rules.push_str(&format!("start: thinking_body {ending}\n"));
+                rules.push_str(&format!(
+                    "start: thinking_body {ending} | thinking_tool_body tools_after_open\n"
+                ));
             }
             OutputStart::Content => {
                 if reasoning.is_some() {
-                    rules.push_str(&format!("start: (ws thinking)? {ending}\n"));
+                    rules.push_str(&format!(
+                        "start: (ws thinking {ending}) | (ws thinking_tool tools_after_open) | {ending}\n"
+                    ));
                 } else {
                     rules.push_str(&format!("start: {ending}\n"));
                 }
@@ -7997,6 +8068,18 @@ eof_line: \"*** End of File\" LF
         auto_text.extend(bytes("No tool needed."));
         assert!(accepts(compile(false, false), &auto_text));
         assert!(accepts(compile(false, false), &valid_call));
+        // Reasoning may end directly at the tool opener (e.g. Mistral 5 terminal marker).
+        let mut auto_direct = vec![think_open];
+        auto_direct.extend(bytes("thinking"));
+        auto_direct.extend_from_slice(&valid_call);
+        assert!(accepts(compile(false, false), &auto_direct));
+        let mut direct_state = compile(false, false);
+        direct_state.advance(think_open).unwrap();
+        for id in bytes("thinking") {
+            direct_state.advance(id).unwrap();
+        }
+        assert!(direct_state.allows(tool_calls));
+        assert!(direct_state.allows(think_close));
         assert!(!accepts(compile(false, false), &invalid_call));
         let mut prefaced = bytes("Checking now. ");
         prefaced.extend_from_slice(&valid_call);

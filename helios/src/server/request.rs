@@ -462,8 +462,21 @@ fn prepare_inference_inner(
                 output.as_ref().map(|out| out.content.start),
             )
         });
+    let auto_delimited_args = raw.is_none()
+        && !count_only
+        && request.tool_choice == ToolChoice::Auto
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax
+            .as_ref()
+            .is_some_and(|(kind, _, _)| crate::grammar::strict::compiles_auto_tool_grammar(*kind));
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
+        if has_active_strict_tool
+            || has_compilable_custom_grammar
+            || constrain_choice
+            || auto_delimited_args
+        {
             request
                 .tools
                 .iter()

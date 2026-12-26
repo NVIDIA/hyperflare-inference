@@ -4379,6 +4379,8 @@ SOURCE: /[\s\S]+/
 
                 let pair = format!("{call}\n{with_id}");
                 assert!(accepts(&grammar, &pair));
+                assert!(accepts(&grammar, &format!("[THINK]Plan{pair}")));
+                assert!(accepts(&grammar, &format!("[THINK]Plan{call}  ")));
                 let mut single = body.clone();
                 single["parallel_tool_calls"] = json!(false);
                 let single = prepare(single).prompt.grammar.unwrap();
@@ -4399,12 +4401,39 @@ SOURCE: /[\s\S]+/
             }
         }
         let auto = prepare(weather_request(json!("auto"), false));
-        assert!(auto.prompt.grammar.is_none());
         assert!(!auto.rendered_prompt.contains("must call at least one"));
+        let auto_grammar = auto.prompt.grammar.unwrap();
+        assert!(accepts(&auto_grammar, "Tokyo is a city."));
+        assert!(accepts(&auto_grammar, &format!("{thought}Checking. {call}")));
+        assert!(accepts(&auto_grammar, &format!("[THINK]Plan{call}")));
+        assert!(accepts(&auto_grammar, &format!("[THINK]Plan{call}  ")));
+        assert!(accepts(
+            &auto_grammar,
+            &format!("[THINK]Plan{call}\n[TOOL_CALLS]calculate[ARGS]{{}}")
+        ));
+        let call_open = frontend.tokenizer().token_to_id("[TOOL_CALLS]").unwrap();
+        let think_close = frontend.tokenizer().token_to_id("[/THINK]").unwrap();
+        let mut direct_state = auto_grammar.clone();
+        for id in frontend.encode("[THINK]Plan", false).unwrap() {
+            direct_state.advance(id).unwrap();
+        }
+        assert!(direct_state.allows(call_open));
+        assert!(direct_state.allows(think_close));
+        assert!(accepts(
+            &auto_grammar,
+            "[TOOL_CALLS]undeclared_tool[ARGS]{\"value\":1}"
+        ));
+        assert!(!accepts(
+            &auto_grammar,
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\":}"
+        ));
+        assert!(!accepts(&auto_grammar, "[TOOL_CALLS]get_weather[ARGS][]"));
         let auto = prepare(weather_request(json!("auto"), true)).prompt.grammar.unwrap();
         assert!(accepts(&auto, "Tokyo is a city."));
         assert!(accepts(&auto, &format!("{thought}Checking. {call}")));
+        assert!(accepts(&auto, &format!("[THINK]Plan{call}")));
         assert!(!accepts(&auto, "Checking. [TOOL_CALLS]get_weather[ARGS]{}"));
+        assert!(!accepts(&auto, "[TOOL_CALLS]undeclared_tool[ARGS]{}"));
         let mut body = weather_request(json!("auto"), true);
         body["response_format"] = json!({"type":"json_object"});
         let formatted = prepare(body).prompt.grammar.unwrap();
@@ -4451,9 +4480,13 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
-    fn forced_non_strict_tools_preserve_stops_and_continuations() {
+    fn non_strict_tools_preserve_stops_and_continuations() {
         let (frontend, compiler, config) = delimited_args_renderer();
-        for choice in [json!("required"), json!({"type":"function","function":{"name":"get_weather"}})] {
+        for choice in [
+            json!("auto"),
+            json!("required"),
+            json!({"type":"function","function":{"name":"get_weather"}}),
+        ] {
             for extra in [
                 json!({"stop_token_ids":[1]}),
                 json!({"stop_token_sequences":[[1,2]]}),
@@ -4470,10 +4503,16 @@ SOURCE: /[\s\S]+/
                 let request = decode(Protocol::Chat, body, false).unwrap().request;
                 let (_, _, options) = crate::server::request::template_inputs(&frontend, &request, 0).unwrap();
                 let is_required = choice == json!("required");
-                assert_eq!(
-                    options["tool_choice"],
-                    if is_required { "required" } else { "auto" }
-                );
+                if choice == json!("auto") {
+                    assert!(options
+                        .get("tool_choice")
+                        .is_none_or(|value| value == "auto"));
+                } else {
+                    assert_eq!(
+                        options["tool_choice"],
+                        if is_required { "required" } else { "auto" }
+                    );
+                }
                 let prepared = crate::server::request::prepare_inference(
                     &frontend, None, &compiler, &config, &request, 0, false,
                 ).unwrap();
@@ -4484,6 +4523,52 @@ SOURCE: /[\s\S]+/
                 );
             }
         }
+
+        let messages = json!({
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Tokyo"},
+                {"role": "assistant", "content": "Checking"}
+            ],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }]
+        });
+        let request = decode(Protocol::Messages, messages, false).unwrap().request;
+        assert_eq!(request.options.template["continue_final_message"], true);
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        ).unwrap();
+        assert!(prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
+    fn delimited_args_auto_count_only_skips_wire_grammar() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let request = decode(
+            Protocol::Chat,
+            weather_request(json!("auto"), false),
+            false,
+        )
+        .unwrap()
+        .request;
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, true,
+        )
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_none());
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_some());
     }
 
     #[test]

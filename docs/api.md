@@ -624,10 +624,15 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   named calls during generation even for non-strict tools. Non-strict arguments
   still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
   reasoning and whitespace may precede a forced call, but prose and EOS cannot.
-  In `"auto"` mode, prose may introduce a call unless an answer format is set.
-  A forced choice alone does not add a grammar for assistant continuations,
-  custom token stops, `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content`
-  or `OutputStart::ToolBody`), or Lark answers on Qwen/ChatML and GLM.
+  In `"auto"` mode, `DELIMITED_ARGS_JSON` compiles a wire grammar that permits
+  prose plus tool calls whose arguments are JSON objects, including undeclared
+  names when all active tools are non-strict without custom grammars. Other
+  tool syntaxes permit prose to introduce a call without a generation grammar
+  unless an answer format is set.
+  Forced choices and `DELIMITED_ARGS_JSON` `"auto"` mode do not add a grammar
+  for assistant continuations, custom token stops, or `ignore_eos`. Forced
+  choices also skip non-frame TMLv0 starts (`OutputStart::Content` or
+  `OutputStart::ToolBody`) and Lark answers on Qwen/ChatML and GLM.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
