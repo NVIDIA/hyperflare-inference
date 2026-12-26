@@ -1986,3 +1986,641 @@ def test_interpolated_discovery_guards_packed_prefill_and_exploratory_policies()
     d2 = exp.choose(views_next, 140.0)
     assert d2.action.graph.name == "decode-2"
     assert d2.category == "ordinary"
+
+
+def test_context_variant_discovery_multi_threshold_rate_limit_and_cold_seed_isolation():
+    graphs = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096, 8192)),
+        GraphSpec("packed-2-1024-2048", prefill_capacity=1024, prefill_batch_capacity=2, packed_token_capacity=2048),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+
+    # 1. Single-variant and multi-variant funded refresh discovery (base -> ctx4096 -> ctx8192),
+    #    rate-limiting on invalid timing, and stale-base suppression when active variant is fresh.
+    s = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(s, "prefill-1024", 3.0)
+    seed(s, "prefill-4096", 16.0)
+    seed(s, "packed-2-1024-2048", 5.0)
+    seed(s, "decode-1", 15.0)
+    s.credit_ms = s.config.credit_cap_ms
+
+    # At start_position = 4096, ctx4096 is unmeasured (backed by 16 ms base fallback),
+    # so prefill-1024 wins incumbent (1024/3 > 4096/16) and funded stale_refresh probes ctx4096.
+    v_4k = [View("p", 12_288, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=4096)]
+    d1 = s.choose(v_4k, 100.0)
+    assert d1.action.graph.name == "prefill-4096"
+    assert d1.category == "probe" and d1.reason == "stale_refresh"
+    assert d1.metadata["variant_regime"] == 1 and d1.metadata["start_position"] == 4096
+    s.commit(d1, "op-v1")
+    s.complete(
+        "op-v1",
+        TimingObservation("prefill-4096", 100.0, 106.0, 6.0, 0.0, start_position=4096),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    # Base estimate remains 16.0 ms; ctx4096 is now fresh at 6.0 ms and wins ordinary!
+    assert s._ema["prefill-4096"] == pytest.approx(16.0)
+    assert s._variant_ema[("prefill-4096", 1)] == pytest.approx(6.0)
+    assert s._min_measured_variant_threshold == 4096
+    s.credit_ms = s.config.credit_cap_ms
+    d2 = s.choose([View("p", 8192, 32, (0.0,) * 7, last_service_ms=106.0, consumed_prefill=4096)], 106.0)
+    assert d2.action.graph.name == "prefill-4096"
+    assert d2.category == "ordinary"
+    s.commit(d2, "op-v1-ord")
+    s.complete(
+        "op-v1-ord",
+        TimingObservation("prefill-4096", 106.0, 112.0, 6.0, 0.0, start_position=4096),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+
+    # Multi-variant: at start_position = 8192, ctx8192 is unmeasured (backed by ctx4096 fallback).
+    # Make ctx4096 slower (14 ms) so prefill-1024 wins incumbent and ctx8192 is probed via stale_refresh.
+    s._variant_ema[("prefill-4096", 1)] = 14.0
+    s.credit_ms = s.config.credit_cap_ms
+    v_8k = [View("p", 12_288, 32, (0.0,) * 7, last_service_ms=112.0, consumed_prefill=8192)]
+    d3 = s.choose(v_8k, 200.0)
+    assert d3.action.graph.name == "prefill-4096"
+    assert d3.category == "probe" and d3.reason == "stale_refresh"
+    assert d3.metadata["variant_regime"] == 2 and d3.metadata["start_position"] == 8192
+    s.commit(d3, "op-v2-miss")
+    assert s._variant_attempted[("prefill-4096", 2)] == 200.0
+    # Missing GPU timing leaves ctx8192 unmeasured, rate-limited at 200.0.
+    s.complete(
+        "op-v2-miss",
+        TimingObservation("prefill-4096", 200.0, 205.0, None, 0.0, start_position=8192),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    assert ("prefill-4096", 2) not in s._variant_ema
+    s.credit_ms = s.config.credit_cap_ms
+    d4 = s.choose(v_8k, 205.0)
+    assert d4.action.graph.name == "prefill-4096" and d4.category == "probe"
+    s.commit(d4, "op-v2-hit")
+    s.complete(
+        "op-v2-hit",
+        TimingObservation("prefill-4096", 205.0, 210.0, 5.0, 0.0, start_position=8192),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    assert s._variant_ema[("prefill-4096", 2)] == pytest.approx(5.0)
+
+    # Stale base (past TTL) must NOT trigger a refresh probe when the prompt is in fresh ctx8192!
+    s._observed_at["prefill-4096"] = -100_000.0
+    s.credit_ms = s.config.credit_cap_ms
+    d5 = s.choose(v_8k, 210.0)
+    assert d5.action.graph.name == "prefill-4096"
+    assert d5.category == "ordinary"
+
+    # 2. Variant-only observation preserves shallow base and packed cold-seed protection under active age pricing.
+    cold = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(cold, "decode-1", 15.0)
+    cold._observe(TimingObservation("prefill-4096", 0.0, 6.0, 6.0, 0.0, start_position=4096))
+    assert cold._min_measured_variant_threshold == 4096
+    assert "prefill-4096" not in cold._ema
+    shallow_views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("p0", 4096, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=0),
+        View("p1", 4096, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=0),
+    ]
+    d_shallow = cold.choose(shallow_views, 100.0)
+    # Must cold-seed smallest solo capacity (prefill-1024), NOT jump to unmeasured prefill-4096 or packed!
+    assert d_shallow.action.graph.name == "prefill-1024"
+    assert d_shallow.category == "bootstrap"
+    assert cold._planned_cold_seed is True
+
+
+def test_utility_piecewise_variant_cover_matches_exact_threshold_crossing():
+    u = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    shapes = (
+        (1024, 3.0, ()),
+        (4096, 16.0, ((4096, 6.0), (8192, 5.0))),
+    )
+    # [0, 4096) -> 4 x 1024 (12 ms); [4096, 8192) -> 4 x 1024 (12 ms, cheaper than 16 ms base)
+    # Wait: at 4096, variant is 6 ms for 4096 (cheaper than 4 x 3 = 12 ms), and at >= 8192 it's 5 ms!
+    # Total for [0, 16384): 4*3 + 6 + 2*5 = 28.0 ms!
+    assert u._cover_ms_at(shapes, 0, 16384) == pytest.approx(28.0)
+    assert u._cover_ms_at(shapes, 4096, 12288) == pytest.approx(16.0)
+    assert u._cover_ms_at(shapes, 8192, 8192) == pytest.approx(10.0)
+    # Long span exercising threshold-clamped bulk stride + tail DP:
+    # [0, 4096): 4*3=12; [4096, 8192): 6; [8192, 131072): 30*5=150 -> total 168.0 ms.
+    assert u._cover_ms_at(shapes, 0, 131072) == pytest.approx(168.0)
+
+
+def test_context_variant_threshold_validation_and_regime_lookup_shared_between_graph_and_spec():
+    # Reject non-single-request pure-prefill graphs on both Graph and GraphSpec.
+    for kwargs in (
+        {"decode_capacity": 1},
+        {"prefill_capacity": 1024, "decode_capacity": 1},
+        {"prefill_capacity": 1024, "prefill_batch_capacity": 2, "packed_token_capacity": 2048},
+    ):
+        with pytest.raises(ValueError, match="single-request pure-prefill"):
+            Graph("bad", 5.0, **kwargs, context_variants=((4096, 3.0),))
+        with pytest.raises(ValueError, match="single-request pure-prefill"):
+            GraphSpec("bad", **kwargs, context_variant_thresholds=(4096,))
+
+    # Reject non-positive, non-increasing, bool, and float thresholds identically on both classes.
+    for bad_thresholds in ((0,), (-64,), (4096, 4096), (8192, 4096), (True,), (4096.0,)):
+        with pytest.raises(ValueError, match="strictly increasing positive integers"):
+            Graph("bad", 5.0, prefill_capacity=4096,
+                  context_variants=tuple((t, 3.0) for t in bad_thresholds))
+        with pytest.raises(ValueError, match="strictly increasing positive integers"):
+            GraphSpec("bad", prefill_capacity=4096, context_variant_thresholds=bad_thresholds)
+
+    # Reject non-positive / non-finite variant durations on Graph.
+    for bad_duration in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="positive and finite"):
+            Graph("bad", 5.0, prefill_capacity=4096, context_variants=((4096, bad_duration),))
+
+    # Parity of variant_regime across Graph and GraphSpec.from_graph at exact boundaries.
+    graph = Graph("prefill-4096", 16.0, prefill_capacity=4096, context_variants=((4096, 14.0), (8192, 5.0)))
+    spec = GraphSpec.from_graph(graph)
+    assert spec.context_variant_thresholds == (4096, 8192)
+    for pos, expected_regime, expected_duration in (
+        (0, 0, 16.0),
+        (4095, 0, 16.0),
+        (4096, 1, 14.0),
+        (8191, 1, 14.0),
+        (8192, 2, 5.0),
+        (65536, 2, 5.0),
+    ):
+        assert graph.variant_regime(pos) == expected_regime
+        assert spec.variant_regime(pos) == expected_regime
+        assert graph.duration_at(pos) == pytest.approx(expected_duration)
+
+
+def test_multi_capacity_context_variants_dispatch_and_price_independently():
+    # Multi-capacity catalog where two distinct prefill capacities carry independent thresholds:
+    # - prefill-1024: 4.0 ms (rate 256 tok/ms)
+    # - prefill-2048: 10.0 ms base (204.8 tok/ms), 5.0 ms at >= 2048 (409.6 tok/ms)
+    # - prefill-4096: 20.0 ms base (204.8 tok/ms), 8.0 ms at >= 4096 (512 tok/ms), 6.0 ms at >= 8192 (682.7 tok/ms)
+    u = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    shapes = (
+        (1024, 4.0, ()),
+        (2048, 10.0, ((2048, 5.0),)),
+        (4096, 20.0, ((4096, 8.0), (8192, 6.0))),
+    )
+    # [0, 2048): 2*4=8; [2048, 4096): 5; [4096, 8192): 8; [8192, 16384): 2*6=12 -> total 33.0 ms.
+    assert u._cover_ms_at(shapes, 0, 16384) == pytest.approx(33.0)
+    assert u._cover_ms_at(shapes, 2048, 6144) == pytest.approx(13.0)
+
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-2048", prefill_capacity=2048, context_variant_thresholds=(2048,)),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096, 8192)),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    s = scheduler("retained-refresh", catalog=catalog, initial_discovery="interpolated")
+    seed(s, "prefill-1024", 4.0)
+    seed(s, "prefill-2048", 10.0)
+    seed(s, "prefill-4096", 20.0)
+    seed(s, "decode-1", 15.0)
+    # Observe prefill-4096 variants first (threshold 4096), then prefill-2048 variant (threshold 2048).
+    s._observe(TimingObservation("prefill-4096", 0.0, 8.0, 8.0, 0.0, start_position=4096))
+    s._observe(TimingObservation("prefill-4096", 8.0, 14.0, 6.0, 0.0, start_position=8192))
+    assert s._min_measured_variant_threshold == 4096
+    s._observe(TimingObservation("prefill-2048", 14.0, 19.0, 5.0, 0.0, start_position=2048))
+    assert s._min_measured_variant_threshold == 2048
+
+    # Base regimes remain uncontaminated while each depth dispatches the fastest active variant.
+    assert s._ema["prefill-2048"] == pytest.approx(10.0)
+    assert s._ema["prefill-4096"] == pytest.approx(20.0)
+    for pos, expected_graph, expected_regime, expected_est in (
+        (0, "prefill-1024", 0, 4.0),
+        (2048, "prefill-2048", 1, 5.0),
+        (4096, "prefill-4096", 1, 8.0),
+        (8192, "prefill-4096", 2, 6.0),
+    ):
+        s.credit_ms = 0.0
+        decision = s.choose([View("p", 16384, 32, (0.0,) * 7, consumed_prefill=pos)], 20.0)
+        assert decision.category == "ordinary"
+        assert decision.action.graph.name == expected_graph
+        assert decision.metadata["variant_regime"] == expected_regime
+        assert decision.estimate_ms == pytest.approx(expected_est)
+        s._planned = None
+
+
+@pytest.mark.parametrize(
+    "policy",
+    ["greedy", "epsilon", "softmax", "optimism", "thompson", "predictive", "targeted", "retained-refresh", "ema"],
+)
+def test_variant_only_measured_incumbent_initializes_unmeasured_family_estimates_without_error(policy):
+    catalog = (
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096,)),
+        GraphSpec("packed-2-1024-2048", prefill_capacity=1024, prefill_batch_capacity=2, packed_token_capacity=2048),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    kwargs = {"initial_discovery": "interpolated"} if policy == "retained-refresh" else {}
+    s = scheduler(policy, catalog=catalog, **kwargs)
+    # Seed ONLY the >= 4096 context variant, leaving all base means None.
+    s.seed_observation(TimingObservation("prefill-4096", 0.0, 6.0, 6.0, 0.0, start_position=4096))
+    assert all(mean is None for mean in s._means(10.0).values())
+    s.credit_ms = s.config.credit_cap_ms
+    views = [
+        View("p0", 8192, 32, (0.0,) * 7, consumed_prefill=4096),
+        View("p1", 8192, 32, (0.0,) * 7, consumed_prefill=4096),
+        View("d0", 0, 32, (0.0,) * 7),
+    ]
+    decision = s.choose(views, 10.0)
+    assert decision.action.graph.name in {"prefill-4096", "packed-2-1024-2048", "decode-1"}
+    for name in ("prefill-4096", "packed-2-1024-2048", "decode-1"):
+        assert name in s.estimates
+        assert s.estimates[name].prior_location_ms == pytest.approx(6.0)
+
+
+def test_seed_observation_routes_variant_regime_attempt_timestamps_without_polluting_base():
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-2048", prefill_capacity=2048),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096, 8192)),
+    )
+    s = scheduler("retained-refresh", catalog=catalog, initial_discovery="interpolated")
+    s.seed_observation(TimingObservation("prefill-4096", 0.0, 16.0, 16.0, 0.0, start_position=0))
+    s.seed_observation(TimingObservation("prefill-1024", 20.0, 23.0, 3.0, 0.0, start_position=0))
+    s.seed_observation(TimingObservation("prefill-4096", 500.0, 506.0, 6.0, 0.0, start_position=4096))
+    s.seed_observation(TimingObservation("prefill-4096", 900.0, 905.0, None, 0.0, start_position=8192))
+    s.seed_observation(TimingObservation("prefill-2048", 39_999.0, 40_000.0, 1.0, 0.0, start_position=0))
+
+    assert s._attempted["prefill-4096"] == pytest.approx(0.0)
+    assert s._variant_attempted[("prefill-4096", 1)] == pytest.approx(500.0)
+    assert s._variant_attempted[("prefill-4096", 2)] == pytest.approx(900.0)
+    assert s._regime_refresh_order("prefill-4096", 0) == pytest.approx(16.0)
+    assert s._regime_refresh_order("prefill-4096", 1) == pytest.approx(506.0)
+    assert s._regime_refresh_order("prefill-4096", 2) == pytest.approx(900.0)
+
+    # At start_position=0, stale base prefill-4096 (order 16.0) is older than prefill-1024 (order 23.0).
+    s.credit_ms = s.config.credit_cap_ms
+    decision = s.choose([View("p", 8192, 32, (0.0,) * 7, consumed_prefill=0)], 40_000.0)
+    assert decision.category == "probe" and decision.reason == "stale_refresh"
+    assert decision.action.graph.name == "prefill-4096"
+    assert decision.metadata["variant_regime"] == 0
+
+
+def test_exploratory_nomination_prices_active_context_variant_regime(monkeypatch):
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096,)),
+    )
+    deep_view = [View("p", 12_288, 32, (0.0,) * 7, consumed_prefill=4096)]
+
+    # 1. Softmax ranks prefill-4096 using its 6 ms variant mean (weight 1.0), not its 16 ms base mean.
+    soft = scheduler("softmax", catalog=catalog, funded=False, refresh_every=0, temperature=0.1)
+    seed(soft, "prefill-1024", 3.0, count=64)
+    seed(soft, "prefill-4096", 16.0, count=64)
+    for idx in range(64):
+        soft.seed_observation(TimingObservation("prefill-4096", idx * 6.0, (idx + 1) * 6.0, 6.0, 0.0, start_position=4096))
+    weights_by_name = {}
+    def capture_choices(population, weights, k):
+        weights_by_name.update(zip(population, weights))
+        return ["prefill-4096"]
+    monkeypatch.setattr(soft._rng, "choices", capture_choices)
+    d_soft = soft.choose(deep_view, 500.0)
+    assert weights_by_name["prefill-4096"] == pytest.approx(1.0)
+    assert weights_by_name["prefill-1024"] < 0.01
+    assert d_soft.metadata["sampled_costs_ms"]["prefill-4096"] == pytest.approx(6.0)
+    assert d_soft.action.graph.name == "prefill-4096"
+    assert d_soft.category == "ordinary" and d_soft.reason == "incumbent"
+
+    # 2. Optimism, Thompson, and Predictive draw from the 6 ms variant posterior rather than the 16 ms base.
+    for policy in ("optimism", "thompson", "predictive"):
+        s = scheduler(policy, catalog=catalog, funded=False, refresh_every=0)
+        seed(s, "prefill-1024", 3.0, count=64)
+        seed(s, "prefill-4096", 16.0, count=64)
+        for idx in range(64):
+            s.seed_observation(TimingObservation("prefill-4096", idx * 6.0, (idx + 1) * 6.0, 6.0, 0.0, start_position=4096))
+        d = s.choose(deep_view, 500.0)
+        assert d.action.graph.name == "prefill-4096"
+        assert d.category == "ordinary" and d.reason == "incumbent"
+        assert d.metadata["variant_regime"] == 1
+        assert d.metadata["sampled_costs_ms"]["prefill-4096"] < 10.0
+
+    # 3. Unmeasured variant regime draws from its own uncertain variant prior, enabling optimism discovery
+    #    even when base prefill-4096 has a tight 64-sample posterior at 16 ms.
+    opt = scheduler("optimism", catalog=catalog, funded=False, refresh_every=0)
+    seed(opt, "prefill-1024", 3.0, count=64)
+    seed(opt, "prefill-4096", 16.0, count=64)
+    d_disc = opt.choose(deep_view, 500.0)
+    assert d_disc.category == "probe" and d_disc.reason == "optimism"
+    assert d_disc.action.graph.name == "prefill-4096"
+    assert d_disc.metadata["variant_regime"] == 1
+    assert d_disc.metadata["sampled_costs_ms"]["prefill-4096"] < 12.0
+
+    # 4. Concurrent shallow (pos 0, base 16 ms) and deep (pos 4096, variant 6 ms) prompts
+    #    price each regime separately in _nominate/_best_by_graph, selecting the deep variant.
+    mixed = scheduler("thompson", catalog=catalog, funded=False, refresh_every=0)
+    seed(mixed, "prefill-1024", 3.0, count=64)
+    seed(mixed, "prefill-4096", 16.0, count=64)
+    for idx in range(64):
+        mixed.seed_observation(
+            TimingObservation("prefill-4096", idx * 6.0, (idx + 1) * 6.0, 6.0, 0.0, start_position=4096)
+        )
+    mixed_views = [
+        View("p_shallow", 12_288, 32, (0.0,) * 7, consumed_prefill=0),
+        View("p_deep", 12_288, 32, (0.0,) * 7, consumed_prefill=4096),
+    ]
+    d_mixed = mixed.choose(mixed_views, 500.0)
+    assert d_mixed.action.graph.name == "prefill-4096"
+    assert d_mixed.action.lanes[0].name == "p_deep"
+    assert d_mixed.metadata["variant_regime"] == 1
+    assert d_mixed.metadata["sampled_costs_ms"]["prefill-4096"] > 12.0
+    assert d_mixed.metadata["sampled_costs_ms"]["prefill-4096-split-ctx4096"] < 10.0
+
+
+def test_targeted_nomination_and_service_delay_price_active_context_variant(monkeypatch):
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096,)),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+
+    # 1. Active measured variant challenger (12.5 ms vs 16 ms base, incumbent prefill-1024 @ 3 ms)
+    #    passes probe_extra_ms=10.0 (extra=9.5 <= 10.0; base extra=13.0 would reject) and prices
+    #    mean_action, optimistic_score, loss, and extra from regime 1.
+    s = LearningScheduler(
+        Value(64), UtilityConfig(0, 0, 100), catalog,
+        PolicyConfig(policy="targeted", probe_loss_ms=5.0, probe_extra_ms=10.0, refresh_busy_ms=0),
+        seed=31,
+    )
+    seed(s, "prefill-1024", 3.0, count=64)
+    seed(s, "prefill-4096", 16.0, count=64)
+    seed(s, "decode-1", 10.0, count=64)
+    for idx in range(8):
+        s.seed_observation(TimingObservation("prefill-4096", idx * 12.5, (idx + 1) * 12.5, 12.5, 0.0, start_position=4096))
+    monkeypatch.setattr(s.estimates["prefill-4096"], "quantile", lambda p: 15.5)
+    monkeypatch.setattr(s._variant_estimates[("prefill-4096", 1)], "quantile", lambda p: 10.0)
+    s.credit_ms = s.config.credit_cap_ms
+    views_solo = [View("p", 12_288, 32, (0.0,) * 7, consumed_prefill=4096)]
+    d = s.choose(views_solo, 500.0)
+    assert d.category == "probe" and d.reason == "utility_challenger"
+    assert d.action.graph.name == "prefill-4096"
+    assert d.metadata["variant_regime"] == 1
+    row = d.metadata["targeted"]["candidates"]["prefill-4096"]
+    assert row["mean_estimate_ms"] == pytest.approx(12.5)
+    assert row["admission_estimate_ms"] == pytest.approx(12.5)
+    assert row["optimistic_estimate_ms"] == pytest.approx(10.0)
+    assert row["extra_blocking_ms"] == pytest.approx(9.5)
+    assert row["plausible"] and row["admitted"]
+    assert d.metadata["sampled_costs_ms"]["prefill-4096"] == pytest.approx(10.0)
+
+    # 2. Guarded targeted (_cohort_actions + _probe_service_delay) uses the 12.5 ms variant cost
+    #    (delay 9.5 ms <= probe_harm_ms 10.0 -> admitted) instead of the 16 ms base (delay 13.0 ms -> rejected).
+    guarded = LearningScheduler(
+        Value(64), UtilityConfig(0, 0, 100), catalog,
+        PolicyConfig(policy="targeted", probe_loss_ms=5.0, probe_extra_ms=10.0,
+                     probe_harm_ms=10.0, refresh_busy_ms=0),
+        seed=31,
+    )
+    seed(guarded, "prefill-1024", 3.0, count=64)
+    seed(guarded, "prefill-4096", 16.0, count=64)
+    seed(guarded, "decode-1", 10.0, count=64)
+    for idx in range(8):
+        guarded.seed_observation(
+            TimingObservation("prefill-4096", idx * 12.5, (idx + 1) * 12.5, 12.5, 0.0, start_position=4096)
+        )
+    monkeypatch.setattr(guarded.estimates["prefill-4096"], "quantile", lambda p: 15.5)
+    monkeypatch.setattr(guarded._variant_estimates[("prefill-4096", 1)], "quantile", lambda p: 10.0)
+    guarded.credit_ms = guarded.config.credit_cap_ms
+    views_two = [
+        View("p", 12_288, 32, (0.0,) * 7, consumed_prefill=4096),
+        View("d", 0, 128, (0.0,) * 7),
+    ]
+    d_guard = guarded.choose(views_two, 500.0)
+    assert d_guard.category == "probe" and d_guard.reason == "utility_challenger"
+    assert d_guard.action.graph.name == "prefill-4096"
+    assert d_guard.metadata["variant_regime"] == 1
+    g_row = d_guard.metadata["targeted"]["candidates"]["prefill-4096"]
+    assert g_row["service_delay"]["request_delays_ms"] == {"p": pytest.approx(9.5)}
+    assert g_row["service_delay"]["total_request_ms"] == pytest.approx(9.5)
+    assert g_row["service_delay"]["admitted"]
+
+    # 3. Unmeasured variant regime triggers first_trial discovery in targeted despite tight base history.
+    disc = LearningScheduler(
+        Value(64), UtilityConfig(0, 0, 100), catalog,
+        PolicyConfig(policy="targeted", probe_extra_ms=0.0, refresh_busy_ms=0),
+        seed=31,
+    )
+    seed(disc, "prefill-1024", 3.0, count=64)
+    seed(disc, "prefill-4096", 16.0, count=64)
+    disc.credit_ms = disc.config.credit_cap_ms
+    d_first = disc.choose(views_solo, 500.0)
+    assert d_first.category == "probe" and d_first.reason == "first_trial"
+    assert d_first.action.graph.name == "prefill-4096"
+    assert d_first.metadata["variant_regime"] == 1
+    assert d_first.metadata["targeted"]["candidates"]["prefill-4096"]["first_trial"]
+
+
+def test_targeted_concurrent_base_and_variant_regimes_audit_and_confirm_without_mismatch(monkeypatch):
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096,)),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    views = [
+        View("p_shallow", 8192, 32, (0.0,) * 7, consumed_prefill=0),
+        View("p_deep", 8192, 32, (0.0,) * 7, consumed_prefill=4096),
+    ]
+
+    # 1. Base is nominal-faster (12.5 ms) and fresh, while variant 1 is optimistic-faster (10.0 ms vs 15.5 ms),
+    #    nominal-slower (14.0 ms), and stale (audit_due=True). Audit must dispatch regime 1 (p_deep), update
+    #    _variant_attempted_busy/_variant_observed_busy, and clear audit_due rather than auditing regime 0.
+    s = LearningScheduler(
+        Value(64), UtilityConfig(0, 0, 100), catalog,
+        PolicyConfig(policy="targeted", refresh_busy_ms=5000.0, probe_loss_ms=5.0, probe_extra_ms=0.0),
+        seed=31,
+    )
+    seed(s, "prefill-1024", 3.0, count=64)
+    seed(s, "prefill-4096", 12.5, count=64)
+    seed(s, "decode-1", 10.0, count=64)
+    for idx in range(8):
+        s.seed_observation(
+            TimingObservation("prefill-4096", idx * 14.0, (idx + 1) * 14.0, 14.0, 0.0, start_position=4096)
+        )
+    monkeypatch.setattr(s.estimates["prefill-4096"], "quantile", lambda p: 15.5)
+    monkeypatch.setattr(s._variant_estimates[("prefill-4096", 1)], "quantile", lambda p: 10.0)
+    s._occupied_ms = 5000.0
+    s._observed_busy["prefill-1024"] = 5000.0
+    s._observed_busy["prefill-4096"] = 5000.0
+    s.credit_ms = s.config.credit_cap_ms
+
+    d1 = s.choose(views, 5000.0)
+    assert d1.category == "probe" and d1.reason == "occupied_audit"
+    assert d1.action.graph.name == "prefill-4096"
+    assert [lane.name for lane in d1.action.lanes] == ["p_deep"]
+    assert d1.metadata["variant_regime"] == 1
+    assert d1.metadata["start_position"] == 4096
+    cands = d1.metadata["targeted"]["candidates"]
+    assert not cands["prefill-4096"]["audit_due"]
+    assert cands["prefill-4096-split-ctx4096"]["audit_due"]
+    assert cands["prefill-4096-split-ctx4096"]["requests"] == ["p_deep"]
+
+    s.commit(d1, "audit-v1")
+    assert s._variant_attempted_busy[("prefill-4096", 1)] == pytest.approx(5000.0)
+    assert "prefill-4096" not in s._attempted_busy
+    s.complete(
+        "audit-v1",
+        TimingObservation("prefill-4096", 5000.0, 5014.0, 14.0, 0.0, start_position=4096),
+        [{"request": "p_deep", "prefill": 4096, "emitted": 0}],
+    )
+    assert s._variant_observed_busy[("prefill-4096", 1)] == pytest.approx(5014.0)
+    assert s._observed_busy["prefill-4096"] == pytest.approx(5000.0)
+
+    s.credit_ms = s.config.credit_cap_ms
+    d2 = s.choose(views, 5014.0)
+    assert d2.category == "ordinary"
+    assert not d2.metadata["targeted"]["candidates"]["prefill-4096-split-ctx4096"]["audit_due"]
+
+    # 2. Guarded confirmation on variant 1 with concurrent base selects regime 1 and isolates failed confirmations.
+    g = LearningScheduler(
+        Value(64), UtilityConfig(0, 0, 100), catalog,
+        PolicyConfig(policy="targeted", probe_harm_ms=15.0, refresh_busy_ms=0.0),
+        seed=31,
+    )
+    seed(g, "prefill-1024", 3.0, count=64)
+    seed(g, "prefill-4096", 12.5, count=64)
+    for idx in range(8):
+        g.seed_observation(
+            TimingObservation("prefill-4096", idx * 14.0, (idx + 1) * 14.0, 14.0, 0.0, start_position=4096)
+        )
+    v_est = g._variant_estimates[("prefill-4096", 1)]
+    monkeypatch.setattr(TimingEstimate, "pending_change", property(lambda item: item is v_est))
+    g.credit_ms = g.config.credit_cap_ms
+    dg = g.choose(views, 5000.0)
+    assert dg.category == "probe" and dg.reason == "confirmation"
+    assert [lane.name for lane in dg.action.lanes] == ["p_deep"]
+    assert dg.metadata["variant_regime"] == 1
+    g.commit(dg, "conf-miss")
+    g.complete(
+        "conf-miss",
+        TimingObservation("prefill-4096", 5000.0, 5014.0, None, 0.0, start_position=4096),
+        [{"request": "p_deep", "prefill": 4096, "emitted": 0}],
+    )
+    assert ("prefill-4096", 1) in g._variant_failed_confirmations
+    assert "prefill-4096" not in g._failed_confirmations
+
+
+def test_same_graph_alternate_context_regime_is_nominated_as_exploratory_alternative(monkeypatch):
+    # Single-graph catalog where ("prefill-4096", 0) on a_shallow is incumbent and ("prefill-4096", 1)
+    # on z_deep is the ONLY alternative arm.
+    catalog = (GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096,)),)
+    views = [
+        View("a_shallow", 12_288, 32, (0.0,) * 7, consumed_prefill=0),
+        View("z_deep", 12_288, 32, (0.0,) * 7, consumed_prefill=4096),
+    ]
+
+    # 1. Optimism nominates unmeasured regime 1 even when base regime 0 of the same graph is incumbent.
+    opt = scheduler("optimism", catalog=catalog, funded=False, refresh_every=0)
+    seed(opt, "prefill-4096", 16.0, count=64)
+    d_opt = opt.choose(views, 500.0)
+    assert d_opt.metadata["opportunity"]
+    assert d_opt.category == "probe" and d_opt.reason == "optimism"
+    assert [lane.name for lane in d_opt.action.lanes] == ["z_deep"]
+    assert d_opt.metadata["variant_regime"] == 1
+
+    # 2. Targeted nominates unmeasured regime 1 as first_trial against same-graph base incumbent.
+    tgt = LearningScheduler(
+        Value(64), UtilityConfig(0, 0, 100), catalog,
+        PolicyConfig(policy="targeted", funded=False, refresh_busy_ms=0.0),
+        seed=31,
+    )
+    seed(tgt, "prefill-4096", 16.0, count=64)
+    d_tgt = tgt.choose(views, 500.0)
+    assert d_tgt.metadata["opportunity"]
+    assert d_tgt.category == "probe" and d_tgt.reason == "first_trial"
+    assert [lane.name for lane in d_tgt.action.lanes] == ["z_deep"]
+    assert d_tgt.metadata["variant_regime"] == 1
+    assert "prefill-4096-split-ctx4096" in d_tgt.metadata["targeted"]["candidates"]
+
+    # 3. Periodic refresh in _nominate targets same-graph alternate regime 1.
+    ref = scheduler("epsilon", catalog=catalog, epsilon=0.0, funded=False, refresh_every=1)
+    seed(ref, "prefill-4096", 16.0, count=64)
+    d_ref = ref.choose(views, 500.0)
+    assert d_ref.metadata["opportunity"]
+    assert d_ref.category == "probe" and d_ref.reason == "refresh"
+    assert [lane.name for lane in d_ref.action.lanes] == ["z_deep"]
+    assert d_ref.metadata["variant_regime"] == 1
+
+    # 4. Softmax includes both same-graph arms in its weighted population.
+    soft = scheduler("softmax", catalog=catalog, funded=False, refresh_every=0, temperature=0.1)
+    seed(soft, "prefill-4096", 16.0, count=64)
+    soft.seed_observation(TimingObservation("prefill-4096", 0.0, 6.0, 6.0, 0.0, start_position=4096))
+    weighted_views = [
+        View("a_shallow", 12_288, 32, (0.0,) * 7, weight=10.0, consumed_prefill=0),
+        View("z_deep", 12_288, 32, (0.0,) * 7, weight=1.0, consumed_prefill=4096),
+    ]
+    seen_pop = {}
+    def capture_soft(population, weights, k):
+        seen_pop.update(zip(population, weights))
+        return ["prefill-4096-split-ctx4096"]
+    monkeypatch.setattr(soft._rng, "choices", capture_soft)
+    d_soft = soft.choose(weighted_views, 500.0)
+    assert d_soft.metadata["opportunity"]
+    assert set(seen_pop) == {"prefill-4096", "prefill-4096-split-ctx4096"}
+    assert d_soft.category == "probe" and d_soft.reason == "softmax"
+    assert [lane.name for lane in d_soft.action.lanes] == ["z_deep"]
+    assert d_soft.metadata["variant_regime"] == 1
+
+    # 5. Thompson and predictive nominate same-graph variant 1 when it draws faster than base.
+    for policy, method in (("thompson", "sample_mean"), ("predictive", "sample_predictive")):
+        s = scheduler(policy, catalog=catalog, funded=False, refresh_every=0)
+        seed(s, "prefill-4096", 16.0, count=64)
+        s._ensure_variant_estimate("prefill-4096", 1, s._means(500.0), None, 500.0)
+        monkeypatch.setattr(s.estimates["prefill-4096"], method, lambda rng: 16.0)
+        monkeypatch.setattr(s._variant_estimates[("prefill-4096", 1)], method, lambda rng: 6.0)
+        d = s.choose(views, 500.0)
+        assert d.metadata["opportunity"]
+        assert d.category == "probe" and d.reason == policy
+        assert [lane.name for lane in d.action.lanes] == ["z_deep"]
+        assert d.metadata["variant_regime"] == 1
+
+
+@pytest.mark.parametrize("policy", ["ttl", "jitter"])
+def test_ttl_and_jitter_interpolated_discovery_does_not_starve_unmeasured_variant(policy):
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096,)),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    s = scheduler(policy, catalog=catalog, initial_discovery="interpolated")
+    seed(s, "decode-1", 15.0)
+    seed(s, "prefill-1024", 3.0)
+    seed(s, "prefill-4096", 16.0)
+    # Active decoder enables active_age_price; base prefill-4096 is measured at 16 ms while variant 1 is unmeasured.
+    views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("p", 12_288, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=4096),
+    ]
+    d1 = s.choose(views, 100.0)
+    assert d1.action.graph.name == "prefill-4096"
+    assert d1.category == "bootstrap" and d1.reason == "initial_unknown_graph"
+    assert d1.metadata["variant_regime"] == 1
+    assert d1.metadata["start_position"] == 4096
+    assert "interpolated_costs_ms" not in d1.metadata
+    s.commit(d1, "disc-v1")
+    s.complete(
+        "disc-v1",
+        TimingObservation("prefill-4096", 100.0, 106.0, 6.0, 0.0, start_position=4096),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    next_views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=106.0),
+        View("p", 8192, 32, (0.0,) * 7, last_service_ms=106.0, consumed_prefill=4096),
+    ]
+    d2 = s.choose(next_views, 106.0)
+    assert d2.action.graph.name == "prefill-4096"
+    assert d2.category == "ordinary"
+    assert d2.metadata["variant_regime"] == 1
+    assert d2.estimate_ms == pytest.approx(6.0)
+
+    # Mixed shallow+deep where base prefill-4096 is unmeasured (interpolated from decode-1 + prefill-1024)
+    # while variant 1 is measured at 6 ms: measured variant 1 must win as ordinary, not interpolated bootstrap.
+    s_mix = scheduler(policy, catalog=catalog, initial_discovery="interpolated")
+    seed(s_mix, "decode-1", 15.0)
+    seed(s_mix, "prefill-1024", 20.0)
+    s_mix.seed_observation(TimingObservation("prefill-4096", 0.0, 6.0, 6.0, 0.0, start_position=4096))
+    mix_views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("p_shallow", 8192, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=0),
+        View("p_deep", 8192, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=4096),
+    ]
+    d_mix = s_mix.choose(mix_views, 10.0)
+    assert d_mix.action.graph.name == "prefill-4096"
+    assert [lane.name for lane in d_mix.action.lanes] == ["p_deep"]
+    assert d_mix.metadata["variant_regime"] == 1
+    assert d_mix.category == "ordinary"

@@ -4076,3 +4076,309 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
         );
     }
 }
+
+#[test]
+fn context_variant_validates_contract_plans_and_coexists_with_scheduler_capabilities() {
+    let mut cfg = config();
+    cfg.contract.core_parameters = vec![
+        contract::CoreParameter {
+            name: "alpha".into(),
+            default_value: 1.0,
+            range: Some(contract::CoreParameterRange { min: 0.0, max: 4.0 }),
+        },
+        contract::CoreParameter {
+            name: "beta".into(),
+            default_value: 2.0,
+            range: Some(contract::CoreParameterRange { min: 0.0, max: 4.0 }),
+        },
+    ];
+    for graph in &mut cfg.contract.graphs {
+        if graph.kind.is_text_forward() {
+            for (buffer, parameter) in [("param_a", "alpha"), ("param_b", "beta")] {
+                graph.inputs.push(contract::ValueBinding {
+                    buffer: buffer.into(),
+                    source: contract::ValueSource::CoreParameter,
+                    indexing: contract::InputIndexing::RequestRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: parameter.into(),
+                });
+            }
+        }
+    }
+
+    let mut mf = manifest(&cfg);
+    mf.graphs.retain(|g| g.kind != GraphKind::Speculative);
+    let kept: std::collections::HashSet<_> = mf.graphs.iter().map(|g| g.name.clone()).collect();
+    cfg.contract.graphs.retain(|g| kept.contains(&g.graph));
+
+    let base_idx = mf
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .expect("fixture has a batch-1 prefill graph");
+    let base_name = mf.graphs[base_idx].name.clone();
+    let variant_name = format!("{base_name}-split-ctx64");
+
+    let mut variant_desc = mf.graphs[base_idx].clone();
+    variant_desc.name = variant_name.clone();
+    mf.graphs.push(variant_desc);
+    for (index, graph) in mf.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    let mut variant_contract = cfg.contract.graph(&base_name).unwrap().clone();
+    variant_contract.graph = variant_name.clone();
+    cfg.contract.graphs.push(variant_contract);
+
+    // Matching variant validates end-to-end, coexists with scheduler capabilities and
+    // ActionCosts::prepared without duplicate-shape errors, and swaps in at start >= 64.
+    catalog::validate(&cfg, &mf).unwrap();
+    let caps = scheduler_capabilities_with_manifest(&cfg, &mf).unwrap();
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
+    scheduler.graph_durations(&mf.graphs).unwrap();
+    let selected_short = catalog::select_context_variant(&mf, base_idx, 32);
+    let selected_long = catalog::select_context_variant(&mf, base_idx, 64);
+    assert_eq!(mf.graphs[selected_short].name, base_name);
+    assert_eq!(mf.graphs[selected_long].name, variant_name);
+    scheduler.record_context_variant(64);
+    assert_eq!(scheduler.stats().context_variant_chunks, 1);
+    assert_eq!(scheduler.stats().context_variant_tokens, 64);
+
+    // Swapping CoreParameter bindings across the same buffer pair must be rejected even though
+    // every buffer, source, indexing, offset, padding, and tensor stays identical.
+    let mut swapped_param_cfg = cfg.clone();
+    let vc = swapped_param_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap();
+    for binding in &mut vc.inputs {
+        if binding.buffer == "param_a" {
+            binding.parameter = "beta".into();
+        } else if binding.buffer == "param_b" {
+            binding.parameter = "alpha".into();
+        }
+    }
+    let err = catalog::validate(&swapped_param_cfg, &mf).unwrap_err();
+    assert!(
+        err.to_string().contains("different contract plan"),
+        "unexpected error for swapped CoreParameter: {err}"
+    );
+
+    // Diverging contract input plan (different value_offset) must be rejected.
+    let mut offset_cfg = cfg.clone();
+    let vc = offset_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap();
+    vc.inputs[0].value_offset += 1;
+    let err = catalog::validate(&offset_cfg, &mf).unwrap_err();
+    assert!(
+        err.to_string().contains("different contract plan"),
+        "unexpected error: {err}"
+    );
+
+    // Diverging `GraphContract.state` (e.g. variant declaring a Write on a GrammarMask buffer
+    // while the base does not, or vice versa) must be rejected so `Inputs::unconstrained_masks`
+    // caching cannot go stale across base/variant switches.
+    let words = cfg.contract.vocabulary.div_ceil(32);
+    let mask_write = StateAccess {
+        view: StateView {
+            buffer: "sampling_grammar_mask".into(),
+            offset: 0,
+            stride: words * 4,
+            nbytes: words * 4,
+        },
+        access: StateAccessKind::Write,
+    };
+
+    // Variant writes GrammarMask, base does not -> rejected.
+    let mut variant_writes_cfg = cfg.clone();
+    variant_writes_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .state
+        .push(mask_write.clone());
+    let err = catalog::validate(&variant_writes_cfg, &mf).unwrap_err();
+    assert!(
+        err.to_string().contains("different contract plan"),
+        "expected variant state-write mismatch rejection, got: {err}"
+    );
+
+    // Base writes GrammarMask, variant does not -> rejected.
+    let mut base_writes_cfg = cfg.clone();
+    base_writes_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == base_name)
+        .unwrap()
+        .state
+        .push(mask_write.clone());
+    let err = catalog::validate(&base_writes_cfg, &mf).unwrap_err();
+    assert!(
+        err.to_string().contains("different contract plan"),
+        "expected base state-write mismatch rejection, got: {err}"
+    );
+
+    // Both declare the identical state write -> accepted.
+    let mut both_write_cfg = variant_writes_cfg;
+    both_write_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == base_name)
+        .unwrap()
+        .state
+        .push(mask_write);
+    catalog::validate(&both_write_cfg, &mf).unwrap();
+
+    // Diverging `padding` or `embedding_tables` or `state_rows_per_request` or `pending_token` or
+    // `draft_cursor` or `outputs` must each be rejected by `validate_context_variant_plans`.
+    let mut padding_cfg = cfg.clone();
+    padding_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .inputs[0]
+        .padding += 1;
+    assert!(
+        catalog::validate(&padding_cfg, &mf)
+            .unwrap_err()
+            .to_string()
+            .contains("different contract plan")
+    );
+
+    let mut rows_cfg = cfg.clone();
+    rows_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .state_rows_per_request += 1;
+    assert!(catalog::validate(&rows_cfg, &mf).is_err());
+
+    let mut tables_cfg = cfg.clone();
+    tables_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .embedding_tables
+        .push(0);
+    assert!(
+        catalog::validate(&tables_cfg, &mf)
+            .unwrap_err()
+            .to_string()
+            .contains("different contract plan")
+    );
+
+    let mut pending_cfg = cfg.clone();
+    pending_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .pending_token = Some(StateView {
+        buffer: "pending".into(),
+        offset: 0,
+        stride: 8,
+        nbytes: 8,
+    });
+    assert!(
+        catalog::validate(&pending_cfg, &mf)
+            .unwrap_err()
+            .to_string()
+            .contains("different contract plan")
+    );
+
+    let mut cursor_cfg = cfg.clone();
+    cursor_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .draft_cursor = Some(CompletionCursor {
+        state: StateView {
+            buffer: "pending".into(),
+            offset: 0,
+            stride: 8,
+            nbytes: 8,
+        },
+        lag_tokens: 1,
+    });
+    assert!(
+        catalog::validate(&cursor_cfg, &mf)
+            .unwrap_err()
+            .to_string()
+            .contains("different contract plan")
+    );
+
+    // Differing `tuned_bindings` between base and variant is explicitly permitted so each graph
+    // can carry its own specialized kernel tuning plan.
+    let mut tuned_cfg = cfg.clone();
+    let mut tuned_mf = mf.clone();
+    let base_addr = tuned_mf
+        .buffers
+        .iter()
+        .map(|buffer| buffer.address + buffer.nbytes)
+        .max()
+        .unwrap()
+        + 256;
+    for (index, name) in ["variant_tuning_winner", "variant_tuning_status"]
+        .into_iter()
+        .enumerate()
+    {
+        tuned_mf.buffers.push(crate::execution::BufferDescriptor {
+            name: name.into(),
+            address: base_addr.div_ceil(256) * 256 + index * 256,
+            nbytes: 4,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+    }
+    tuned_mf
+        .tuning_graphs
+        .push(crate::execution::TuningGraphDescriptor {
+            name: "variant_startup_tune".into(),
+            handle: 99_999,
+            outputs: vec!["variant_tuning_winner".into()],
+            status_buffer: "variant_tuning_status".into(),
+            completed: false,
+        });
+    let tuned_binding = crate::execution::TunedBinding {
+        buffer: "variant_tuning_winner".into(),
+        tuning_graph: "variant_startup_tune".into(),
+    };
+    tuned_mf
+        .graphs
+        .iter_mut()
+        .find(|g| g.name == variant_name)
+        .unwrap()
+        .tuned_bindings
+        .push(tuned_binding.clone());
+    tuned_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == variant_name)
+        .unwrap()
+        .tuned_bindings
+        .push(tuned_binding);
+    catalog::validate(&tuned_cfg, &tuned_mf).unwrap();
+}

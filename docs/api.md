@@ -329,6 +329,12 @@ offload, and async-transfer series. Key invariants:
   cancel the worker, and `error` covers admission, execution, or output failure.
   The labels never contain request text. Image generations contribute only to
   the aggregate counters.
+- **Long-context prefill variants (Prometheus text only).**
+  `flare_context_variant_chunks_total` counts single-lane non-mixed `Prefill`
+  and `TerminalPrefill` chunks submitted to a `<base>-split-ctx<tokens>` variant
+  graph, and `flare_context_variant_tokens_total` counts prompt tokens submitted
+  to those chunks (incremented once `submit_step` succeeds; always rendered with
+  zero default in Prometheus text output).
 - **Preemption (Prometheus text only).** `flare_swapped_requests` counts requests
   waiting for readmission after KV page preemption, not physical copies to host
   memory. It excludes first admissions, restore retries, and continuations parked

@@ -642,6 +642,506 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
     assert_eq!(generation.request_timings(), parked_timings);
 }
 
+#[test]
+fn worker_submit_dispatches_context_variant_and_records_prometheus_metrics() {
+    struct ContextVariantStubExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        allow_submit: bool,
+        refuse_reserved: bool,
+        can_submit_graphs: std::cell::RefCell<Vec<usize>>,
+        submitted_graphs: Vec<usize>,
+    }
+
+    impl RuntimeExecutor for ContextVariantStubExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+
+        fn can_submit_step(&self, graph: usize, _empty: bool, _feedback: bool) -> bool {
+            self.can_submit_graphs.borrow_mut().push(graph);
+            self.allow_submit
+        }
+
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            self.submitted_graphs.push(graph);
+            if self.refuse_reserved {
+                return Ok(None);
+            }
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            Ok(Some(fence))
+        }
+
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+
+        fn park(&self) -> bool {
+            false
+        }
+
+        fn outstanding(&self) -> usize {
+            0
+        }
+
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let make_manifest_with_variant = |config: &mut ModelConfig, with_mixed: bool| {
+        let mut manifest = crate::model::testing::manifest(config);
+        let base_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .expect("batch-1 prefill graph");
+        let base_name = manifest.graphs[base_idx].name.clone();
+        let variant_name = format!("{base_name}-split-ctx{}", config.limits.prefill_chunk_size);
+
+        let mut variant_desc = manifest.graphs[base_idx].clone();
+        variant_desc.name = variant_name.clone();
+        manifest.graphs.push(variant_desc);
+        let variant_idx = manifest.graphs.len() - 1;
+
+        let mut variant_contract = config.contract.graph(&base_name).unwrap().clone();
+        variant_contract.graph = variant_name;
+        config.contract.graphs.push(variant_contract);
+
+        let mixed_idx = if with_mixed {
+            let address = manifest
+                .buffers
+                .iter()
+                .map(|b| b.address + b.nbytes)
+                .max()
+                .unwrap()
+                .next_multiple_of(8);
+            manifest.buffers.push(crate::execution::BufferDescriptor {
+                name: "prefill_row".into(),
+                address,
+                nbytes: 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![1],
+                strides: vec![1],
+            });
+            let mut bindings = manifest.graphs[base_idx].input_bindings.clone();
+            bindings.push(crate::execution::InputBinding {
+                buffer_name: "prefill_row".into(),
+                host_offset: manifest.input_frame_bytes,
+                nbytes: 4,
+            });
+            manifest.input_frame_bytes += 8;
+
+            let prefill_contract = config.contract.graph(&base_name).unwrap().clone();
+            let decode_contract = config
+                .contract
+                .graphs
+                .iter()
+                .find(|g| g.kind == crate::model::contract::GraphOperation::Decode)
+                .unwrap()
+                .clone();
+            let mut mixed_contract = prefill_contract;
+            mixed_contract.graph = "mixed-64".into();
+            mixed_contract.kind = crate::model::contract::GraphOperation::Mixed;
+            mixed_contract.pending_token = decode_contract.pending_token.clone();
+            mixed_contract
+                .inputs
+                .push(crate::model::testing::binding(
+                    "prefill_row",
+                    crate::model::contract::ValueSource::PrefillRow,
+                    crate::model::contract::InputIndexing::Scalar,
+                    0,
+                    -1,
+                ));
+            config.contract.graphs.push(mixed_contract);
+            manifest.graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                output_bindings: vec![],
+                grammar_delivery: false,
+                name: "mixed-64".into(),
+                kind: GraphKind::Mixed,
+                sampling_mode: SamplingMode::General,
+                handle: manifest.graphs.len() + 1,
+                batch_capacity: 2,
+                token_capacity: 1,
+                prefill_capacity: 64,
+                estimated_duration_ns: 1,
+                input_bindings: bindings,
+            });
+            Some(manifest.graphs.len() - 1)
+        } else {
+            None
+        };
+
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        (manifest, base_idx, variant_idx, mixed_idx)
+    };
+
+    fn build_worker<'a>(
+        fixture: &'a Fixture,
+        manifest: &ExecutionManifest,
+        receiver: mpsc::Receiver<WorkerMessage>,
+        enable_packed: bool,
+    ) -> Worker<'a> {
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, manifest).unwrap(),
+        )
+        .unwrap();
+        let mixed_shapes: Vec<_> = manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::Mixed)
+            .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
+            .collect();
+        if !mixed_shapes.is_empty() {
+            scheduler.mixed_graphs(&mixed_shapes).unwrap();
+        }
+        if enable_packed {
+            let packed_shapes: Vec<_> = manifest
+                .graphs
+                .iter()
+                .filter(|g| {
+                    matches!(g.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && g.batch_capacity >= 2
+                        && g.packed_token_capacity > 0
+                        && !crate::model::catalog::is_context_variant(&g.name)
+                })
+                .map(|g| {
+                    (
+                        g.kind,
+                        g.batch_capacity,
+                        g.token_capacity,
+                        g.packed_token_capacity,
+                    )
+                })
+                .collect();
+            scheduler.packed_prefill_graphs(&packed_shapes).unwrap();
+        }
+        let mut graphs = manifest.graphs.clone();
+        for graph in &mut graphs {
+            if graph.kind != GraphKind::Mixed {
+                graph.estimated_duration_ns = 1000;
+            }
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::channel();
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, manifest).unwrap());
+        worker
+    }
+
+    let complete_step = |worker: &mut Worker<'_>, step: &crate::scheduler::ScheduledPlan, fence: u64| {
+        let mut records = vec![CompletionRecord::default(); 4];
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let consumed = lane.start_position + lane.tokens as u64;
+            let emits = match step.lane_kind(row) {
+                GraphKind::Decode => true,
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    consumed == live.prompt_tokens as u64
+                }
+                _ => false,
+            };
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: consumed as i64,
+                generated_tokens: live.generated_tokens as i64 + i64::from(emits),
+                token_id: if emits { 1 } else { -1 },
+                status: 1,
+                ..Default::default()
+            };
+        }
+        let frame = FrameCompletion {
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence: None,
+            speculative_survival: None,
+            outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            fence: Fence(fence),
+            graph_index: 0,
+            timing: Default::default(),
+            records: records.into(),
+        };
+        worker.complete(step.kind, frame).unwrap();
+    };
+
+    // Part 1: Single-lane start_position (< threshold vs >= threshold), can_submit_step refusal,
+    // and Prometheus rendering.
+    let mut fixture = Fixture::new();
+    let (manifest, base_idx, variant_idx, _) =
+        make_manifest_with_variant(&mut fixture.config, false);
+    let mut executor = ContextVariantStubExecutor {
+        manifest,
+        next_fence: 1,
+        allow_submit: true,
+        refuse_reserved: false,
+        can_submit_graphs: std::cell::RefCell::new(Vec::new()),
+        submitted_graphs: Vec::new(),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = build_worker(&fixture, executor.manifest(), receiver, false);
+
+    let (req1, _gen1) = fixture.incoming(vec![0; 80], 4);
+    sender.send(WorkerMessage::Text(vec![req1])).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Init completes normally.
+    let init = worker.plan().unwrap().0.expect("init plan");
+    assert_eq!(init.kind, GraphKind::Init);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(&mut executor, &init).unwrap());
+    complete_step(&mut worker, &init, fence);
+
+    // Chunk 1: start_position = 0 < 64 -> stays on base graph, zero variant counters.
+    let chunk1 = worker.plan().unwrap().0.expect("chunk1 plan");
+    assert_eq!(chunk1.kind, GraphKind::Prefill);
+    assert_eq!(chunk1.batch_capacity, 1);
+    assert_eq!(chunk1.lanes[0].start_position, 0);
+    assert_eq!(chunk1.lanes[0].tokens, 64);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(&mut executor, &chunk1).unwrap());
+    assert_eq!(executor.submitted_graphs.last(), Some(&base_idx));
+    complete_step(&mut worker, &chunk1, fence);
+    assert_eq!(worker.scheduler.stats().context_variant_chunks, 0);
+    assert_eq!(worker.scheduler.stats().context_variant_tokens, 0);
+    worker.update_metrics();
+    let rendered = worker.metrics.render();
+    assert!(rendered.contains("\nflare_context_variant_chunks_total 0\n"), "{rendered}");
+    assert!(rendered.contains("\nflare_context_variant_tokens_total 0\n"), "{rendered}");
+
+    // Chunk 2: start_position = 64 >= 64, first refused by can_submit_step -> non-counting.
+    let chunk2 = worker.plan().unwrap().0.expect("chunk2 plan");
+    assert_eq!(chunk2.kind, GraphKind::Prefill);
+    assert_eq!(chunk2.batch_capacity, 1);
+    assert_eq!(chunk2.lanes[0].start_position, 64);
+    assert_eq!(chunk2.lanes[0].tokens, 16);
+    executor.allow_submit = false;
+    let submitted_before = executor.submitted_graphs.len();
+    assert!(!worker.submit(&mut executor, &chunk2).unwrap());
+    assert_eq!(executor.can_submit_graphs.borrow().last(), Some(&variant_idx));
+    assert_eq!(executor.submitted_graphs.len(), submitted_before);
+    assert_eq!(worker.scheduler.stats().context_variant_chunks, 0);
+    assert_eq!(worker.scheduler.stats().context_variant_tokens, 0);
+    worker.update_metrics();
+    let rendered = worker.metrics.render();
+    assert!(rendered.contains("\nflare_context_variant_chunks_total 0\n"), "{rendered}");
+    assert!(rendered.contains("\nflare_context_variant_tokens_total 0\n"), "{rendered}");
+
+    // Chunk 2 accepted -> dispatches variant graph and updates Prometheus counters.
+    executor.allow_submit = true;
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(&mut executor, &chunk2).unwrap());
+    assert_eq!(executor.submitted_graphs.last(), Some(&variant_idx));
+    complete_step(&mut worker, &chunk2, fence);
+    assert_eq!(worker.scheduler.stats().context_variant_chunks, 1);
+    assert_eq!(worker.scheduler.stats().context_variant_tokens, 16);
+    worker.update_metrics();
+    let rendered = worker.metrics.render();
+    assert!(rendered.contains("\nflare_context_variant_chunks_total 1\n"), "{rendered}");
+    assert!(rendered.contains("\nflare_context_variant_tokens_total 16\n"), "{rendered}");
+
+    // Part 2: Mixed step with a prefill lane at start_position >= threshold -> stays on Mixed
+    // graph and leaves context-variant counters at zero.
+    let mut fixture_mixed = Fixture::new();
+    fixture_mixed.config.limits.prefill_chunk_size = 128;
+    fixture_mixed.config.limits.max_sequence_tokens = 256;
+    fixture_mixed.config.prepared_sequence_tokens = 256;
+    let (manifest_mixed, _base_mixed, _variant_mixed, mixed_idx) =
+        make_manifest_with_variant(&mut fixture_mixed.config, true);
+    let mixed_idx = mixed_idx.unwrap();
+    let mut executor_mixed = ContextVariantStubExecutor {
+        manifest: manifest_mixed,
+        next_fence: 1,
+        allow_submit: true,
+        refuse_reserved: false,
+        can_submit_graphs: std::cell::RefCell::new(Vec::new()),
+        submitted_graphs: Vec::new(),
+    };
+    let (sender_mixed, receiver_mixed) = mpsc::channel();
+    let mut worker_mixed = build_worker(&fixture_mixed, executor_mixed.manifest(), receiver_mixed, false);
+    let _ = unpinned_checkpoint(&mut worker_mixed, 0, 128);
+
+    let mut prompt_m1 = vec![0; 128];
+    prompt_m1.extend([1; 16]);
+    let (req_m1, _gen_m1) = fixture_mixed.incoming(prompt_m1, 4);
+    sender_mixed
+        .send(WorkerMessage::Text(vec![req_m1]))
+        .unwrap();
+    let _ = worker_mixed.admit().unwrap();
+
+    let mut saw_mixed_prefill = false;
+    let mut seen_steps = Vec::new();
+    for _ in 0..8 {
+        let Some(step) = worker_mixed.plan().unwrap().0 else {
+            break;
+        };
+        seen_steps.push((step.kind, step.lanes.len(), step.mixed.is_some()));
+        let fence = executor_mixed.next_fence().unwrap().0;
+        assert!(worker_mixed.submit(&mut executor_mixed, &step).unwrap());
+        if step.kind == GraphKind::Mixed
+            && step.mixed.is_some()
+            && step.lanes.iter().enumerate().any(|(row, lane)| {
+                step.lane_kind(row) == GraphKind::Prefill && lane.start_position >= 128
+            })
+        {
+            saw_mixed_prefill = true;
+            assert_eq!(executor_mixed.submitted_graphs.last(), Some(&mixed_idx));
+            complete_step(&mut worker_mixed, &step, fence);
+            break;
+        }
+        complete_step(&mut worker_mixed, &step, fence);
+    }
+    assert!(
+        saw_mixed_prefill,
+        "expected Mixed step with prefill lane at start_position >= 128, saw {seen_steps:?}"
+    );
+    assert_eq!(worker_mixed.scheduler.stats().context_variant_chunks, 0);
+    assert_eq!(worker_mixed.scheduler.stats().context_variant_tokens, 0);
+    worker_mixed.update_metrics();
+    let rendered_mixed = worker_mixed.metrics.render();
+    assert!(
+        rendered_mixed.contains("\nflare_context_variant_chunks_total 0\n"),
+        "{rendered_mixed}"
+    );
+    assert!(
+        rendered_mixed.contains("\nflare_context_variant_tokens_total 0\n"),
+        "{rendered_mixed}"
+    );
+
+    // Part 3: Packed prefill (batch_capacity >= 2) fallback and reserved submit_step refusal.
+    let mut fixture2 = Fixture::new();
+    let (manifest2, _base_idx2, variant_idx2, _) =
+        make_manifest_with_variant(&mut fixture2.config, false);
+    let packed_idx2 = manifest2
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 2)
+        .expect("packed batch-2 prefill graph");
+    let mut executor2 = ContextVariantStubExecutor {
+        manifest: manifest2,
+        next_fence: 1,
+        allow_submit: true,
+        refuse_reserved: false,
+        can_submit_graphs: std::cell::RefCell::new(Vec::new()),
+        submitted_graphs: Vec::new(),
+    };
+    let (sender2, receiver2) = mpsc::channel();
+    let mut worker2 = build_worker(&fixture2, executor2.manifest(), receiver2, true);
+    let _ = unpinned_checkpoint(&mut worker2, 0, 64);
+
+    let mut prompt_a = vec![0; 64];
+    prompt_a.extend([1; 16]);
+    let mut prompt_b = vec![0; 64];
+    prompt_b.extend([2; 16]);
+    let (req_a, _gen_a) = fixture2.incoming(prompt_a, 2);
+    let (req_b, _gen_b) = fixture2.incoming(prompt_b, 2);
+    sender2
+        .send(WorkerMessage::Text(vec![req_a, req_b]))
+        .unwrap();
+    let _ = worker2.admit().unwrap();
+
+    let mut saw_packed_at_64 = false;
+    for _ in 0..8 {
+        let Some(step) = worker2.plan().unwrap().0 else {
+            break;
+        };
+        let fence = executor2.next_fence().unwrap().0;
+        assert!(worker2.submit(&mut executor2, &step).unwrap());
+        if step.kind == GraphKind::Prefill
+            && step.batch_capacity >= 2
+            && step.lanes.iter().all(|lane| lane.start_position >= 64)
+        {
+            saw_packed_at_64 = true;
+            assert_eq!(executor2.submitted_graphs.last(), Some(&packed_idx2));
+            complete_step(&mut worker2, &step, fence);
+            break;
+        }
+        complete_step(&mut worker2, &step, fence);
+    }
+    assert!(saw_packed_at_64, "expected packed batch>=2 Prefill at start_position >= 64");
+    assert_eq!(worker2.scheduler.stats().context_variant_chunks, 0);
+    assert_eq!(worker2.scheduler.stats().context_variant_tokens, 0);
+    worker2.update_metrics();
+    let rendered2 = worker2.metrics.render();
+    assert!(rendered2.contains("\nflare_context_variant_chunks_total 0\n"), "{rendered2}");
+    assert!(rendered2.contains("\nflare_context_variant_tokens_total 0\n"), "{rendered2}");
+
+    // Refused reserved submission (submit_step -> Ok(None)) at start_position >= 64 must return Err
+    // and leave context-variant counters untouched.
+    let mut prompt_c = vec![0; 64];
+    prompt_c.extend([3; 16]);
+    let (req_c, _gen_c) = fixture2.incoming(prompt_c, 2);
+    sender2.send(WorkerMessage::Text(vec![req_c])).unwrap();
+    let _ = worker2.admit().unwrap();
+    let mut tested_refusal = false;
+    for _ in 0..8 {
+        let Some(step) = worker2.plan().unwrap().0 else {
+            break;
+        };
+        if step.kind == GraphKind::Prefill
+            && step.batch_capacity == 1
+            && step.lanes[0].start_position >= 64
+        {
+            executor2.refuse_reserved = true;
+            let err = worker2.submit(&mut executor2, &step).unwrap_err();
+            assert!(err.to_string().contains("refused"), "unexpected error: {err}");
+            assert_eq!(executor2.submitted_graphs.last(), Some(&variant_idx2));
+            tested_refusal = true;
+            break;
+        }
+        let fence = executor2.next_fence().unwrap().0;
+        assert!(worker2.submit(&mut executor2, &step).unwrap());
+        complete_step(&mut worker2, &step, fence);
+    }
+    assert!(tested_refusal, "expected single-lane Prefill at start_position >= 64 for refusal test");
+    assert_eq!(worker2.scheduler.stats().context_variant_chunks, 0);
+    assert_eq!(worker2.scheduler.stats().context_variant_tokens, 0);
+    worker2.update_metrics();
+    let rendered2 = worker2.metrics.render();
+    assert!(rendered2.contains("\nflare_context_variant_chunks_total 0\n"), "{rendered2}");
+    assert!(rendered2.contains("\nflare_context_variant_tokens_total 0\n"), "{rendered2}");
+}
+
 fn budget_cut(close: u32, after: u32) -> ReasoningCut {
     let close_text = ["a", "b", "c", "d", "x"][close as usize];
     let mut syntax = crate::model::testing::metadata().frontend;

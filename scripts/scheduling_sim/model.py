@@ -3,6 +3,7 @@
 
 """Explicit graph costs and useful work. Times are milliseconds."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from math import isfinite
 
@@ -20,6 +21,35 @@ def expected_output(probabilities: tuple[float, ...], width: int) -> float:
     return output
 
 
+def validate_context_variant_thresholds(
+    thresholds: Iterable[int],
+    *,
+    prefill_capacity: int,
+    decode_capacity: int,
+    prefill_batch_capacity: int,
+) -> None:
+    previous = 0
+    saw_any = False
+    for threshold in thresholds:
+        if not saw_any:
+            saw_any = True
+            if not prefill_capacity or decode_capacity or prefill_batch_capacity != 1:
+                raise ValueError("context variants apply only to single-request pure-prefill graphs")
+        if type(threshold) is not int or threshold <= previous:
+            raise ValueError("context variant thresholds must be strictly increasing positive integers")
+        previous = threshold
+
+
+def variant_regime_for_thresholds(thresholds: Iterable[int], start_position: int) -> int:
+    regime = 0
+    for index, threshold in enumerate(thresholds, start=1):
+        if start_position >= threshold:
+            regime = index
+        else:
+            break
+    return regime
+
+
 @dataclass(frozen=True)
 class Graph:
     name: str
@@ -29,6 +59,7 @@ class Graph:
     width: int = 1
     prefill_batch_capacity: int = 1
     packed_token_capacity: int = 0
+    context_variants: tuple[tuple[int, float], ...] = ()
 
     def __post_init__(self):
         if not self.name or not isfinite(self.duration_ms) or self.duration_ms <= 0:
@@ -49,6 +80,27 @@ class Graph:
                 raise ValueError("invalid packed prefill token capacity")
         elif self.packed_token_capacity != 0:
             raise ValueError("packed_token_capacity requires prefill_batch_capacity >= 2")
+        if self.context_variants:
+            validate_context_variant_thresholds(
+                (threshold for threshold, _ in self.context_variants),
+                prefill_capacity=self.prefill_capacity,
+                decode_capacity=self.decode_capacity,
+                prefill_batch_capacity=self.prefill_batch_capacity,
+            )
+            for _, duration in self.context_variants:
+                if not isfinite(duration) or duration <= 0:
+                    raise ValueError("context variant durations must be positive and finite")
+
+    def variant_regime(self, start_position: int) -> int:
+        if not self.context_variants:
+            return 0
+        return variant_regime_for_thresholds(
+            (threshold for threshold, _ in self.context_variants), start_position
+        )
+
+    def duration_at(self, start_position: int) -> float:
+        regime = self.variant_regime(start_position)
+        return self.context_variants[regime - 1][1] if regime else self.duration_ms
 
 
 @dataclass(frozen=True)
@@ -61,10 +113,13 @@ class View:
     acceptance: tuple[float, ...]
     weight: float = 1.0
     last_service_ms: float = 0.0
+    consumed_prefill: int = 0
 
     def __post_init__(self):
         if self.remaining_prefill < 0 or self.output_budget < 1:
             raise ValueError("invalid remaining request work")
+        if type(self.consumed_prefill) is not int or self.consumed_prefill < 0:
+            raise ValueError("consumed prefill tokens must be a nonnegative integer")
         if not isfinite(self.weight) or self.weight <= 0:
             raise ValueError("request weight must be positive and finite")
         expected_output(self.acceptance, 1)

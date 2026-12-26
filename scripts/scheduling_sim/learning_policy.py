@@ -111,6 +111,7 @@ class LearningScheduler:
         self.config = config
         self.catalog = tuple(sorted(catalog, key=lambda g: g.name))
         self._graph_specs = {g.name: g for g in self.catalog}
+        self._has_context_variants = any(g.context_variant_thresholds for g in self.catalog)
         self._cold_seed_backoff = False
         self._cold_seed_misses = 0
         self._planned_cold_seed = False
@@ -121,6 +122,16 @@ class LearningScheduler:
         self._observed_at: dict[str, float] = {}
         self._expires: dict[str, float] = {}
         self._attempted: dict[str, float] = {}
+        self._variant_estimates: dict[tuple[str, int], TimingEstimate] = {}
+        self._variant_ema: dict[tuple[str, int], float] = {}
+        self._variant_observed_at: dict[tuple[str, int], float] = {}
+        self._variant_expires: dict[tuple[str, int], float] = {}
+        self._variant_attempted: dict[tuple[str, int], float] = {}
+        self._variant_observed_busy: dict[tuple[str, int], float] = {}
+        self._variant_attempted_busy: dict[tuple[str, int], float] = {}
+        self._variant_failed_confirmations: set[tuple[str, int]] = set()
+        self._variant_references: dict[tuple[str, int], float] = {}
+        self._min_measured_variant_threshold: int | None = None
         self._occupied_ms = 0.0
         self._observed_busy: dict[str, float] = {}
         self._attempted_busy: dict[str, float] = {}
@@ -146,7 +157,12 @@ class LearningScheduler:
         self.harm_ordinary_ms = {"prefill": 0.0, "decode": 0.0}
         self.harm_charged_ms = {"prefill": 0.0, "decode": 0.0}
 
-    def set_reference_means(self, mapping: dict[str, float]):
+    def set_reference_means(
+        self,
+        mapping: dict[str, float],
+        *,
+        variant_mapping: dict[tuple[str, int], float] | None = None,
+    ):
         if self.config.policy != "known":
             raise ValueError("only the known-mean reference accepts hidden conditional means")
         if self._planned is not None or self._inflight is not None:
@@ -155,6 +171,111 @@ class LearningScheduler:
                 not isfinite(x) or x <= 0 for x in mapping.values()):
             raise ValueError("reference costs must cover the catalog with positive finite means")
         self._references = dict(mapping)
+        if variant_mapping is not None:
+            expected = {
+                (g.name, regime)
+                for g in self.catalog
+                for regime in range(1, len(g.context_variant_thresholds) + 1)
+            }
+            if set(variant_mapping) != expected or any(
+                    not isfinite(x) or x <= 0 for x in variant_mapping.values()):
+                raise ValueError("reference variant costs must cover declared regimes with positive finite means")
+            self._variant_references = dict(variant_mapping)
+        else:
+            self._variant_references.clear()
+
+    def _action_start_position(self, action: Action, consumed: dict[str, int]) -> int:
+        if (self._has_context_variants
+                and len(action.lanes) == 1
+                and action.lanes[0].prefill > 0
+                and action.graph.decode_capacity == 0
+                and action.graph.prefill_batch_capacity == 1):
+            return consumed.get(action.lanes[0].name, 0)
+        return 0
+
+    def _action_regime(self, action: Action, consumed: dict[str, int]) -> int:
+        if not self._has_context_variants:
+            return 0
+        if (len(action.lanes) == 1
+                and action.lanes[0].prefill > 0
+                and action.graph.decode_capacity == 0
+                and action.graph.prefill_batch_capacity == 1):
+            pos = consumed.get(action.lanes[0].name, 0)
+            return self._graph_specs[action.graph.name].variant_regime(pos)
+        return 0
+
+    def _variant_cost(
+        self,
+        name: str,
+        regime: int,
+        now_ms: float,
+        means: dict[str, float | None],
+        *,
+        variant_costs: dict[tuple[str, int], float | None] | None = None,
+    ) -> float | None:
+        if regime == 0:
+            return means[name]
+        if variant_costs is not None and (name, regime) in variant_costs:
+            return variant_costs[(name, regime)]
+        if self.config.policy == "known":
+            return self._variant_references.get((name, regime), means[name])
+        if self.config.policy in ("ttl", "jitter"):
+            if (name, regime) in self._variant_ema and now_ms < self._variant_expires.get((name, regime), float("-inf")):
+                return self._variant_ema[(name, regime)]
+            return None
+        if self.config.policy in ("ema", "retained-refresh"):
+            for r in range(regime, 0, -1):
+                if (name, r) in self._variant_ema:
+                    return self._variant_ema[(name, r)]
+            return means[name]
+        for r in range(regime, 0, -1):
+            estimate = self._variant_estimates.get((name, r))
+            if estimate is not None and estimate.mean_ms is not None:
+                return estimate.mean_ms
+        return means[name]
+
+    def _is_regime_fresh(self, name: str, regime: int, now_ms: float) -> bool:
+        if regime == 0:
+            return name in self._observed_at and now_ms < self._observed_at[name] + self.config.ttl_ms
+        return (
+            (name, regime) in self._variant_observed_at
+            and now_ms < self._variant_observed_at[(name, regime)] + self.config.ttl_ms
+        )
+
+    def _regime_refresh_order(self, name: str, regime: int) -> float:
+        if regime == 0:
+            return max(
+                self._observed_at.get(name, float("-inf")),
+                self._attempted.get(name, float("-inf")),
+            )
+        return max(
+            self._variant_observed_at.get((name, regime), float("-inf")),
+            self._variant_attempted.get((name, regime), float("-inf")),
+        )
+
+    def _graph_with_variants(
+        self,
+        spec: GraphSpec,
+        duration: float | None,
+        now_ms: float,
+        means: dict[str, float | None],
+        *,
+        variant_costs: dict[tuple[str, int], float | None] | None = None,
+    ) -> Graph:
+        variants = ()
+        if spec.context_variant_thresholds:
+            pairs = []
+            for regime, threshold in enumerate(spec.context_variant_thresholds, start=1):
+                cost = self._variant_cost(
+                    spec.name, regime, now_ms, means, variant_costs=variant_costs
+                )
+                if cost is not None:
+                    pairs.append((threshold, cost))
+            variants = tuple(pairs)
+        return Graph(spec.name, duration if duration is not None else 1.0,
+                     spec.prefill_capacity, spec.decode_capacity, spec.width,
+                     spec.prefill_batch_capacity, spec.packed_token_capacity,
+                     context_variants=variants)
 
     def _means(self, now_ms: float) -> dict[str, float | None]:
         if self.config.policy == "known":
@@ -182,17 +303,61 @@ class LearningScheduler:
         return value
 
     def _actions(self, views: list[View], costs: dict[str, float | None],
-                 *, filter_unknown_padding: bool = True) -> list[Action]:
-        graphs = tuple(self._graph(g, costs[g.name]) for g in self.catalog)
-        actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
-                             self._unknown_lane_value(lane) if costs[graph.name] is None
-                             else self.utility.action_lane_value(lane, graph))
+                 *, filter_unknown_padding: bool = True, now_ms: float | None = None,
+                 variant_costs: dict[tuple[str, int], float | None] | None = None) -> list[Action]:
+        if not self._has_context_variants or now_ms is None:
+            graphs = tuple(self._graph(g, costs[g.name]) for g in self.catalog)
+            actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
+                                 self._unknown_lane_value(lane) if costs[graph.name] is None
+                                 else self.utility.action_lane_value(lane, graph))
+            def action_is_unknown(action: Action) -> bool:
+                return costs[action.graph.name] is None
+        else:
+            consumed = {v.name: v.consumed_prefill for v in views}
+            graphs = tuple(
+                self._graph_with_variants(
+                    g, costs[g.name], now_ms, costs, variant_costs=variant_costs
+                )
+                for g in self.catalog
+            )
+            raw_actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
+                                     self._unknown_lane_value(lane) if costs[graph.name] is None
+                                     else self.utility.action_lane_value(lane, graph))
+            actions = []
+            unknown_flags: list[bool] = []
+            for action in raw_actions:
+                regime = self._action_regime(action, consumed)
+                if regime:
+                    cost = self._variant_cost(
+                        action.graph.name, regime, now_ms, costs, variant_costs=variant_costs
+                    )
+                    action = replace(action, graph=replace(action.graph, duration_ms=cost if cost is not None else 1.0))
+                    unknown_flags.append(cost is None)
+                else:
+                    unknown_flags.append(costs[action.graph.name] is None)
+                actions.append(action)
+            if not filter_unknown_padding:
+                return actions
+            result = []
+            for action, is_unknown in zip(actions, unknown_flags):
+                graph = action.graph
+                if is_unknown and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
+                    prompt = next((lane for lane in action.lanes if lane.prefill), None)
+                    remaining = next((v.remaining_prefill for v in views if prompt and v.name == prompt.name), 0)
+                    if any(g.prefill_capacity and g.prefill_batch_capacity == 1
+                           and g.prefill_capacity < graph.prefill_capacity
+                           and g.decode_capacity == graph.decode_capacity and g.width == graph.width
+                           and (prompt is None or min(remaining, g.prefill_capacity) == prompt.prefill)
+                           for g in self.catalog):
+                        continue
+                result.append(action)
+            return result
         if not filter_unknown_padding:
             return actions
         result = []
         for action in actions:
             graph = action.graph
-            if costs[graph.name] is None and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
+            if action_is_unknown(action) and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
                 prompt = next((lane for lane in action.lanes if lane.prefill), None)
                 remaining = next((v.remaining_prefill for v in views if prompt and v.name == prompt.name), 0)
                 if any(g.prefill_capacity and g.prefill_batch_capacity == 1
@@ -297,18 +462,72 @@ class LearningScheduler:
                 + action.graph.decode_capacity * action.graph.width,
                 action.graph.name, tuple(lane.name for lane in action.lanes))
 
+    def _arm_labels(self, arms: set[tuple[str, int]]) -> dict[tuple[str, int], str]:
+        counts: dict[str, int] = {}
+        for name, _ in arms:
+            counts[name] = counts.get(name, 0) + 1
+        labels: dict[tuple[str, int], str] = {}
+        for arm in sorted(arms):
+            name, regime = arm
+            if regime == 0 or counts[name] == 1:
+                labels[arm] = name
+            else:
+                threshold = self._graph_specs[name].context_variant_thresholds[regime - 1]
+                candidate = f"{name}-split-ctx{threshold}"
+                if candidate in self._graph_specs:
+                    candidate = f"{name}@ctx{threshold}"
+                labels[arm] = candidate
+        return labels
+
+    def _incumbent_prior_location(self, means: dict[str, float | None], incumbent: Action | None) -> float:
+        if incumbent is None:
+            return 1.0
+        base_mean = means[incumbent.graph.name]
+        return base_mean if base_mean is not None else incumbent.graph.duration_ms
+
     def _ensure_estimates(self, names: set[str], means: dict[str, float | None],
                           incumbent: Action | None):
+        incumbent_location = self._incumbent_prior_location(means, incumbent)
         for graph in self.catalog:
             if graph.name not in names or graph.name in self.estimates:
                 continue
             family = [means[g.name] for g in self.catalog if g.family == graph.family
                       and means[g.name] is not None]
-            location = median(family) if family else (
-                means[incumbent.graph.name] if incumbent is not None else 1.0)
+            location = median(family) if family else incumbent_location
             self.estimates[graph.name] = TimingEstimate(
                 prior_location_ms=location, block_size=self.config.block_size, mode=self.config.estimator,
                 mean_estimator=self.config.mean_estimator, partial_blocks=self.config.partial_blocks)
+
+    def _ensure_variant_estimate(
+        self,
+        name: str,
+        regime: int,
+        means: dict[str, float | None],
+        incumbent: Action | None,
+        now_ms: float,
+    ) -> TimingEstimate:
+        key = (name, regime)
+        if key in self._variant_estimates:
+            return self._variant_estimates[key]
+        location: float | None = None
+        if self.config.policy != "known":
+            for r in range(regime - 1, 0, -1):
+                cost = self._variant_cost(name, r, now_ms, means)
+                if cost is not None:
+                    location = cost
+                    break
+        if location is None:
+            location = means[name]
+        if location is None:
+            spec = self._graph_specs[name]
+            family = [means[g.name] for g in self.catalog if g.family == spec.family
+                      and means[g.name] is not None]
+            location = median(family) if family else self._incumbent_prior_location(means, incumbent)
+        estimate = TimingEstimate(
+            prior_location_ms=location, block_size=self.config.block_size, mode=self.config.estimator,
+            mean_estimator=self.config.mean_estimator, partial_blocks=self.config.partial_blocks)
+        self._variant_estimates[key] = estimate
+        return estimate
 
     def choose(self, views: list[View], now_ms: float) -> Decision:
         signature = (tuple(views), now_ms)
@@ -321,26 +540,49 @@ class LearningScheduler:
         if not isfinite(now_ms) or now_ms < self._now_ms:
             raise ValueError("learning scheduler clock must be finite and monotonic")
         means = self._means(now_ms)
+        consumed = {v.name: v.consumed_prefill for v in views} if self._has_context_variants else {}
+        def action_cost(action: Action) -> float | None:
+            if not self._has_context_variants:
+                return means[action.graph.name]
+            regime = self._action_regime(action, consumed)
+            return self._variant_cost(action.graph.name, regime, now_ms, means)
+        def action_has_observed(action: Action) -> bool:
+            if not self._has_context_variants:
+                return bool(self.estimates[action.graph.name].count)
+            regime = self._action_regime(action, consumed)
+            if regime:
+                return (action.graph.name, regime) in self._variant_observed_at
+            return bool(self.estimates[action.graph.name].count)
         interpolated_discovery = self.config.initial_discovery == "interpolated"
         native_discovery = (self.config.initial_discovery in ("native", "interpolated")
                             or self.config.policy == "retained-refresh")
-        graphs = tuple(self._graph(g, means[g.name]) for g in self.catalog)
+        graphs = tuple(
+            self._graph_with_variants(g, means[g.name], now_ms, means)
+            if self._has_context_variants else self._graph(g, means[g.name])
+            for g in self.catalog
+        )
+        known_graph_names = {name for name, mean in means.items() if mean is not None}
         self.utility.prepare(views, graphs, now_ms,
-                             known_graphs={name for name, mean in means.items() if mean is not None},
+                             known_graphs=known_graph_names,
                              mask_unknown_prices=(self.config.policy in ("ttl", "jitter")
                                                   or native_discovery))
         actions = self._actions(views, means, filter_unknown_padding=self.config.policy in (
-            "ttl", "jitter", "retained-refresh"))
+            "ttl", "jitter", "retained-refresh"), now_ms=now_ms)
         if not actions:
             raise ValueError("the prepared catalog cannot advance a live request")
         clocks = {v.name: v.last_service_ms for v in views}
-        measured = [a for a in actions if means[a.graph.name] is not None]
+        measured = [a for a in actions if action_cost(a) is not None]
         incumbent = min(measured, key=lambda a: self._rank_key(a, clocks)) if measured else None
         self._ensure_estimates({a.graph.name for a in actions}, means, incumbent)
+        if self._has_context_variants:
+            for action in actions:
+                regime = self._action_regime(action, consumed)
+                if regime:
+                    self._ensure_variant_estimate(action.graph.name, regime, means, incumbent, now_ms)
         category, reason, opportunity = "ordinary", "mean", False
         sampled: dict[str, float] = {}
         targeted = {}
-        unknown = [a for a in actions if means[a.graph.name] is None]
+        unknown = [a for a in actions if action_cost(a) is None]
         native_unknown = []
         interpolated: dict[str, float] = {}
         interpolated_actions: list[Action] = []
@@ -352,8 +594,8 @@ class LearningScheduler:
                             and self.utility.config.age_price > 0.0
                             and bool(self.utility.ages))
         if native_discovery:
-            raw_native = [a for a in self._actions(views, means)
-                          if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
+            raw_native = [a for a in self._actions(views, means, now_ms=now_ms)
+                          if action_cost(a) is None and not action_has_observed(a)]
             if active_age_price:
                 nat_fit = {v.name: self._natural_fit_prefill_capacity(v.remaining_prefill)
                            for v in views if v.remaining_prefill}
@@ -365,6 +607,16 @@ class LearningScheduler:
                     means[g.name] is not None and means[g.name] > 0
                     for g in self.catalog if self._is_pure_prefill(g)
                 )
+                def has_peer_for_action(action: Action) -> bool:
+                    if has_measured_prefill:
+                        return True
+                    if (self._min_measured_variant_threshold is not None
+                            and action.graph.prefill_batch_capacity == 1
+                            and len(action.lanes) == 1
+                            and action.lanes[0].prefill > 0):
+                        pos = consumed.get(action.lanes[0].name, 0)
+                        return pos >= self._min_measured_variant_threshold
+                    return False
                 cold_seed_family = has_measured_decode and not has_measured_prefill
                 yield_backed_off_cold_seed = (
                     cold_seed_family
@@ -374,7 +626,7 @@ class LearningScheduler:
                 )
                 eligible_pure_caps = [
                     self._prefill_token_capacity(a.graph)
-                    for a in raw_native if self._is_pure_prefill(a.graph)
+                    for a in raw_native if self._is_pure_prefill(a.graph) and not has_peer_for_action(a)
                 ]
                 cold_seed = (
                     min(eligible_pure_caps)
@@ -385,30 +637,37 @@ class LearningScheduler:
                     cold_seed is not None
                     and any(
                         self._is_pure_prefill(a.graph)
+                        and not has_peer_for_action(a)
                         and a.graph.prefill_batch_capacity == 1
                         and a.graph.prefill_capacity == cold_seed
                         for a in raw_native
                     )
                 )
-                raw_native_names = {a.graph.name for a in raw_native}
+                raw_native_base_names = {
+                    a.graph.name for a in raw_native
+                    if not self._has_context_variants or self._action_regime(a, consumed) == 0
+                }
                 if not cold_seed_family:
                     for graph in self.catalog:
-                        if graph.name in raw_native_names and self._is_pure_prefill(graph):
+                        if graph.name in raw_native_base_names and self._is_pure_prefill(graph):
                             estimate = self._interpolated_prefill_duration(graph, means)
                             if estimate is not None:
                                 interpolated[graph.name] = estimate
                 for action in raw_native:
                     graph = action.graph
                     if self._is_pure_prefill(graph):
-                        if graph.name in interpolated:
+                        action_regime = self._action_regime(action, consumed) if self._has_context_variants else 0
+                        if action_regime == 0 and graph.name in interpolated:
                             continue
-                        if yield_backed_off_cold_seed:
+                        action_cold_seed_family = has_measured_decode and not has_peer_for_action(action)
+                        if action_cold_seed_family and yield_backed_off_cold_seed:
                             continue
                         if graph.prefill_batch_capacity == 1:
-                            target_cap = cold_seed if cold_seed is not None else nat_fit.get(action.lanes[0].name)
+                            target_cap = (cold_seed if action_cold_seed_family and cold_seed is not None
+                                          else nat_fit.get(action.lanes[0].name))
                             if graph.prefill_capacity != target_cap:
                                 continue
-                        elif cold_seed is not None and (
+                        elif action_cold_seed_family and cold_seed is not None and (
                             has_solo_cold_seed or graph.packed_token_capacity != cold_seed
                         ):
                             continue
@@ -420,7 +679,9 @@ class LearningScheduler:
                         action for action in candidates(views, interp_graphs, self.value,
                                                         lane_value=self.utility.action_lane_value)
                         if (action.graph.prefill_batch_capacity >= 2
-                            or action.graph.prefill_capacity <= (nat_fit.get(action.lanes[0].name) or 0))
+                            or (action.graph.prefill_capacity <= (nat_fit.get(action.lanes[0].name) or 0)
+                                and (not self._has_context_variants
+                                     or self._action_regime(action, consumed) == 0)))
                     ]
             else:
                 native_unknown = raw_native
@@ -429,16 +690,17 @@ class LearningScheduler:
         soft_harm = self.config.policy == "targeted" and self.config.harm_alpha is not None
         phases = {"prefill" if lane.prefill else "decode" for lane in incumbent.lanes} if incumbent else set()
         unfunded_phases = sorted(phase for phase in phases if self.harm_credit_ms[phase] < HARM_CAP_MS)
+        explore_arms: set[tuple[str, int]] = set()
         if incumbent is None:
-            bootstrap = self._actions(views, means)
+            bootstrap = self._actions(views, means, now_ms=now_ms)
             selected = min(bootstrap, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "bootstrap", "no_measured_productive_choice"
-            if self.config.policy in ("ttl", "jitter") and self.estimates[selected.graph.name].count:
+            if self.config.policy in ("ttl", "jitter") and action_has_observed(selected):
                 category, reason = "probe", "expired_or_unobserved"
         elif self.config.policy in ("ttl", "jitter") and (
                 ttl_unknown := ([
                     a for a in unknown
-                    if self.estimates[a.graph.name].count
+                    if action_has_observed(a)
                     and not (yield_backed_off_cold_seed and self._is_pure_prefill(a.graph))
                 ] if native_discovery else unknown)):
             selected = min(ttl_unknown, key=lambda a: self._bootstrap_key(a, clocks))
@@ -446,19 +708,26 @@ class LearningScheduler:
         elif native_unknown:
             selected = min(native_unknown, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "bootstrap", "initial_unknown_graph"
-        elif best_scored is not None and best_scored.graph.name in interpolated:
+        elif (best_scored is not None
+              and best_scored.graph.name in interpolated
+              and (not self._has_context_variants or self._action_regime(best_scored, consumed) == 0)):
             selected = best_scored
             category, reason = "bootstrap", "interpolated_prefill_discovery"
         elif self.config.policy == "retained-refresh":
             selected = incumbent
-            stale = [action for action in measured if action.graph.name != incumbent.graph.name
-                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms]
+            incumbent_regime = self._action_regime(incumbent, consumed)
+            stale = []
+            for action in measured:
+                regime = self._action_regime(action, consumed)
+                if (action.graph.name, regime) == (incumbent.graph.name, incumbent_regime):
+                    continue
+                if not self._is_regime_fresh(action.graph.name, regime, now_ms):
+                    stale.append((action, regime))
             opportunity = bool(stale) and self.credit_ms >= self.config.credit_cap_ms
             if opportunity:
-                selected = min(stale, key=lambda action: (
-                    max(self._observed_at[action.graph.name],
-                        self._attempted.get(action.graph.name, float("-inf"))),
-                    self._rank_key(action, clocks)))
+                selected, _ = min(stale, key=lambda item: (
+                    self._regime_refresh_order(item[0].graph.name, item[1]),
+                    self._rank_key(item[0], clocks)))
                 category, reason = "probe", "stale_refresh"
         else:
             selected = incumbent
@@ -467,7 +736,7 @@ class LearningScheduler:
                 explore_actions = [
                     a for a in actions
                     if not (
-                        means[a.graph.name] is None
+                        action_cost(a) is None
                         and self._is_pure_prefill(a.graph)
                         and (
                             yield_backed_off_cold_seed
@@ -475,23 +744,42 @@ class LearningScheduler:
                         )
                     )
                 ]
-            alternatives = {a.graph.name for a in explore_actions} - {incumbent.graph.name}
+            incumbent_arm = (
+                incumbent.graph.name,
+                self._action_regime(incumbent, consumed) if self._has_context_variants else 0,
+            )
+            explore_arms = {
+                (a.graph.name, self._action_regime(a, consumed) if self._has_context_variants else 0)
+                for a in explore_actions
+            }
+            alternatives = explore_arms - {incumbent_arm}
             opportunity = bool(alternatives) and self.config.policy in EXPLORATORY and (
                 not self.config.funded or self.credit_ms >= self.config.credit_cap_ms) and (
                 not soft_harm or not unfunded_phases)
             if opportunity:
                 if self.config.policy == "targeted":
                     selected, reason, sampled, targeted = self._nominate_targeted(
-                        views, means, explore_actions, incumbent, clocks)
+                        views, means, explore_actions, incumbent, clocks, now_ms)
                 else:
-                    selected, reason, sampled = self._nominate(views, means, explore_actions, incumbent, clocks)
-                if selected.graph.name == incumbent.graph.name:
+                    selected, reason, sampled = self._nominate(
+                        views, means, explore_actions, incumbent, clocks, now_ms)
+                selected_arm = (
+                    selected.graph.name,
+                    self._action_regime(selected, consumed) if self._has_context_variants else 0,
+                )
+                if selected_arm == incumbent_arm:
                     selected, reason = incumbent, "incumbent"
                 else:
                     category = "probe"
-        priced = (means[selected.graph.name] is not None
-                  or selected.graph.name in sampled
-                  or selected.graph.name in interpolated)
+        selected_cost = action_cost(selected)
+        selected_regime = self._action_regime(selected, consumed)
+        selected_label = (
+            self._arm_labels(explore_arms).get((selected.graph.name, selected_regime), selected.graph.name)
+            if self._has_context_variants and explore_arms else selected.graph.name
+        )
+        priced = (selected_cost is not None
+                  or selected_label in sampled
+                  or (selected_regime == 0 and selected.graph.name in interpolated))
         score = (self.utility.score(selected) if priced
                  else sum(self._unknown_lane_value(lane) for lane in selected.lanes))
         metadata = {"now_ms": now_ms, "opportunity": opportunity,
@@ -501,6 +789,9 @@ class LearningScheduler:
                     "incumbent_graph": incumbent.graph.name if incumbent else None,
                     "incumbent_score": self.utility.score(incumbent) if incumbent else None,
                     "score_kind": "value_rate" if priced else "unknown_value"}
+        if self._has_context_variants:
+            metadata["variant_regime"] = selected_regime
+            metadata["start_position"] = self._action_start_position(selected, consumed)
         if interpolated:
             metadata["interpolated_costs_ms"] = interpolated
         if self.config.policy == "targeted":
@@ -525,91 +816,164 @@ class LearningScheduler:
                 or (self.config.policy in ("ttl", "jitter") and reason == "expired_or_unobserved")
             )
         )
-        self._planned = Decision(selected, category, reason, means[selected.graph.name], score, metadata)
+        self._planned = Decision(selected, category, reason, selected_cost, score, metadata)
         self._plan_signature = signature
         return self._planned
 
-    def _nominate_targeted(self, views, means, actions, incumbent, clocks):
-        names = sorted({action.graph.name for action in actions})
-        nominal = {name: means[name] if means[name] is not None
-                   else self.estimates[name].quantile(0.5) for name in names}
-        optimistic = {name: self.estimates[name].quantile(self.config.quantile) for name in names}
+    def _nominate_targeted(self, views, means, actions, incumbent, clocks, now_ms):
+        consumed = {v.name: v.consumed_prefill for v in views} if self._has_context_variants else {}
+        incumbent_arm = (
+            incumbent.graph.name,
+            self._action_regime(incumbent, consumed) if self._has_context_variants else 0,
+        )
+        allowed_arms = {
+            (action.graph.name, self._action_regime(action, consumed) if self._has_context_variants else 0)
+            for action in actions
+        }
+        ordered_arms = sorted(allowed_arms)
+        arm_labels = self._arm_labels(allowed_arms)
+        active_base_names = sorted({name for name, regime in allowed_arms if regime == 0})
+        nominal = {
+            name: (means[name] if means[name] is not None else self.estimates[name].quantile(0.5))
+            for name in active_base_names
+        }
+        optimistic = {
+            name: self.estimates[name].quantile(self.config.quantile)
+            for name in active_base_names
+        }
+        variant_means: dict[tuple[str, int], float | None] | None = None
+        variant_nominal: dict[tuple[str, int], float] | None = None
+        variant_optimistic: dict[tuple[str, int], float] | None = None
+        if self._has_context_variants:
+            active_variants = [arm for arm in ordered_arms if arm[1]]
+            if active_variants:
+                variant_means = {}
+                variant_nominal = {}
+                variant_optimistic = {}
+                for name, regime in active_variants:
+                    key = (name, regime)
+                    estimate = self._ensure_variant_estimate(name, regime, means, incumbent, now_ms)
+                    active_mean = self._variant_cost(name, regime, now_ms, means)
+                    variant_means[key] = active_mean
+                    variant_nominal[key] = active_mean if active_mean is not None else estimate.quantile(0.5)
+                    variant_optimistic[key] = estimate.quantile(self.config.quantile)
         soft_harm = self.config.harm_alpha is not None
         guarded = self.config.probe_harm_ms is not None or soft_harm
         cohort_reference = incumbent if guarded else None
-        ranked = self._best_by_graph(views, dict(means) | optimistic, clocks,
-                                     cohort_reference=cohort_reference)
-        audit_ranked = {}
-        audit_fallback = {}
+        ranked = self._best_by_arm(
+            views, dict(means) | optimistic, clocks,
+            cohort_reference=cohort_reference, now_ms=now_ms,
+            variant_costs=variant_optimistic, allowed_arms=allowed_arms,
+        )
+        audit_ranked: dict[tuple[str, int], Action] = {}
+        audit_fallback: dict[tuple[str, int], Action] = {}
         safe_challengers = set(ranked)
         if guarded:
             def admissible(action):
-                return self._probe_service_delay(action, incumbent, len(views), nominal, means)["admitted"]
+                return self._probe_service_delay(
+                    action, incumbent, len(views), nominal, means,
+                    consumed=consumed, variant_nominal=variant_nominal, variant_means=variant_means,
+                )["admitted"]
 
-            safe_ranked = self._best_by_graph(views, dict(means) | optimistic, clocks,
-                                               admissible=admissible, cohort_reference=incumbent)
+            safe_ranked = self._best_by_arm(
+                views, dict(means) | optimistic, clocks,
+                admissible=admissible, cohort_reference=incumbent,
+                now_ms=now_ms, variant_costs=variant_optimistic, allowed_arms=allowed_arms,
+            )
             safe_challengers = set(safe_ranked)
             ranked.update(safe_ranked)
-            audit_fallback = self._best_by_graph(views, dict(means) | nominal, clocks,
-                                                 cohort_reference=incumbent)
-            audit_ranked = self._best_by_graph(views, dict(means) | nominal, clocks,
-                                              admissible=admissible, cohort_reference=incumbent,
-                                              harm_first=(lambda action: self._probe_service_delay(
-                                                  action, incumbent, len(views), nominal, means)["total_request_ms"])
-                                              if soft_harm else None)
+            audit_fallback = self._best_by_arm(
+                views, dict(means) | nominal, clocks,
+                cohort_reference=incumbent, now_ms=now_ms,
+                variant_costs=variant_nominal, allowed_arms=allowed_arms,
+            )
+            audit_ranked = self._best_by_arm(
+                views, dict(means) | nominal, clocks,
+                admissible=admissible, cohort_reference=incumbent,
+                harm_first=(lambda action: self._probe_service_delay(
+                    action, incumbent, len(views), nominal, means,
+                    consumed=consumed, variant_nominal=variant_nominal, variant_means=variant_means,
+                )["total_request_ms"]) if soft_harm else None,
+                now_ms=now_ms, variant_costs=variant_nominal, allowed_arms=allowed_arms,
+            )
         incumbent_score = self.utility.score(incumbent)
         gross_rate = sum(self.utility.action_lane_value(lane, incumbent.graph)
                          for lane in incumbent.lanes) / incumbent.graph.duration_ms
-        details = {}
-        for name in names:
-            if name == incumbent.graph.name:
+        arm_details: dict[tuple[str, int], dict] = {}
+        details: dict[str, dict] = {}
+        for arm in ordered_arms:
+            if arm == incumbent_arm:
                 continue
-            estimate = self.estimates[name]
-            candidate = ranked[name]
-            mean_action = replace(candidate, graph=replace(candidate.graph, duration_ms=nominal[name]))
+            name, regime = arm
+            label = arm_labels[arm]
+            candidate = ranked[arm]
+            if regime:
+                estimate = self._ensure_variant_estimate(name, regime, means, incumbent, now_ms)
+                cand_mean = variant_means[arm]
+                cand_nominal = variant_nominal[arm]
+                cand_optimistic = variant_optimistic[arm]
+                age = self._occupied_ms - self._variant_observed_busy.get(arm, 0.0)
+                deferred = arm in self._variant_failed_confirmations
+                first = estimate.mean_ms is None
+            else:
+                estimate = self.estimates[name]
+                cand_mean = means[name]
+                cand_nominal = nominal[name]
+                cand_optimistic = optimistic[name]
+                age = self._occupied_ms - self._observed_busy.get(name, 0.0)
+                deferred = name in self._failed_confirmations
+                first = means[name] is None
+            mean_action = replace(candidate, graph=replace(candidate.graph, duration_ms=cand_nominal))
             mean_score = self.utility.score(mean_action)
             optimistic_score = self.utility.score(candidate)
-            loss = max(0.0, incumbent_score - mean_score) * nominal[name] / gross_rate
-            extra = max(0.0, nominal[name] - incumbent.graph.duration_ms)
-            age = self._occupied_ms - self._observed_busy.get(name, 0.0)
+            loss = max(0.0, incumbent_score - mean_score) * cand_nominal / gross_rate
+            extra = max(0.0, cand_nominal - incumbent.graph.duration_ms)
             pending = bool(getattr(estimate, "pending_change", False))
-            first = means[name] is None
             plausible = optimistic_score > incumbent_score
             admitted = plausible and (first or (
                 loss <= self.config.probe_loss_ms and extra <= self.config.probe_extra_ms))
             if guarded:
-                admitted &= name in safe_challengers
-            details[name] = {"mean_estimate_ms": means[name], "admission_estimate_ms": nominal[name],
-                             "optimistic_estimate_ms": optimistic[name], "mean_score": mean_score,
-                             "optimistic_score": optimistic_score, "implied_loss_ms": loss,
-                             "requests": [lane.name for lane in candidate.lanes],
-                             "extra_blocking_ms": extra, "audit_age_ms": age,
-                             "audit_due": bool(self.config.refresh_busy_ms and age >= self.config.refresh_busy_ms),
-                             "pending_change": pending,
-                             "confirmation_deferred": name in self._failed_confirmations,
-                             "pending_count": getattr(estimate, "pending_count", 0),
-                             "suspect_direction": getattr(estimate, "suspect_direction", 0),
-                             "change_strength": getattr(estimate, "change_strength", 0.0),
-                             "first_trial": first, "plausible": plausible, "admitted": admitted}
+                admitted &= arm in safe_challengers
+            row = {"mean_estimate_ms": cand_mean, "admission_estimate_ms": cand_nominal,
+                   "optimistic_estimate_ms": cand_optimistic, "mean_score": mean_score,
+                   "optimistic_score": optimistic_score, "implied_loss_ms": loss,
+                   "requests": [lane.name for lane in candidate.lanes],
+                   "extra_blocking_ms": extra, "audit_age_ms": age,
+                   "audit_due": bool(self.config.refresh_busy_ms and age >= self.config.refresh_busy_ms),
+                   "pending_change": pending,
+                   "confirmation_deferred": deferred,
+                   "pending_count": getattr(estimate, "pending_count", 0),
+                   "suspect_direction": getattr(estimate, "suspect_direction", 0),
+                   "change_strength": getattr(estimate, "change_strength", 0.0),
+                   "first_trial": first, "plausible": plausible, "admitted": admitted}
             if guarded:
-                details[name]["service_delay"] = self._probe_service_delay(
-                    candidate, incumbent, len(views), nominal, means)
-                details[name]["audit_service_delay"] = self._probe_service_delay(
-                    audit_ranked.get(name, audit_fallback[name]), incumbent, len(views), nominal, means)
-                details[name]["deferred_reason"] = (
-                    "peer_service_delay" if (pending or details[name]["audit_due"])
-                    and name not in audit_ranked else None)
-        pending = [name for name, row in details.items() if row["pending_change"]
-                   and (not guarded or name in audit_ranked)]
-        due = [name for name, row in details.items() if row["audit_due"]
-               and (not guarded or name in audit_ranked)]
-        priority = [name for name in pending if name not in self._failed_confirmations]
+                row["service_delay"] = self._probe_service_delay(
+                    candidate, incumbent, len(views), nominal, means,
+                    consumed=consumed, variant_nominal=variant_nominal, variant_means=variant_means)
+                row["audit_service_delay"] = self._probe_service_delay(
+                    audit_ranked.get(arm, audit_fallback[arm]), incumbent, len(views), nominal, means,
+                    consumed=consumed, variant_nominal=variant_nominal, variant_means=variant_means)
+                row["deferred_reason"] = (
+                    "peer_service_delay" if (pending or row["audit_due"])
+                    and arm not in audit_ranked else None)
+            arm_details[arm] = row
+            details[label] = row
+        pending = [arm for arm, row in arm_details.items() if row["pending_change"]
+                   and (not guarded or arm in audit_ranked)]
+        due = [arm for arm, row in arm_details.items() if row["audit_due"]
+               and (not guarded or arm in audit_ranked)]
+        priority = [arm for arm in pending if not arm_details[arm]["confirmation_deferred"]]
         eligible = priority or sorted(set(pending) | set(due))
-        contenders = [ranked[name] for name, row in details.items() if row["admitted"]]
+        contenders = [ranked[arm] for arm, row in arm_details.items() if row["admitted"]]
         selection = {"gross_value_rate": gross_rate, "candidates": details}
         if self.config.audit_every:
-            audits = sorted(set(due) | (set(pending) & self._failed_confirmations))
-            contenders = [action for action in contenders if action.graph.name not in pending]
+            audits = sorted(set(due) | {arm for arm in pending if arm_details[arm]["confirmation_deferred"]})
+            pending_set = set(pending)
+            contenders = [
+                action for action in contenders
+                if (action.graph.name, self._action_regime(action, consumed) if self._has_context_variants else 0)
+                not in pending_set
+            ]
             contended = bool(audits and contenders and not priority)
             audit_turn = contended and (self._contended_opportunities + 1) % self.config.audit_every == 0
             eligible = priority or (audits if audits and (not contenders or audit_turn) else [])
@@ -619,45 +983,101 @@ class LearningScheduler:
                 "queue": ("confirmation" if priority else "audit" if eligible else
                           "challenger" if contenders else "incumbent"),
                 "borrowed": bool(not priority and (bool(audits) != bool(contenders))),
-                "audits": audits,
-                "challengers": sorted(action.graph.name for action in contenders),
+                "audits": sorted(arm_labels[arm] for arm in audits),
+                "challengers": sorted(
+                    arm_labels[(action.graph.name,
+                                self._action_regime(action, consumed) if self._has_context_variants else 0)]
+                    for action in contenders
+                ),
             }
         if eligible:
-            name = min(eligible, key=lambda n: (self._attempted_busy.get(n, float("-inf")), n))
-            reason = "confirmation" if name in pending else "occupied_audit"
-            selected = (audit_ranked[name] if guarded else
-                        self._best_by_graph(views, dict(means) | nominal, clocks)[name])
+            def attempted_busy_for(arm: tuple[str, int]) -> float:
+                arm_name, arm_regime = arm
+                if arm_regime:
+                    return self._variant_attempted_busy.get(arm, float("-inf"))
+                return self._attempted_busy.get(arm_name, float("-inf"))
+
+            chosen_arm = min(eligible, key=lambda arm: (attempted_busy_for(arm), arm))
+            name, sel_regime = chosen_arm
+            label = arm_labels[chosen_arm]
+            reason = "confirmation" if chosen_arm in pending else "occupied_audit"
+            selected = (audit_ranked[chosen_arm] if guarded else
+                        self._best_by_arm(
+                            views, dict(means) | nominal, clocks,
+                            now_ms=now_ms, variant_costs=variant_nominal,
+                            allowed_arms={chosen_arm},
+                        )[chosen_arm])
+            if sel_regime:
+                sel_mean = variant_means[chosen_arm]
+                sel_nominal = variant_nominal[chosen_arm]
+                sel_optimistic = variant_optimistic[chosen_arm]
+                sel_first = self._variant_estimates[chosen_arm].mean_ms is None
+            else:
+                sel_mean = means[name]
+                sel_nominal = nominal[name]
+                sel_optimistic = optimistic[name]
+                sel_first = means[name] is None
             mean_score = self.utility.score(selected)
             optimistic_score = self.utility.score(replace(
-                selected, graph=replace(selected.graph, duration_ms=optimistic[name])))
-            loss = max(0.0, incumbent_score - mean_score) * nominal[name] / gross_rate
+                selected, graph=replace(selected.graph, duration_ms=sel_optimistic)))
+            loss = max(0.0, incumbent_score - mean_score) * sel_nominal / gross_rate
+            extra = max(0.0, sel_nominal - incumbent.graph.duration_ms)
             plausible = optimistic_score > incumbent_score
-            details[name].update(mean_score=mean_score, optimistic_score=optimistic_score,
-                                 implied_loss_ms=loss, plausible=plausible,
-                                 admitted=plausible and (means[name] is None or (
-                                     loss <= self.config.probe_loss_ms
-                                     and details[name]["extra_blocking_ms"] <= self.config.probe_extra_ms)),
-                                 requests=[lane.name for lane in selected.lanes])
+            details[label].update(mean_estimate_ms=sel_mean, admission_estimate_ms=sel_nominal,
+                                  optimistic_estimate_ms=sel_optimistic,
+                                  mean_score=mean_score, optimistic_score=optimistic_score,
+                                  implied_loss_ms=loss, extra_blocking_ms=extra, plausible=plausible,
+                                  admitted=plausible and (sel_first or (
+                                      loss <= self.config.probe_loss_ms
+                                      and extra <= self.config.probe_extra_ms)),
+                                  requests=[lane.name for lane in selected.lanes])
             if guarded:
-                details[name]["service_delay"] = self._probe_service_delay(
-                    selected, incumbent, len(views), nominal, means)
-            sampled = {name: nominal[name]} if means[name] is None else {}
+                details[label]["service_delay"] = self._probe_service_delay(
+                    selected, incumbent, len(views), nominal, means,
+                    consumed=consumed, variant_nominal=variant_nominal, variant_means=variant_means)
+            sampled = {label: sel_nominal} if sel_mean is None else {}
         else:
             if not contenders:
                 return incumbent, "incumbent", {}, selection
             selected = min(contenders, key=lambda action: self._rank_key(action, clocks))
             name = selected.graph.name
-            reason = "first_trial" if means[name] is None else "utility_challenger"
-            sampled = optimistic
-        selected_details = {"gross_value_rate": gross_rate, "selected_graph": name, "candidates": details}
+            sel_regime = self._action_regime(selected, consumed) if self._has_context_variants else 0
+            chosen_arm = (name, sel_regime)
+            label = arm_labels[chosen_arm]
+            sel_first = (
+                self._variant_estimates[chosen_arm].mean_ms is None
+                if sel_regime else means[name] is None
+            )
+            reason = "first_trial" if sel_first else "utility_challenger"
+            if self._has_context_variants:
+                sampled = {
+                    arm_labels[arm]: (variant_optimistic[arm] if arm[1] else optimistic[arm[0]])
+                    for arm in ordered_arms if arm in ranked
+                }
+            else:
+                sampled = optimistic
+        selected_details = {"gross_value_rate": gross_rate, "selected_graph": label, "candidates": details}
         if self.config.audit_every:
             selected_details["arbitration"] = selection["arbitration"]
         return selected, reason, sampled, selected_details
 
     def _probe_service_delay(self, action, incumbent, live_count, nominal, means, *,
-                             elapsed_ms=None, committed=None):
+                             elapsed_ms=None, committed=None,
+                             consumed=None, variant_nominal=None, variant_means=None):
         """Estimate positive service delay if a check precedes the incumbent."""
-        duration = nominal[action.graph.name] if elapsed_ms is None else elapsed_ms
+        if elapsed_ms is None:
+            regime = (self._action_regime(action, consumed)
+                      if self._has_context_variants and consumed is not None else 0)
+            if regime and variant_nominal is not None and (action.graph.name, regime) in variant_nominal:
+                duration = variant_nominal[(action.graph.name, regime)]
+                observed_mean = (variant_means.get((action.graph.name, regime))
+                                 if variant_means is not None else means[action.graph.name])
+            else:
+                duration = nominal[action.graph.name]
+                observed_mean = means[action.graph.name]
+        else:
+            duration = elapsed_ms
+            observed_mean = None
         lanes = {lane.name: lane for lane in action.lanes}
         actual = {row["request"]: row for row in committed} if committed is not None else None
         delays = {}
@@ -681,61 +1101,135 @@ class LearningScheduler:
                 "maximum_peer_delay_ms": 0.0 if single else max(delays.values(), default=0.0),
                 "single_request_exemption": single,
                 "duration_basis": ("actual_elapsed" if elapsed_ms is not None else
-                                   "observed_mean" if means[action.graph.name] is not None else "prior_median"),
+                                   "observed_mean" if observed_mean is not None else "prior_median"),
                 "limit_request_ms": self.config.probe_harm_ms,
                 "admitted": self.config.probe_harm_ms is None or single or total <= self.config.probe_harm_ms}
 
-    def _nominate(self, views, means, actions, incumbent, clocks):
+    def _nominate(self, views, means, actions, incumbent, clocks, now_ms):
         index = self.opportunities + 1
-        by_graph = {}
+        consumed = {v.name: v.consumed_prefill for v in views} if self._has_context_variants else {}
+        incumbent_arm = (
+            incumbent.graph.name,
+            self._action_regime(incumbent, consumed) if self._has_context_variants else 0,
+        )
+        by_arm: dict[tuple[str, int], tuple[tuple, Action]] = {}
         for action in actions:
-            key = self._rank_key(action, clocks) if means[action.graph.name] is not None else self._bootstrap_key(action, clocks)
-            if action.graph.name not in by_graph or key < by_graph[action.graph.name][0]:
-                by_graph[action.graph.name] = (key, action)
-        alternatives = sorted(set(by_graph) - {incumbent.graph.name})
+            regime = self._action_regime(action, consumed) if self._has_context_variants else 0
+            arm = (action.graph.name, regime)
+            cost = (self._variant_cost(action.graph.name, regime, now_ms, means)
+                    if regime else means[action.graph.name])
+            key = self._rank_key(action, clocks) if cost is not None else self._bootstrap_key(action, clocks)
+            if arm not in by_arm or key < by_arm[arm][0]:
+                by_arm[arm] = (key, action)
+        allowed_arms = set(by_arm)
+        arm_labels = self._arm_labels(allowed_arms)
+        alternatives = sorted(allowed_arms - {incumbent_arm})
         if self.config.refresh_every and index % self.config.refresh_every == 0:
-            name = min(alternatives, key=lambda n: (self._attempted.get(n, float("-inf")), n))
-            return by_graph[name][1], "refresh", {}
+            def attempted_for(arm: tuple[str, int]) -> float:
+                arm_name, reg = arm
+                if reg:
+                    return self._variant_attempted.get(arm, float("-inf"))
+                return self._attempted.get(arm_name, float("-inf"))
+
+            chosen_arm = min(alternatives, key=lambda arm: (attempted_for(arm), arm))
+            return by_arm[chosen_arm][1], "refresh", {}
         policy = self.config.policy
         if policy == "epsilon":
             if self._rng.random() < self.config.epsilon:
-                return by_graph[self._rng.choice(sorted(by_graph))][1], "uniform", {}
+                label_to_arm = {arm_labels[arm]: arm for arm in sorted(by_arm)}
+                chosen_label = self._rng.choice(sorted(label_to_arm))
+                return by_arm[label_to_arm[chosen_label]][1], "uniform", {}
             return incumbent, "incumbent", {}
         if policy == "softmax":
             # An unobserved arm has a positive prior location, not a measured normalizer.
+            active_base_names = {name for name, reg in allowed_arms if reg == 0}
             costs = {name: mean if mean is not None else self.estimates[name].quantile(0.5)
-                     for name, mean in means.items() if name in by_graph}
+                     for name, mean in means.items() if name in active_base_names}
+            variant_costs: dict[tuple[str, int], float] | None = None
+            if self._has_context_variants:
+                active_variants = sorted(arm for arm in allowed_arms if arm[1])
+                if active_variants:
+                    variant_costs = {}
+                    for name, regime in active_variants:
+                        active_cost = self._variant_cost(name, regime, now_ms, means)
+                        if active_cost is not None:
+                            variant_costs[(name, regime)] = active_cost
+                        else:
+                            estimate = self._ensure_variant_estimate(name, regime, means, incumbent, now_ms)
+                            variant_costs[(name, regime)] = estimate.quantile(0.5)
             table = dict(means) | costs
-            ranked = self._best_by_graph(views, table, clocks)
-            low = min(self.utility.score(a) for a in ranked.values())
-            high = max(self.utility.score(a) for a in ranked.values())
+            ranked = self._best_by_arm(
+                views, table, clocks, now_ms=now_ms, variant_costs=variant_costs,
+                allowed_arms=allowed_arms,
+            )
+            ranked_items = [(arm_labels[arm], arm, action) for arm, action in ranked.items()]
+            low = min(self.utility.score(a) for _, _, a in ranked_items)
+            high = max(self.utility.score(a) for _, _, a in ranked_items)
             if high == low:
-                weights = [1.0] * len(ranked)
+                weights = [1.0] * len(ranked_items)
             else:
                 factor = sqrt(1 + index / 100) if self.config.anneal else 1.0
                 temperature = self.config.temperature / factor
                 weights = [exp((self.utility.score(a) - high) / ((high - low) * temperature))
-                           for a in ranked.values()]
-            name = self._rng.choices(list(ranked), weights=weights, k=1)[0]
-            return ranked[name], "softmax", costs
-        draws = {}
-        for name in sorted(by_graph):
-            estimate = self.estimates[name]
-            if policy == "optimism":
-                draws[name] = estimate.quantile(self.config.quantile)
-            elif policy == "predictive":
-                draws[name] = estimate.sample_predictive(self._rng)
+                           for _, _, a in ranked_items]
+            label_to_action = {label: action for label, _, action in ranked_items}
+            chosen_label = self._rng.choices(list(label_to_action), weights=weights, k=1)[0]
+            if self._has_context_variants and variant_costs is not None:
+                sampled = {
+                    label: (variant_costs[arm] if arm[1] else costs[arm[0]])
+                    for label, arm, _ in ranked_items
+                }
             else:
-                draws[name] = estimate.sample_mean(self._rng)
-        ranked = self._best_by_graph(views, dict(means) | draws, clocks)
-        selected = min(ranked.values(), key=lambda a: self._rank_key(a, clocks))
-        return selected, policy, draws
+                sampled = costs
+            return label_to_action[chosen_label], "softmax", sampled
 
-    def _cohort_actions(self, views, costs, incumbent):
+        def draw_from(estimate: TimingEstimate) -> float:
+            if policy == "optimism":
+                return estimate.quantile(self.config.quantile)
+            if policy == "predictive":
+                return estimate.sample_predictive(self._rng)
+            return estimate.sample_mean(self._rng)
+
+        if not self._has_context_variants:
+            draws = {name: draw_from(self.estimates[name]) for name, _ in sorted(by_arm)}
+            ranked = self._best_by_arm(
+                views, dict(means) | draws, clocks, allowed_arms=allowed_arms,
+            )
+            selected = min(ranked.values(), key=lambda a: self._rank_key(a, clocks))
+            return selected, policy, draws
+
+        base_draws: dict[str, float] = {}
+        variant_draws: dict[tuple[str, int], float] = {}
+        for name, regime in sorted(allowed_arms):
+            if regime == 0:
+                base_draws[name] = draw_from(self.estimates[name])
+            else:
+                estimate = self._ensure_variant_estimate(name, regime, means, incumbent, now_ms)
+                variant_draws[(name, regime)] = draw_from(estimate)
+        ranked = self._best_by_arm(
+            views, dict(means) | base_draws, clocks,
+            now_ms=now_ms, variant_costs=variant_draws, allowed_arms=allowed_arms,
+        )
+        selected = min(ranked.values(), key=lambda a: self._rank_key(a, clocks))
+        sampled = {
+            arm_labels[arm]: (variant_draws[arm] if arm[1] else base_draws[arm[0]])
+            for arm in ranked
+        }
+        return selected, policy, sampled
+
+    def _cohort_actions(self, views, costs, incumbent, *, now_ms=None, variant_costs=None):
         protected = {lane.name for lane in incumbent.lanes if not lane.prefill}
         prefills = [view for view in views if view.remaining_prefill]
+        consumed = ({v.name: v.consumed_prefill for v in views}
+                    if self._has_context_variants and now_ms is not None else None)
         for spec in self.catalog:
-            graph = self._graph(spec, costs[spec.name])
+            graph = (
+                self._graph_with_variants(
+                    spec, costs[spec.name], now_ms, costs, variant_costs=variant_costs
+                )
+                if consumed is not None
+                else self._graph(spec, costs[spec.name])
+            )
             rows = []
             if graph.decode_capacity:
                 for view in views:
@@ -751,18 +1245,67 @@ class LearningScheduler:
             # Every protected decode row reduces delay by the same fixed duration.
             for count in range(max(0, size - len(other)), min(size, len(same)) + 1):
                 cohort = [*same[:count], *other[:size - count], *prefills]
-                yield from candidates(cohort, (graph,), self.value,
-                                      lane_value=self.utility.action_lane_value)
+                for action in candidates(cohort, (graph,), self.value,
+                                         lane_value=self.utility.action_lane_value):
+                    if consumed is not None:
+                        regime = self._action_regime(action, consumed)
+                        if regime:
+                            cost = self._variant_cost(
+                                action.graph.name, regime, now_ms, costs, variant_costs=variant_costs
+                            )
+                            action = replace(
+                                action,
+                                graph=replace(
+                                    action.graph,
+                                    duration_ms=cost if cost is not None else 1.0,
+                                ),
+                            )
+                    yield action
 
-    def _best_by_graph(self, views, costs, clocks, *, admissible=None,
-                       cohort_reference=None, harm_first=None):
-        ranked = {}
-        actions = (self._cohort_actions(views, costs, cohort_reference) if cohort_reference is not None
-                   else self._actions(views, costs, filter_unknown_padding=False))
+    def _best_by_arm(self, views, costs, clocks, *, admissible=None,
+                     cohort_reference=None, harm_first=None,
+                     now_ms=None, variant_costs=None, allowed_arms=None) -> dict[tuple[str, int], Action]:
+        ranked: dict[tuple[str, int], Action] = {}
+        actions = (self._cohort_actions(views, costs, cohort_reference,
+                                        now_ms=now_ms, variant_costs=variant_costs)
+                   if cohort_reference is not None
+                   else self._actions(views, costs, filter_unknown_padding=False,
+                                      now_ms=now_ms, variant_costs=variant_costs))
+        consumed = ({v.name: v.consumed_prefill for v in views}
+                    if self._has_context_variants and now_ms is not None else None)
         def rank(action):
             key = self._rank_key(action, clocks)
             return (harm_first(action), key) if harm_first is not None else key
         for action in actions:
+            reg = self._action_regime(action, consumed) if consumed is not None else 0
+            arm = (action.graph.name, reg)
+            if allowed_arms is not None and arm not in allowed_arms:
+                continue
+            if admissible is not None and not admissible(action):
+                continue
+            if arm not in ranked or rank(action) < rank(ranked[arm]):
+                ranked[arm] = action
+        return dict(sorted(ranked.items()))
+
+    def _best_by_graph(self, views, costs, clocks, *, admissible=None,
+                       cohort_reference=None, harm_first=None,
+                       now_ms=None, variant_costs=None, allowed_arms=None):
+        ranked = {}
+        actions = (self._cohort_actions(views, costs, cohort_reference,
+                                        now_ms=now_ms, variant_costs=variant_costs)
+                   if cohort_reference is not None
+                   else self._actions(views, costs, filter_unknown_padding=False,
+                                      now_ms=now_ms, variant_costs=variant_costs))
+        consumed = ({v.name: v.consumed_prefill for v in views}
+                    if allowed_arms is not None and self._has_context_variants else None)
+        def rank(action):
+            key = self._rank_key(action, clocks)
+            return (harm_first(action), key) if harm_first is not None else key
+        for action in actions:
+            if allowed_arms is not None:
+                reg = self._action_regime(action, consumed) if consumed is not None else 0
+                if (action.graph.name, reg) not in allowed_arms:
+                    continue
             if admissible is not None and not admissible(action):
                 continue
             if action.graph.name not in ranked or rank(action) < rank(ranked[action.graph.name]):
@@ -776,9 +1319,16 @@ class LearningScheduler:
             raise ValueError("operation identifiers cannot be reused")
         self._operation_ids.add(operation_id)
         self.opportunities += int(decision.metadata["opportunity"])
-        self._attempted[decision.action.graph.name] = decision.metadata["now_ms"]
+        regime = decision.metadata.get("variant_regime", 0)
+        if regime:
+            self._variant_attempted[(decision.action.graph.name, regime)] = decision.metadata["now_ms"]
+        else:
+            self._attempted[decision.action.graph.name] = decision.metadata["now_ms"]
         if self.config.policy == "targeted":
-            self._attempted_busy[decision.action.graph.name] = self._occupied_ms
+            if regime:
+                self._variant_attempted_busy[(decision.action.graph.name, regime)] = self._occupied_ms
+            else:
+                self._attempted_busy[decision.action.graph.name] = self._occupied_ms
             self._contended_opportunities += int(
                 decision.metadata["targeted"].get("arbitration", {}).get("contended", False))
         self._inflight = (operation_id, decision)
@@ -800,6 +1350,30 @@ class LearningScheduler:
         if self._is_pure_prefill(spec):
             self._cold_seed_backoff = False
             self._cold_seed_misses = 0
+        regime = spec.variant_regime(observation.start_position) if self._has_context_variants else 0
+        if regime:
+            key = (name, regime)
+            if key not in self._variant_estimates:
+                obs_means = (self._means(observation.end_ms)
+                             if self.config.policy != "known"
+                             else {g.name: None for g in self.catalog})
+                self._ensure_variant_estimate(name, regime, obs_means, None, observation.end_ms)
+            self._variant_estimates[key].observe(
+                total, gpu_ms=observation.gpu_ms, handoff_ms=observation.handoff_ms
+            )
+            fresh = observation.end_ms < self._variant_expires.get(key, float("-inf"))
+            self._variant_ema[key] = ((7 * self._variant_ema[key] + total) / 8
+                                      if key in self._variant_ema and (self.config.policy == "ema" or fresh) else total)
+            self._variant_observed_at[key] = observation.end_ms
+            lifetime = (self._expiry_rng.uniform(0.8, 1.2) * self.config.ttl_ms
+                        if self.config.policy == "jitter" else self.config.ttl_ms)
+            self._variant_expires[key] = observation.end_ms + lifetime
+            threshold = spec.context_variant_thresholds[regime - 1]
+            self._min_measured_variant_threshold = (
+                threshold if self._min_measured_variant_threshold is None
+                else min(self._min_measured_variant_threshold, threshold)
+            )
+            return
         if name not in self.estimates:
             self._ensure_estimates({name}, self._means(observation.end_ms)
                                    if self.config.policy != "known" else {g.name: None for g in self.catalog}, None)
@@ -816,7 +1390,13 @@ class LearningScheduler:
         if self._planned is not None or self._inflight is not None:
             raise ValueError("historical observations cannot change a planned or executing operation")
         self._observe(observation)
-        self._attempted[observation.graph_id] = observation.start_ms
+        spec = self._graph_specs.get(observation.graph_id)
+        regime = (spec.variant_regime(observation.start_position)
+                  if self._has_context_variants and spec is not None else 0)
+        if regime:
+            self._variant_attempted[(observation.graph_id, regime)] = observation.start_ms
+        else:
+            self._attempted[observation.graph_id] = observation.start_ms
 
     def complete(self, operation_id, observation: TimingObservation, committed: list[dict]):
         if self._inflight is None or self._inflight[0] != operation_id:
@@ -849,10 +1429,18 @@ class LearningScheduler:
                 and was_cold_seed
             ):
                 end_means = self._means(observation.end_ms)
-                if not any(
-                    end_means[g.name] is not None and end_means[g.name] > 0
-                    for g in self.catalog if self._is_pure_prefill(g)
-                ):
+                executed_regime = decision.metadata.get("variant_regime", 0)
+                if self._has_context_variants:
+                    step_measured = self._variant_cost(
+                        observation.graph_id, executed_regime, observation.end_ms, end_means
+                    )
+                    unmeasured = step_measured is None or step_measured <= 0
+                else:
+                    unmeasured = not any(
+                        end_means[g.name] is not None and end_means[g.name] > 0
+                        for g in self.catalog if self._is_pure_prefill(g)
+                    )
+                if unmeasured:
                     self._cold_seed_backoff = True
                     self._cold_seed_misses += 1
         duration = observation.elapsed_ms
@@ -876,11 +1464,20 @@ class LearningScheduler:
                     self.harm_credit_ms[phase] = min(HARM_CAP_MS, self.harm_credit_ms[phase] + rate * duration)
         if self.config.policy == "targeted":
             self._occupied_ms += duration
-            if observation.valid:
-                self._observed_busy[observation.graph_id] = self._occupied_ms
-                self._failed_confirmations.discard(observation.graph_id)
-            elif decision.reason == "confirmation":
-                self._failed_confirmations.add(observation.graph_id)
+            completed_regime = decision.metadata.get("variant_regime", 0)
+            if completed_regime:
+                vkey = (observation.graph_id, completed_regime)
+                if observation.valid:
+                    self._variant_observed_busy[vkey] = self._occupied_ms
+                    self._variant_failed_confirmations.discard(vkey)
+                elif decision.reason == "confirmation":
+                    self._variant_failed_confirmations.add(vkey)
+            else:
+                if observation.valid:
+                    self._observed_busy[observation.graph_id] = self._occupied_ms
+                    self._failed_confirmations.discard(observation.graph_id)
+                elif decision.reason == "confirmation":
+                    self._failed_confirmations.add(observation.graph_id)
         if decision.category == "probe":
             self.probe_count += 1
             self.probe_ms += duration
@@ -914,8 +1511,14 @@ class LearningScheduler:
                 "probe_ms": self.probe_ms, "bootstrap_ms": self.bootstrap_ms,
                 "probe_count": self.probe_count, "bootstrap_count": self.bootstrap_count,
                 "invalid_observations": self.invalid_observations,
-                "observation_count": sum(e.count for e in self.estimates.values()),
-                "regime_resets": sum(e.regime_changes for e in self.estimates.values()),
+                "observation_count": (
+                    sum(e.count for e in self.estimates.values())
+                    + sum(e.count for e in self._variant_estimates.values())
+                ),
+                "regime_resets": (
+                    sum(e.regime_changes for e in self.estimates.values())
+                    + sum(e.regime_changes for e in self._variant_estimates.values())
+                ),
                 "costs": {name: estimate.snapshot() for name, estimate in sorted(self.estimates.items())}}
         if self.config.policy == "targeted":
             result["occupied_ms"] = self._occupied_ms
