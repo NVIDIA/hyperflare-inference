@@ -359,6 +359,10 @@ def record_export_graph(
         extra_pool = getattr(storage, attr, None)
         if extra_pool is not None:
             pools = (*pools, extra_pool)
+    workspace = getattr(storage, "capture_workspace", None)
+    if workspace is not None:
+        pools = (*pools, workspace.pool)
+        owners = (*owners, workspace)
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
         raise ValueError("export graph uses a CUDA pool without an external owner")

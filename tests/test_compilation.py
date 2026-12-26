@@ -959,3 +959,41 @@ def test_compilation_cache_relocates_between_cuda_ordinals(tmp_path, monkeypatch
             torch.testing.assert_close(output, torch.full_like(output, (ordinal + 4.) * 3), rtol=0, atol=0)
             assert torch.cuda.memory_allocated() == allocated
             graph.reset()
+
+
+def test_capture_workspace_scopes_compiled_copy_on_error():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from torch.utils._pytree import tree_flatten
+
+    from ignition.preparation.compilation import _Invocation, capture_workspace
+
+    source = torch.tensor([7, 20])
+    target = torch.zeros_like(source)
+    leaves, tree = tree_flatten(((None, None), {"non_blocking": True}))
+    call = _Invocation(torch.ops.aten.copy_.default, leaves, tree, [(0, True, 0, None), (1, False, 0, None)])
+
+    def run(n):
+        call.run([source], [target])
+        assert torch.equal(target, source + n)
+
+    def lease(n):
+        def copy(dst, src, non_blocking):
+            assert non_blocking
+            dst.copy_(src + n)
+
+        return SimpleNamespace(capture=lambda forward: nullcontext(), copy=copy)
+
+    run(0)
+    with capture_workspace(lease(1), None):
+        run(1)
+        with pytest.raises(RuntimeError, match="stop capture"), capture_workspace(lease(2), None):
+            run(2)
+            raise RuntimeError("stop capture")
+        run(1)
+        leaves, tree = tree_flatten(((None,), {}))
+        zero = _Invocation(torch.ops.aten.zero_.default, leaves, tree, [(0, True, 0, None)])
+        zero.run([], [target])
+        assert not target.any()
+    run(0)
