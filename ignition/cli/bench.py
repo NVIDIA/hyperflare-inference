@@ -288,7 +288,10 @@ def _measure(model, plan, configuration, settings, progress, *, compile_forwards
             print(f"Measured {counts}", file=sys.stderr, flush=True)
 
     torch.cuda.set_device(0)
-    storage = CoreStorage(world=plan.world_size)
+    storage = CoreStorage(
+        world=plan.world_size,
+        worker_sm_count=getattr(plan, "worker_sm_count", 0),
+    )
     try:
         with storage:
             prepared = prepare_recipe(model.recipe.prepare, snapshot, plan, compile_forwards=compile_forwards,

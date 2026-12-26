@@ -37,14 +37,16 @@ def _validate_int(value: object, *, name: str, minimum: int) -> int:
 
 @dataclass(frozen=True)
 class CodecSmPartitionBudget:
-    """Baseline SM partition geometry for serve-time GPU KV-codec Green Context isolation.
+    """Baseline SM partition geometry for serve-time CUDA Green Context isolation.
 
     Mirrors the worker/codec reservation and baseline compute-partition sizing of
     `helios/src/runtime_core/persistent_worker.rs:plan_sm_split()` and
-    `plan_split_by_count()` for CUDA 13.1+ structured backfill splits and CUDA 13.0
-    count splits. Cluster-width validation (`max_cluster_size`), preferred 16-SM
-    compute co-scheduling (`PREFERRED_COMPUTE_COSCHEDULED_SMS`), and CUDA 13.0
-    split-by-count flag step-down remain authoritative in Helios and Heliopause.
+    `plan_split_by_count()` for 2-way `(codec, compute)`, 2-way `(worker, compute)`,
+    and 3-way `(worker, codec, compute)` topologies under CUDA 13.1+ structured
+    backfill splits and CUDA 13.0 count splits. Cluster-width validation
+    (`max_cluster_size`), preferred 16-SM compute co-scheduling
+    (`PREFERRED_COMPUTE_COSCHEDULED_SMS`), and CUDA 13.0 split-by-count flag
+    step-down remain authoritative in Helios and Heliopause.
     """
 
     total_sms: int
@@ -66,7 +68,7 @@ class CodecSmPartitionBudget:
 
     @property
     def feasible(self) -> bool:
-        return self.codec_sms > 0 and self.target_compute_sms >= self.min_partition_size
+        return self.reserved_sms > 0 and self.target_compute_sms >= self.min_partition_size
 
 
 def compute_codec_sm_partition_budget(
@@ -76,18 +78,21 @@ def compute_codec_sm_partition_budget(
     sm_coscheduled_alignment: int,
     worker_sm_count: int = 0,
     structured_split: bool = True,
+    reserve_codec: bool = True,
 ) -> CodecSmPartitionBudget:
-    """Compute GPU KV-codec and compute SM budgets matching Helios `plan_sm_split`."""
+    """Compute worker, GPU KV-codec, and compute SM budgets matching Helios `plan_sm_split`."""
     total = _validate_int(total_sms, name="total_sms", minimum=1)
     raw_min_part = _validate_int(min_sm_partition_size, name="min_sm_partition_size", minimum=0)
     raw_align = _validate_int(sm_coscheduled_alignment, name="sm_coscheduled_alignment", minimum=0)
     raw_worker = _validate_int(worker_sm_count, name="worker_sm_count", minimum=0)
     if not isinstance(structured_split, bool):
         raise TypeError("structured_split must be a boolean")
+    if not isinstance(reserve_codec, bool):
+        raise TypeError("reserve_codec must be a boolean")
 
     coscheduled = max(2, raw_align)
     min_partition = max(coscheduled, raw_min_part)
-    aligned_codec = _align_up(min_partition, coscheduled)
+    aligned_codec = _align_up(min_partition, coscheduled) if reserve_codec else 0
     aligned_worker = _align_up(max(raw_worker, min_partition), coscheduled) if raw_worker > 0 else 0
     reserved = aligned_worker + aligned_codec
     remaining = max(0, total - reserved)
@@ -131,13 +136,16 @@ def query_codec_sm_partition_budget(
     device: object = None,
     *,
     worker_sm_count: int = 0,
+    reserve_codec: bool = True,
 ) -> CodecSmPartitionBudget | None:
-    """Query CUDA device SM resource geometry and return the GPU KV-codec partition budget.
+    """Query CUDA device SM resource geometry and return the serve-time SM partition budget.
 
     Returns ``None`` when no CUDA device is available or the active driver does
     not support ``cuDeviceGetDevResource``.
     """
     _validate_int(worker_sm_count, name="worker_sm_count", minimum=0)
+    if not isinstance(reserve_codec, bool):
+        raise TypeError("reserve_codec must be a boolean")
     ordinal = _resolve_cuda_ordinal(device)
     if ordinal is None:
         return None
@@ -179,6 +187,7 @@ def query_codec_sm_partition_budget(
         sm_coscheduled_alignment=align,
         worker_sm_count=worker_sm_count,
         structured_split=structured_split,
+        reserve_codec=reserve_codec,
     )
 
 
@@ -308,19 +317,38 @@ def bind_active_sm_budget(
 
 
 @contextmanager
-def reserve_codec_sm_budget(device: object = None, *, worker_sm_count: int = 0):
+def reserve_codec_sm_budget(
+    device: object = None,
+    *,
+    worker_sm_count: int = 0,
+    reserve_codec: bool = True,
+):
     """Cap b12x active SM counts to the serve-time compute partition for ``device``.
 
-    Reserves the aligned GPU KV-codec SM partition during preparation, tuning,
-    compilation, and CUDA graph capture so spin-barrier and cooperative kernels
-    fit inside Helios's serve-time Green Context compute partition without
-    switching the primary CUDA context. Yields ``None`` without recording an
-    active budget when ``b12x._lib.utils.device.limit_active_sm_count`` is
+    Reserves the aligned persistent-worker and/or GPU KV-codec SM partitions
+    during preparation, tuning, compilation, and CUDA graph capture so
+    spin-barrier and cooperative kernels fit inside Helios's serve-time Green
+    Context compute partition without switching the primary CUDA context. Yields
+    ``None`` without recording an active budget when neither partition is
+    requested or when ``b12x._lib.utils.device.limit_active_sm_count`` is
     unavailable.
     """
+    raw_worker = _validate_int(worker_sm_count, name="worker_sm_count", minimum=0)
+    if not isinstance(reserve_codec, bool):
+        raise TypeError("reserve_codec must be a boolean")
+    if not reserve_codec and raw_worker == 0:
+        yield None
+        return
     ordinal = _resolve_cuda_ordinal(device)
-    budget = query_codec_sm_partition_budget(ordinal, worker_sm_count=worker_sm_count)
-    if ordinal is None or budget is None or not budget.feasible:
+    if ordinal is None:
+        yield None
+        return
+    budget = query_codec_sm_partition_budget(
+        ordinal,
+        worker_sm_count=raw_worker,
+        reserve_codec=reserve_codec,
+    )
+    if budget is None or not budget.feasible:
         yield budget
         return
     with _enter_sm_budget_scope(
@@ -337,23 +365,43 @@ def codec_sm_headroom_warning(
     *,
     worker_graphs: Iterable[str] = (),
 ) -> str | None:
-    """Return a warning if non-worker graphs leave insufficient SMs for the GPU KV codec."""
-    if budget is None:
+    """Return a warning if non-worker graphs leave insufficient SMs for the reserved partitions."""
+    if budget is None or budget.reserved_sms == 0:
         return None
     worker_set = frozenset(worker_graphs)
     partition_parts = []
     if budget.worker_sms > 0:
         partition_parts.append(f"persistent worker ({budget.worker_sms} SMs)")
-    partition_parts.append(f"GPU KV codec ({budget.codec_sms} SMs)")
+    if budget.codec_sms > 0:
+        partition_parts.append(f"GPU KV codec ({budget.codec_sms} SMs)")
     partition_desc = " and ".join(partition_parts)
+    worker_only_remaining = max(0, budget.total_sms - budget.worker_sms)
+    worker_only_compute = (
+        worker_only_remaining
+        if budget.structured_split
+        else (worker_only_remaining // budget.coscheduled_alignment) * budget.coscheduled_alignment
+    )
 
     if not budget.feasible:
+        if budget.codec_sms == 0:
+            subject = "persistent worker"
+            failure_tail = "flare run will fail startup on this GPU"
+        elif budget.worker_sms == 0 or worker_only_compute >= budget.min_partition_size:
+            subject = "bundled GPU KV codec"
+            failure_tail = (
+                "flare run --lossless-kv-compression gpu will fail startup on this GPU "
+                "(--lossless-kv-compression cpu and off remain unaffected)"
+            )
+        else:
+            subject = "persistent worker and bundled GPU KV codec"
+            failure_tail = (
+                "flare run will fail startup on this GPU regardless of --lossless-kv-compression mode"
+            )
         return (
-            f"bundled GPU KV codec cannot form a compute partition on this {budget.total_sms}-SM GPU: "
+            f"{subject} cannot form a compute partition on this {budget.total_sms}-SM GPU: "
             f"{partition_desc} at co-scheduled alignment {budget.coscheduled_alignment} leaves "
             f"{budget.target_compute_sms} compute SMs (< minimum partition {budget.min_partition_size} SMs); "
-            "flare run --lossless-kv-compression gpu will fail startup on this GPU "
-            "(--lossless-kv-compression cpu and off remain unaffected)"
+            f"{failure_tail}"
         )
 
     non_worker_count = 0
@@ -377,12 +425,25 @@ def codec_sm_headroom_warning(
     sample = ", ".join(f"{name}={sms}" for sms, name in offending[:5])
     if len(offending) > 5:
         sample = f"{sample}, ... (+{len(offending) - 5} more)"
+    if budget.codec_sms == 0:
+        failure_tail = "flare run will fail startup on this GPU"
+    elif budget.worker_sms == 0 or (
+        worker_only_compute >= budget.min_partition_size and max_required <= worker_only_compute
+    ):
+        failure_tail = (
+            "flare run --lossless-kv-compression gpu will fail startup on this GPU "
+            "(--lossless-kv-compression cpu and off remain unaffected)"
+        )
+    else:
+        failure_tail = (
+            "flare run will fail startup on this GPU regardless of --lossless-kv-compression mode "
+            f"(without the GPU KV codec, the persistent worker still leaves only {worker_only_compute} compute SMs)"
+        )
     return (
         f"{len(offending)}/{non_worker_count} exported graphs require up to min_compute_sms={max_required} "
         f"({sample}), exceeding the {budget.target_compute_sms} compute SMs remaining out of "
         f"{budget.total_sms} SMs after reserving {partition_desc} at co-scheduled alignment "
-        f"{budget.coscheduled_alignment}; flare run --lossless-kv-compression gpu will fail startup "
-        "on this GPU (--lossless-kv-compression cpu and off remain unaffected)"
+        f"{budget.coscheduled_alignment}; {failure_tail}"
     )
 
 

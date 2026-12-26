@@ -49,14 +49,17 @@ Ignition export into a cubin stored in the signed core as
 `CodecLayout.gpu_module`, loaded lazily via `cuModuleLoadData` only in `gpu`
 mode (no CUDA compiler needed for `cargo` builds; `CUDA_DISABLE_JIT=1` honored;
 cores lacking `gpu_module` support `off`/`cpu` and fail `gpu` at startup
-suggesting `cpu` or re-export). During export of paged-KV recipes, Ignition
-queries the device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and
-caps the active preparation SM budget to the compute SMs remaining after
-reserving the aligned GPU KV codec partition (matching Helios's
-`plan_sm_split` geometry) so captured spin-barrier and cooperative kernels fit
-within the serve-time compute Green Context. At export time, Ignition warns if
-any non-worker graph's recorded `min_compute_sms` still exceeds the compute
-partition remaining for the bundled GPU KV codec.
+suggesting `cpu` or re-export). During preparation, Ignition queries the
+device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and caps the
+active preparation SM budget to the compute SMs remaining after reserving the
+aligned GPU KV codec partition for paged-KV exports, any recipe-declared
+persistent-worker SM partition (`Recipe.worker_sm_count`), or both (matching
+Helios's 2-way `(codec, compute)`, 2-way `(worker, compute)`, and 3-way
+`(worker, codec, compute)` `plan_sm_split` topologies) so captured spin-barrier
+and cooperative kernels fit within the serve-time compute Green Context. At
+export time, Ignition warns if any non-worker graph's recorded
+`min_compute_sms` still exceeds the remaining compute partition for the bundled
+GPU KV codec or persistent worker.
 
 Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 verbatim across `MemoryStore`, `DiskStore`, `CompositeStore`, `selene-manager`

@@ -62,7 +62,8 @@ def _receive_embedding_tables(control, model, catalog, count):
 
 
 def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording,
-          extra_roots=(), initial_options=None, compile_gpus=None, snapshot_options=None):
+          extra_roots=(), initial_options=None, compile_gpus=None, snapshot_options=None,
+          worker_sm_count=0):
     import flare_heliopause
 
     flare_heliopause.bind_parent_lifetime(parent)
@@ -112,7 +113,12 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
                 recorder = ModuleImages() if recording else None
                 with recorder if recording else contextlib.nullcontext():
                     torch.cuda.set_device(config.devices[rank])
-                    storage = CoreStorage(rank=rank, world=len(config.devices), device=config.devices[rank])
+                    storage = CoreStorage(
+                        rank=rank,
+                        world=len(config.devices),
+                        device=config.devices[rank],
+                        worker_sm_count=worker_sm_count,
+                    )
                     with storage:
                         model = prepare(rank_snapshot, config, rank=rank, group=dist.group.WORLD, core_storage=storage)
             else:
@@ -345,6 +351,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
         compile_gpus = config_compile_gpus
     else:
         compile_gpus = tuple(config_compile_gpus)
+    worker_sm_count = 0 if core_storage is None else getattr(core_storage, "worker_sm_count", 0)
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
     address = Path(rendezvous.name, "gloo").as_uri()
@@ -358,7 +365,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             controls.append(control)
             process = context.Process(target=_peer, args=(os.getpid(), worker_snapshot, config, rank,
                 address, peer, child_control, prepare, core_storage is not None, recording,
-                extra_roots, initial_options, compile_gpus, snapshot_options),
+                extra_roots, initial_options, compile_gpus, snapshot_options, worker_sm_count),
                 name=f"flare-rank-{rank}")
             try:
                 process.start()

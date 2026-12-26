@@ -328,6 +328,15 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   remapping. Export rejects `has_unmapped_persistent` even after discard.
 - `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
   device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
+- `Recipe.worker_sm_count` (`int | Callable[[Plan], int]`, default `0`) declares
+  the persistent-worker SM count reserved in a dedicated CUDA Green Context at
+  serve time (validated as a nonnegative `uint32` integer). `Plan.worker_sm_count`
+  evaluates it and passes it into `CoreStorage`, capping tuning, `ForwardCache`
+  keys, `CompilePool` workers, and capture to Helios's serve-time compute
+  partition (`(worker, compute)` or `(worker, codec, compute)`). It must match
+  `max(worker.worker_sm_count)` on the exported `PersistentWorker` list:
+  `export_model()` raises `ValueError` when a positive declaration disagrees and
+  warns when persistent workers are exported with `worker_sm_count == 0`.
 - `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
   unbacked segments at zero VRAM cost via `empty_cache()`, and only remaps
   remaining live segments; calling `ScratchPool.retire()` without
