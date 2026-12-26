@@ -19,8 +19,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::Serialize;
@@ -46,13 +47,217 @@ enum Marker {
     Foreign,
 }
 
+const MAX_REF_FILE_BYTES: u64 = 256;
+
+enum RealDir {
+    Dir(PathBuf),
+    Missing,
+    NotDir,
+}
+
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    let clean = strip_trailing_separators(path);
+    fs::symlink_metadata(&clean).is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn is_permission_denied(error: &Failure) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io_error| {
+        matches!(
+            io_error.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
+    })
+}
+
+fn real_dir_chain(base: &Path, components: &[&str]) -> io::Result<RealDir> {
+    let mut current = strip_trailing_separators(base);
+    match fs::symlink_metadata(&current) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(RealDir::NotDir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(RealDir::Missing),
+        Err(error) => return Err(error),
+    }
+    for component in components {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(RealDir::NotDir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(RealDir::Missing),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(RealDir::Dir(current))
+}
+
+fn names_match(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.eq_ignore_ascii_case(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn component_matches_root(component: &std::ffi::OsStr, expected: &str) -> bool {
+    component
+        .to_str()
+        .is_some_and(|name| names_match(name, expected))
+}
+
+fn real_transport_root_chain(parent: &Path) -> io::Result<Option<PathBuf>> {
+    let mut current = strip_trailing_separators(parent);
+    for component in ROOT {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(current))
+}
+
+fn real_transport_root(parent: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    real_transport_root_chain(parent)
+}
+
+fn is_real_transport_root(root: &Path) -> io::Result<bool> {
+    let clean = strip_trailing_separators(root);
+    // Require the standard `<parent>/transport/hub/v1` suffix and verify
+    // `transport`, `transport/hub`, and `transport/hub/v1` in ancestor-first
+    // order so symlinked intermediate directories and suffix `..` traversals
+    // are rejected before touching leaf paths, while valid `..`-containing
+    // parent paths remain accepted.
+    if let Some(v1_name) = clean.file_name()
+        && component_matches_root(v1_name, ROOT[2])
+        && let Some(hub) = clean.parent()
+        && let Some(hub_name) = hub.file_name()
+        && component_matches_root(hub_name, ROOT[1])
+        && let Some(transport) = hub.parent()
+        && let Some(transport_name) = transport.file_name()
+        && component_matches_root(transport_name, ROOT[0])
+        && let Some(parent) = transport.parent()
+    {
+        if parent.as_os_str().is_empty() {
+            return Ok(real_transport_root_chain(parent)?.is_some());
+        }
+        return Ok(real_transport_root(parent)?.is_some());
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn open_regular_nofollow(path: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENXIO)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn open_regular_nofollow(path: &Path) -> io::Result<Option<fs::File>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+fn ensure_real_dir_chain(base: &Path, components: &[&str]) -> io::Result<PathBuf> {
+    let not_real_dir = |path: &Path| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("transport path is not a real directory: {}", path.display()),
+        )
+    };
+    let mut current = base.to_path_buf();
+    if !is_real_dir(&current) {
+        return Err(not_real_dir(&current));
+    }
+    for component in components {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(not_real_dir(&current)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        if !is_real_dir(&current) {
+                            return Err(not_real_dir(&current));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(current)
+}
+
 impl Marker {
     fn read(root: &Path) -> io::Result<Self> {
-        match fs::read(root.join("version")) {
-            Ok(bytes) if bytes == VERSION => Ok(Self::Valid),
-            Ok(_) => Ok(Self::Foreign),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::Missing),
-            Err(error) => Err(error),
+        let path = root.join("version");
+        let Some(file) = (match open_regular_nofollow(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error),
+        }) else {
+            return Ok(Self::Foreign);
+        };
+        if file.metadata()?.len() != VERSION.len() as u64 {
+            return Ok(Self::Foreign);
+        }
+        let mut bytes = Vec::with_capacity(VERSION.len() + 1);
+        file.take(VERSION.len() as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes == VERSION {
+            Ok(Self::Valid)
+        } else {
+            Ok(Self::Foreign)
         }
     }
 
@@ -240,7 +445,7 @@ fn acquisition_lease(root: &Path) -> PathBuf {
 
 fn inspect_transport(parent: &Path) -> Result<TransportInspection, Failure> {
     let root = root(parent);
-    let present = root.is_dir();
+    let present = real_transport_root(parent)?.is_some();
     let marker = if present {
         Marker::read(&root)?
     } else {
@@ -251,8 +456,16 @@ fn inspect_transport(parent: &Path) -> Result<TransportInspection, Failure> {
             lock_free(&acquisition_lease(&root), false)?,
             LockState::Held
         );
-    let (blobs, scopes) = inspect_scopes(&root)?;
-    let repositories = inspect_repositories(&root)?;
+    let (blobs, scopes) = if present {
+        inspect_scopes(&root)?
+    } else {
+        (BlobInspection::default(), Vec::new())
+    };
+    let repositories = if present {
+        inspect_repositories(&root)?
+    } else {
+        Vec::new()
+    };
     let retained_bytes = if present { unique_bytes(&root)? } else { 0 };
     Ok(TransportInspection {
         root: root.display().to_string(),
@@ -294,11 +507,11 @@ pub(crate) fn complete_blobs(root: &Path, scope: &str) -> io::Result<Vec<PathBuf
 }
 
 fn scopes(root: &Path) -> Result<Vec<(String, PathBuf)>, Failure> {
-    let directory = root.join("blobs");
     let mut scopes = Vec::new();
-    if !directory.is_dir() {
-        return Ok(scopes);
-    }
+    let directory = match real_dir_chain(root, &["blobs"])? {
+        RealDir::Dir(directory) => directory,
+        RealDir::Missing | RealDir::NotDir => return Ok(scopes),
+    };
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         if !entry_metadata(&entry)?.is_some_and(|metadata| metadata.is_dir()) {
@@ -393,10 +606,30 @@ fn inspect_scope(directory: &Path) -> Result<BlobInspection, Failure> {
     Ok(blobs)
 }
 
+fn read_ref_commit(path: &Path) -> Option<String> {
+    let file = open_regular_nofollow(path).ok().flatten()?;
+    if file.metadata().ok()?.len() > MAX_REF_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_REF_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_REF_FILE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn inspect_repositories(root: &Path) -> Result<Vec<RepositoryInspection>, Failure> {
     let directory = root.join("repos");
     let mut repositories = Vec::new();
-    if !directory.is_dir() {
+    if !is_real_dir(&directory) {
         return Ok(repositories);
     }
     for entry in fs::read_dir(&directory)? {
@@ -420,16 +653,13 @@ fn inspect_repositories(root: &Path) -> Result<Vec<RepositoryInspection>, Failur
             };
             let mut refs = Vec::new();
             for (revision, path) in files_with_prefix(&folder.path().join("refs"))?.0 {
-                let commit = fs::read_to_string(&path)
-                    .ok()
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty() && text.len() <= 128);
+                let commit = read_ref_commit(&path);
                 refs.push(RefInspection { revision, commit });
             }
             refs.sort_by(|left, right| left.revision.cmp(&right.revision));
             let mut snapshots = Vec::new();
             let snapshot_root = folder.path().join("snapshots");
-            if snapshot_root.is_dir() {
+            if is_real_dir(&snapshot_root) {
                 for entry in fs::read_dir(&snapshot_root)? {
                     let entry = entry?;
                     if !entry_metadata(&entry)?.is_some_and(|metadata| metadata.is_dir()) {
@@ -485,9 +715,8 @@ fn inspect_legacy(parent: &Path, model_root: &Path) -> Result<LegacyInspection, 
 /// Reclaim the download transport cache below `parent` and abandoned legacy
 /// Hugging Face trees. Active transfers and unknown files are preserved.
 pub fn reclaim(parent: &Path, model_root: &Path) -> Result<Reclaimed, Failure> {
-    let root = root(parent);
     let mut reclaimed = Reclaimed::default();
-    if !root.is_dir() {
+    let Some(root) = real_transport_root(parent)? else {
         reclaimed.marker = Marker::Missing.name().to_owned();
         let legacy = reclaim_legacy(parent, model_root)?;
         reclaimed.legacy_trees = legacy.legacy_trees;
@@ -496,7 +725,7 @@ pub fn reclaim(parent: &Path, model_root: &Path) -> Result<Reclaimed, Failure> {
         reclaimed.legacy_unknown_trees = legacy.legacy_unknown_trees;
         reclaimed.legacy_unverified = legacy.legacy_unverified;
         return Ok(reclaimed);
-    }
+    };
     let marker = Marker::read(&root)?;
     reclaimed.present = true;
     reclaimed.marker = marker.name().to_owned();
@@ -539,7 +768,7 @@ pub fn reclaim_installed(
     commit: &str,
 ) -> Result<Consumed, Failure> {
     let mut consumed = Consumed::default();
-    if !root.is_dir() || Marker::read(root)? != Marker::Valid {
+    if !is_real_transport_root(root)? || Marker::read(root)? != Marker::Valid {
         return Ok(consumed);
     }
     if !valid_scope(scope) || !valid_component(folder) || !valid_component(commit) {
@@ -551,24 +780,77 @@ pub fn reclaim_installed(
         return Ok(consumed);
     };
     record_installed(root, scope, folder, commit)?;
-    let commits = recorded_installs(root, scope, folder)?;
-    // Snapshots can refer to blobs fetched from other repositories.
-    let mut complete = Vec::new();
-    for (scope, _) in scopes(root)? {
-        match complete_blobs(root, &scope) {
-            Ok(paths) => complete.extend(paths),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                consumed.deferred = true;
-                return Ok(consumed);
+    #[cfg(unix)]
+    let requested_identity = {
+        let requested_dir = installed_directory(root, scope, folder);
+        let requested_record_path = requested_dir.join(commit);
+        fs::symlink_metadata(&requested_dir)
+            .ok()
+            .and_then(|metadata| stable_identity(&metadata, &requested_dir))
+            .zip(
+                fs::symlink_metadata(&requested_record_path)
+                    .ok()
+                    .and_then(|metadata| stable_identity(&metadata, &requested_record_path)),
+            )
+    };
+    let pending = all_recorded_installs(root, &mut consumed.deferred)?;
+    // Snapshots can refer to blobs fetched from other repositories. Defer
+    // cleanup before touching snapshots when the blob store or a valid scope
+    // directory cannot be inspected due to permissions.
+    let Some(complete) = collect_complete_blobs_for_reclaim(root)? else {
+        consumed.deferred = true;
+        return Ok(consumed);
+    };
+    for (pending_scope, pending_folder, pending_commit) in pending {
+        #[cfg(unix)]
+        let is_requested = match requested_identity {
+            Some(expected_identity) => {
+                let pending_dir = installed_directory(root, &pending_scope, &pending_folder);
+                let pending_record_path = pending_dir.join(&pending_commit);
+                let pending_identity = fs::symlink_metadata(&pending_dir)
+                    .ok()
+                    .and_then(|metadata| stable_identity(&metadata, &pending_dir))
+                    .zip(
+                        fs::symlink_metadata(&pending_record_path)
+                            .ok()
+                            .and_then(|metadata| stable_identity(&metadata, &pending_record_path)),
+                    );
+                pending_identity == Some(expected_identity)
             }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    for commit in commits {
-        if reclaim_installed_commit(root, scope, folder, &commit, &complete, &mut consumed)? {
-            clear_recorded_install(root, scope, folder, &commit)?;
-        } else {
-            consumed.deferred = true;
+            None => {
+                names_match(&pending_scope, scope)
+                    && names_match(&pending_folder, folder)
+                    && names_match(&pending_commit, commit)
+            }
+        };
+        // On non-Unix platforms `windows_file_identity` opens files without directory backup
+        // semantics, so match the requested install record by case-folded component names.
+        #[cfg(not(unix))]
+        let is_requested = names_match(&pending_scope, scope)
+            && names_match(&pending_folder, folder)
+            && names_match(&pending_commit, commit);
+        match reclaim_installed_commit(
+            root,
+            &pending_scope,
+            &pending_folder,
+            &pending_commit,
+            &complete,
+            &mut consumed,
+            is_requested,
+        ) {
+            Ok(true) => {
+                match clear_recorded_install(root, &pending_scope, &pending_folder, &pending_commit)
+                {
+                    Ok(()) => {}
+                    Err(error) if is_permission_denied(&error) => consumed.deferred = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(false) => consumed.deferred = true,
+            Err(error) if !is_requested && is_permission_denied(&error) => {
+                consumed.deferred = true;
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(consumed)
@@ -581,34 +863,275 @@ fn installed_directory(root: &Path, scope: &str, folder: &str) -> PathBuf {
         .join("installed")
 }
 
-fn record_installed(root: &Path, scope: &str, folder: &str, commit: &str) -> Result<bool, Failure> {
-    let directory = installed_directory(root, scope, folder);
-    fs::create_dir_all(&directory)?;
-    fs::write(directory.join(commit), commit.as_bytes())?;
-    Ok(true)
-}
-
-fn recorded_installs(root: &Path, scope: &str, folder: &str) -> Result<Vec<String>, Failure> {
-    let directory = installed_directory(root, scope, folder);
-    let mut commits = Vec::new();
-    for entry in match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(commits),
-        Err(error) => return Err(error.into()),
-    } {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
+fn collect_complete_blobs_for_reclaim(root: &Path) -> Result<Option<Vec<PathBuf>>, Failure> {
+    let blobs_dir = match real_dir_chain(root, &["blobs"]) {
+        Ok(RealDir::Dir(directory)) => directory,
+        Ok(RealDir::Missing) => return Ok(Some(Vec::new())),
+        Ok(RealDir::NotDir) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "transport blobs path is not a real directory: {}",
+                    root.join("blobs").display()
+                ),
+            )
+            .into());
         }
-        let Some(commit) = entry.file_name().to_str().map(str::to_owned) else {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let entries = match fs::read_dir(&blobs_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
+        Err(error) => return Err(error.into()),
+    };
+    let mut scope_names = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if valid_component(&commit) {
-            commits.push(commit);
+        if !valid_scope(&name) {
+            continue;
+        }
+        match entry_metadata(&entry) {
+            Ok(Some(metadata)) if metadata.is_dir() => scope_names.push(name),
+            Ok(Some(_)) => continue,
+            Ok(None) => continue,
+            Err(error) if is_permission_denied(&error) => return Ok(None),
+            Err(error) => return Err(error),
         }
     }
-    commits.sort();
-    Ok(commits)
+    scope_names.sort();
+    let mut complete = Vec::new();
+    for blob_scope in scope_names {
+        match complete_blobs(root, &blob_scope) {
+            Ok(paths) => complete.extend(paths),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(complete))
+}
+
+fn record_installed(root: &Path, scope: &str, folder: &str, commit: &str) -> Result<bool, Failure> {
+    let directory = ensure_real_dir_chain(root, &["repos", scope, folder, "installed"])?;
+    let path = directory.join(commit);
+    if is_matching_install_record(&path, commit).unwrap_or(false) {
+        return Ok(true);
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+    temp.as_file_mut().write_all(commit.as_bytes())?;
+    for _ in 0..8 {
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temp = error.file;
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "install record path is not a regular file: {}",
+                                path.display()
+                            ),
+                        )
+                        .into());
+                    }
+                    // A concurrent cleanup pass can unlink the record between
+                    // `persist_noclobber` and `symlink_metadata`; retry creating it.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                match is_matching_install_record(&path, commit) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {
+                        // Replace a non-matching regular file entry (for example a
+                        // hardlinked external file) atomically via rename so the
+                        // existing inode is never truncated or modified in place.
+                        temp.persist(&path).map_err(|error| error.error)?;
+                        return Ok(true);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    Err(io::Error::other(format!(
+        "install record path changed concurrently: {}",
+        path.display()
+    ))
+    .into())
+}
+
+fn is_matching_install_record(path: &Path, commit: &str) -> io::Result<bool> {
+    let Some(file) = open_regular_nofollow(path)? else {
+        return Ok(false);
+    };
+    let expected = commit.as_bytes();
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::with_capacity(expected.len() + 1);
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes == expected)
+}
+
+fn all_recorded_installs(
+    root: &Path,
+    deferred: &mut bool,
+) -> Result<Vec<(String, String, String)>, Failure> {
+    let mut pending = Vec::new();
+    let repos = match real_dir_chain(root, &["repos"]) {
+        Ok(RealDir::Dir(repos)) => repos,
+        Ok(RealDir::Missing | RealDir::NotDir) => return Ok(pending),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            *deferred = true;
+            return Ok(pending);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let scope_entries = match fs::read_dir(&repos) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            *deferred = true;
+            return Ok(pending);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for scope_entry in scope_entries {
+        let scope_entry = match scope_entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                *deferred = true;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let scope_is_dir = match entry_metadata(&scope_entry) {
+            Ok(metadata) => metadata.is_some_and(|metadata| metadata.is_dir()),
+            Err(error) if is_permission_denied(&error) => {
+                *deferred = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if !scope_is_dir {
+            continue;
+        }
+        let Some(scope) = scope_entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !valid_scope(&scope) {
+            continue;
+        }
+        let folder_entries = match fs::read_dir(scope_entry.path()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                *deferred = true;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for folder_entry in folder_entries {
+            let folder_entry = match folder_entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    *deferred = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let folder_is_dir = match entry_metadata(&folder_entry) {
+                Ok(metadata) => metadata.is_some_and(|metadata| metadata.is_dir()),
+                Err(error) if is_permission_denied(&error) => {
+                    *deferred = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if !folder_is_dir {
+                continue;
+            }
+            let Some(folder) = folder_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !valid_component(&folder) {
+                continue;
+            }
+            let installed_dir = installed_directory(root, &scope, &folder);
+            match fs::symlink_metadata(&installed_dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    *deferred = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let entries = match fs::read_dir(&installed_dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    *deferred = true;
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        *deferred = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let is_file = match entry.file_type() {
+                    Ok(file_type) => file_type.is_file(),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        *deferred = true;
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if !is_file {
+                    continue;
+                }
+                let Some(commit) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !valid_component(&commit) {
+                    continue;
+                }
+                match is_matching_install_record(&entry.path(), &commit) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        *deferred = true;
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                pending.push((scope.clone(), folder.clone(), commit));
+            }
+        }
+    }
+    pending.sort();
+    Ok(pending)
 }
 
 fn clear_recorded_install(
@@ -617,12 +1140,27 @@ fn clear_recorded_install(
     folder: &str,
     commit: &str,
 ) -> Result<(), Failure> {
-    let path = installed_directory(root, scope, folder).join(commit);
+    let directory = match real_dir_chain(root, &["repos", scope, folder, "installed"])? {
+        RealDir::Dir(directory) => directory,
+        RealDir::Missing | RealDir::NotDir => return Ok(()),
+    };
+    let path = directory.join(commit);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+struct SnapshotInode {
+    links: u64,
+    sample_path: PathBuf,
 }
 
 fn reclaim_installed_commit(
@@ -632,24 +1170,30 @@ fn reclaim_installed_commit(
     commit: &str,
     complete: &[PathBuf],
     consumed: &mut Consumed,
+    fail_on_remaining_scan_permission_denied: bool,
 ) -> Result<bool, Failure> {
-    let snapshots = root
-        .join("repos")
-        .join(scope)
-        .join(folder)
-        .join("snapshots")
-        .join(commit);
+    let snapshots_dir = match real_dir_chain(root, &["repos", scope, folder, "snapshots"]) {
+        Ok(RealDir::Dir(directory)) => directory,
+        Ok(RealDir::Missing | RealDir::NotDir) => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let snapshots = snapshots_dir.join(commit);
     match fs::symlink_metadata(&snapshots) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
         Err(error) => return Err(error.into()),
     }
     let mut installed = HashMap::new();
-    snapshot_inodes(&snapshots, None, &mut installed)?;
+    match snapshot_inodes_with_samples(&snapshots, &mut installed) {
+        Ok(()) => {}
+        Err(error) if is_permission_denied(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    }
     let mut remaining = None;
     let mut locked_blob = false;
-    let mut released_bytes = 0;
     for path in complete {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => metadata,
@@ -660,13 +1204,22 @@ fn reclaim_installed_commit(
         let Some((id, links)) = identity_and_links(&metadata, path) else {
             return Err(format!("cannot identify transport blob {}", path.display()).into());
         };
-        let Some(&snapshot_links) = installed.get(&id) else {
+        let Some(snapshot_info) = installed.get(&id) else {
             continue;
         };
-        let shared = links > snapshot_links + 1;
+        let shared = links > snapshot_info.links + 1;
         if shared {
             if remaining.is_none() {
-                remaining = Some(remaining_snapshot_inodes(root, &snapshots)?);
+                match remaining_snapshot_inodes(root, &snapshots) {
+                    Ok(inodes) => remaining = Some(inodes),
+                    Err(error)
+                        if !fail_on_remaining_scan_permission_denied
+                            && is_permission_denied(&error) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if remaining
                 .as_ref()
@@ -686,14 +1239,34 @@ fn reclaim_installed_commit(
             Err(error) => return Err(error.into()),
         }
         consumed.complete_files += 1;
-        if !shared {
-            released_bytes += metadata.len();
-        }
     }
     // Keep the snapshot as a retry record until fallible scans and blob
     // unlinks are done. The snapshot's hardlinks keep its files usable.
     if locked_blob {
         return Ok(false);
+    }
+    // Compute freed bytes from live link counts immediately before removing the
+    // snapshot so bytes freed by blobs unlinked on an earlier deferred attempt
+    // are still accounted for when the final snapshot link is removed.
+    let mut released_bytes = 0u64;
+    for (&id, info) in &installed {
+        let metadata = match fs::symlink_metadata(&info.sample_path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let Some((current_id, current_links)) = identity_and_links(&metadata, &info.sample_path)
+        else {
+            return Err(format!(
+                "cannot identify transport snapshot file {}",
+                info.sample_path.display()
+            )
+            .into());
+        };
+        if current_id == id && current_links == info.links {
+            released_bytes += metadata.len();
+        }
     }
     let files = count_files(&snapshots)?;
     match remove_snapshot_tree(&snapshots) {
@@ -708,10 +1281,97 @@ fn reclaim_installed_commit(
 }
 
 fn valid_component(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.bytes().any(|byte| matches!(byte, b'/' | b'\\' | 0))
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00b9}"
+            | "COM\u{00b2}"
+            | "COM\u{00b3}"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00b9}"
+            | "LPT\u{00b2}"
+            | "LPT\u{00b3}"
+    ) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(component)), None) if component == name
+    )
+}
+
+fn walk_snapshot_inodes(
+    path: &Path,
+    excluded: Option<&Path>,
+    visit: &mut impl FnMut((u64, u64), PathBuf),
+) -> Result<(), Failure> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let entry_path = entry.path();
+        if excluded.is_some_and(|excluded| entry_path == excluded) {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            walk_snapshot_inodes(&entry_path, excluded, visit)?;
+        } else if file_type.is_file() {
+            let metadata = entry.metadata()?;
+            let id = stable_identity(&metadata, &entry_path)
+                .ok_or_else(|| io::Error::other("cannot identify transport snapshot file"))?;
+            visit(id, entry_path);
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_inodes_with_samples(
+    path: &Path,
+    identities: &mut HashMap<(u64, u64), SnapshotInode>,
+) -> Result<(), Failure> {
+    walk_snapshot_inodes(path, None, &mut |id, sample_path| {
+        identities
+            .entry(id)
+            .and_modify(|info| info.links += 1)
+            .or_insert_with(|| SnapshotInode {
+                links: 1,
+                sample_path,
+            });
+    })
 }
 
 fn snapshot_inodes(
@@ -719,22 +1379,9 @@ fn snapshot_inodes(
     excluded: Option<&Path>,
     identities: &mut HashMap<(u64, u64), u64>,
 ) -> Result<(), Failure> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if excluded.is_some_and(|excluded| entry.path() == excluded) {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            snapshot_inodes(&entry.path(), excluded, identities)?;
-        } else if file_type.is_file() {
-            let metadata = entry.metadata()?;
-            let id = stable_identity(&metadata, &entry.path())
-                .ok_or_else(|| io::Error::other("cannot identify transport snapshot file"))?;
-            *identities.entry(id).or_default() += 1;
-        }
-    }
-    Ok(())
+    walk_snapshot_inodes(path, excluded, &mut |id, _| {
+        *identities.entry(id).or_default() += 1;
+    })
 }
 
 fn remaining_snapshot_inodes(
@@ -742,7 +1389,21 @@ fn remaining_snapshot_inodes(
     excluded: &Path,
 ) -> Result<HashMap<(u64, u64), u64>, Failure> {
     let mut remaining = HashMap::new();
-    for scope in fs::read_dir(root.join("repos"))? {
+    let repos = match real_dir_chain(root, &["repos"])? {
+        RealDir::Dir(repos) => repos,
+        RealDir::Missing => return Ok(remaining),
+        RealDir::NotDir => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "transport repos path is not a real directory: {}",
+                    root.display()
+                ),
+            )
+            .into());
+        }
+    };
+    for scope in fs::read_dir(&repos)? {
         let scope = scope?;
         if !scope.file_name().to_str().is_some_and(valid_scope) || !scope.file_type()?.is_dir() {
             continue;
@@ -794,7 +1455,7 @@ fn identity_and_links(_metadata: &fs::Metadata, path: &Path) -> Option<((u64, u6
 
 fn reclaim_repositories(root: &Path, reclaimed: &mut Reclaimed) -> Result<(), Failure> {
     let directory = root.join("repos");
-    if !directory.is_dir() {
+    if !is_real_dir(&directory) {
         return Ok(());
     }
     for scope in fs::read_dir(&directory)? {
@@ -814,10 +1475,20 @@ fn reclaim_repositories(root: &Path, reclaimed: &mut Reclaimed) -> Result<(), Fa
                 continue;
             }
             let path = folder.path();
-            reclaimed.repository_refs += count_files(&path.join("refs"))?;
-            reclaimed.snapshot_files += count_files(&path.join("snapshots"))?;
+            let refs_dir = path.join("refs");
+            let snapshots_dir = path.join("snapshots");
+            if is_real_dir(&refs_dir) {
+                reclaimed.repository_refs += count_files(&refs_dir)?;
+            }
+            if is_real_dir(&snapshots_dir) {
+                reclaimed.snapshot_files += count_files(&snapshots_dir)?;
+            }
             for name in ["refs", "snapshots", "installed"] {
-                match remove_snapshot_tree(&path.join(name)) {
+                let child = path.join(name);
+                if !is_real_dir(&child) {
+                    continue;
+                }
+                match remove_snapshot_tree(&child) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
@@ -993,7 +1664,7 @@ impl LegacyTree {
     /// and an old writer can create a new lock at any time, so its inactivity
     /// cannot be established and it is never reclaimed.
     fn acquire(&self) -> Result<LegacyAccess, Failure> {
-        if !self.path.is_dir() {
+        if !is_real_dir(&self.path) {
             return Ok(LegacyAccess::Gone);
         }
         let Some(lease) = &self.lock else {
@@ -1205,9 +1876,86 @@ struct TreeUsage {
     bytes: u64,
 }
 
+enum LegacyEntryKind {
+    Blob,
+    Metadata,
+    Unknown,
+}
+
+// Rejecting single-segment `---` and case-insensitive `.git` suffixes is an
+// intentional conservative legacy-GC guard beyond `is_valid_repository_id`.
+fn valid_legacy_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && !segment.starts_with(['-', '.'])
+        && !segment.ends_with(['-', '.'])
+        && !segment.contains("..")
+        && !segment.contains("---")
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn ends_with_git_suffix(name: &str) -> bool {
+    name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".git")
+}
+
+fn is_legacy_repo_dir(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("models--")
+        .or_else(|| name.strip_prefix("datasets--"))
+        .or_else(|| name.strip_prefix("spaces--"))
+    else {
+        return false;
+    };
+    if valid_legacy_repo_segment(rest) && !ends_with_git_suffix(rest) {
+        return true;
+    }
+    rest.match_indices("--").any(|(index, _)| {
+        let owner = &rest[..index];
+        let repo = &rest[index + 2..];
+        !ends_with_git_suffix(repo)
+            && flare_helios::core::schema::is_valid_repository_id(&format!("{owner}/{repo}"))
+    })
+}
+
+fn classify_legacy_relative(relative: &Path) -> LegacyEntryKind {
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(part) if part.to_str().is_some()))
+    {
+        return LegacyEntryKind::Unknown;
+    }
+    let mut parts = relative.components().map(|component| match component {
+        Component::Normal(part) => part.to_str(),
+        _ => None,
+    });
+    let Some(Some(first)) = parts.next() else {
+        return LegacyEntryKind::Unknown;
+    };
+    let Some(Some(second)) = parts.next() else {
+        return LegacyEntryKind::Unknown;
+    };
+    let third = parts.next();
+    let fourth = parts.next();
+    match (first, second, third, fourth) {
+        ("blobs", _, None, None) => LegacyEntryKind::Blob,
+        ("refs", _, _, _) => LegacyEntryKind::Metadata,
+        ("snapshots", _, Some(Some(_)), _) => LegacyEntryKind::Metadata,
+        (repo, "blobs", Some(Some(_)), None) if is_legacy_repo_dir(repo) => LegacyEntryKind::Blob,
+        (repo, "refs", Some(Some(_)), _) if is_legacy_repo_dir(repo) => LegacyEntryKind::Metadata,
+        (repo, "snapshots", Some(Some(_)), Some(Some(_))) if is_legacy_repo_dir(repo) => {
+            LegacyEntryKind::Metadata
+        }
+        _ => LegacyEntryKind::Unknown,
+    }
+}
+
 fn legacy_usage(tree: &Path) -> Result<TreeUsage, Failure> {
     let mut usage = TreeUsage::default();
-    let mut seen = HashSet::new();
+    let mut seen_bytes = HashSet::new();
+    let mut seen_complete = HashSet::new();
+    let mut seen_partial: HashMap<(u64, u64), u64> = HashMap::new();
     let mut stack = vec![tree.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let entries = match fs::read_dir(&directory) {
@@ -1222,57 +1970,57 @@ fn legacy_usage(tree: &Path) -> Result<TreeUsage, Failure> {
                 stack.push(entry.path());
                 continue;
             }
+            let path = entry.path();
+            let relative = path.strip_prefix(tree).unwrap_or(&path);
             if !file_type.is_file() {
-                if file_type.is_symlink() {
-                    let relative = entry
-                        .path()
-                        .strip_prefix(tree)
-                        .unwrap_or(&entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if !relative.starts_with("refs/") && !relative.starts_with("snapshots/") {
-                        usage.unknown_files += 1;
-                    }
+                if !file_type.is_symlink()
+                    || !matches!(
+                        classify_legacy_relative(relative),
+                        LegacyEntryKind::Metadata
+                    )
+                {
+                    usage.unknown_files += 1;
                 }
                 continue;
             }
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = fs::symlink_metadata(&path)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 usage.unknown_files += 1;
                 continue;
             };
-            if name.ends_with(".lock") || name.ends_with(".flare.lock") {
+            let kind = classify_legacy_relative(relative);
+            if name.ends_with(".lock") && matches!(kind, LegacyEntryKind::Blob) {
                 continue;
             }
-            if !seen.insert(identity(&metadata, &entry.path())) {
-                continue;
+            let file_id = identity(&metadata, &path);
+            if seen_bytes.insert(file_id) {
+                usage.bytes += metadata.len();
             }
-            usage.bytes += metadata.len();
-            let relative = entry
-                .path()
-                .strip_prefix(tree)
-                .unwrap_or(&entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
-            let in_blobs = entry
-                .path()
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|parent| parent == "blobs");
-            if !in_blobs {
-                if relative.starts_with("refs/") || relative.starts_with("snapshots/") {
-                    continue;
+            match kind {
+                LegacyEntryKind::Blob => {
+                    if name.ends_with(".part") {
+                        if !seen_complete.contains(&file_id)
+                            && let std::collections::hash_map::Entry::Vacant(slot) =
+                                seen_partial.entry(file_id)
+                        {
+                            slot.insert(metadata.len());
+                            usage.partial_files += 1;
+                            usage.partial_bytes += metadata.len();
+                        }
+                    } else if seen_complete.insert(file_id) {
+                        if let Some(partial_bytes) = seen_partial.remove(&file_id) {
+                            usage.partial_files -= 1;
+                            usage.partial_bytes -= partial_bytes;
+                        }
+                        usage.complete_files += 1;
+                        usage.complete_bytes += metadata.len();
+                    }
                 }
-                usage.unknown_files += 1;
-                continue;
-            }
-            if name.ends_with(".part") {
-                usage.partial_files += 1;
-                usage.partial_bytes += metadata.len();
-            } else {
-                usage.complete_files += 1;
-                usage.complete_bytes += metadata.len();
+                LegacyEntryKind::Metadata => {}
+                LegacyEntryKind::Unknown => {
+                    usage.unknown_files += 1;
+                }
             }
         }
     }
@@ -1282,7 +2030,7 @@ fn legacy_usage(tree: &Path) -> Result<TreeUsage, Failure> {
 fn files_with_prefix(directory: &Path) -> io::Result<(Vec<(String, PathBuf)>, usize)> {
     let mut found = Vec::new();
     let mut count = 0;
-    if !directory.is_dir() {
+    if !is_real_dir(directory) {
         return Ok((found, count));
     }
     let mut stack = vec![directory.to_path_buf()];
@@ -1337,6 +2085,9 @@ fn file_usage(path: &Path) -> Result<(usize, u64), Failure> {
 }
 
 fn count_files(path: &Path) -> Result<usize, Failure> {
+    if !is_real_dir(path) {
+        return Ok(0);
+    }
     let mut count = 0;
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -2029,6 +2780,480 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!tree.exists());
     }
+
+    #[test]
+    fn legacy_usage_classifies_repo_nested_metadata_and_hardlinked_blobs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("downloads");
+        let model_root = temporary.path().join("models");
+        let tree = model_root.join("staging/trees/transfer-nested");
+        let blob = tree.join("models--o--n/blobs/sha256:a");
+        let ref_file = tree.join("models--o--n/refs/main");
+        let snap_dir = tree.join("models--o--n/snapshots/commit-1");
+        let nested_in_snap = snap_dir.join("blobs/nested.bin");
+        let snap_lock = snap_dir.join("Cargo.lock");
+        let long_repo_dir = format!("models--org--{}", "a".repeat(120));
+        write(&blob, b"blob-payload");
+        write(&ref_file, b"commit-1\n");
+        write(&nested_in_snap, b"meta");
+        write(&snap_lock, b"snap-lock");
+        write(&tree.join("models--o--n/blobs/sha256:a.lock"), b"lock");
+        write(
+            &tree.join("models--org--model--v2/blobs/sha256:b"),
+            b"double-dash",
+        );
+        write(
+            &tree.join("models--my--org--model--v2/refs/main"),
+            b"commit-2\n",
+        );
+        write(
+            &tree.join("models--owner--core--main/blobs/sha256:c"),
+            b"core-main",
+        );
+        write(
+            &tree.join(&long_repo_dir).join("refs/main"),
+            b"commit-long\n",
+        );
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::hard_link(&blob, tree.join("models--o--n/blobs/sha256:a.part")).unwrap();
+        fs::hard_link(&blob, snap_dir.join("000-model.safetensors")).unwrap();
+        std::os::unix::fs::symlink("../../blobs/sha256:a", snap_dir.join("link.safetensors"))
+            .unwrap();
+        write(&model_root.join("locks/staging/transfer-nested.lock"), b"");
+
+        let usage = legacy_usage(&tree).unwrap();
+        assert_eq!(usage.unknown_files, 0);
+        assert_eq!(usage.complete_files, 3);
+        assert_eq!(
+            usage.complete_bytes,
+            (b"blob-payload".len() + b"double-dash".len() + b"core-main".len()) as u64
+        );
+        assert_eq!(usage.partial_files, 0);
+        assert_eq!(usage.partial_bytes, 0);
+        assert_eq!(
+            usage.bytes,
+            (b"blob-payload".len()
+                + b"commit-1\n".len()
+                + b"meta".len()
+                + b"snap-lock".len()
+                + b"double-dash".len()
+                + b"commit-2\n".len()
+                + b"core-main".len()
+                + b"commit-long\n".len()) as u64
+        );
+
+        // Valid Hugging Face repo identifiers with `--`, single-segment `--`, and >96-byte (<=128-byte) segments match.
+        for valid in [
+            "models--org--model--v2/blobs/sha256:a",
+            "models--my--org--model--v2/blobs/sha256:a",
+            "models--owner--core--main/blobs/sha256:a",
+            "models--alpha.--beta/blobs/sha256:a",
+        ] {
+            assert!(
+                matches!(
+                    classify_legacy_relative(Path::new(valid)),
+                    LegacyEntryKind::Blob
+                ),
+                "expected legacy blob classification for {valid}"
+            );
+        }
+        assert!(matches!(
+            classify_legacy_relative(Path::new(&format!("{long_repo_dir}/blobs/sha256:a"))),
+            LegacyEntryKind::Blob
+        ));
+        let split_fallback_repo_dir = format!("models--o--{}", "a".repeat(126));
+        assert!(matches!(
+            classify_legacy_relative(Path::new(&format!(
+                "{split_fallback_repo_dir}/blobs/sha256:a"
+            ))),
+            LegacyEntryKind::Blob
+        ));
+        let split_fallback_git_dir = format!("models--o--{}.git", "a".repeat(122));
+        assert!(matches!(
+            classify_legacy_relative(Path::new(&format!(
+                "{split_fallback_git_dir}/refs/personal-notes.txt"
+            ))),
+            LegacyEntryKind::Unknown
+        ));
+        let overlong_repo_dir = format!("models--org--{}", "a".repeat(129));
+        assert!(matches!(
+            classify_legacy_relative(Path::new(&format!("{overlong_repo_dir}/blobs/sha256:a"))),
+            LegacyEntryKind::Unknown
+        ));
+
+        // Unrecognized or malformed repo directories containing blobs/, refs/, or .lock files stay unknown.
+        assert!(matches!(
+            classify_legacy_relative(Path::new("unrelated/blobs/data")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("unrelated/refs/document")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("models--/refs/personal-notes.txt")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("models--o--/blobs/sha256:a")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new(
+                "models--owner--repo..extra/refs/personal-notes.txt"
+            )),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("models--owner--repo-/refs/personal-notes.txt")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("models--owner--personal notes/refs/document.txt")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("models--owner---repo/refs/document.txt")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("snapshots/personal-notes.txt")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new("models--o--n/snapshots/personal-notes.txt")),
+            LegacyEntryKind::Unknown
+        ));
+        assert!(matches!(
+            classify_legacy_relative(Path::new(
+                "models--owner--notes.git/refs/personal-notes.txt"
+            )),
+            LegacyEntryKind::Unknown
+        ));
+        let malformed_tree = model_root.join("staging/trees/transfer-malformed-repo");
+        write(&malformed_tree.join("models--o--n/blobs/sha256:a"), b"ok");
+        write(
+            &malformed_tree.join("models--/refs/personal-notes.txt"),
+            b"keep-notes",
+        );
+        write(
+            &malformed_tree.join("models--owner--personal notes/refs/document.txt"),
+            b"keep-spaced",
+        );
+        write(
+            &malformed_tree.join("models--owner---repo/refs/document.txt"),
+            b"keep-triple-dash",
+        );
+        write(
+            &malformed_tree.join("models--o--n/snapshots/personal-notes.txt"),
+            b"keep-snapshot-root-file",
+        );
+        write(
+            &malformed_tree.join("models--owner--notes.git/refs/personal-notes.txt"),
+            b"keep-git-suffix",
+        );
+        write(
+            &malformed_tree.join("models--owner--notes.git/snapshots/commit1/personal-notes.txt"),
+            b"keep-git-snapshot",
+        );
+        write(
+            &model_root.join("locks/staging/transfer-malformed-repo.lock"),
+            b"",
+        );
+        let malformed_usage = legacy_usage(&malformed_tree).unwrap();
+        assert_eq!(malformed_usage.unknown_files, 6);
+
+        let invalid_repo_tree = model_root.join("staging/trees/transfer-invalid-repo");
+        write(
+            &invalid_repo_tree.join("models--o--n/blobs/sha256:a"),
+            b"ok",
+        );
+        write(
+            &invalid_repo_tree.join("models--owner--repo..extra/refs/personal-notes.txt"),
+            b"keep-dotdot",
+        );
+        write(
+            &model_root.join("locks/staging/transfer-invalid-repo.lock"),
+            b"",
+        );
+        let invalid_repo_usage = legacy_usage(&invalid_repo_tree).unwrap();
+        assert_eq!(invalid_repo_usage.unknown_files, 1);
+
+        let stray_lock_tree = model_root.join("staging/trees/transfer-stray-lock");
+        write(&stray_lock_tree.join("models--o--n/blobs/sha256:a"), b"ok");
+        write(&stray_lock_tree.join("unrelated/Cargo.lock"), b"lock");
+        let stray_usage = legacy_usage(&stray_lock_tree).unwrap();
+        assert_eq!(stray_usage.unknown_files, 1);
+        assert_eq!(stray_usage.bytes, (b"ok".len() + b"lock".len()) as u64);
+        fs::remove_dir_all(&stray_lock_tree).unwrap();
+
+        let reclaimed = reclaim(&parent, &model_root).unwrap();
+        assert_eq!(reclaimed.legacy_trees, 1);
+        assert_eq!(reclaimed.legacy_unknown_trees, 2);
+        assert_eq!(reclaimed.legacy_bytes, usage.bytes);
+        assert!(!tree.exists());
+        assert!(
+            malformed_tree
+                .join("models--/refs/personal-notes.txt")
+                .is_file()
+        );
+        assert!(
+            malformed_tree
+                .join("models--owner--personal notes/refs/document.txt")
+                .is_file()
+        );
+        assert!(
+            malformed_tree
+                .join("models--owner---repo/refs/document.txt")
+                .is_file()
+        );
+        assert!(
+            malformed_tree
+                .join("models--o--n/snapshots/personal-notes.txt")
+                .is_file()
+        );
+        assert!(
+            malformed_tree
+                .join("models--owner--notes.git/refs/personal-notes.txt")
+                .is_file()
+        );
+        assert!(
+            malformed_tree
+                .join("models--owner--notes.git/snapshots/commit1/personal-notes.txt")
+                .is_file()
+        );
+        assert!(
+            invalid_repo_tree
+                .join("models--owner--repo..extra/refs/personal-notes.txt")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn marker_and_ref_inspection_reject_symlinks_and_oversized_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("downloads");
+        let model_root = temporary.path().join("models");
+        let root = transport(&parent);
+        let external_version = temporary.path().join("external-version");
+        write(&external_version, VERSION);
+        let external_secret = temporary.path().join("secret.txt");
+        write(&external_secret, b"secret-token-value\n");
+
+        // Regular, oversized whitespace-padded, and symlinked refs in a valid transport root.
+        let repos = repository(&root, "models--o--n");
+        write(&repos.join("refs/main"), b"  abc123\n");
+        let padded_oversized = format!("{}abc123\n", " ".repeat(260));
+        write(&repos.join("refs/oversized"), padded_oversized.as_bytes());
+        std::os::unix::fs::symlink(&external_secret, repos.join("refs/symlinked")).unwrap();
+
+        let inspection = inspect(&parent, &model_root).unwrap();
+        let refs = &inspection.transport.repositories[0].refs;
+        let by_rev: HashMap<&str, Option<&str>> = refs
+            .iter()
+            .map(|r| (r.revision.as_str(), r.commit.as_deref()))
+            .collect();
+        assert_eq!(by_rev.get("main"), Some(&Some("abc123")));
+        assert_eq!(by_rev.get("oversized"), Some(&None));
+        assert_eq!(by_rev.get("symlinked"), Some(&None));
+
+        // Symlinked version marker must be treated as foreign and block reclamation.
+        fs::remove_file(root.join("version")).unwrap();
+        std::os::unix::fs::symlink(&external_version, root.join("version")).unwrap();
+        write(&scoped(&root).join("sha256-aaa"), b"keep");
+        let reclaimed = reclaim(&parent, &model_root).unwrap();
+        assert_eq!(reclaimed.marker, "foreign");
+        assert_eq!(reclaimed.complete_files, 0);
+        assert!(scoped(&root).join("sha256-aaa").is_file());
+
+        // Oversized version marker must also be treated as foreign.
+        fs::remove_file(root.join("version")).unwrap();
+        write(&root.join("version"), &vec![b'x'; 1024]);
+        assert!(matches!(Marker::read(&root).unwrap(), Marker::Foreign));
+
+        // Stray Unix domain socket at version must be treated as foreign (ENXIO -> Ok(None)).
+        let socket_root = temporary.path().join("v");
+        fs::create_dir_all(&socket_root).unwrap();
+        match std::os::unix::net::UnixListener::bind(socket_root.join("version")) {
+            Ok(_socket) => {
+                assert!(matches!(
+                    Marker::read(&socket_root).unwrap(),
+                    Marker::Foreign
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => panic!("failed to bind test Unix socket: {error}"),
+        }
+    }
+
+    #[test]
+    fn symlinked_transport_containers_are_not_traversed_or_deleted() {
+        let temporary = tempfile::tempdir().unwrap();
+        let external = temporary.path().join("external");
+        let external_root = transport(&external);
+        write(&scoped(&external_root).join("sha256-aaa"), b"keep-root");
+
+        // 1. Symlinked transport root (with and without trailing separator) must not
+        // be inspected as present or reclaimed, and must not receive install records.
+        let external_snap = external_root
+            .join("repos")
+            .join(SCOPE)
+            .join("models--o--n/snapshots/commit-ext/payload");
+        fs::create_dir_all(external_snap.parent().unwrap()).unwrap();
+        fs::hard_link(scoped(&external_root).join("sha256-aaa"), &external_snap).unwrap();
+
+        let parent_a = temporary.path().join("parent-a");
+        fs::create_dir_all(parent_a.join("transport/hub")).unwrap();
+        std::os::unix::fs::symlink(&external_root, root(&parent_a)).unwrap();
+        let inspection_a = inspect(&parent_a, &temporary.path().join("models-a")).unwrap();
+        assert!(!inspection_a.transport.present);
+        let reclaimed_a = reclaim(&parent_a, &temporary.path().join("models-a")).unwrap();
+        assert!(!reclaimed_a.present);
+        assert_eq!(reclaimed_a.complete_files, 0);
+        let trailing_root_a = PathBuf::from(format!("{}/", root(&parent_a).display()));
+        let consumed_a =
+            reclaim_installed(&trailing_root_a, SCOPE, "models--o--n", "commit-ext").unwrap();
+        assert_eq!(consumed_a.complete_files, 0);
+        assert!(scoped(&external_root).join("sha256-aaa").is_file());
+        assert!(external_snap.is_file());
+        assert!(
+            !external_root
+                .join("repos")
+                .join(SCOPE)
+                .join("models--o--n/installed")
+                .exists()
+        );
+
+        // 2. Symlinked blobs/ and repos/ containers inside a real transport root must be skipped.
+        let parent_b = temporary.path().join("parent-b");
+        let root_b = root(&parent_b);
+        fs::create_dir_all(&root_b).unwrap();
+        write(&root_b.join("version"), VERSION);
+        let external_blobs = temporary.path().join("ext-blobs");
+        let external_repos = temporary.path().join("ext-repos");
+        write(&external_blobs.join(SCOPE).join("sha256-bbb"), b"keep-blob");
+        write(
+            &external_repos
+                .join(SCOPE)
+                .join("models--o--n/snapshots/commit/model.safetensors"),
+            b"keep-snap",
+        );
+        std::os::unix::fs::symlink(&external_blobs, root_b.join("blobs")).unwrap();
+        std::os::unix::fs::symlink(&external_repos, root_b.join("repos")).unwrap();
+
+        let reclaimed_b = reclaim(&parent_b, &temporary.path().join("models-b")).unwrap();
+        assert_eq!(reclaimed_b.complete_files, 0);
+        assert_eq!(reclaimed_b.snapshot_files, 0);
+        assert!(external_blobs.join(SCOPE).join("sha256-bbb").is_file());
+        assert!(
+            external_repos
+                .join(SCOPE)
+                .join("models--o--n/snapshots/commit/model.safetensors")
+                .is_file()
+        );
+
+        // 3. Symlinked installed/ directory must cause reclaim_installed to fail closed
+        // without creating records outside the transport root.
+        let parent_c = temporary.path().join("parent-c");
+        let root_c = transport(&parent_c);
+        let repo_c = repository(&root_c, "models--o--n");
+        let external_installed = temporary.path().join("ext-installed");
+        fs::create_dir_all(&repo_c).unwrap();
+        fs::create_dir_all(&external_installed).unwrap();
+        std::os::unix::fs::symlink(&external_installed, repo_c.join("installed")).unwrap();
+        assert!(reclaim_installed(&root_c, SCOPE, "models--o--n", "commit-c").is_err());
+        assert!(!external_installed.join("commit-c").exists());
+
+        // 4. Symlinked intermediate transport/hub/ and transport/ directories must not be traversed or reclaimed.
+        let parent_d = temporary.path().join("parent-d");
+        fs::create_dir_all(parent_d.join("transport")).unwrap();
+        std::os::unix::fs::symlink(
+            external.join("transport/hub"),
+            parent_d.join("transport/hub"),
+        )
+        .unwrap();
+        let inspection_d = inspect(&parent_d, &temporary.path().join("models-d")).unwrap();
+        assert!(!inspection_d.transport.present);
+        let reclaimed_d = reclaim(&parent_d, &temporary.path().join("models-d")).unwrap();
+        assert!(!reclaimed_d.present);
+        assert_eq!(reclaimed_d.complete_files, 0);
+        let consumed_d =
+            reclaim_installed(&root(&parent_d), SCOPE, "models--o--n", "commit-ext").unwrap();
+        assert_eq!(consumed_d.complete_files, 0);
+        assert!(scoped(&external_root).join("sha256-aaa").is_file());
+        assert!(external_snap.is_file());
+        assert!(
+            !external_root
+                .join("repos")
+                .join(SCOPE)
+                .join("models--o--n/installed")
+                .exists()
+        );
+
+        let parent_e = temporary.path().join("parent-e");
+        fs::create_dir_all(&parent_e).unwrap();
+        std::os::unix::fs::symlink(external.join("transport"), parent_e.join("transport")).unwrap();
+        let inspection_e = inspect(&parent_e, &temporary.path().join("models-e")).unwrap();
+        assert!(!inspection_e.transport.present);
+        let reclaimed_e = reclaim(&parent_e, &temporary.path().join("models-e")).unwrap();
+        assert!(!reclaimed_e.present);
+        assert_eq!(reclaimed_e.complete_files, 0);
+        let consumed_e =
+            reclaim_installed(&root(&parent_e), SCOPE, "models--o--n", "commit-ext").unwrap();
+        assert_eq!(consumed_e.complete_files, 0);
+        assert!(scoped(&external_root).join("sha256-aaa").is_file());
+        assert!(external_snap.is_file());
+        assert!(
+            !external_root
+                .join("repos")
+                .join(SCOPE)
+                .join("models--o--n/installed")
+                .exists()
+        );
+
+        // 5. Symlinked refs/, snapshots/, and installed/ containers under a real repository
+        // directory must not be traversed, counted, or deleted during reclaim.
+        let parent_f = temporary.path().join("parent-f");
+        let root_f = transport(&parent_f);
+        let repo_f = repository(&root_f, "models--o--n");
+        fs::create_dir_all(&repo_f).unwrap();
+        let ext_refs = temporary.path().join("ext-refs-f");
+        let ext_snaps = temporary.path().join("ext-snaps-f");
+        let ext_inst = temporary.path().join("ext-inst-f");
+        write(&ext_refs.join("main"), b"keep-ref");
+        write(&ext_snaps.join("commit/model.safetensors"), b"keep-snap");
+        write(&ext_inst.join("commit"), b"commit");
+        std::os::unix::fs::symlink(&ext_refs, repo_f.join("refs")).unwrap();
+        std::os::unix::fs::symlink(&ext_snaps, repo_f.join("snapshots")).unwrap();
+        std::os::unix::fs::symlink(&ext_inst, repo_f.join("installed")).unwrap();
+        assert_eq!(count_files(&repo_f.join("refs")).unwrap(), 0);
+        assert_eq!(count_files(&repo_f.join("snapshots")).unwrap(), 0);
+
+        let reclaimed_f = reclaim(&parent_f, &temporary.path().join("models-f")).unwrap();
+        assert_eq!(reclaimed_f.repository_refs, 0);
+        assert_eq!(reclaimed_f.snapshot_files, 0);
+        assert!(ext_refs.join("main").is_file());
+        assert!(ext_snaps.join("commit/model.safetensors").is_file());
+        assert!(ext_inst.join("commit").is_file());
+        assert!(
+            fs::symlink_metadata(repo_f.join("refs"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(repo_f.join("snapshots"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(repo_f.join("installed"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2115,15 +3340,820 @@ mod adoption_tests {
         assert!(cleanup.is_err());
         assert!(snapshot.is_file());
         assert!(blob.is_file());
+        let mut deferred_flag = false;
         assert_eq!(
-            recorded_installs(&root, &scope, folder).unwrap(),
-            vec!["commit"]
+            all_recorded_installs(&root, &mut deferred_flag).unwrap(),
+            vec![(scope.clone(), folder.to_owned(), "commit".to_owned())]
         );
+        assert!(!deferred_flag);
 
         reclaim_installed(&root, &scope, folder, "later-commit").unwrap();
         assert!(!snapshot.exists());
         assert!(!blob.exists());
         assert!(installed.is_file());
+    }
+
+    #[test]
+    fn deferred_cleanup_reclaims_commits_across_repositories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = root(temporary.path());
+        fs::create_dir_all(root.join("blobs")).unwrap();
+        fs::create_dir_all(root.join("repos")).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+        let scope_a = "1".repeat(64);
+        let scope_b = "2".repeat(64);
+        let blobs_a = root.join("blobs").join(&scope_a);
+        let blobs_b = root.join("blobs").join(&scope_b);
+        let snap_a = root
+            .join("repos")
+            .join(&scope_a)
+            .join("models--o--alpha/snapshots/commit-a");
+        let snap_b = root
+            .join("repos")
+            .join(&scope_b)
+            .join("models--o--beta/snapshots/commit-b");
+        fs::create_dir_all(&blobs_a).unwrap();
+        fs::create_dir_all(&blobs_b).unwrap();
+        fs::write(blobs_a.join("sha256-aaa"), b"alpha-bytes").unwrap();
+        fs::write(blobs_b.join("sha256-bbb"), b"beta-payload").unwrap();
+        fs::create_dir_all(&snap_a).unwrap();
+        fs::create_dir_all(&snap_b).unwrap();
+        fs::hard_link(blobs_a.join("sha256-aaa"), snap_a.join("model.safetensors")).unwrap();
+        fs::hard_link(blobs_b.join("sha256-bbb"), snap_b.join("model.safetensors")).unwrap();
+
+        let lease = crate::file_lock::FileLock::try_shared(&acquisition_lease(&root))
+            .unwrap()
+            .expect("test shared lock should be free");
+        let deferred = reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a").unwrap();
+        assert!(deferred.acquisition_active);
+        assert!(deferred.deferred);
+        assert!(snap_a.join("model.safetensors").is_file());
+        drop(lease);
+
+        // Unrelated files under another folder's installed/ directory whose content
+        // does not match a Flare install record must be preserved across global sweeps.
+        let unrelated_note = root
+            .join("repos")
+            .join(&scope_a)
+            .join("personal/installed/notes.txt");
+        fs::create_dir_all(unrelated_note.parent().unwrap()).unwrap();
+        fs::write(&unrelated_note, b"personal notes").unwrap();
+
+        let consumed = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b").unwrap();
+        assert!(!consumed.acquisition_active);
+        assert!(!consumed.deferred);
+        assert_eq!(consumed.complete_files, 2);
+        assert_eq!(consumed.snapshot_files, 2);
+        assert_eq!(
+            consumed.complete_bytes,
+            (b"alpha-bytes".len() + b"beta-payload".len()) as u64
+        );
+        assert!(!snap_a.exists());
+        assert!(!snap_b.exists());
+        assert!(!blobs_a.join("sha256-aaa").exists());
+        assert!(!blobs_b.join("sha256-bbb").exists());
+        assert_eq!(fs::read(&unrelated_note).unwrap(), b"personal notes");
+        let mut deferred_flag = false;
+        assert!(
+            all_recorded_installs(&root, &mut deferred_flag)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!deferred_flag);
+    }
+
+    #[test]
+    fn reclaim_installed_preserves_released_bytes_across_blob_lock_retry() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = root(temporary.path());
+        let scope = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let blobs = root.join("blobs").join(scope);
+        let snapshot = root
+            .join("repos")
+            .join(scope)
+            .join("models--o--n/snapshots/commit-1");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(blobs.join("sha256-aaa"), b"first-blob").unwrap();
+        fs::write(blobs.join("sha256-bbb"), b"second-blob-bytes").unwrap();
+        fs::hard_link(blobs.join("sha256-aaa"), snapshot.join("a.safetensors")).unwrap();
+        fs::hard_link(blobs.join("sha256-bbb"), snapshot.join("b.safetensors")).unwrap();
+
+        let locked = crate::file_lock::FileLock::try_exclusive(&blobs.join("sha256-bbb.lock"))
+            .unwrap()
+            .expect("test lock should be free");
+        let first = reclaim_installed(&root, scope, "models--o--n", "commit-1").unwrap();
+        assert!(!first.acquisition_active);
+        assert!(first.deferred);
+        assert_eq!(first.complete_files, 1);
+        assert_eq!(first.complete_bytes, 0);
+        assert_eq!(first.snapshot_files, 0);
+        assert!(!blobs.join("sha256-aaa").exists());
+        assert!(blobs.join("sha256-bbb").is_file());
+        assert!(snapshot.is_dir());
+        drop(locked);
+
+        let second = reclaim_installed(&root, scope, "models--o--n", "commit-1").unwrap();
+        assert!(!second.acquisition_active);
+        assert!(!second.deferred);
+        assert_eq!(second.complete_files, 1);
+        assert_eq!(second.snapshot_files, 2);
+        assert_eq!(
+            second.complete_bytes,
+            (b"first-blob".len() + b"second-blob-bytes".len()) as u64
+        );
+        assert!(!blobs.join("sha256-bbb").exists());
+        assert!(!snapshot.exists());
+        let mut deferred_flag = false;
+        assert!(
+            all_recorded_installs(&root, &mut deferred_flag)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!deferred_flag);
+    }
+
+    #[test]
+    fn marker_and_ref_inspection_reject_oversized_and_directory_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("downloads");
+        let model_root = temporary.path().join("models");
+        let root = root(&parent);
+        let scope = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let refs_dir = root.join("repos").join(scope).join("models--o--n/refs");
+        fs::create_dir_all(refs_dir.join("dir-ref")).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(refs_dir.join("main"), b"  abc123\n").unwrap();
+        let padded_oversized = format!("{}abc123\n", " ".repeat(260));
+        fs::write(refs_dir.join("oversized"), padded_oversized.as_bytes()).unwrap();
+
+        let inspection = inspect(&parent, &model_root).unwrap();
+        let refs = &inspection.transport.repositories[0].refs;
+        let by_rev: HashMap<&str, Option<&str>> = refs
+            .iter()
+            .map(|r| (r.revision.as_str(), r.commit.as_deref()))
+            .collect();
+        assert_eq!(by_rev.get("main"), Some(&Some("abc123")));
+        assert_eq!(by_rev.get("oversized"), Some(&None));
+        assert!(
+            open_regular_nofollow(&refs_dir.join("dir-ref"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            open_regular_nofollow(&refs_dir.join("missing-ref"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        fs::remove_file(root.join("version")).unwrap();
+        fs::create_dir(root.join("version")).unwrap();
+        assert!(matches!(Marker::read(&root).unwrap(), Marker::Foreign));
+        fs::remove_dir(root.join("version")).unwrap();
+        fs::write(root.join("version"), vec![b'x'; 1024]).unwrap();
+        assert!(matches!(Marker::read(&root).unwrap(), Marker::Foreign));
+    }
+
+    #[test]
+    fn valid_component_rejects_windows_reserved_and_path_escaping_names() {
+        for valid in ["commit-1", "models--o--n", "a1b2c3d4", "v1.0", "console"] {
+            assert!(valid_component(valid), "expected valid component: {valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "C:",
+            "commit:stream",
+            "release.",
+            "release ",
+            "bad\0name",
+            "bad\nname",
+            "bad\u{007f}name",
+            "bad<name>",
+            "bad*name",
+            "CON",
+            "nul.txt",
+            "com1",
+            "LPT9.bin",
+            "COM\u{00b9}",
+            "COM\u{00b2}.txt",
+            "lpt\u{00b3}.bin",
+            "NUL .txt",
+            "CONIN$",
+            "conout$.log",
+        ] {
+            assert!(
+                !valid_component(invalid),
+                "expected invalid component: {invalid:?}"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope = "a".repeat(64);
+        fs::create_dir_all(
+            root.join("repos")
+                .join(&scope)
+                .join("models--o--n/snapshots/release"),
+        )
+        .unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+        let kept = root
+            .join("repos")
+            .join(&scope)
+            .join("models--o--n/snapshots/release/model.safetensors");
+        fs::write(&kept, b"keep").unwrap();
+        assert!(reclaim_installed(&root, &scope, "models--o--n", "release.").is_err());
+        assert!(reclaim_installed(&root, &scope, "models--o--n", "C:").is_err());
+        assert!(reclaim_installed(&root, &scope, "models--o--n", "CON").is_err());
+        assert!(kept.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_cleanup_skips_inaccessible_repo_and_reclaims_healthy_repo() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope_a = "1".repeat(64);
+        let scope_b = "2".repeat(64);
+        let blob_a = root.join("blobs").join(&scope_a).join("sha256-aaa");
+        let snap_a = root
+            .join("repos")
+            .join(&scope_a)
+            .join("models--o--alpha/snapshots/commit-a/payload");
+        let blocked_scope = root.join("repos").join(&scope_b);
+        for dir in [
+            blob_a.parent().unwrap(),
+            snap_a.parent().unwrap(),
+            &blocked_scope,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(&blob_a, b"unshared-alpha").unwrap();
+        fs::hard_link(&blob_a, &snap_a).unwrap();
+
+        let permissions = blocked_scope.metadata().unwrap().permissions();
+        fs::set_permissions(&blocked_scope, fs::Permissions::from_mode(0)).unwrap();
+        let readable = fs::read_dir(&blocked_scope).is_ok();
+        let result = reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a");
+        fs::set_permissions(&blocked_scope, permissions).unwrap();
+        if readable {
+            return;
+        }
+        let consumed = result.unwrap();
+        assert!(consumed.deferred);
+        assert_eq!(consumed.complete_files, 1);
+        assert_eq!(consumed.complete_bytes, b"unshared-alpha".len() as u64);
+        assert_eq!(consumed.snapshot_files, 1);
+        assert!(!blob_a.exists());
+        assert!(!snap_a.exists());
+    }
+
+    #[test]
+    fn record_installed_preserves_hardlinked_record_without_truncating() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope = "2".repeat(64);
+        let blob = root.join("blobs").join(&scope).join("sha256-bbb");
+        let snap = root
+            .join("repos")
+            .join(&scope)
+            .join("models--o--beta/snapshots/commit-b/payload");
+        let rec = installed_directory(&root, &scope, "models--o--beta").join("commit-b");
+        let external = temp.path().join("external-payload");
+        for dir in [
+            blob.parent().unwrap(),
+            snap.parent().unwrap(),
+            rec.parent().unwrap(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(&blob, b"beta-bytes").unwrap();
+        fs::hard_link(&blob, &snap).unwrap();
+        fs::write(&external, b"do-not-truncate").unwrap();
+        fs::hard_link(&external, &rec).unwrap();
+
+        let consumed = reclaim_installed(&root, &scope, "models--o--beta", "commit-b").unwrap();
+        assert!(!consumed.deferred);
+        assert_eq!(consumed.complete_files, 1);
+        assert_eq!(consumed.complete_bytes, b"beta-bytes".len() as u64);
+        assert_eq!(consumed.snapshot_files, 1);
+        assert!(!blob.exists());
+        assert!(!snap.exists());
+        assert!(!rec.exists());
+        assert_eq!(fs::read(&external).unwrap(), b"do-not-truncate");
+
+        // Hardlinked existing install record must never be truncated or overwritten,
+        // and remains discoverable across blob-lock deferral and cross-repo retry.
+        let scope_a = "1".repeat(64);
+        let scope_b = scope;
+        let hardlinked_a_rec =
+            installed_directory(&root, &scope_a, "models--o--alpha").join("commit-a");
+        let external_a = temp.path().join("external-alpha");
+        let blob_a2 = root.join("blobs").join(&scope_a).join("sha256-aaa2");
+        let snap_a2 = root
+            .join("repos")
+            .join(&scope_a)
+            .join("models--o--alpha/snapshots/commit-a/payload");
+        let blob_b2 = root.join("blobs").join(&scope_b).join("sha256-bbb2");
+        let snap_b2 = root
+            .join("repos")
+            .join(&scope_b)
+            .join("models--o--beta/snapshots/commit-b2/payload");
+        for dir in [
+            hardlinked_a_rec.parent().unwrap(),
+            blob_a2.parent().unwrap(),
+            snap_a2.parent().unwrap(),
+            blob_b2.parent().unwrap(),
+            snap_b2.parent().unwrap(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(&blob_a2, b"deferred-alpha").unwrap();
+        fs::hard_link(&blob_a2, &snap_a2).unwrap();
+        fs::write(&external_a, b"do-not-truncate-deferred").unwrap();
+        fs::hard_link(&external_a, &hardlinked_a_rec).unwrap();
+        fs::write(&blob_b2, b"retry-beta").unwrap();
+        fs::hard_link(&blob_b2, &snap_b2).unwrap();
+
+        let blob_lock = crate::file_lock::FileLock::try_exclusive(
+            &root.join("blobs").join(&scope_a).join("sha256-aaa2.lock"),
+        )
+        .unwrap()
+        .unwrap();
+        let deferred = reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a").unwrap();
+        assert!(deferred.deferred);
+        assert!(blob_a2.is_file());
+        assert_eq!(fs::read(&external_a).unwrap(), b"do-not-truncate-deferred");
+        drop(blob_lock);
+
+        let retried = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b2").unwrap();
+        assert!(!retried.deferred);
+        assert_eq!(retried.complete_files, 2);
+        assert_eq!(
+            retried.complete_bytes,
+            (b"deferred-alpha".len() + b"retry-beta".len()) as u64
+        );
+        assert!(!blob_a2.exists());
+        assert!(!snap_a2.exists());
+        assert!(!blob_b2.exists());
+        assert!(!snap_b2.exists());
+        assert_eq!(fs::read(&external_a).unwrap(), b"do-not-truncate-deferred");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_cleanup_isolates_inaccessible_snapshot_dir_without_dropping_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope_a = "1".repeat(64);
+        let scope_b = "2".repeat(64);
+        let snapshots_a_parent = root
+            .join("repos")
+            .join(&scope_a)
+            .join("models--o--alpha/snapshots");
+        let snap_a_dir = snapshots_a_parent.join("commit-a");
+        let rec_a = installed_directory(&root, &scope_a, "models--o--alpha").join("commit-a");
+        let blob_b = root.join("blobs").join(&scope_b).join("sha256-bbb");
+        let snap_b = root
+            .join("repos")
+            .join(&scope_b)
+            .join("models--o--beta/snapshots/commit-b/payload");
+        for dir in [
+            &snap_a_dir,
+            rec_a.parent().unwrap(),
+            blob_b.parent().unwrap(),
+            snap_b.parent().unwrap(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(snap_a_dir.join("payload"), b"alpha").unwrap();
+        fs::write(&rec_a, b"commit-a").unwrap();
+        fs::write(&blob_b, b"beta-bytes").unwrap();
+        fs::hard_link(&blob_b, &snap_b).unwrap();
+
+        let permissions = snapshots_a_parent.metadata().unwrap().permissions();
+        fs::set_permissions(&snapshots_a_parent, fs::Permissions::from_mode(0)).unwrap();
+        let readable = fs::symlink_metadata(&snap_a_dir).is_ok();
+        let result = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b");
+        fs::set_permissions(&snapshots_a_parent, permissions).unwrap();
+        if readable {
+            return;
+        }
+        let consumed = result.unwrap();
+        assert!(consumed.deferred);
+        assert_eq!(consumed.complete_files, 1);
+        assert_eq!(consumed.complete_bytes, b"beta-bytes".len() as u64);
+        assert_eq!(consumed.snapshot_files, 1);
+        assert!(!blob_b.exists());
+        assert!(!snap_b.exists());
+        // Retry record and snapshot for inaccessible repo A must stay intact.
+        assert!(rec_a.is_file());
+        assert!(snap_a_dir.join("payload").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_cleanup_isolates_nontarget_shared_blob_and_readonly_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope_a = "1".repeat(64);
+        let scope_b = "2".repeat(64);
+        let scope_c = "3".repeat(64);
+        let scope_d = "4".repeat(64);
+
+        // Repo A has a pending shared blob that forces remaining_snapshot_inodes,
+        // which fails with PermissionDenied due to blocked scope C. Its install record
+        // shares the same commit name and inode as Repo D's record to verify directory
+        // identity prevents conflating cross-repository hardlinks.
+        let blob_a = root.join("blobs").join(&scope_a).join("sha256-aaa");
+        let snap_a = root
+            .join("repos")
+            .join(&scope_a)
+            .join("models--o--alpha/snapshots/shared-commit/payload");
+        let rec_a = installed_directory(&root, &scope_a, "models--o--alpha").join("shared-commit");
+        let external_a = temp.path().join("installed-a");
+
+        // Repo B has a pending commit whose installed/ directory is read-only,
+        // so removing its retry record fails with PermissionDenied.
+        let installed_b_dir = installed_directory(&root, &scope_b, "models--o--beta");
+        let rec_b = installed_b_dir.join("commit-b");
+
+        // Scope C is mode 000 so remaining_snapshot_inodes fails with PermissionDenied.
+        let blocked_c = root.join("repos").join(&scope_c);
+
+        // Repo D is the healthy requested commit with an unshared blob and an
+        // identically named install record hardlinked to Repo A's record.
+        let blob_d = root.join("blobs").join(&scope_d).join("sha256-ddd");
+        let snap_d = root
+            .join("repos")
+            .join(&scope_d)
+            .join("models--o--delta/snapshots/shared-commit/payload");
+        let rec_d = installed_directory(&root, &scope_d, "models--o--delta").join("shared-commit");
+
+        for dir in [
+            blob_a.parent().unwrap(),
+            snap_a.parent().unwrap(),
+            rec_a.parent().unwrap(),
+            &installed_b_dir,
+            &blocked_c,
+            blob_d.parent().unwrap(),
+            snap_d.parent().unwrap(),
+            rec_d.parent().unwrap(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(&blob_a, b"shared-alpha").unwrap();
+        fs::hard_link(&blob_a, &snap_a).unwrap();
+        fs::hard_link(&blob_a, &external_a).unwrap();
+        fs::write(&rec_a, b"shared-commit").unwrap();
+        fs::hard_link(&rec_a, &rec_d).unwrap();
+        fs::write(&rec_b, b"commit-b").unwrap();
+        fs::write(&blob_d, b"healthy-delta").unwrap();
+        fs::hard_link(&blob_d, &snap_d).unwrap();
+
+        let perms_c = blocked_c.metadata().unwrap().permissions();
+        let perms_b = installed_b_dir.metadata().unwrap().permissions();
+        fs::set_permissions(&blocked_c, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&installed_b_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let can_bypass = fs::read_dir(&blocked_c).is_ok()
+            || fs::File::create(installed_b_dir.join("probe")).is_ok();
+        let result = reclaim_installed(&root, &scope_d, "models--o--delta", "shared-commit");
+        fs::set_permissions(&installed_b_dir, perms_b).unwrap();
+        fs::set_permissions(&blocked_c, perms_c).unwrap();
+        if can_bypass {
+            return;
+        }
+        let consumed = result.unwrap();
+        assert!(consumed.deferred);
+        assert_eq!(consumed.complete_files, 1);
+        assert_eq!(consumed.complete_bytes, b"healthy-delta".len() as u64);
+        assert_eq!(consumed.snapshot_files, 1);
+        assert!(!blob_d.exists());
+        assert!(!snap_d.exists());
+        // Unrelated repo A stayed deferred cleanly; repo B's read-only record stayed intact.
+        assert!(blob_a.is_file());
+        assert!(snap_a.is_file());
+        assert!(rec_a.is_file());
+        assert!(rec_b.is_file());
+    }
+
+    #[test]
+    fn non_directory_snapshots_clear_install_records_and_do_not_latch_deferred() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("cache");
+        let root = root(&parent);
+        fs::create_dir_all(root.join("blobs")).unwrap();
+        fs::create_dir_all(root.join("repos")).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+
+        // Valid `..`-containing parent directories remain accepted while non-standard
+        // roots and suffix traversals (`..`, `../v1`, `transport/hub/../hub/v1`) are rejected.
+        assert!(real_transport_root(&parent).unwrap().is_some());
+        assert!(is_real_transport_root(&root).unwrap());
+        assert!(!is_real_transport_root(&parent).unwrap());
+        assert!(!is_real_transport_root(&root.join("..")).unwrap());
+        assert!(!is_real_transport_root(&root.join("../v1")).unwrap());
+        assert!(!is_real_transport_root(&parent.join("transport/hub/../hub/v1")).unwrap());
+        let sibling = temporary.path().join("sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let dotdot_parent = sibling.join("../cache");
+        let dotdot_root = super::root(&dotdot_parent);
+        assert!(real_transport_root(&dotdot_parent).unwrap().is_some());
+        assert!(is_real_transport_root(&dotdot_root).unwrap());
+        assert!(
+            real_transport_root(&parent.join("transport/.."))
+                .unwrap()
+                .is_some()
+        );
+        let dotdot_models = temporary.path().join("models-dotdot");
+        let dotdot_inspection = inspect(&dotdot_parent, &dotdot_models).unwrap();
+        assert!(dotdot_inspection.transport.present);
+        assert_eq!(dotdot_inspection.transport.marker, "valid");
+
+        // File-typed parent paths return `Ok(false)` / `Ok(None)` instead of `NotADirectory`.
+        let file_parent = temporary.path().join("not-a-dir-parent");
+        fs::write(&file_parent, b"regular-file").unwrap();
+        assert!(real_transport_root(&file_parent).unwrap().is_none());
+        assert!(!is_real_transport_root(&super::root(&file_parent)).unwrap());
+        let nested_under_file = file_parent.join("nested");
+        assert!(real_transport_root(&nested_under_file).unwrap().is_none());
+        assert!(!is_real_transport_root(&super::root(&nested_under_file)).unwrap());
+
+        // `reclaim_installed` and `reclaim` operate normally through a `..`-containing parent.
+        let scope_dotdot = "d".repeat(64);
+        let blobs_dd = root.join("blobs").join(&scope_dotdot);
+        let blob_dd = blobs_dd.join("etag-dd");
+        let snap_dd = root
+            .join("repos")
+            .join(&scope_dotdot)
+            .join("models--o--dd/snapshots/commit-dd/payload");
+        fs::create_dir_all(&blobs_dd).unwrap();
+        fs::create_dir_all(snap_dd.parent().unwrap()).unwrap();
+        fs::write(&blob_dd, b"dotdot-installed").unwrap();
+        fs::hard_link(&blob_dd, &snap_dd).unwrap();
+        let consumed_dd =
+            reclaim_installed(&dotdot_root, &scope_dotdot, "models--o--dd", "commit-dd").unwrap();
+        assert!(!consumed_dd.deferred);
+        assert_eq!(consumed_dd.complete_files, 1);
+        assert_eq!(consumed_dd.snapshot_files, 1);
+        assert!(!blob_dd.exists());
+        assert!(!snap_dd.exists());
+        let orphan_dd = blobs_dd.join("etag-orphan-dd");
+        fs::write(&orphan_dd, b"dotdot-orphan").unwrap();
+        let reclaimed_dd = reclaim(&dotdot_parent, &dotdot_models).unwrap();
+        assert!(reclaimed_dd.present);
+        assert_eq!(reclaimed_dd.complete_files, 1);
+        assert!(!orphan_dd.exists());
+
+        let scope_a = "a".repeat(64);
+        let scope_b = "b".repeat(64);
+        let scope_c = "c".repeat(64);
+
+        // Repo A: regular file where `snapshots` directory would be.
+        let repo_a = root.join("repos").join(&scope_a).join("models--o--alpha");
+        fs::create_dir_all(&repo_a).unwrap();
+        let file_snapshots_a = repo_a.join("snapshots");
+        fs::write(&file_snapshots_a, b"not-a-dir").unwrap();
+        let consumed_a =
+            reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a").unwrap();
+        assert!(!consumed_a.deferred);
+        assert!(file_snapshots_a.is_file());
+        assert!(!repo_a.join("installed/commit-a").exists());
+
+        // Repo B: regular file where `snapshots/<commit>` directory would be.
+        let repo_b = root.join("repos").join(&scope_b).join("models--o--beta");
+        fs::create_dir_all(repo_b.join("snapshots")).unwrap();
+        let file_commit_b = repo_b.join("snapshots/commit-b");
+        fs::write(&file_commit_b, b"not-a-snapshot-dir").unwrap();
+        let consumed_b = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b").unwrap();
+        assert!(!consumed_b.deferred);
+        assert!(file_commit_b.is_file());
+        assert!(!repo_b.join("installed/commit-b").exists());
+
+        // Subsequent install on unrelated healthy Repo C sees no stuck records and deferred == false.
+        let blobs_c = root.join("blobs").join(&scope_c);
+        let blob_c = blobs_c.join("etag-c");
+        let snap_c = root
+            .join("repos")
+            .join(&scope_c)
+            .join("models--o--gamma/snapshots/commit-c/payload");
+        fs::create_dir_all(&blobs_c).unwrap();
+        fs::create_dir_all(snap_c.parent().unwrap()).unwrap();
+        fs::write(&blob_c, b"healthy-gamma").unwrap();
+        fs::hard_link(&blob_c, &snap_c).unwrap();
+        let consumed_c =
+            reclaim_installed(&root, &scope_c, "models--o--gamma", "commit-c").unwrap();
+        assert!(!consumed_c.deferred);
+        assert_eq!(consumed_c.complete_files, 1);
+        assert_eq!(consumed_c.snapshot_files, 1);
+        assert!(!blob_c.exists());
+        assert!(!snap_c.exists());
+
+        // Stray regular file named like a 64-hex scope under `blobs/` is skipped without
+        // stalling healthy repository reclamation.
+        let stray_scope = "e".repeat(64);
+        let stray_file = root.join("blobs").join(&stray_scope);
+        fs::write(&stray_file, b"stray-blob-scope-file").unwrap();
+        let healthy_scope = "f".repeat(64);
+        let blobs_f = root.join("blobs").join(&healthy_scope);
+        let blob_f = blobs_f.join("etag-f");
+        let snap_f = root
+            .join("repos")
+            .join(&healthy_scope)
+            .join("models--o--delta/snapshots/commit-f/payload");
+        fs::create_dir_all(&blobs_f).unwrap();
+        fs::create_dir_all(snap_f.parent().unwrap()).unwrap();
+        fs::write(&blob_f, b"healthy-delta").unwrap();
+        fs::hard_link(&blob_f, &snap_f).unwrap();
+        let consumed_f =
+            reclaim_installed(&root, &healthy_scope, "models--o--delta", "commit-f").unwrap();
+        assert!(!consumed_f.deferred);
+        assert_eq!(consumed_f.complete_files, 1);
+        assert_eq!(consumed_f.snapshot_files, 1);
+        assert!(!blob_f.exists());
+        assert!(!snap_f.exists());
+        assert!(stray_file.is_file());
+
+        // Non-directory `blobs/` container surfaces an explicit `InvalidInput` error while
+        // preserving snapshots rather than latching `deferred = true` silently.
+        let bad_parent = temporary.path().join("bad-blobs-cache");
+        let bad_root = super::root(&bad_parent);
+        fs::create_dir_all(bad_root.join("repos")).unwrap();
+        fs::write(bad_root.join("version"), VERSION).unwrap();
+        fs::write(bad_root.join("blobs"), b"not-a-directory").unwrap();
+        let bad_snap = bad_root
+            .join("repos")
+            .join(&healthy_scope)
+            .join("models--o--delta/snapshots/commit-bad/payload");
+        fs::create_dir_all(bad_snap.parent().unwrap()).unwrap();
+        fs::write(&bad_snap, b"preserve-me").unwrap();
+        let err = reclaim_installed(&bad_root, &healthy_scope, "models--o--delta", "commit-bad")
+            .expect_err("non-directory blobs container must return an explicit error");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("non-directory blobs container error must be io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(bad_snap.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_snapshots_clear_install_records_without_touching_targets_or_latching_deferred() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().join("cache");
+        let root = root(&parent);
+        fs::create_dir_all(root.join("blobs")).unwrap();
+        fs::create_dir_all(root.join("repos")).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+
+        // Symlinked `transport/` must be rejected whether accessed directly, via `../v1`,
+        // or through a `..`-containing parent path.
+        let sym_parent = temporary.path().join("sym-parent");
+        let ext_transport = temporary.path().join("ext-transport");
+        fs::create_dir_all(ext_transport.join("hub/v1")).unwrap();
+        fs::create_dir_all(&sym_parent).unwrap();
+        std::os::unix::fs::symlink(&ext_transport, sym_parent.join("transport")).unwrap();
+        let sym_root = sym_parent.join("transport/hub/v1");
+        assert!(!is_real_transport_root(&sym_root).unwrap());
+        assert!(!is_real_transport_root(&sym_root.join("../v1")).unwrap());
+        assert!(!is_real_transport_root(&sym_root.join("..")).unwrap());
+        let sym_dotdot_parent = parent.join("../sym-parent");
+        assert!(real_transport_root(&sym_dotdot_parent).unwrap().is_none());
+        assert!(!is_real_transport_root(&super::root(&sym_dotdot_parent)).unwrap());
+
+        let scope_a = "1".repeat(64);
+        let scope_b = "2".repeat(64);
+        let scope_c = "3".repeat(64);
+
+        // Repo A: symlinked `snapshots` container.
+        let ext_a = temporary.path().join("ext-snap-container");
+        fs::create_dir_all(ext_a.join("commit-a")).unwrap();
+        fs::write(ext_a.join("commit-a/payload"), b"keep-a").unwrap();
+        let repo_a = root.join("repos").join(&scope_a).join("models--o--alpha");
+        fs::create_dir_all(&repo_a).unwrap();
+        std::os::unix::fs::symlink(&ext_a, repo_a.join("snapshots")).unwrap();
+
+        let consumed_a =
+            reclaim_installed(&root, &scope_a, "models--o--alpha", "commit-a").unwrap();
+        assert!(!consumed_a.deferred);
+        assert!(ext_a.join("commit-a/payload").is_file());
+        assert!(
+            fs::symlink_metadata(repo_a.join("snapshots"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!repo_a.join("installed/commit-a").exists());
+
+        // Repo B: symlinked `snapshots/<commit>` directory.
+        let ext_b = temporary.path().join("ext-snap-commit");
+        fs::create_dir_all(&ext_b).unwrap();
+        fs::write(ext_b.join("payload"), b"keep-b").unwrap();
+        let repo_b = root.join("repos").join(&scope_b).join("models--o--beta");
+        fs::create_dir_all(repo_b.join("snapshots")).unwrap();
+        std::os::unix::fs::symlink(&ext_b, repo_b.join("snapshots/commit-b")).unwrap();
+
+        let consumed_b = reclaim_installed(&root, &scope_b, "models--o--beta", "commit-b").unwrap();
+        assert!(!consumed_b.deferred);
+        assert!(ext_b.join("payload").is_file());
+        assert!(
+            fs::symlink_metadata(repo_b.join("snapshots/commit-b"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!repo_b.join("installed/commit-b").exists());
+
+        // Repo C: unrelated healthy install succeeds without deferred latching.
+        let blobs_c = root.join("blobs").join(&scope_c);
+        let blob_c = blobs_c.join("etag-c");
+        let snap_c = root
+            .join("repos")
+            .join(&scope_c)
+            .join("models--o--gamma/snapshots/commit-c/payload");
+        fs::create_dir_all(&blobs_c).unwrap();
+        fs::create_dir_all(snap_c.parent().unwrap()).unwrap();
+        fs::write(&blob_c, b"healthy-gamma").unwrap();
+        fs::hard_link(&blob_c, &snap_c).unwrap();
+
+        let consumed_c =
+            reclaim_installed(&root, &scope_c, "models--o--gamma", "commit-c").unwrap();
+        assert!(!consumed_c.deferred);
+        assert_eq!(consumed_c.complete_files, 1);
+        assert_eq!(consumed_c.snapshot_files, 1);
+        assert!(!blob_c.exists());
+        assert!(!snap_c.exists());
+
+        // Symlinked 64-hex scope entry under `blobs/` is skipped without touching its target
+        // or stalling reclamation for unrelated healthy repositories.
+        let ext_blob_scope = temporary.path().join("ext-blob-scope");
+        fs::create_dir_all(&ext_blob_scope).unwrap();
+        fs::write(ext_blob_scope.join("etag-ext"), b"keep-external-blob").unwrap();
+        let sym_scope = "4".repeat(64);
+        std::os::unix::fs::symlink(&ext_blob_scope, root.join("blobs").join(&sym_scope)).unwrap();
+        let scope_d = "5".repeat(64);
+        let blobs_d = root.join("blobs").join(&scope_d);
+        let blob_d = blobs_d.join("etag-d");
+        let snap_d = root
+            .join("repos")
+            .join(&scope_d)
+            .join("models--o--delta/snapshots/commit-d/payload");
+        fs::create_dir_all(&blobs_d).unwrap();
+        fs::create_dir_all(snap_d.parent().unwrap()).unwrap();
+        fs::write(&blob_d, b"healthy-delta").unwrap();
+        fs::hard_link(&blob_d, &snap_d).unwrap();
+        let consumed_d =
+            reclaim_installed(&root, &scope_d, "models--o--delta", "commit-d").unwrap();
+        assert!(!consumed_d.deferred);
+        assert_eq!(consumed_d.complete_files, 1);
+        assert_eq!(consumed_d.snapshot_files, 1);
+        assert!(!blob_d.exists());
+        assert!(!snap_d.exists());
+        assert!(ext_blob_scope.join("etag-ext").is_file());
+        assert!(
+            fs::symlink_metadata(root.join("blobs").join(&sym_scope))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Symlinked `blobs/` container surfaces an explicit `InvalidInput` error without
+        // traversing or deleting external targets or snapshots.
+        let sym_blobs_parent = temporary.path().join("sym-blobs-cache");
+        let sym_blobs_root = super::root(&sym_blobs_parent);
+        let ext_blobs_dir = temporary.path().join("ext-blobs-dir");
+        fs::create_dir_all(&ext_blobs_dir).unwrap();
+        fs::write(ext_blobs_dir.join("keep"), b"external").unwrap();
+        fs::create_dir_all(sym_blobs_root.join("repos")).unwrap();
+        fs::write(sym_blobs_root.join("version"), VERSION).unwrap();
+        std::os::unix::fs::symlink(&ext_blobs_dir, sym_blobs_root.join("blobs")).unwrap();
+        let preserved_snap = sym_blobs_root
+            .join("repos")
+            .join(&scope_d)
+            .join("models--o--delta/snapshots/commit-sym/payload");
+        fs::create_dir_all(preserved_snap.parent().unwrap()).unwrap();
+        fs::write(&preserved_snap, b"keep-snap").unwrap();
+        let err = reclaim_installed(&sym_blobs_root, &scope_d, "models--o--delta", "commit-sym")
+            .expect_err("symlinked blobs container must return an explicit error");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("symlinked blobs container error must be io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(preserved_snap.is_file());
+        assert!(ext_blobs_dir.join("keep").is_file());
     }
 
     #[cfg(windows)]
