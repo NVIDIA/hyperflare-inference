@@ -65,6 +65,8 @@ pub(crate) struct Stats {
     resident_scale_bytes: AtomicU64,
     disk_reads: AtomicU64,
     disk_bytes: AtomicU64,
+    // Completion deadlines need successful reads before the lane flushes its submission metrics.
+    disk_progress: AtomicU64,
     disk_plan_ns: AtomicU64,
     disk_submit_ns: AtomicU64,
     disk_wait_ns: AtomicU64,
@@ -74,6 +76,16 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
+    pub(crate) fn disk_progress(&self) -> u64 {
+        self.disk_progress.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_disk_progress(&self, completed: u64) {
+        if completed != 0 {
+            self.disk_progress.fetch_add(completed, Ordering::Relaxed);
+        }
+    }
+
     fn record_gather(
         &self,
         count: u64,
@@ -3150,7 +3162,6 @@ impl Shared {
         }))
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn stats(&self) -> Arc<Stats> {
         self.stats.clone()
     }
@@ -3645,6 +3656,19 @@ impl Transfers {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+/// Replicated ranks share a reader. Partitioned ranks contribute independent counters.
+pub(crate) fn local_stats<'a>(
+    ranks: impl IntoIterator<Item = &'a ExecutionManifest>,
+) -> Vec<Arc<Stats>> {
+    let mut stores = Vec::new();
+    for binding in ranks.into_iter().filter_map(|rank| rank.engram.as_ref()) {
+        if !stores.iter().any(|s| Arc::ptr_eq(s, &binding.shared.stats)) {
+            stores.push(binding.shared.stats());
+        }
+    }
+    stores
 }
 
 pub(crate) fn consumes(kind: GraphKind) -> bool {

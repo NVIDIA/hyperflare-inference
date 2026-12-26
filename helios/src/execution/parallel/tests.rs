@@ -357,7 +357,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 15);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 16);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -772,9 +772,9 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let frame = |sequence| Pending {
         fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false,
         grammar_dma_rows: 0, grammar_masks_sent: true, uploads: Vec::new(),
-        dispatched: Instant::now(), committed: false, queued: sequence > 1,
+        progress: FrameProgress::new(Instant::now()), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
-        peer_output_digests: vec![Vec::new(); 3],
+        peer_results: (0..3).map(|_| PeerResult::default()).collect(),
     };
     let mut pending = VecDeque::new();
     assert!(window_available(&pending, false, &manifest));
@@ -1435,7 +1435,7 @@ fn encrypted_channel_nonblocking_fragmented_poll_max_packet_and_write_corrupted_
 
 mod coordinator_tests {
     use super::*;
-    use crate::execution::watchdog::WedgeReason;
+    use crate::execution::{GraphKind, watchdog::WedgeReason};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1454,6 +1454,7 @@ mod coordinator_tests {
             rx
         });
         ParallelCoordinator {
+            watchdog_state: Arc::new(WatchdogState::for_ranks([local.manifest()])),
             local,
             peers: peer_streams
                 .into_iter()
@@ -1467,7 +1468,6 @@ mod coordinator_tests {
             grammar_ready_count,
             #[cfg(unix)]
             last_activity: Instant::now(),
-            watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
             reset_pending: false,
             poison: None,
@@ -1503,6 +1503,7 @@ mod coordinator_tests {
         trace: Arc<FakeTrace>,
         on_submit: Option<SubmitHook>,
         on_complete: Option<CompleteHook>,
+        on_idle_poll: Option<Box<dyn FnMut() + Send>>,
         on_close: Option<CloseHook>,
         on_migrate: Option<MigrateHook>,
         async_migration_release: Option<Arc<AtomicBool>>,
@@ -1528,6 +1529,7 @@ mod coordinator_tests {
                     trace: Arc::clone(&trace),
                     on_submit: None,
                     on_complete: None,
+                    on_idle_poll: None,
                     on_close: None,
                     on_migrate: None,
                     async_migration_release: None,
@@ -1694,6 +1696,9 @@ mod coordinator_tests {
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             let Some(&(fence, graph, _)) = self.in_flight.front() else {
+                if let Some(hook) = &mut self.on_idle_poll {
+                    hook();
+                }
                 return Ok(None);
             };
             if self.release_fence.load(Ordering::Acquire) < fence.0 {
@@ -1924,6 +1929,447 @@ mod coordinator_tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn exercise_disk_deadline(source: Option<usize>, complete: bool, tail: Option<GraphKind>) {
+        use crate::engram::{Binding, Index, Shared};
+
+        let timeout = Duration::from_millis(800);
+        let release = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let engine = || {
+            let mut manifest = crate::execution::tests::manifest();
+            manifest.graphs[0].kind = GraphKind::Prefill;
+            if let Some(kind) = tail {
+                let mut graph = manifest.graphs[0].clone();
+                graph.kind = kind;
+                graph.name = format!("{kind:?}");
+                manifest.graphs.push(graph);
+            }
+            let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+            let stats = shared.stats();
+            manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+            let (mut rank, _) = FakeParallelEngine::new(manifest, release.clone());
+            let barrier = barrier.clone();
+            rank.on_submit = Some(Box::new(move |_, _| {
+                barrier.wait();
+                Ok(())
+            }));
+            (rank, stats)
+        };
+        let (local, root_stats) = engine();
+        let (peer, peer_stats) = engine();
+        let stats = [root_stats, peer_stats];
+        let peer_watchdog = Arc::new(WatchdogState::for_ranks([peer.manifest()]));
+        #[cfg(feature = "runtime-core")]
+        let (root_stream, peer_stream) = encrypted_test_pair([0x53; 32]);
+        #[cfg(not(feature = "runtime-core"))]
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        // Give rank zero sole ownership of the error in the expiry cases.
+        let peer_timeout = if complete { timeout } else { timeout * 2 };
+        let mut coord = test_coordinator(local, [root_stream]);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        peer_watchdog.graph_clock.set(clock.clone()).unwrap();
+        coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+        let handle = spawn_peer(peer, peer_stream, peer_watchdog.clone(), peer_timeout);
+        coord.timeout = timeout;
+        let limit = Instant::now() + Duration::from_secs(10);
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        while !coord.pending[0].committed {
+            assert!(Instant::now() < limit, "peer did not commit");
+            assert!(coord.poll().unwrap().is_none());
+            std::thread::yield_now();
+        }
+        if tail.is_some() {
+            let graph = coord.local.manifest.graphs.len() - 1;
+            assert_eq!(coord.submit_step(graph, &[], false, false).unwrap(), Some(Fence(2)));
+            while !coord.pending[1].committed {
+                assert!(Instant::now() < limit, "tail did not commit");
+                assert!(coord.poll().unwrap().is_none());
+                std::thread::yield_now();
+            }
+        }
+        let activity = |wd: &WatchdogState| wd.activity.0.load(Ordering::Acquire);
+        let tick = timeout / 4;
+        let end = if complete { 6 } else if source.is_some() { 20 } else { 4 };
+        for _ in 1..end {
+            let root_before = activity(&coord.watchdog_state);
+            let peer_before = activity(&peer_watchdog);
+            *clock.lock().unwrap() += tick;
+            let Some(rank) = source else {
+                assert!(coord.poll().unwrap().is_none());
+                continue;
+            };
+            stats[rank].record_disk_progress(1);
+            loop {
+                assert!(coord.poll().unwrap().is_none());
+                if activity(&coord.watchdog_state) > root_before && activity(&peer_watchdog) > peer_before {
+                    break;
+                }
+                assert!(Instant::now() < limit, "disk progress did not reach both ranks");
+                std::thread::yield_now();
+            }
+        }
+        *clock.lock().unwrap() += tick;
+        if complete {
+            let reports = coord.pending[0].peer_results[0].progress_sequence;
+            if source == Some(1) {
+                assert_eq!(stats[0].disk_progress(), 0);
+                assert_eq!(reports, 5);
+            } else {
+                assert_eq!(reports, 0, "rank zero progress must not echo");
+            }
+            release.store(1, Ordering::Release);
+            let frame = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+            assert_eq!(frame.fence, Fence(1));
+            assert_eq!(frame.timing.wall_ns, (tick * 6).as_nanos() as u64);
+            if tail.is_some() {
+                *clock.lock().unwrap() += tick * 2;
+                assert!(coord.poll().unwrap().is_none());
+                release.store(2, Ordering::Release);
+                let frame = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+                assert_eq!(frame.fence, Fence(2));
+                assert_eq!(frame.timing.wall_ns, (tick * 8).as_nanos() as u64);
+            }
+        } else {
+            let error = coord.poll().unwrap_err().to_string();
+            assert!(error.contains("tensor-parallel graph completion deadline expired"), "{error}");
+            assert!(error.contains("ranks_pending=[0, 1]"), "{error}");
+            assert!(coord.poll().is_err());
+        }
+        let shutdown = coord.close();
+        let peer_shutdown = handle.join().unwrap();
+        for shutdown in [shutdown, peer_shutdown] {
+            assert_eq!(shutdown.drained, complete, "{shutdown:?}");
+            assert_eq!(shutdown.error.is_none(), complete, "{shutdown:?}");
+        }
+    }
+
+    #[test]
+    fn rank_zero_disk_progress_keeps_the_peer_waiting_for_completion() {
+        exercise_disk_deadline(Some(0), true, None);
+    }
+
+    #[test]
+    fn socket_disk_progress_keeps_queued_graphs_alive_until_promotion() {
+        for kind in [GraphKind::Init, GraphKind::Decode] {
+            exercise_disk_deadline(Some(1), true, Some(kind));
+        }
+    }
+
+    #[test]
+    fn withheld_commit_expires_one_timeout_after_a_disk_renewed_head_completes() {
+        exercise_withheld_commit(false);
+    }
+
+    #[test]
+    fn undrained_migration_bounds_the_ready_wait_from_failure_not_head_completion() {
+        exercise_withheld_commit(true);
+    }
+
+    fn exercise_withheld_commit(undrained: bool) {
+        use crate::cache::PageId;
+        use crate::engram::{Binding, Index, Shared};
+
+        let mut manifest = crate::execution::tests::manifest();
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let watchdog = Arc::new(WatchdogState::for_ranks([&manifest]));
+        watchdog.graph_clock.set(clock.clone()).unwrap();
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut peer, trace) = FakeParallelEngine::new(manifest.clone(), release.clone());
+        if undrained {
+            peer.async_migration_release = Some(Arc::new(AtomicBool::new(true)));
+            peer.on_migration_complete = Some(Box::new(|| {
+                Ok(KvMigrationOutcome::err(invalid("undrained peer copy fault"), false))
+            }));
+        }
+
+        // Finish the head after the failure so restarting a latched wait at completion
+        // would overshoot the deadline. Step across the bound only on idle executor polls.
+        let tick = TIMEOUT / 3;
+        let failure_at = start + tick * 5;
+        let completed_at = failure_at + tick;
+        let expires = if undrained { failure_at } else { completed_at } + TIMEOUT;
+        let completion_clock = clock.clone();
+        let layout = manifest.clone();
+        peer.on_complete = Some(Box::new(move |fence, graph| {
+            *completion_clock.lock().unwrap() = completed_at;
+            Ok(ok_completion(&layout, fence, graph))
+        }));
+        let idle_clock = clock.clone();
+        let margin = Duration::from_millis(1);
+        let mut checks = [expires - margin, expires + margin].into_iter();
+        peer.on_idle_poll = Some(Box::new(move || {
+            let mut now = idle_clock.lock().unwrap();
+            if *now >= completed_at {
+                *now = checks.next().expect("peer polled past the commit deadline");
+            }
+        }));
+
+        let (root, socket) = crate::execution::rank_stream::test_pair().unwrap();
+        let handle = spawn_peer(peer, socket, watchdog, TIMEOUT);
+        let mut channel = Channel::new(root).unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        let mut prepare_buf = Vec::new();
+        for fence in [Fence(1), Fence(2)] {
+            prepare_with_grammar_into(&mut prepare_buf, &manifest, fence, 0, false, false, 0, &[], |tag, bytes| {
+                channel.send(tag, bytes)
+            }).unwrap();
+            assert_eq!(channel.receive_until(READY, limit).unwrap(), identity(fence, 0));
+            if fence == Fence(1) {
+                channel.send(COMMIT, &identity(fence, 0)).unwrap();
+            }
+        }
+        for sequence in 1..=5 {
+            *clock.lock().unwrap() += tick;
+            stats.record_disk_progress(1);
+            let packet = channel.receive_until(DISK_PROGRESS, limit).unwrap();
+            assert_eq!(read_progress(&packet).unwrap(), (Fence(1), 0, sequence));
+        }
+        if undrained {
+            let payload = encode_kv_migration_request(&[(PageId(1), PageId(17))], OffloadPriority::Urgent, Fence(0));
+            channel.send(MIGRATE_KV, &payload).unwrap();
+            let reply = channel.receive_until(MIGRATED_KV, limit).unwrap();
+            assert!(!decode_kv_migration_outcome(1, &reply).unwrap().drained);
+        }
+        release.store(1, Ordering::Release);
+        let complete = channel.receive_until(COMPLETE, limit).unwrap();
+        assert_eq!(read_identity(&complete[..16]).unwrap(), (Fence(1), 0));
+        let error = channel.wait_until(Some(limit)).unwrap_err();
+        let expected = if undrained {
+            "undrained peer copy fault"
+        } else {
+            "rank commit deadline expired after preparation"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!handle.join().unwrap().drained);
+        assert_eq!(*clock.lock().unwrap(), expires + margin);
+        assert_eq!(*trace.submitted.lock().unwrap(), [Fence(1)]);
+    }
+
+    #[test]
+    fn disk_reports_coalesce_batches_without_repeating_a_sample() {
+        let start = Instant::now();
+        let mut progress = FrameProgress::new(start);
+        progress.sources.record_peer(63);
+        assert_eq!(progress.report(start + Duration::from_millis(999), TIMEOUT), None);
+        progress.sources.record_peer(63);
+        assert_eq!(progress.report(start + Duration::from_secs(1), TIMEOUT), Some((ProgressSources::Peer(63), 1)));
+        assert_eq!(progress.report(start + Duration::from_secs(2), TIMEOUT), None);
+        progress.sources.record_peer(63);
+        progress.sources.record_peer(64);
+        assert_eq!(progress.report(start + Duration::from_secs(3), TIMEOUT), Some((ProgressSources::Multiple, 2)));
+        progress.sources.record_peer(64);
+        progress.sources.record_local();
+        assert_eq!(progress.report(start + Duration::from_secs(4), TIMEOUT), Some((ProgressSources::Multiple, 3)));
+    }
+
+    #[test]
+    fn peer_disk_progress_extends_a_warm_rank_zero() {
+        exercise_disk_deadline(Some(1), true, None);
+    }
+
+    #[test]
+    fn disk_progress_requires_a_committed_frame_and_a_fresh_sequence() {
+        let packet = progress_packet(Fence(1), 0, 1);
+        assert!(read_progress(&packet[..23]).is_err());
+        assert!(read_progress(&[packet.as_slice(), &[0]].concat()).is_err());
+        assert!(read_progress(&progress_packet(Fence(1), 0, 0)).is_err());
+        let manifest = crate::execution::tests::manifest();
+        for preparing in [false, true] {
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::default());
+            let (root, peer) = crate::execution::rank_stream::test_pair().unwrap();
+            let mut coord = test_coordinator(local, [root]);
+            let mut channel = Channel::new(peer).unwrap();
+            if preparing {
+                assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            }
+            let before = coord.watchdog_state.activity.0.load(Ordering::Acquire);
+            channel.send(DISK_PROGRESS, &packet).unwrap();
+            let error = poll_until(&mut coord, Duration::from_secs(2)).unwrap_err();
+            assert!(error.to_string().contains("unexpected rank disk progress"));
+            assert_eq!(coord.watchdog_state.activity.0.load(Ordering::Acquire), before);
+            drop(channel);
+            assert!(!coord.close().drained);
+        }
+
+        let (mut engine, _) = FakeParallelEngine::new(manifest, Arc::default());
+        engine.next_fence = 2;
+        let watchdog = WatchdogState::new();
+        let mut started = VecDeque::from([PeerFrame::new(Fence(1), 0, engine.manifest(), &watchdog)]);
+        let (root, peer) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut tx = Channel::new(root).unwrap();
+        let mut rx = Channel::new(peer).unwrap();
+        let mut report = |frames: &mut VecDeque<PeerFrame>, packet: &[u8]| {
+            tx.send(DISK_PROGRESS, packet).unwrap();
+            peer_command(&mut rx, false, &engine, frames, &watchdog, TIMEOUT)
+        };
+        assert!(report(&mut started, &progress_packet(Fence(1), 1, 1)).is_err());
+        assert!(report(&mut started, &progress_packet(Fence(2), 0, 1)).is_err());
+        assert!(report(&mut started, &packet).unwrap().is_none());
+        assert!(report(&mut started, &packet).is_err());
+        let late = watchdog.graph_now() + TIMEOUT;
+        watchdog.graph_clock.set(Arc::new(Mutex::new(late))).unwrap();
+        let fresh = progress_packet(Fence(1), 0, 2);
+        assert!(report(&mut started, &fresh).unwrap().is_none());
+        assert_eq!(started[0].coordinator_sequence, 1);
+        assert!(started[0].progress.deadline.expired(late, TIMEOUT));
+        started[0].progress.deadline.arm(GraphKind::Init, &watchdog);
+        assert!(report(&mut started, &fresh).is_err());
+        started.clear();
+        assert!(report(&mut started, &progress_packet(Fence(1), 0, 2)).unwrap().is_none());
+        assert_eq!(watchdog.activity.0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn waiting_for_ready_does_not_renew_or_relay_disk_reads() {
+        use crate::engram::{Binding, Index, Shared};
+
+        let mut manifest = crate::execution::tests::manifest();
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let (local, _) = FakeParallelEngine::new(manifest, Arc::default());
+        let (root, peer) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut coord = test_coordinator(local, [root]);
+        let mut channel = Channel::new(peer).unwrap();
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(channel.wait(false).unwrap().0, PREPARE);
+        channel.nonblocking(true).unwrap();
+        *clock.lock().unwrap() += coord.timeout / 2;
+        stats.record_disk_progress(1);
+        assert!(coord.poll().unwrap().is_none());
+        assert!(channel.poll().unwrap().is_none());
+        *clock.lock().unwrap() += coord.timeout / 2;
+        let error = coord.poll().unwrap_err().to_string();
+        assert!(error.contains("graph completion deadline expired") && error.contains("committed=false"), "{error}");
+        drop(channel);
+        assert!(!coord.close().drained);
+    }
+
+    #[test]
+    fn socket_graph_without_disk_progress_expires_at_stall_limit() {
+        exercise_disk_deadline(None, false, None);
+    }
+
+    #[test]
+    fn continuous_peer_disk_progress_cannot_extend_the_dispatch_ceiling() {
+        exercise_disk_deadline(Some(1), false, None);
+    }
+
+    #[test]
+    fn late_disk_progress_preserves_the_completion_deadline_error() {
+        let (local, _) = FakeParallelEngine::new(crate::execution::tests::manifest(), Arc::default());
+        let (root, peer) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut coord = test_coordinator(local, [root]);
+        let mut channel = Channel::new(peer).unwrap();
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+        coord.timeout = Duration::from_millis(100);
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        channel.send(READY, &identity(Fence(1), 0)).unwrap();
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !coord.pending[0].committed {
+            assert!(Instant::now() < limit);
+            assert!(coord.poll().unwrap().is_none());
+        }
+        for sequence in 1..10 {
+            *clock.lock().unwrap() += Duration::from_millis(50);
+            channel.send(DISK_PROGRESS, &progress_packet(Fence(1), 0, sequence)).unwrap();
+            while coord.pending[0].peer_results[0].progress_sequence < sequence {
+                assert!(Instant::now() < limit);
+                assert!(coord.poll().unwrap().is_none());
+            }
+        }
+        // READY on the same stream proves the late report was consumed before the expiry check.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        *clock.lock().unwrap() = start + Duration::from_millis(510);
+        let before = coord.watchdog_state.activity.0.load(Ordering::Acquire);
+        channel.send(DISK_PROGRESS, &progress_packet(Fence(1), 0, 10)).unwrap();
+        channel.send(READY, &identity(Fence(2), 0)).unwrap();
+        while !coord.pending[1].ready[0] {
+            assert!(Instant::now() < limit);
+            coord.poll_peer_channels().unwrap();
+        }
+        assert_eq!(coord.watchdog_state.activity.0.load(Ordering::Acquire), before + 1);
+        assert_eq!(coord.pending[0].peer_results[0].progress_sequence, 9);
+        let error = coord.poll().unwrap_err().to_string();
+        assert!(error.contains("tensor-parallel graph completion deadline expired"), "{error}");
+        assert!(error.contains("elapsed_ms=510") && error.contains("stall_ms=60"), "{error}");
+        assert!(!coord.pending[1].committed, "an expired head must stop a ready tail");
+        drop(channel);
+        assert!(!coord.close().drained);
+    }
+
+    #[test]
+    fn peer_drain_polls_before_applying_the_untracked_frame_deadline() {
+        let (mut peer, _) = FakeParallelEngine::new(crate::execution::tests::manifest(), Arc::default());
+        peer.in_flight.push_back((Fence(1), 0, false));
+        let (root, socket) = crate::execution::rank_stream::test_pair().unwrap();
+        drop(root);
+        let mut channel = Channel::new(socket).unwrap();
+        let mut drain = |peer: &mut FakeParallelEngine| drain_peer_outstanding_frames(
+            peer,
+            &mut channel,
+            &mut crate::offload::PeerGraphLeases::default(),
+            &mut VecDeque::new(),
+            &mut Vec::new(),
+            &mut PeerGrammarScratch::default(),
+            &Arc::new(WatchdogState::new()),
+            Duration::ZERO,
+        );
+        assert!(drain(&mut peer).unwrap_err().to_string().contains("deadline expired during drain"));
+        peer.release_fence.store(1, Ordering::Release);
+        drain(&mut peer).unwrap();
+        assert_eq!(peer.outstanding(), 0);
+    }
+
+    #[test]
+    fn peer_graph_drain_preserves_the_dispatch_ceiling() {
+        use crate::engram::{Binding, Index, Shared};
+
+        let mut manifest = crate::execution::tests::manifest();
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let wd = Arc::new(WatchdogState::for_ranks([&manifest]));
+        let (mut peer, _) = FakeParallelEngine::new(manifest, Arc::default());
+        peer.in_flight.push_back((Fence(1), 0, false));
+        let mut frame = PeerFrame::new(Fence(1), 0, peer.manifest(), &wd);
+        let timeout = Duration::from_millis(100);
+        let ceiling = frame.progress.deadline.dispatched + timeout * 5;
+        wd.graph_clock.set(Arc::new(Mutex::new(ceiling))).unwrap();
+        for step in 1..10 {
+            let now = frame.progress.deadline.dispatched + timeout * step / 2;
+            stats.record_disk_progress(1);
+            frame.progress.observe_local(now, timeout, &wd);
+        }
+        let before = wd.activity.0.load(Ordering::Acquire);
+        assert!(before > 0);
+        stats.record_disk_progress(1);
+        let (root, socket) = crate::execution::rank_stream::test_pair().unwrap();
+        drop(root);
+        let mut channel = Channel::new(socket).unwrap();
+        let result = drain_peer_outstanding_frames(
+            &mut peer,
+            &mut channel,
+            &mut crate::offload::PeerGraphLeases::default(),
+            &mut VecDeque::from([frame]),
+            &mut Vec::new(),
+            &mut PeerGrammarScratch::default(),
+            &wd,
+            timeout,
+        );
+        assert!(result.unwrap_err().to_string().contains("deadline expired during drain"));
+        assert_eq!(wd.activity.0.load(Ordering::Acquire), before);
+        assert_eq!(peer.outstanding(), 1);
     }
 
     #[cfg(feature = "runtime-core")]
@@ -5713,7 +6159,7 @@ mod handoff_perf_tests {
             bytes: &step_bytes,
         }];
 
-        // Frame 1: constrained (`dma_rows = 2`) — peer receives COMMIT before rank-0 local launch
+        // Frame 1: constrained (`dma_rows = 2`). The peer receives COMMIT before rank-0 local launch
         // (enforced by the blocking Barrier) and then receives replicated GRAMMAR_MASKS.
         coord_controller.stage_step_hint(1, 2);
         assert_eq!(coord.submit(0, &uploads, false).unwrap(), Some(Fence(1)));
@@ -5729,7 +6175,7 @@ mod handoff_perf_tests {
         };
         assert_eq!(done1.fence, Fence(1));
 
-        // Frame 2: unconstrained (`dma_rows = 0`) — skips GRAMMAR_MASKS replication entirely.
+        // Frame 2: unconstrained (`dma_rows = 0`). The peer skips GRAMMAR_MASKS replication.
         coord_controller.stage_step_hint(2, 0);
         assert_eq!(coord.submit(0, &uploads, false).unwrap(), Some(Fence(2)));
         let done2 = loop {
@@ -5955,10 +6401,10 @@ mod handoff_perf_tests {
             assert_eq!(tag, COMPLETE);
         });
         let mut leases = crate::offload::PeerGraphLeases::default();
-        let mut started = VecDeque::from([Instant::now()]);
+        let wd = Arc::new(WatchdogState::new());
+        let mut started = VecDeque::from([PeerFrame::new(Fence(1), 0, engine.manifest(), &wd)]);
         let mut comp_buf = Vec::new();
         let mut grammar_scratch = PeerGrammarScratch::default();
-        let wd = Arc::new(WatchdogState::new());
         drain_peer_outstanding_frames(
             &mut engine,
             &mut peer_ch,
@@ -5986,7 +6432,7 @@ mod handoff_perf_tests {
             released: Arc::new(AtomicBool::new(false)),
             delivered: Arc::new(Mutex::new(Vec::new())),
         };
-        let mut started2 = VecDeque::from([Instant::now()]);
+        let mut started2 = VecDeque::from([PeerFrame::new(Fence(2), 0, engine2.manifest(), &wd)]);
         let _ = drain_peer_outstanding_frames(
             &mut engine2,
             &mut peer_ch,
@@ -5999,6 +6445,45 @@ mod handoff_perf_tests {
         );
         // Peer controller was cancelled when channel EOF was observed.
         assert!(peer_controller.is_cancelled());
+    }
+
+    #[test]
+    fn frame_progress_promote_clears_pre_promotion_sources_and_preserves_sequence() {
+        let shared = crate::engram::Shared::layout_fixture(crate::engram::Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.engram = Some(crate::engram::Binding {
+            shared,
+            rank: 0,
+            events: vec![],
+        });
+        let wd = WatchdogState::for_ranks([&manifest]);
+        let start = Instant::now();
+        let timeout = Duration::from_millis(80);
+        let mut progress = FrameProgress::new(start);
+        progress.deadline.arm(crate::execution::GraphKind::Prefill, &wd);
+
+        // Emit one pre-promotion report (sequence = 1), then record stale peer sources.
+        progress.sources.record_peer(0);
+        assert_eq!(
+            progress.report(start + Duration::from_millis(15), timeout),
+            Some((ProgressSources::Peer(0), 1))
+        );
+        progress.sources.record_peer(1);
+
+        // Promotion clears pre-promotion sources and resets the throttle clock without resetting sequence.
+        let promoted_at = start + Duration::from_millis(200);
+        progress.promote(promoted_at, &wd);
+        assert_eq!(progress.report(promoted_at + Duration::from_millis(50), timeout), None);
+
+        // A fresh post-promotion disk read respects the new throttle interval and advances sequence to 2.
+        stats.record_disk_progress(1);
+        progress.observe_local(promoted_at + Duration::from_millis(5), timeout, &wd);
+        assert_eq!(progress.report(promoted_at + Duration::from_millis(5), timeout), None);
+        assert_eq!(
+            progress.report(promoted_at + Duration::from_millis(15), timeout),
+            Some((ProgressSources::Multiple, 2))
+        );
     }
 
 }
