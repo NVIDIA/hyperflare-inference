@@ -1985,6 +1985,298 @@ mod coordinator_tests {
     }
 
     #[test]
+    fn parallel_poll_ranks_harvests_completed_frame_past_timeout_and_refuses_expired_commit() {
+        let manifest = crate::execution::tests::manifest();
+
+        fn wait_peer_readable(coord: &ParallelCoordinator<FakeParallelEngine>) {
+            #[cfg(unix)]
+            assert!(
+                coord.peers[0]
+                    .channel
+                    .poll_readable_once(Duration::from_secs(5))
+                    .unwrap(),
+                "timed out waiting for peer control packet"
+            );
+            #[cfg(not(unix))]
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        fn backdate_pending(
+            coord: &mut ParallelCoordinator<FakeParallelEngine>,
+            indices: &[usize],
+        ) {
+            coord.timeout = Duration::from_millis(20);
+            if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
+                for &idx in indices {
+                    coord.pending[idx].dispatched = past;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(30));
+                let now = Instant::now();
+                for (idx, frame) in coord.pending.iter_mut().enumerate() {
+                    if !indices.contains(&idx) {
+                        frame.dispatched = now;
+                    }
+                }
+            }
+        }
+
+        // 1. Committed frame that already completed on both ranks during a host stall
+        //    must be harvested instead of poisoning with a completion deadline error.
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let commit_barrier = Arc::new(Barrier::new(2));
+            let (mut local, _local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b0 = Arc::clone(&commit_barrier);
+            local.on_submit = Some(Box::new(move |_fence, _graph| {
+                b0.wait();
+                Ok(())
+            }));
+            let (mut peer1, _peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b1 = Arc::clone(&commit_barrier);
+            peer1.on_submit = Some(Box::new(move |_fence, _graph| {
+                b1.wait();
+                Ok(())
+            }));
+            let peer_completed = Arc::new(AtomicBool::new(false));
+            let peer_completed_flag = Arc::clone(&peer_completed);
+            let peer_manifest = manifest.clone();
+            peer1.on_complete = Some(Box::new(move |fence, graph| {
+                peer_completed_flag.store(true, Ordering::Release);
+                Ok(ok_completion(&peer_manifest, fence, graph))
+            }));
+
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[0].committed {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Complete on both ranks, wait for peer COMPLETE to arrive on the root socket,
+            // then backdate `dispatched` past `coord.timeout`.
+            release.store(1, Ordering::Release);
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !peer_completed.load(Ordering::Acquire) {
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            wait_peer_readable(&coord);
+            backdate_pending(&mut coord, &[0]);
+
+            let completed = coord
+                .poll()
+                .expect("already-completed frame must be harvested after host pause")
+                .expect("completed frame must be returned");
+            assert_eq!(completed.fence, Fence(1));
+
+            coord.timeout = Duration::from_secs(5);
+            let shutdown = coord.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+            let peer_shutdown = peer_handle.join().unwrap();
+            assert!(
+                peer_shutdown.drained && peer_shutdown.error.is_none(),
+                "{peer_shutdown:?}"
+            );
+        }
+
+        // 2. Uncommitted frame whose deadline already elapsed must NOT be committed/launched,
+        //    even after peer READY arrives on the root socket.
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            wait_peer_readable(&coord);
+            backdate_pending(&mut coord, &[0]);
+            let err = coord
+                .poll()
+                .expect_err("expired uncommitted frame must return deadline error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("tensor-parallel graph completion deadline expired:"),
+                "unexpected error: {msg}"
+            );
+            assert!(
+                local_trace.submitted.lock().unwrap().is_empty(),
+                "expired uncommitted frame must not launch rank 0"
+            );
+            assert!(
+                peer1_trace.submitted.lock().unwrap().is_empty(),
+                "expired uncommitted frame must not commit peer"
+            );
+            assert!(
+                msg.contains("peers_ready=[1]"),
+                "expected peer READY to have arrived before expiry guard fired: {msg}"
+            );
+            coord.timeout = Duration::from_secs(5);
+            let _ = coord.close();
+            let _ = peer_handle.join().unwrap();
+        }
+
+        // 3. Pipelined [Fence(1)(committed, incomplete, expired), Fence(2)(uncommitted, ready, fresh)]
+        //    must NOT commit/launch Fence(2) right before poisoning on Fence(1).
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[0].committed {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            wait_peer_readable(&coord);
+            backdate_pending(&mut coord, &[0]);
+
+            let err = coord
+                .poll()
+                .expect_err("expired incomplete head frame must fail deadline check");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("tensor-parallel graph completion deadline expired:")
+                    && msg.contains("fence=1"),
+                "unexpected error: {msg}"
+            );
+            assert_eq!(
+                coord.pending[1].ready,
+                vec![true],
+                "expected peer READY for Fence(2) to be received before commit loop"
+            );
+            assert_eq!(
+                *local_trace.submitted.lock().unwrap(),
+                vec![Fence(1)],
+                "rank 0 must not launch Fence(2) behind expired incomplete Fence(1)"
+            );
+            assert_eq!(
+                *peer1_trace.submitted.lock().unwrap(),
+                vec![Fence(1)],
+                "peer must not receive COMMIT for Fence(2) behind expired incomplete Fence(1)"
+            );
+
+            coord.timeout = Duration::from_secs(5);
+            release.store(1, Ordering::Release);
+            let _ = coord.close();
+            let _ = peer_handle.join().unwrap();
+        }
+
+        // 4. Pipelined [Fence(1)(committed, complete, expired), Fence(2)(uncommitted, ready, expired)]
+        //    must harvest completed Fence(1) without committing/launching expired Fence(2), then
+        //    fail Fence(2) on the next poll with peers_ready=[1].
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (mut peer1, peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let peer_completed = Arc::new(AtomicBool::new(false));
+            let peer_completed_flag = Arc::clone(&peer_completed);
+            let peer_manifest = manifest.clone();
+            peer1.on_complete = Some(Box::new(move |fence, graph| {
+                peer_completed_flag.store(true, Ordering::Release);
+                Ok(ok_completion(&peer_manifest, fence, graph))
+            }));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[0].committed {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            // Drain READY(Fence(2)) into coord.pending[1].ready without committing,
+            // then release Fence(1) so COMPLETE(Fence(1)) is the only packet arriving next.
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[1].ready[0] {
+                coord.poll_peer_channels().unwrap();
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.store(1, Ordering::Release);
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !peer_completed.load(Ordering::Acquire) {
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            wait_peer_readable(&coord);
+            backdate_pending(&mut coord, &[0, 1]);
+
+            let completed = coord
+                .poll()
+                .expect("completed Fence(1) must be harvested")
+                .expect("Fence(1) completion must be returned");
+            assert_eq!(completed.fence, Fence(1));
+            assert_eq!(
+                *local_trace.submitted.lock().unwrap(),
+                vec![Fence(1)],
+                "expired Fence(2) must not launch rank 0 while harvesting Fence(1)"
+            );
+            assert_eq!(
+                *peer1_trace.submitted.lock().unwrap(),
+                vec![Fence(1)],
+                "expired Fence(2) must not commit peer while harvesting Fence(1)"
+            );
+
+            let err = coord
+                .poll()
+                .expect_err("expired uncommitted Fence(2) must fail deadline check");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("tensor-parallel graph completion deadline expired:")
+                    && msg.contains("fence=2")
+                    && msg.contains("peers_ready=[1]"),
+                "unexpected error: {msg}"
+            );
+            assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+            assert_eq!(*peer1_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+
+            coord.timeout = Duration::from_secs(5);
+            let _ = coord.close();
+            let _ = peer_handle.join().unwrap();
+        }
+    }
+
+    #[test]
     fn parallel_coordinator_and_serve_rank_pipeline_with_blocking_cross_rank_barrier() {
         let manifest = crate::execution::tests::manifest();
         let release = Arc::new(AtomicU64::new(0));

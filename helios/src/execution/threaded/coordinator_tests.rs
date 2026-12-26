@@ -139,6 +139,7 @@ struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
     poll_completions_sent: AtomicUsize,
+    completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
 }
@@ -149,6 +150,7 @@ impl EngineTrace {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
+            completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
         })
@@ -418,6 +420,12 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        // `rank_loop` invokes `poll_rank_migration` strictly after `send(Reply::Complete)` returns,
+        // so publishing `poll_completions_sent` here establishes a post-send happens-before edge.
+        self.trace.completions_sent.store(
+            self.trace.poll_completions_sent.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         if let Some(gate) = &self.async_migrate_gate
             && self.pending_async_migrate.is_some()
             && gate.load(Ordering::Acquire)
@@ -2251,5 +2259,66 @@ fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_rank
     for trace in [&local_trace, &peer1_trace, &peer2_trace] {
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn poll_ranks_harvests_already_completed_frames_after_host_pause_past_timeout() {
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let commit_barrier = Arc::new(TimedBarrier::new(2));
+
+    let (mut local, _local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b0 = Arc::clone(&commit_barrier);
+    local.on_submit = Some(Box::new(move |_, fence, _, _| {
+        b0.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+    let (mut peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b1 = Arc::clone(&commit_barrier);
+    peer1.on_submit = Some(Box::new(move |_, fence, _, _| {
+        b1.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+
+    // Complete both frames on rank 0 and peer 1 and wait until the peer thread has
+    // returned from `send(Reply::Complete)` for both before simulating a host pause.
+    release.store(2, Ordering::Release);
+    let wait_start = Instant::now();
+    while peer1_trace.completions_sent.load(Ordering::Acquire) < 2 {
+        assert!(
+            wait_start.elapsed() < TEST_TIMEOUT,
+            "peer did not publish both Reply::Complete messages"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    coord.timeout = Duration::from_millis(20);
+    if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
+        for frame in &mut coord.pending {
+            frame.dispatched = past;
+        }
+    } else {
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // Both already-completed frames must be harvested instead of triggering a false deadline error.
+    let first = coord
+        .poll()
+        .expect("already-completed front frame must not time out")
+        .expect("front frame completion must be returned");
+    assert_eq!(first.fence, Fence(1));
+    let second = coord
+        .poll()
+        .expect("second already-completed frame must not time out")
+        .expect("second frame completion must be returned");
+    assert_eq!(second.fence, Fence(2));
+    assert_eq!(coord.outstanding(), 0);
+
+    coord.timeout = TEST_TIMEOUT;
     assert!(coord.close().drained);
 }

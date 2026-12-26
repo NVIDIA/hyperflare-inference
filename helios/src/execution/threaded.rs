@@ -908,6 +908,9 @@ impl protocol::PendingFrame for InFlightFrame {
     fn committed(&self) -> bool {
         true
     }
+    fn dispatched(&self) -> Instant {
+        self.dispatched
+    }
     fn ready(&self) -> &[bool] {
         &[]
     }
@@ -1787,22 +1790,16 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
-        }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         self.drain_peer_replies()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            protocol::check_completion_deadline(
+                &self.pending,
+                self.local.manifest(),
+                self.timeout,
+            )?;
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();
