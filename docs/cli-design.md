@@ -748,6 +748,7 @@ below; additional optional keys are accepted when added manually:
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 | `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
+| `[doctor]` | *(omitted)* | `disable_pcie_relaxed_ordering_warning` (boolean, default `false`; `deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
@@ -755,8 +756,8 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
 `audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
-and `[updates]`, ignoring unused keys
-everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
+`[updates]`, and `[doctor]`, ignoring unused keys everywhere except
+`[prefix_cache]`, `[roce]`, `[updates]`, and `[doctor]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
 `[memory]`, `[defaults] embedding_table_storage`, and the advisory
@@ -774,6 +775,14 @@ when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds, and any declared
 reasoning-effort vocabulary with its served default, come from core metadata
 (only `[server] thinking_token_budget` is configurable).
+
+To suppress only the `flare doctor` warning on a host where PCIe Relaxed
+Ordering is enabled intentionally, add this table to `config.toml`:
+
+```toml
+[doctor]
+disable_pcie_relaxed_ordering_warning = true
+```
 
 ### 3.4 Configuration boundaries
 
@@ -902,14 +911,32 @@ Checks Linux TP readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
-  `/proc/driver/nvidia/params` (`EnablePCIERelaxedOrderingMode: 1`,
-  `EnableResizableBar: 1`, `RegistryDwords` with `ForceP2P=0x11`,
-  `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`, `GrdmaPciTopoCheckOverride=1`);
+  `/proc/driver/nvidia/params` (`EnableResizableBar: 1`, `RegistryDwords` with
+  `ForceP2P=0x11`, `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`,
+  `GrdmaPciTopoCheckOverride=1`);
   IOMMU `off` or `identity` (`/sys/bus/pci/devices/<bdf>/iommu_group/type`,
   fallback kernel cmdline); and PCIe ACS (`0x000d`: `ReqRedir`, `CmpltRedir`,
   `UpstreamFwd`, `EgressCtrl` disabled on bridges from selected GPUs' lowest
   common ancestor downward; reading `/sys/bus/pci/devices/<bdf>/config` needs
   `CAP_SYS_ADMIN`, else `unverified` suggesting `sudo flare doctor`).
+- **Optional PCIe Relaxed Ordering.** When the NVIDIA parameters are readable,
+  `EnablePCIERelaxedOrderingMode` set to `1` can cause stale GPU-to-host reads
+  on some platforms. `flare doctor` warns and recommends setting it to `0`
+  and reloading the driver or rebooting. If enabled intentionally, set
+  `disable_pcie_relaxed_ordering_warning = true` under `[doctor]` in `config.toml`
+  (default `false`). This suppresses only the warning, not the observation.
+  `flare run` excludes the check from preflight failures and error messages;
+  it does not load NVML for this warning.
+
+  In `--json`, the `checks` entry with `id` `nvidia.enable_pcie_relaxed_ordering_mode`
+  has `expected: null` and `actual` equal to the observed string (for example,
+  `"1"`, `"0x1"`, or `"0"`), or `null` if the key is absent. A decimal or
+  hexadecimal value of 1 yields `status: "warn"` and a `remediation` string
+  unless suppressed. Otherwise, including 0, absence, and suppression, the
+  status is `"not_applicable"` and `remediation` is `null`. `detail` identifies
+  an absent key or a suppressed warning. With all required checks passing and
+  no other warnings, the human summary is `WARN` for the warning and `PASS`
+  otherwise. Both cases keep `ok` and `all_verified` true and exit 0.
 - **Linux GB10 / RTX Spark N1X ConnectX-7** (independent of `--gpus`;
   `not_applicable` without PF `15b3:1021`): checks driver, active links,
   RoCEv2 GIDs, IPv4 prefixes, and MTUs (warns on missing driver/link/GID,
