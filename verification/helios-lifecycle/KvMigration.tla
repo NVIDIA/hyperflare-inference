@@ -6,6 +6,7 @@ VARIABLE state
 Pages == 0..4
 DevicePages == {0, 1}
 HostPages == {2, 3, 4}
+ColdHostPage == 2
 AliasedPage == 4
 
 Bits(mask) == {p \in Pages : (mask \div (2 ^ p)) % 2 = 1}
@@ -16,9 +17,11 @@ Mask(ids) == (IF 0 \in ids THEN 1 ELSE 0)
            + (IF 4 \in ids THEN 16 ELSE 0)
 MinOf(S) == CHOOSE x \in S : \A y \in S : x <= y
 
-\* Initial state: one ready checkpoint owns device page 0 and snapshot 0
-\* (aliased onto host page 4, which removes page 4 from free_pages while held).
-\* Pages {1, 2, 3} are in free_pages (bitmask 14).
+\* Initial state: a colder host-tier checkpoint owns host page 2 (and snapshot 0
+\* aliased onto host page 4), while a warmer ready checkpoint owns device page 0
+\* (and snapshot 1 also aliased onto host page 4, keeping page 4 out of free_pages
+\* even after the colder host checkpoint is evicted). Pages {1, 3} are in
+\* free_pages (bitmask 10).
 Initial == [
     done |-> 0,
     lastUse |-> 0,
@@ -28,9 +31,12 @@ Initial == [
     migDir |-> 0,
     migSrc |-> 0,
     migDst |-> 0,
-    freeMask |-> 14,
+    freeMask |-> 10,
     leakedMask |-> 0,
-    badCommit |-> FALSE
+    badCommit |-> FALSE,
+    coldAlive |-> 1,
+    coldPinned |-> 0,
+    coldLastUse |-> 0
 ]
 Init == state = Initial
 
@@ -51,6 +57,29 @@ BeginDemote(before, after) ==
               !.migDst = dst,
               !.cpPins = @ + 1,
               !.freeMask = Mask(Bits(before.freeMask) \ {dst}),
+              !.badCommit = @ \/ unquiescent]
+
+BeginDemoteEvictingColdHost(before, after) ==
+    /\ before.migDir = 0
+    /\ before.cpPins = 0
+    /\ before.lastUse <= before.done
+    /\ before.cpPage \in DevicePages
+    /\ UnaliasedHostFree(before) = {}
+    /\ before.coldAlive = 1
+    /\ before.coldPinned = 0
+    /\ before.coldLastUse <= before.done
+    /\ LET unquiescent == before.lastUse > before.done
+                          \/ before.cpPins # 0
+                          \/ before.coldPinned # 0
+                          \/ before.coldLastUse > before.done
+       IN after = [before EXCEPT
+              !.migDir = 1,
+              !.migSrc = before.cpPage,
+              !.migDst = ColdHostPage,
+              !.cpPins = @ + 1,
+              !.coldAlive = 0,
+              !.coldPinned = 0,
+              !.coldLastUse = 0,
               !.badCommit = @ \/ unquiescent]
 
 CommitDemote(before, after) ==
@@ -138,12 +167,29 @@ UnpinReader(before, after) ==
     /\ before.readerPin = 1
     /\ after = [before EXCEPT !.readerPin = 0, !.cpPins = @ - 1]
 
+PinColdHost(before, after) ==
+    /\ before.coldAlive = 1
+    /\ before.coldPinned = 0
+    /\ after = [before EXCEPT !.coldPinned = 1]
+
+UseColdHost(before, after, fence) ==
+    /\ before.coldAlive = 1
+    /\ before.coldPinned = 1
+    /\ fence \in (before.coldLastUse + 1)..2
+    /\ after = [before EXCEPT !.coldLastUse = fence]
+
+UnpinColdHost(before, after) ==
+    /\ before.coldAlive = 1
+    /\ before.coldPinned = 1
+    /\ after = [before EXCEPT !.coldPinned = 0]
+
 Complete(before, after, fence) ==
     /\ fence \in (before.done + 1)..2
     /\ after = [before EXCEPT !.done = fence]
 
 Step(before, after) ==
     \/ BeginDemote(before, after)
+    \/ BeginDemoteEvictingColdHost(before, after)
     \/ CommitDemote(before, after)
     \/ BeginPromote(before, after)
     \/ CommitPromote(before, after)
@@ -152,6 +198,9 @@ Step(before, after) ==
     \/ PinReader(before, after)
     \/ (\E fence \in 1..2 : UseReader(before, after, fence))
     \/ UnpinReader(before, after)
+    \/ PinColdHost(before, after)
+    \/ (\E fence \in 1..2 : UseColdHost(before, after, fence))
+    \/ UnpinColdHost(before, after)
     \/ (\E fence \in 1..2 : Complete(before, after, fence))
 Next == Step(state, state')
 
@@ -167,26 +216,37 @@ WellTyped(st) ==
     /\ st.freeMask \in 0..31
     /\ st.leakedMask \in 0..31
     /\ st.badCommit \in BOOLEAN
+    /\ st.coldAlive \in 0..1
+    /\ st.coldPinned \in 0..1
+    /\ st.coldLastUse \in 0..2
+    /\ (st.coldAlive = 0 => st.coldPinned = 0 /\ st.coldLastUse = 0)
 
 ReservedSet(st) == IF st.migDir # 0 THEN {st.migDst} ELSE {}
+ColdSet(st) == IF st.coldAlive = 1 THEN {ColdHostPage} ELSE {}
 
 PagePartitionAt(st) ==
     LET cp == {st.cpPage}
+        cold == ColdSet(st)
         aliased == {AliasedPage}
         free == Bits(st.freeMask)
         res == ReservedSet(st)
         leaked == Bits(st.leakedMask)
-    IN /\ cp \cap aliased = {}
+    IN /\ cp \cap cold = {}
+       /\ cp \cap aliased = {}
        /\ cp \cap free = {}
        /\ cp \cap res = {}
        /\ cp \cap leaked = {}
+       /\ cold \cap aliased = {}
+       /\ cold \cap free = {}
+       /\ cold \cap res = {}
+       /\ cold \cap leaked = {}
        /\ aliased \cap free = {}
        /\ aliased \cap res = {}
        /\ aliased \cap leaked = {}
        /\ free \cap res = {}
        /\ free \cap leaked = {}
        /\ res \cap leaked = {}
-       /\ (cp \cup aliased \cup free \cup res \cup leaked) = Pages
+       /\ (cp \cup cold \cup aliased \cup free \cup res \cup leaked) = Pages
 
 MigrationHoldsPinAndTierAt(st) ==
     /\ st.cpPins = st.readerPin + (IF st.migDir # 0 THEN 1 ELSE 0)
@@ -217,10 +277,12 @@ AliasedPageNeverMigrated == AliasedPageNeverMigratedAt(state)
 
 Projection(st) == <<st.done, st.lastUse, st.cpPage, st.cpPins, st.readerPin,
                     st.migDir, st.migSrc, st.migDst, st.freeMask, st.leakedMask,
-                    IF st.badCommit THEN 1 ELSE 0>>
+                    IF st.badCommit THEN 1 ELSE 0,
+                    st.coldAlive, st.coldPinned, st.coldLastUse>>
 Decode(v) == [done |-> v[1], lastUse |-> v[2], cpPage |-> v[3], cpPins |-> v[4],
               readerPin |-> v[5], migDir |-> v[6], migSrc |-> v[7], migDst |-> v[8],
-              freeMask |-> v[9], leakedMask |-> v[10], badCommit |-> v[11] = 1]
+              freeMask |-> v[9], leakedMask |-> v[10], badCommit |-> v[11] = 1,
+              coldAlive |-> v[12], coldPinned |-> v[13], coldLastUse |-> v[14]]
 ObservedState(v) == Decode(v)
 
 AllowedEdge(edge) ==
@@ -240,6 +302,10 @@ AllowedEdge(edge) ==
             [] action[1] = 9 -> UnpinReader(before, after)
             [] action[1] = 10 -> Complete(before, after, action[3])
             [] action[1] = 11 -> after = before
+            [] action[1] = 12 -> BeginDemoteEvictingColdHost(before, after)
+            [] action[1] = 13 -> PinColdHost(before, after)
+            [] action[1] = 14 -> UseColdHost(before, after, action[3])
+            [] action[1] = 15 -> UnpinColdHost(before, after)
             [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

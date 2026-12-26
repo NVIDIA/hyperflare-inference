@@ -7,71 +7,105 @@
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
-type Projection = [u64; 11];
+type Projection = [u64; 14];
 type Action = [u64; 3];
 
 const PAGES: u32 = 5;
 const DEVICE_PAGES: u32 = 2;
+const COLD_HOST_PAGE: PageId = PageId(2);
 const ALIASED_PAGE: PageId = PageId(4);
 const MAX_DEPTH: usize = 16;
 
 struct Fixture {
     scheduler: RequestScheduler,
     cp: CheckpointId,
+    cold_cp: CheckpointId,
     fence_origin: u64,
     reader_pin: bool,
+    cold_alive: bool,
+    cold_pinned: bool,
     in_flight: Option<(u64, KvPageMigrationPlan)>,
     leaked: BTreeSet<PageId>,
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let mut s = tests::scheduler(2, PAGES, 2);
-        s.set_device_pages(DEVICE_PAGES);
-        // Alias snapshot slots onto host page 4 so migration must skip page 4.
-        s.share_snapshot_pages(&[4..5, 4..5]).unwrap();
-
-        let h = s.admit(tests::spec(64, 1)).unwrap();
+    fn publish_single_page(
+        s: &mut RequestScheduler,
+        mut req: RequestSpec,
+        first_token: u32,
+        fence_base: u64,
+    ) -> CheckpointId {
+        req.prompt[0] = first_token;
+        let h = s.admit(req).unwrap();
         let init = s.plan().unwrap();
         assert_eq!(init.kind, GraphKind::Init);
-        s.commit(&init, Fence(1)).unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
         s.complete(
-            Fence(1),
-            &tests::state_records(&s, &init, 1),
+            Fence(fence_base),
+            &tests::state_records(s, &init, fence_base),
             Default::default(),
         )
         .unwrap();
         let prefill = s.plan().unwrap();
         assert_eq!(prefill.kind, GraphKind::Prefill);
-        s.commit(&prefill, Fence(2)).unwrap();
+        s.commit(&prefill, Fence(fence_base + 1)).unwrap();
         for out in s
             .complete(
-                Fence(2),
-                &tests::records(h, 2, 64, 1, 42, 1),
+                Fence(fence_base + 1),
+                &tests::records(h, fence_base + 1, 64, 1, 42, 1),
                 Default::default(),
             )
             .unwrap()
         {
-            s.published_output(out.request, Fence(2)).unwrap();
+            s.published_output(out.request, Fence(fence_base + 1)).unwrap();
         }
         let snap = s.plan().unwrap();
         assert_eq!(snap.kind, GraphKind::Snapshot);
-        s.commit(&snap, Fence(3)).unwrap();
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
         s.complete(
-            Fence(3),
-            &tests::state_records(&s, &snap, 3),
+            Fence(fence_base + 2),
+            &tests::state_records(s, &snap, fence_base + 2),
             Default::default(),
         )
         .unwrap();
-        let cp = s.finish(h).unwrap().unwrap();
+        s.finish(h).unwrap().unwrap()
+    }
+
+    fn new() -> Self {
+        let mut s = tests::scheduler(2, PAGES, 2);
+        s.set_device_pages(DEVICE_PAGES);
+        // Alias both snapshot slots onto host page 4 so page 4 stays aliased even after
+        // the colder host checkpoint is evicted.
+        s.share_snapshot_pages(&[4..5, 4..5]).unwrap();
+
+        // Publish the strictly colder checkpoint first and demote it onto host page 2.
+        let cold_cp = Self::publish_single_page(&mut s, tests::spec(64, 1), 101, 1);
+        let demote_cold = s.begin_device_demotion(1).unwrap().unwrap();
+        assert_eq!(demote_cold.checkpoint, cold_cp);
+        assert_eq!(demote_cold.pairs, vec![(PageId(0), COLD_HOST_PAGE)]);
+        assert!(
+            !s.free_pages.contains(&COLD_HOST_PAGE),
+            "reserved destination still in free_pages"
+        );
+        assert_eq!(s.commit_device_demotion(demote_cold).unwrap(), 1);
+        assert_eq!(
+            s.cache.checkpoint(cold_cp).unwrap().tail_pages(),
+            &[COLD_HOST_PAGE]
+        );
+
+        // Publish the warmer checkpoint onto device page 0.
+        let cp = Self::publish_single_page(&mut s, tests::spec(64, 1), 202, 4);
         assert_eq!(s.cache.checkpoint(cp).unwrap().tail_pages(), &[PageId(0)]);
-        assert_eq!(s.page_snapshot_refs[ALIASED_PAGE.0 as usize], 1);
+        assert_eq!(s.page_snapshot_refs[ALIASED_PAGE.0 as usize], 2);
         let fence_origin = s.completed().0;
         Self {
             scheduler: s,
             cp,
+            cold_cp,
             fence_origin,
             reader_pin: false,
+            cold_alive: true,
+            cold_pinned: false,
             in_flight: None,
             leaked: BTreeSet::new(),
         }
@@ -85,6 +119,14 @@ impl Fixture {
         let tail = self.scheduler.cache.checkpoint(self.cp).unwrap().tail_pages();
         assert_eq!(tail.len(), 1);
         tail[0]
+    }
+
+    fn cold_last_use(&self) -> u64 {
+        if !self.cold_alive {
+            return 0;
+        }
+        let cold = self.scheduler.cache.checkpoint(self.cold_cp).unwrap();
+        self.logical_fence(cold.last_use_fence())
     }
 
     fn mask(pages: impl IntoIterator<Item = PageId>) -> u64 {
@@ -112,6 +154,9 @@ impl Fixture {
             Self::mask(self.scheduler.free_pages.iter().copied()),
             Self::mask(self.leaked.iter().copied()),
             0,
+            u64::from(self.cold_alive),
+            u64::from(self.cold_pinned),
+            self.cold_last_use(),
         ]
     }
 
@@ -136,7 +181,8 @@ impl Fixture {
             .collect();
 
         // Partition check: every physical page belongs to exactly one owner set
-        // (checkpoint, snapshot-aliased page 4, free_pages, reserved migration dst, or leaked).
+        // (warm checkpoint, colder host checkpoint if alive, snapshot-aliased page 4,
+        // free_pages, reserved migration dst, or leaked).
         assert!(!free.contains(&ALIASED_PAGE), "snapshot-aliased page returned to free_pages");
         assert!(!free.contains(&cp_page), "checkpoint page also in free_pages");
         assert!(!reserved.contains(&cp_page), "checkpoint page also reserved");
@@ -146,6 +192,18 @@ impl Fixture {
         assert!(reserved.is_disjoint(&self.leaked), "reserved destination overlaps leaked");
         let mut union = BTreeSet::new();
         union.insert(cp_page);
+        if self.cold_alive {
+            let cold = self.scheduler.cache.checkpoint(self.cold_cp).unwrap();
+            assert_eq!(cold.tail_pages(), &[COLD_HOST_PAGE]);
+            assert_eq!(cold.pin_count(), u64::from(self.cold_pinned));
+            assert_ne!(cp_page, COLD_HOST_PAGE);
+            assert!(!free.contains(&COLD_HOST_PAGE));
+            assert!(!reserved.contains(&COLD_HOST_PAGE));
+            assert!(!self.leaked.contains(&COLD_HOST_PAGE));
+            union.insert(COLD_HOST_PAGE);
+        } else {
+            assert!(self.scheduler.cache.checkpoint(self.cold_cp).is_err());
+        }
         union.insert(ALIASED_PAGE);
         union.extend(&free);
         union.extend(&reserved);
@@ -154,7 +212,11 @@ impl Fixture {
         assert_eq!(union, expected_all, "page conservation violated");
 
         // Snapshot-aliased page 4 must never hold migrated checkpoint data or be leaked.
-        assert_eq!(self.scheduler.page_snapshot_refs[ALIASED_PAGE.0 as usize], 1);
+        let expected_alias_refs = if self.cold_alive { 2 } else { 1 };
+        assert_eq!(
+            self.scheduler.page_snapshot_refs[ALIASED_PAGE.0 as usize],
+            expected_alias_refs
+        );
         assert_ne!(cp_page, ALIASED_PAGE, "checkpoint remapped onto aliased page");
         assert!(!reserved.contains(&ALIASED_PAGE), "aliased page reserved as migration destination");
         assert!(!self.leaked.contains(&ALIASED_PAGE), "aliased page leaked");
@@ -178,17 +240,28 @@ impl Fixture {
         );
 
         // Verify begin_device_demotion/promotion never return a plan when pinned, active, or
-        // when only the snapshot-aliased host page remains free.
+        // when neither an unaliased free host page nor an unpinned quiescent colder host
+        // checkpoint is available.
+        let has_host_free = free.iter().any(|&p| p.0 >= DEVICE_PAGES && p != ALIASED_PAGE);
+        let cold_evictable = self.cold_alive
+            && !self.cold_pinned
+            && self.cold_last_use() <= self.logical_fence(done);
         let mut probe_demote = Self::replay_probe(self);
         if cp.pin_count() > 0
             || last_use > done
             || cp_page.0 >= DEVICE_PAGES
-            || !free.iter().any(|&p| p.0 >= DEVICE_PAGES && p != ALIASED_PAGE)
+            || (!has_host_free && !cold_evictable)
         {
             assert!(
                 probe_demote.scheduler.begin_device_demotion(1).unwrap().is_none(),
                 "begin_device_demotion illegally offered a plan (aliased/pinned/non-quiescent)"
             );
+            if self.cold_alive {
+                assert!(
+                    probe_demote.scheduler.cache.checkpoint(self.cold_cp).is_ok(),
+                    "blocked demotion must not evict pinned or non-quiescent cold host checkpoint"
+                );
+            }
         }
         let mut probe_promote = Self::replay_probe(self);
         if cp.pin_count() > 0
@@ -206,10 +279,15 @@ impl Fixture {
     fn replay_probe(other: &Self) -> Self {
         let mut probe = Self::new();
         probe.scheduler.cache = other.scheduler.cache.clone();
+        probe.scheduler.completed = other.scheduler.completed;
         probe.scheduler.free_pages = other.scheduler.free_pages.clone();
         probe.scheduler.free_device_pages = other.scheduler.free_device_pages;
+        probe.scheduler.free_snapshots = other.scheduler.free_snapshots.clone();
         probe.scheduler.page_snapshot_refs = other.scheduler.page_snapshot_refs.clone();
+        probe.scheduler.stats = other.scheduler.stats;
         probe.reader_pin = other.reader_pin;
+        probe.cold_alive = other.cold_alive;
+        probe.cold_pinned = other.cold_pinned;
         probe.in_flight = other.in_flight.clone();
         probe.leaked = other.leaked.clone();
         probe
@@ -243,8 +321,15 @@ impl Fixture {
         match &self.in_flight {
             None => {
                 if cp.pin_count() == 0 && last_use <= done {
-                    if cp_page.0 < DEVICE_PAGES && has_host_free {
-                        out.push([1, 0, 0]);
+                    if cp_page.0 < DEVICE_PAGES {
+                        if has_host_free {
+                            out.push([1, 0, 0]);
+                        } else if self.cold_alive
+                            && !self.cold_pinned
+                            && self.cold_last_use() <= done
+                        {
+                            out.push([12, 0, 0]);
+                        }
                     }
                     if cp_page.0 >= DEVICE_PAGES && has_device_free {
                         out.push([3, 0, 0]);
@@ -272,6 +357,16 @@ impl Fixture {
             }
             out.push([9, 0, 0]);
         }
+        if self.cold_alive {
+            if !self.cold_pinned {
+                out.push([13, 0, 0]);
+            } else {
+                for fence in (self.cold_last_use() + 1)..=2 {
+                    out.push([14, 0, fence]);
+                }
+                out.push([15, 0, 0]);
+            }
+        }
         for fence in (done + 1)..=2 {
             out.push([10, 0, fence]);
         }
@@ -289,6 +384,30 @@ impl Fixture {
                 assert_eq!(plan.checkpoint, self.cp);
                 assert_eq!(plan.pairs.len(), 1);
                 assert_ne!(plan.pairs[0].1, ALIASED_PAGE);
+                if self.cold_alive {
+                    assert!(
+                        self.scheduler.cache.checkpoint(self.cold_cp).is_ok(),
+                        "demotion must not evict cold host checkpoint while a free host page exists"
+                    );
+                }
+                self.in_flight = Some((1, plan));
+            }
+            12 => {
+                assert!(self.cold_alive && !self.cold_pinned);
+                let plan = self
+                    .scheduler
+                    .begin_device_demotion(1)
+                    .unwrap()
+                    .expect("expected host-full demotion plan evicting colder host checkpoint");
+                assert_eq!(plan.checkpoint, self.cp);
+                assert_eq!(plan.pairs.len(), 1);
+                assert_eq!(plan.pairs[0].1, COLD_HOST_PAGE);
+                assert!(
+                    self.scheduler.cache.checkpoint(self.cold_cp).is_err(),
+                    "host-full demotion must have evicted colder host checkpoint"
+                );
+                self.cold_alive = false;
+                self.cold_pinned = false;
                 self.in_flight = Some((1, plan));
             }
             2 => {
@@ -384,6 +503,23 @@ impl Fixture {
                     .advance_completed(Fence(self.fence_origin + action[2]))
                     .unwrap();
             }
+            13 => {
+                assert!(self.cold_alive && !self.cold_pinned);
+                self.scheduler.cache.pin(self.cold_cp).unwrap();
+                self.cold_pinned = true;
+            }
+            14 => {
+                assert!(self.cold_alive && self.cold_pinned);
+                self.scheduler
+                    .cache
+                    .mark_used(self.cold_cp, Fence(self.fence_origin + action[2]))
+                    .unwrap();
+            }
+            15 => {
+                assert!(self.cold_alive && self.cold_pinned);
+                self.scheduler.cache.unpin(self.cold_cp).unwrap();
+                self.cold_pinned = false;
+            }
             _ => unreachable!(),
         }
     }
@@ -404,6 +540,8 @@ fn kv_migration_matches_model() {
     let mut visited = BTreeSet::from([initial.projection()]);
     let mut edges = BTreeSet::new();
     let mut demotions = 0usize;
+    let mut cold_host_evictions = 0usize;
+    let mut cold_host_blocked_states = 0usize;
     let mut promotions = 0usize;
     let mut drained_aborts = 0usize;
     let mut unconfirmed_aborts = 0usize;
@@ -414,15 +552,20 @@ fn kv_migration_matches_model() {
         fixture.assert_invariants_and_rejections();
         let before = fixture.projection();
         edges.insert((before, [11, 0, 0], before));
-        if fixture.in_flight.is_none()
-            && fixture.cp_page().0 < DEVICE_PAGES
-            && !fixture
-                .scheduler
-                .free_pages
-                .iter()
-                .any(|&p| p.0 >= DEVICE_PAGES && p != ALIASED_PAGE)
-        {
-            aliased_exhaustion_states += 1;
+        let has_host_free = fixture
+            .scheduler
+            .free_pages
+            .iter()
+            .any(|&p| p.0 >= DEVICE_PAGES && p != ALIASED_PAGE);
+        if fixture.in_flight.is_none() && fixture.cp_page().0 < DEVICE_PAGES && !has_host_free {
+            if !fixture.cold_alive {
+                aliased_exhaustion_states += 1;
+            } else if fixture.cold_pinned
+                || fixture.cold_last_use()
+                    > fixture.logical_fence(fixture.scheduler.cache.completed())
+            {
+                cold_host_blocked_states += 1;
+            }
         }
         if path.len() == MAX_DEPTH {
             continue;
@@ -437,6 +580,7 @@ fn kv_migration_matches_model() {
                 4 => promotions += 1,
                 5 => drained_aborts += 1,
                 6 => unconfirmed_aborts += 1,
+                12 => cold_host_evictions += 1,
                 _ => {}
             }
             edges.insert((before, action, after));
@@ -449,6 +593,11 @@ fn kv_migration_matches_model() {
     }
 
     assert!(demotions > 0, "no demotion commits observed");
+    assert!(cold_host_evictions > 0, "no host-full cold-checkpoint evictions observed");
+    assert!(
+        cold_host_blocked_states > 0,
+        "never reached state where host-full demotion was blocked by pinned/non-quiescent cold host checkpoint"
+    );
     assert!(promotions > 0, "no promotion commits observed");
     assert!(drained_aborts > 0, "no drained aborts observed");
     assert!(unconfirmed_aborts > 0, "no unconfirmed-drain aborts observed");
@@ -466,10 +615,12 @@ fn kv_migration_matches_model() {
         );
     }
     println!(
-        "KV_MIGRATION_COVERAGE states={} edges={} demotions={} promotions={} drained_aborts={} unconfirmed_aborts={} aliased_exhaustion_states={}",
+        "KV_MIGRATION_COVERAGE states={} edges={} demotions={} cold_host_evictions={} cold_host_blocked_states={} promotions={} drained_aborts={} unconfirmed_aborts={} aliased_exhaustion_states={}",
         visited.len(),
         edges.len(),
         demotions,
+        cold_host_evictions,
+        cold_host_blocked_states,
         promotions,
         drained_aborts,
         unconfirmed_aborts,

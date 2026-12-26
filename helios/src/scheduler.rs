@@ -34,7 +34,8 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -90,6 +91,9 @@ const PROACTIVE_DEMOTION_LOW_WATERMARK_DEN: usize = 10;
 const PROACTIVE_DEMOTION_TARGET_DEN: usize = 5;
 /// Maximum pages scheduled per proactive background demotion ticket.
 pub const PROACTIVE_DEMOTION_MAX_PAGES: usize = 256;
+/// Maximum host-tier leaf checkpoints evicted during one demotion call so synchronous
+/// admission and background demotion never stall the worker loop over thousands of small entries.
+const MAX_DEMOTION_HOST_EVICTIONS: usize = 64;
 
 /// Minimum expected decode tokens before promoting host VMM prefix pages back into device
 /// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
@@ -2137,14 +2141,7 @@ impl RequestScheduler {
 
     /// Returns true when `ancestor` is `leaf` itself or any parent in `leaf`'s prefix chain.
     pub fn checkpoint_has_ancestor(&self, leaf: CheckpointId, ancestor: CheckpointId) -> bool {
-        let mut cur = Some(leaf);
-        while let Some(id) = cur {
-            if id == ancestor {
-                return true;
-            }
-            cur = self.cache.checkpoint(id).ok().and_then(|cp| cp.parent());
-        }
-        false
+        self.cache.has_ancestor(leaf, ancestor)
     }
     fn release_unaliased_destinations(&mut self, pairs: &[(PageId, PageId)]) {
         for &(_, dst) in pairs {
@@ -2305,21 +2302,21 @@ impl RequestScheduler {
         self.begin_device_demotion_excluding(max_pages, None)
     }
     /// Same as [`Self::begin_device_demotion`], excluding `exclude_leaf` and its ancestors so an
-    /// imminent prefix-hit admission does not evict its own hot device VRAM pages.
+    /// imminent prefix-hit admission does not evict its own hot device VRAM pages. When host VMM
+    /// lacks unaliased free destination pages, evicts strictly colder unpinned GPU-quiescent host
+    /// leaf checkpoints (outside `exclude_leaf`'s chain) to create destination slots.
     pub fn begin_device_demotion_excluding(
         &mut self,
         max_pages: usize,
         exclude_leaf: Option<CheckpointId>,
     ) -> Result<Option<KvPageMigrationPlan>> {
-        if max_pages == 0
-            || self.device_pages >= self.limits.pages
-            || !self.has_unaliased_free_host_page()
-        {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
             return Ok(None);
         }
-        let Some(checkpoint) = self
+        let excluded = self.cache.demotion_excluded_set(exclude_leaf)?;
+        let Some((checkpoint, demotion_heat)) = self
             .cache
-            .demotable_device_checkpoint_excluding(self.device_pages, exclude_leaf)
+            .demotable_device_checkpoint_with_heat_excluding(self.device_pages, &excluded)
         else {
             return Ok(None);
         };
@@ -2335,13 +2332,47 @@ impl RequestScheduler {
         if sources.is_empty() {
             return Ok(None);
         }
-        let destinations: Vec<PageId> = self
-            .free_pages
-            .range(PageId(self.device_pages)..)
-            .copied()
-            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
-            .take(sources.len())
-            .collect();
+        let mut destinations = self.collect_unaliased_free_host_pages(sources.len());
+        if destinations.len() < sources.len() {
+            let need = sources.len() - destinations.len();
+            let mut evictions_remaining = MAX_DEMOTION_HOST_EVICTIONS;
+            let mut compact_heap: BinaryHeap<
+                Reverse<(crate::cache::HostEvictionKey, CheckpointId)>,
+            > = if self.snapshot_pages.is_empty() {
+                BinaryHeap::new()
+            } else {
+                self.cache
+                    .compactable_host_snapshot_ancestors(&excluded)
+                    .into_iter()
+                    .map(Reverse)
+                    .collect()
+            };
+            let mut heap: BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>> = self
+                .cache
+                .colder_host_eviction_candidates(
+                    self.device_pages,
+                    checkpoint,
+                    demotion_heat,
+                    &excluded,
+                )
+                .into_iter()
+                .map(Reverse)
+                .collect();
+            let mut deferred_aliased = Vec::new();
+            self.reclaim_colder_host_pages_for_demotion(
+                need,
+                checkpoint,
+                demotion_heat,
+                &excluded,
+                &mut evictions_remaining,
+                &mut compact_heap,
+                &mut heap,
+                &mut deferred_aliased,
+                None,
+                None,
+            )?;
+            destinations = self.collect_unaliased_free_host_pages(sources.len());
+        }
         if destinations.is_empty() {
             return Ok(None);
         }
@@ -2390,14 +2421,49 @@ impl RequestScheduler {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let destinations: Vec<PageId> = self
+        let mut dst_iter = self
             .free_pages
             .range(..PageId(self.device_pages))
             .copied()
             .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
             .take(max_pages)
-            .collect();
-        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Promote)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut remaining = dst_iter.len();
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let device_pages = self.device_pages;
+        let mut plans = Vec::new();
+        let mut all_pairs = Vec::new();
+        for checkpoint in candidates {
+            if remaining == 0 {
+                break;
+            }
+            let sources: Vec<PageId> = self
+                .cache
+                .checkpoint(checkpoint)?
+                .tail_pages()
+                .iter()
+                .rev()
+                .copied()
+                .filter(|p| p.0 >= device_pages)
+                .take(remaining)
+                .collect();
+            if sources.is_empty() {
+                continue;
+            }
+            let destinations: Vec<PageId> = dst_iter.by_ref().take(sources.len()).collect();
+            let count = self.append_kv_migration_plan(
+                &mut plans,
+                &mut all_pairs,
+                checkpoint,
+                &sources,
+                destinations,
+            )?;
+            remaining -= count;
+        }
+        Ok(Self::finish_kv_migration_batch(plans, all_pairs))
     }
     /// Completes an asynchronous promotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
@@ -2453,116 +2519,433 @@ impl RequestScheduler {
         }
         Ok(moved)
     }
-    /// Whether some free host-VMM page that no snapshot aliases can receive a demoted page.
-    fn has_unaliased_free_host_page(&self) -> bool {
+    fn collect_unaliased_free_host_pages(&self, limit: usize) -> Vec<PageId> {
         self.free_pages
             .range(PageId(self.device_pages)..)
-            .any(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(limit)
+            .collect()
     }
+
+    /// Reclaims unaliased host VMM pages for demotion up to `need_pages` or `evictions_remaining`.
+    ///
+    /// On snapshot-aliased cores (`!self.snapshot_pages.is_empty()`), first compacts ready,
+    /// unpinned, GPU-quiescent, role-preserving single-child ancestors whose snapshot frees host
+    /// VMM pages (preserving all KV history while releasing aliased snapshot pages), skipping
+    /// `candidate` and its direct parent so `candidate`'s source pages stay intact. Once no
+    /// lossless compaction remains, evicts strictly colder unpinned GPU-quiescent host-tier leaf
+    /// checkpoints (outside `excluded`) from `heap`.
+    ///
+    /// Entries whose `(is_protected, accessed)` key is at or above `candidate_heat` remain in
+    /// `heap` untouched for later warmer candidates in the same batch. Entries rejected only by
+    /// `candidate`'s descendant guard are returned to `heap` before exit; snapshot-aliased host
+    /// leaves that currently free zero unaliased pages are stashed in `deferred_aliased` and
+    /// restored only if a subsequent eviction releases a host-range snapshot alias. When
+    /// `evicted_ancestors` is provided, each ancestor of an evicted leaf records the maximum
+    /// accessed epoch and protection bit of its evicted descendants so batch demotion only
+    /// re-ranks when a remaining candidate's subtree heat or `child_count > 0` could have changed.
+    #[allow(clippy::too_many_arguments)]
+    fn reclaim_colder_host_pages_for_demotion(
+        &mut self,
+        need_pages: usize,
+        candidate: CheckpointId,
+        candidate_heat: crate::cache::DemotionHeat,
+        excluded: &HashSet<CheckpointId>,
+        evictions_remaining: &mut usize,
+        compact_heap: &mut BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+        heap: &mut BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+        deferred_aliased: &mut Vec<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+        mut evicted_ancestors: Option<&mut HashMap<CheckpointId, (u64, bool)>>,
+        mut force_rerank: Option<&mut bool>,
+    ) -> Result<usize> {
+        if need_pages == 0 || *evictions_remaining == 0 {
+            return Ok(0);
+        }
+        let mut reclaimed = 0usize;
+        if !self.snapshot_pages.is_empty() {
+            let mut deferred_compactions = Vec::new();
+            while reclaimed < need_pages && *evictions_remaining > 0 {
+                let Some(Reverse((key, ancestor))) = compact_heap.pop() else {
+                    break;
+                };
+                let Ok(node) = self.cache.checkpoint(ancestor) else {
+                    continue;
+                };
+                if !self
+                    .cache
+                    .is_compactable_host_snapshot_ancestor(node, excluded)
+                {
+                    continue;
+                }
+                if ancestor == candidate || node.only_child() == Some(candidate) {
+                    deferred_compactions.push(Reverse((key, ancestor)));
+                    continue;
+                }
+                if !PrefixCheckpointCache::snapshot_frees_unaliased_host_page(
+                    node,
+                    self.device_pages,
+                    &self.page_snapshot_refs,
+                    &self.snapshot_pages,
+                ) {
+                    continue;
+                }
+                let had_device_pages = node.tail_pages().iter().any(|p| p.0 < self.device_pages);
+                let retired = self.cache.evict_checkpoint(ancestor)?;
+                *evictions_remaining -= 1;
+                if had_device_pages && let Some(rerank) = force_rerank.as_deref_mut() {
+                    *rerank = true;
+                }
+                let mut report = EvictionReport::default();
+                report.pages_scheduled += retired.pages.len();
+                report.snapshots_scheduled += 1;
+                report.retired.push(retired);
+                self.record_evictions(&report);
+                self.stats.snapshot_evictions += 1;
+                let completed = self.completed.max(self.cache.completed());
+                let update = self.cache.advance_completed(completed)?;
+                let reusable_snapshots = update.reusable.snapshots.clone();
+                self.apply_completion(update);
+                let mut freed = 0usize;
+                for snapshot in reusable_snapshots {
+                    if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                        let start = range.start.max(self.device_pages);
+                        for page in start..range.end {
+                            if self.page_snapshot_refs[page as usize] == 0
+                                && self.free_pages.contains(&PageId(page))
+                            {
+                                freed += 1;
+                            }
+                        }
+                    }
+                }
+                debug_assert!(
+                    freed > 0,
+                    "compactable host-snapshot ancestor must immediately free at least one unaliased host page"
+                );
+                if freed == 0 {
+                    break;
+                }
+                reclaimed += freed;
+                if !deferred_aliased.is_empty() {
+                    heap.extend(deferred_aliased.drain(..));
+                }
+            }
+            compact_heap.extend(deferred_compactions);
+        }
+        let mut deferred_descendants = Vec::new();
+        while reclaimed < need_pages && *evictions_remaining > 0 {
+            let Some(&Reverse(((victim_protected, victim_accessed, _, _), _))) = heap.peek() else {
+                break;
+            };
+            if (victim_protected, victim_accessed)
+                >= (
+                    candidate_heat.subtree_protected,
+                    candidate_heat.subtree_accessed,
+                )
+            {
+                break;
+            }
+            let Reverse((key, victim)) = heap.pop().unwrap();
+            let Ok(node) = self.cache.checkpoint(victim) else {
+                continue;
+            };
+            if !self
+                .cache
+                .is_evictable_host_leaf(node, self.device_pages, excluded)
+            {
+                continue;
+            }
+            if !self
+                .cache
+                .is_strictly_colder_host_victim(node, candidate, candidate_heat)
+            {
+                deferred_descendants.push(Reverse((key, victim)));
+                continue;
+            }
+            if !PrefixCheckpointCache::host_leaf_frees_unaliased_page(
+                node,
+                self.device_pages,
+                &self.page_snapshot_refs,
+                &self.snapshot_pages,
+            ) {
+                if !self.snapshot_pages.is_empty() {
+                    deferred_aliased.push(Reverse((key, victim)));
+                }
+                continue;
+            }
+            let parent = node.parent();
+            let retired = self.cache.evict_checkpoint(victim)?;
+            *evictions_remaining -= 1;
+            if let Some(ancestors) = evicted_ancestors.as_deref_mut() {
+                let mut cur = parent;
+                while let Some(ancestor_id) = cur {
+                    let entry = ancestors.entry(ancestor_id).or_insert((0, false));
+                    entry.0 = entry.0.max(victim_accessed);
+                    entry.1 |= victim_protected;
+                    cur = self
+                        .cache
+                        .checkpoint(ancestor_id)
+                        .ok()
+                        .and_then(|cp| cp.parent());
+                }
+            }
+            let mut report = EvictionReport::default();
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+            self.record_evictions(&report);
+            self.stats.snapshot_evictions += 1;
+            let completed = self.completed.max(self.cache.completed());
+            let update = self.cache.advance_completed(completed)?;
+            let reusable_pages = update.reusable.pages.clone();
+            let reusable_snapshots = update.reusable.snapshots.clone();
+            self.apply_completion(update);
+            let mut freed = reusable_pages
+                .iter()
+                .filter(|p| p.0 >= self.device_pages && self.page_snapshot_refs[p.0 as usize] == 0)
+                .count();
+            let mut freed_host_snapshot_ref = false;
+            for snapshot in reusable_snapshots {
+                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                    let start = range.start.max(self.device_pages);
+                    if start < range.end {
+                        freed_host_snapshot_ref = true;
+                        for page in start..range.end {
+                            if self.page_snapshot_refs[page as usize] == 0
+                                && self.free_pages.contains(&PageId(page))
+                            {
+                                freed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            debug_assert!(
+                freed > 0,
+                "colder_host_eviction_candidate must immediately free at least one unaliased host page"
+            );
+            if freed == 0 {
+                break;
+            }
+            reclaimed += freed;
+            if freed_host_snapshot_ref && !deferred_aliased.is_empty() {
+                heap.extend(deferred_aliased.drain(..));
+            }
+            if let Some(parent_id) = parent
+                && let Ok(parent_node) = self.cache.checkpoint(parent_id)
+            {
+                if self
+                    .cache
+                    .is_evictable_host_leaf(parent_node, self.device_pages, excluded)
+                {
+                    heap.push(Reverse((
+                        self.cache.host_eviction_key(parent_node),
+                        parent_id,
+                    )));
+                } else if !self.snapshot_pages.is_empty()
+                    && self
+                        .cache
+                        .is_compactable_host_snapshot_ancestor(parent_node, excluded)
+                {
+                    compact_heap.push(Reverse((
+                        self.cache.compact_ancestor_key(parent_node),
+                        parent_id,
+                    )));
+                }
+            }
+        }
+        heap.extend(deferred_descendants);
+        Ok(reclaimed)
+    }
+
     /// Coalesces up to `max_pages` device-VRAM pages across one or more cold idle checkpoints
-    /// (excluding `exclude_leaf` and its ancestors) into a single GPU copy batch. Without an
-    /// unaliased free host page it returns before ranking the prefix tree.
+    /// (excluding `exclude_leaf` and its ancestors) into a single GPU copy batch. When host VMM
+    /// lacks unaliased free destination pages, compacts lossless role-preserving host-snapshot
+    /// ancestors and evicts a bounded number of strictly colder unpinned GPU-quiescent host leaf
+    /// checkpoints (outside `exclude_leaf`'s chain) using lazily built min-heaps shared across the
+    /// batch before ranking stops.
     pub fn begin_device_demotion_batch_excluding(
         &mut self,
         max_pages: usize,
         exclude_leaf: Option<CheckpointId>,
     ) -> Result<Option<KvPageMigrationBatch>> {
-        if max_pages == 0
-            || self.device_pages >= self.limits.pages
-            || !self.has_unaliased_free_host_page()
-        {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
             return Ok(None);
         }
-        let candidates = self
-            .cache
-            .demotable_device_checkpoints_excluding(self.device_pages, exclude_leaf);
+        let excluded = self.cache.demotion_excluded_set(exclude_leaf)?;
+        let mut candidates = VecDeque::from(
+            self.cache
+                .demotable_device_checkpoints_with_heat_excluding(self.device_pages, &excluded),
+        );
         if candidates.is_empty() {
             return Ok(None);
         }
-        let destinations: Vec<PageId> = self
-            .free_pages
-            .range(PageId(self.device_pages)..)
-            .copied()
-            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
-            .take(max_pages)
-            .collect();
-        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Demote)
-    }
-    /// Pins each checkpoint in `candidates` (in order) that holds source-tier pages and pairs
-    /// its source pages with `destinations` until they run out, removing every assigned
-    /// destination from `free_pages`. On a pin failure every prior reservation is rolled back.
-    fn reserve_kv_migration_batch(
-        &mut self,
-        candidates: Vec<CheckpointId>,
-        destinations: Vec<PageId>,
-        direction: KvMigrationDirection,
-    ) -> Result<Option<KvPageMigrationBatch>> {
-        if destinations.is_empty() {
-            return Ok(None);
-        }
         let device_pages = self.device_pages;
-        let mut dst_iter = destinations.into_iter();
-        let mut remaining = dst_iter.len();
-        let mut plans: Vec<KvPageMigrationPlan> = Vec::new();
+        let mut remaining = max_pages;
+        let mut evictions_remaining = MAX_DEMOTION_HOST_EVICTIONS;
+        let mut compact_heap: Option<
+            BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+        > = None;
+        let mut host_heap: Option<
+            BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+        > = None;
+        let mut deferred_aliased = Vec::new();
+        let mut evicted_ancestors: HashMap<CheckpointId, (u64, bool)> = HashMap::new();
+        let mut force_rerank = false;
+        let mut plans = Vec::new();
         let mut all_pairs = Vec::new();
-        for checkpoint in candidates {
-            if remaining == 0 {
-                break;
+        while remaining > 0 {
+            if force_rerank || !evicted_ancestors.is_empty() {
+                let needs_rerank = force_rerank
+                    || candidates.iter().any(|&(id, heat)| {
+                        let Some(&(max_evicted_accessed, any_evicted_protected)) =
+                            evicted_ancestors.get(&id)
+                        else {
+                            return false;
+                        };
+                        max_evicted_accessed >= heat.subtree_accessed
+                            || (any_evicted_protected && !heat.self_protected)
+                            || self
+                                .cache
+                                .checkpoint(id)
+                                .is_ok_and(|node| node.child_count() == 0)
+                    });
+                if needs_rerank {
+                    candidates = VecDeque::from(
+                        self.cache
+                            .demotable_device_checkpoints_with_heat_excluding(
+                                device_pages,
+                                &excluded,
+                            ),
+                    );
+                }
+                force_rerank = false;
+                evicted_ancestors.clear();
             }
-            let tail = self.cache.checkpoint(checkpoint)?.tail_pages();
-            let sources: Vec<PageId> = match direction {
-                KvMigrationDirection::Demote => tail
-                    .iter()
-                    .copied()
-                    .filter(|p| p.0 < device_pages)
-                    .take(remaining)
-                    .collect(),
-                KvMigrationDirection::Promote => tail
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|p| p.0 >= device_pages)
-                    .take(remaining)
-                    .collect(),
+            let Some((checkpoint, demotion_heat)) = candidates.pop_front() else {
+                break;
             };
+            let sources: Vec<PageId> = self
+                .cache
+                .checkpoint(checkpoint)?
+                .tail_pages()
+                .iter()
+                .copied()
+                .filter(|p| p.0 < device_pages)
+                .take(remaining)
+                .collect();
             if sources.is_empty() {
                 continue;
             }
-            if let Err(error) = self.cache.pin(checkpoint) {
-                for prior in &plans {
-                    let _ = self.cache.unpin(prior.checkpoint);
-                    self.release_unaliased_destinations(&prior.pairs);
-                }
-                return Err(error);
+            let mut destinations = self.collect_unaliased_free_host_pages(sources.len());
+            if destinations.len() < sources.len() && evictions_remaining > 0 {
+                let need = sources.len() - destinations.len();
+                let compact = compact_heap.get_or_insert_with(|| {
+                    if self.snapshot_pages.is_empty() {
+                        BinaryHeap::new()
+                    } else {
+                        self.cache
+                            .compactable_host_snapshot_ancestors(&excluded)
+                            .into_iter()
+                            .map(Reverse)
+                            .collect()
+                    }
+                });
+                let heap = host_heap.get_or_insert_with(|| {
+                    self.cache
+                        .evictable_host_leaf_candidates(device_pages, &excluded)
+                        .into_iter()
+                        .map(Reverse)
+                        .collect()
+                });
+                self.reclaim_colder_host_pages_for_demotion(
+                    need,
+                    checkpoint,
+                    demotion_heat,
+                    &excluded,
+                    &mut evictions_remaining,
+                    compact,
+                    heap,
+                    &mut deferred_aliased,
+                    Some(&mut evicted_ancestors),
+                    Some(&mut force_rerank),
+                )?;
+                destinations = self.collect_unaliased_free_host_pages(sources.len());
             }
-            let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
-            let mut pairs = Vec::with_capacity(sources.len());
-            for src in sources {
-                let dst = dst_iter.next().expect("remaining bounded by dst_iter length");
-                self.remove_free_page(dst);
-                pairs.push((src, dst));
-                all_pairs.push((src, dst));
-                remaining -= 1;
+            if destinations.is_empty() {
+                // This candidate is colder than every evictable host checkpoint (or hit the
+                // per-call host-eviction budget); do not skip ahead to evict warmer host
+                // checkpoints for a warmer device candidate.
+                break;
             }
-            plans.push(KvPageMigrationPlan {
+            let count = self.append_kv_migration_plan(
+                &mut plans,
+                &mut all_pairs,
                 checkpoint,
-                pairs,
-                required_fence,
-            });
+                &sources,
+                destinations,
+            )?;
+            remaining -= count;
+            if count < sources.len() {
+                // Exhausted all unaliased host pages and strictly colder host victims (or the
+                // per-call eviction budget) for this candidate; stop rather than evicting warmer
+                // host checkpoints for later ones.
+                break;
+            }
         }
+        Ok(Self::finish_kv_migration_batch(plans, all_pairs))
+    }
+    /// Pins `checkpoint`, removes every assigned destination page from `free_pages`, and appends
+    /// its plan to `plans`/`all_pairs`. On a pin failure every prior reservation in `plans` is
+    /// rolled back.
+    fn append_kv_migration_plan(
+        &mut self,
+        plans: &mut Vec<KvPageMigrationPlan>,
+        all_pairs: &mut Vec<(PageId, PageId)>,
+        checkpoint: CheckpointId,
+        sources: &[PageId],
+        destinations: Vec<PageId>,
+    ) -> Result<usize> {
+        if let Err(error) = self.cache.pin(checkpoint) {
+            for prior in plans.iter() {
+                let _ = self.cache.unpin(prior.checkpoint);
+                self.release_unaliased_destinations(&prior.pairs);
+            }
+            return Err(error);
+        }
+        let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
+        let count = destinations.len();
+        let mut pairs = Vec::with_capacity(count);
+        for (src, dst) in sources.iter().copied().zip(destinations) {
+            self.remove_free_page(dst);
+            pairs.push((src, dst));
+            all_pairs.push((src, dst));
+        }
+        plans.push(KvPageMigrationPlan {
+            checkpoint,
+            pairs,
+            required_fence,
+        });
+        Ok(count)
+    }
+    fn finish_kv_migration_batch(
+        plans: Vec<KvPageMigrationPlan>,
+        pairs: Vec<(PageId, PageId)>,
+    ) -> Option<KvPageMigrationBatch> {
         if plans.is_empty() {
-            return Ok(None);
+            return None;
         }
         let required_fence = plans
             .iter()
             .map(|p| p.required_fence)
             .max()
             .unwrap_or(Fence(0));
-        Ok(Some(KvPageMigrationBatch {
+        Some(KvPageMigrationBatch {
             plans,
-            pairs: all_pairs,
+            pairs,
             required_fence,
-        }))
+        })
     }
     /// Completes an asynchronous demotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
