@@ -1898,6 +1898,143 @@ pub(super) fn puts(events: &[PoolEvent]) -> Vec<(u64, String)> {
 }
 
 #[test]
+fn a_host_export_drains_while_a_pool_put_waits_for_its_source() {
+    use crate::pool::{Checksums, PutBytes, PutSource};
+    use std::sync::mpsc;
+
+    struct PausedPut {
+        source: Box<dyn PutBytes>,
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    impl PutBytes for PausedPut {
+        fn fill(&mut self, first: u64, pages: u32, row: bool, dst: &mut [u8]) -> Result<Checksums> {
+            self.entered.send(()).unwrap();
+            self.resume.recv().unwrap();
+            self.source.fill(first, pages, row, dst)
+        }
+    }
+
+    let mut rig = Rig::new();
+    rig.open();
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let mut request = host_put(None);
+    request.key = key(192, 7);
+    let PutSource::Host(source) = request.source else {
+        unreachable!()
+    };
+    request.source = PutSource::Host(Box::new(PausedPut {
+        source,
+        entered,
+        resume,
+    }));
+    rig.command(Command::Put { id: 1, request });
+    rig.send(accept(1, 0, record_len(3)));
+    rig.send(grant_put(1, window(0, 0, 0, 3, true, 2 * PAGE)));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Export and put IDs are independent. Neither operation owns the other's windows.
+    let In::ExportRequest(mut export) = export_request(1, 0) else {
+        unreachable!()
+    };
+    export.tier = wire::Tier::Dram as i32;
+    export.want_row = false;
+    rig.send(In::ExportRequest(export));
+    assert!(matches!(&rig.events()[..], [PoolEvent::Export(_)]));
+    let dropped = Arc::new(Mutex::new(false));
+    rig.command(Command::HostPinned {
+        export: ExportId(1),
+        pin: host::pin(false, dropped.clone()),
+    });
+    let mut out = rig.send(In::ExportFill(wire::ExportFill {
+        export_id: 1,
+        windows: vec![
+            window(0, 0, 0, 1, false, 0),
+            window(1, 0, 1, 1, false, PAGE),
+        ],
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pick!(out, ExportEnd).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        out.extend(rig.tick(Duration::ZERO));
+    }
+    let exported_before_release = *dropped.lock().unwrap();
+    out.extend(rig.command(Command::PutCancel(1)));
+    assert!(!rig.engine.quiet());
+    assert!(pick!(out, FenceAck).is_empty());
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig.engine.quiet() {
+        assert!(Instant::now() < deadline, "host fills did not drain");
+        std::thread::sleep(Duration::from_millis(1));
+        out.extend(rig.tick(Duration::ZERO));
+    }
+    let fills = pick!(out, WindowFilled);
+    assert_eq!(fills.iter().map(|w| w.index).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        rig.regions.staging.bytes(0, 2 * PAGE).unwrap(),
+        pattern(3, 2 * PAGE as usize)
+    );
+    assert_eq!(
+        pick!(out, ExportEnd)[0].status,
+        wire::ExportEndStatus::ExportComplete as i32
+    );
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(fences[0].subject, Some(wire::fence_ack::Subject::PutId(1)));
+    assert!(
+        exported_before_release,
+        "the peer restore waited for an unrelated put"
+    );
+}
+
+#[test]
+fn multi_rank_host_export_shares_the_put_filler_worker() {
+    use super::hostfill::{FillJob, FillOwner};
+    use crate::pool::Checksums;
+
+    let (mut engine, _shared, _link1, _now) = open_mp_packed_engine("mp-export-filler-routing");
+    assert!(engine.ranks.is_some());
+    assert!(engine.filler.is_none());
+    assert!(engine.export_filler.is_none());
+
+    assert!(engine.submit_fill(FillJob {
+        owner: FillOwner::Export(1),
+        window: 0,
+        work: Box::new(|| Ok(Checksums {
+            pages: Vec::new(),
+            row: None,
+        })),
+    }));
+    assert!(
+        engine.filler.is_some(),
+        "multi-rank export must reuse the shared host filler worker"
+    );
+    assert!(
+        engine.export_filler.is_none(),
+        "multi-rank export must not spawn a separate export_filler worker"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut done = Vec::new();
+    while done.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "multi-rank export fill did not complete"
+        );
+        done = engine.collect_fills();
+        if done.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].owner, FillOwner::Export(1));
+    assert_eq!(done[0].window, 0);
+    assert!(done[0].result.is_ok());
+}
+
+#[test]
 fn an_unlinked_put_keeps_its_refusal_reason() {
     let mut rig = Rig::new();
     rig.open();
@@ -5001,5 +5138,157 @@ fn quarantined_engine_drop_exits_while_host_fill_is_still_gated() {
             .recv_timeout(Duration::from_secs(5))
             .expect("abandoned fill should finish once gate releases"),
         "abandoned fill must still observe retained mapping"
+    );
+}
+
+#[test]
+fn engine_drop_joins_in_flight_export_fill_before_unmapping_regions() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+    assert!(weak.upgrade().is_some());
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<Option<String>>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (alive_tx, alive_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Export(1),
+        window: 0,
+        work: Box::new(move || {
+            let name = std::thread::current().name().map(str::to_owned);
+            started_tx.send(name).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `regions` is still alive because Engine drops `export_filler` before `draining`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x5A, 4096);
+                }
+            }
+            alive_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    let worker_name = started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("export fill worker must start");
+    assert_eq!(worker_name.as_deref(), Some("selene-export-fill"));
+    assert!(rig.engine.export_filler.is_some());
+    assert!(rig.engine.filler.is_none());
+
+    let engine = rig.engine;
+    let (drop_done_tx, drop_done_rx) = mpsc::sync_channel::<()>(1);
+    let dropper = std::thread::spawn(move || {
+        drop(engine);
+        drop_done_tx.send(()).unwrap();
+    });
+
+    assert!(matches!(
+        drop_done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        weak.upgrade().is_some(),
+        "regions mapping dropped before export fill worker joined"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        alive_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("export fill job must report mapping liveness"),
+        "regions mapping must remain mapped until the export fill job finishes"
+    );
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Engine::drop must complete once export fill finishes");
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "regions mapping must be released once Engine finishes dropping"
+    );
+}
+
+#[test]
+fn quarantined_engine_drop_exits_while_export_fill_is_still_gated() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Export(2),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `quarantine()` retained `regions` via `std::mem::forget`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x3C, 4096);
+                }
+            }
+            done_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("export fill worker must start");
+    assert!(rig.engine.export_filler.is_some());
+
+    let mut engine = rig.engine;
+    let (drop_tx, drop_rx) = mpsc::sync_channel::<bool>(1);
+    let dropper = std::thread::spawn(move || {
+        engine.quarantine();
+        let quarantined = engine.quarantined();
+        drop(engine);
+        drop_tx.send(quarantined).unwrap();
+    });
+    let quarantined = drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("quarantine + Engine::drop must not hang on a gated export fill");
+    assert!(quarantined);
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined mapping must stay retained for the abandoned export fill thread"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("abandoned export fill should finish once gate releases"),
+        "abandoned export fill must still observe retained mapping"
     );
 }
