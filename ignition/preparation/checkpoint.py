@@ -261,20 +261,26 @@ def _inspect_indexed_checkpoint(
     )
     weight_map = index["weight_map"]
     tensors, shards = {}, []
+    has_shadowed = False
     for shard in shard_names:
         record, entries = _read_header(snapshot / shard, shard)
-        for name in entries:
+        active_entries = {
+            name: entry for name, entry in entries.items() if weight_map.get(name) == shard
+        }
+        if len(active_entries) != len(entries):
+            has_shadowed = True
+        for name in active_entries:
             if name in tensors:
                 raise CheckpointError(f"duplicate tensor across shards: {name}")
             if weight_map.get(name) != shard:
                 raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
-        tensors.update(entries)
+        tensors.update(active_entries)
         shards.append(record)
     missing = weight_map.keys() - tensors.keys()
     if missing:
         raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
     total = sum(tensor.nbytes for tensor in tensors.values())
-    if declared is not None and declared < total:
+    if not has_shadowed and declared is not None and declared < total:
         raise CheckpointError(f"index total_size is invalid for tensor payload bytes: {total}")
     return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
 

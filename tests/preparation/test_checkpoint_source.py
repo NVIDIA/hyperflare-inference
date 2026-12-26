@@ -742,3 +742,51 @@ def test_remote_weight_session_closes_super_when_memfd_creation_fails(tmp_path):
             with pytest.raises(OSError, match="unavailable"):
                 remote_weights.RemoteWeightSession(client, manifest, device=0)
     assert closed == [True]
+
+
+def test_inspect_indexed_checkpoint_ignores_shadowed_shard_tensors(tmp_path):
+    from ignition.preparation.checkpoint import CheckpointError
+
+    snapshot = tmp_path / "shadowed"
+    snapshot.mkdir()
+    alpha = bytes([1, 2, 3, 4])
+    shadowed_beta = bytes([9] * 8)
+    active_beta = bytes([5, 6, 7, 8, 9, 10, 11, 12])
+
+    header_1 = json.dumps({
+        "alpha": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+        "beta": {"dtype": "U8", "shape": [8], "data_offsets": [4, 12]},
+    }).encode()
+    header_2 = json.dumps({
+        "beta": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]},
+    }).encode()
+    (snapshot / "model-00001-of-00002.safetensors").write_bytes(
+        struct.pack("<Q", len(header_1)) + header_1 + alpha + shadowed_beta
+    )
+    (snapshot / "model-00002-of-00002.safetensors").write_bytes(
+        struct.pack("<Q", len(header_2)) + header_2 + active_beta
+    )
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": len(alpha) + len(active_beta)},
+        "weight_map": {
+            "alpha": "model-00001-of-00002.safetensors",
+            "beta": "model-00002-of-00002.safetensors",
+        },
+    }))
+
+    manifest = inspect_indexed_checkpoint(snapshot)
+    assert set(manifest.tensors) == {"alpha", "beta"}
+    assert manifest.tensors["alpha"].shard == "model-00001-of-00002.safetensors"
+    assert manifest.tensors["beta"].shard == "model-00002-of-00002.safetensors"
+
+    # A tensor listed in weight_map that is absent from its mapped shard still fails.
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": len(alpha) + len(active_beta)},
+        "weight_map": {
+            "alpha": "model-00001-of-00002.safetensors",
+            "beta": "model-00002-of-00002.safetensors",
+            "missing": "model-00002-of-00002.safetensors",
+        },
+    }))
+    with pytest.raises(CheckpointError, match="indexed tensor missing from shards: missing"):
+        inspect_indexed_checkpoint(snapshot)
