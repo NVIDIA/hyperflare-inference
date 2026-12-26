@@ -181,9 +181,12 @@ after model closure uses the full file-transfer budget.
 Rank transfers borrow established control and fabric sockets exclusively,
 retaining their Python owners until all native workers join (including error
 and cancellation paths) and returning authenticated sequence counters for
-Python to restore. Linux bulk I/O uses `O_DIRECT` + `io_uring` (Windows uses
-unbuffered overlapped I/O) to bypass the page cache; unaligned ranges use
-aligned scratch reads, and direct-I/O errors fail the export.
+Python to restore. Linux export workers issue batches with `io_uring` on
+`O_DIRECT` descriptors. If ring creation returns `EPERM`, `EACCES`, or `ENOSYS`,
+the worker uses synchronous `pread` and `pwrite` on the same direct descriptors.
+Other setup errors and transfer errors fail the export. Workers never resubmit
+an in-flight batch through a different interface. Windows uses unbuffered
+overlapped I/O. Unaligned ranges use aligned scratch reads.
 
 Publication verifies source bytes and cached objects before reuse. Engram
 weight and scale planes resolve across up to eight workers largest-first,
