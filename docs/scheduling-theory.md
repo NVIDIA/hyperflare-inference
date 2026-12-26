@@ -37,7 +37,7 @@ JSON timings (`[{"name", "duration_ms", "prefill_capacity", "decode_capacity", "
 | Dimension | Helios (`helios/src/scheduler/`) | Simulator (`scripts/scheduling_sim/`) |
 |---|---|---|
 | Price rebasing | `ServicePrice::rebase` preserves `p * m` across prefill chunks; `ServicePrice::rebase_upward` caps upward jumps into decode (`utility.rs`, `service.rs`) | `ServicePrice.rebase` in `utility.py` unconditionally preserves physical price on every normalizer change |
-| Timing estimator | 9-sample rolling medians; 4×4 stratified (4 fill strata: `u <= 0.0625`, `<= 0.45`, `<= 0.85`, `> 0.85` × 4 context strata: `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) 3-parameter constrained positive-base-cost NNLS (requiring `>= 25%` base-cost share at the shallowest observed positive-fill context position via active-boundary solve and `>= 4096`-token multi-stratum span for self-fitted context slopes) with narrow-span upward and unanchored lower-fill floors, continuous prior-baseline cap on partial-fill upward extrapolation (`pos_u_max <= 0.85`), deep-context slope borrowing (also de-biasing retained near-full baselines), 2-bin (`<64K` / `>=64K`) speculative decode timing with post-TTL `> 20%` spike confirmation hold (`cost.rs`), and Schema-4 persisted stale priors under `~/.cache/flare/scheduler-costs` on Linux gated on near-full observations (`cost_cache.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs and does not model fill/context strata, partial-fill extrapolation caps, or post-TTL speculative spike confirmation (`learning_policy.py`) |
+| Timing estimator | 9-sample rolling medians; 4×4 stratified (4 fill strata: `u <= 0.0625`, `<= 0.45`, `<= 0.85`, `> 0.85` × 4 context strata: `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) 3-parameter constrained positive-base-cost NNLS (requiring `>= 25%` base-cost share at the shallowest observed positive-fill context position via active-boundary solve and `>= 4096`-token multi-stratum span for self-fitted context slopes) with narrow-span upward and unanchored lower-fill floors, continuous prior-baseline cap on partial-fill upward extrapolation (`pos_u_max <= 0.85`), deep-context slope borrowing (also de-biasing retained near-full baselines), 2-bin (`<64K` / `>=64K`) speculative decode timing with post-TTL `> 20%` spike confirmation hold (`cost.rs`), padding-dominated funded-refresh deferral for fresh-window `StaleSingleSample` speculative entries (`policy.rs`), and Schema-4 persisted stale priors under `~/.cache/flare/scheduler-costs` on Linux gated on near-full observations (`cost_cache.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs and does not model fill/context strata, partial-fill extrapolation caps, or post-TTL speculative spike confirmation, or padding-dominated funded-refresh deferral (`learning_policy.py`) |
 | Execution pipeline | Up to two queued frames with projected service and deferred `published_output` delivery correction; disjoint state operations may chain, but prefill drains while age-priced streams are active ([execution queue](scheduling-runtime-design.md#planning-and-the-execution-queue)) | Single graph in flight; output published immediately at completion |
 | Operations and resources | `Init`, `Restore`, `Vision`, `Snapshot`, two-stage lookahead, terminal retirement, `TERMINAL_PREFILL`, admission/preemption, cache pages, `B/D/W/P` packed rounds | Pure prefill, decode, and mixed graphs only; no prerequisites, terminal retirement, cache capacity, or packed GPU allocation |
 | Waiting-cost model | Excluded-only waiting (`sigma_i = (K - b) * T / b`) | `utility.py` matches excluded-only waiting; `oracle.py` and `continuation.py` charge all live decoders during every graph |
@@ -182,6 +182,19 @@ An explicit disjoint 64-seed range (`--seeds START:END`) may replace
 `10000:10064`. The `smoke` preset and partial scenario subsets are diagnostic
 only and cannot qualify a policy. Heldout failures never weaken gates or
 authorize retuning on heldout seeds.
+
+To screen decode timing confirmation, replace `--screen-grid` with
+`--policies retained-refresh --initial-discovery interpolated --alpha 0.002
+--confirm-decode`. In the simulator's rectangular decode graphs, equal width
+implies equal draft depth and packed capacity per row; Helios checks draft
+depth, width, and packed capacity per row explicitly. A confirmed smaller batch
+with lower time per row makes a larger batch's single measurement eligible for
+funded refresh; in Helios, funded refresh defers that retry while the larger
+batch is padding-dominated for the active cohort (the simulator does not model
+cohort-padding deferral).
+The `cold-offload-decode` stress case measures the first 30 s with 16 decoders,
+a 1.4× slowdown for the first 100 ms of busy time and correlated timing noise
+(`cv = 0.12`, `rho = 0.5`).
 
 Acceptance gates enforced by `scripts/scheduling_sim/learning_analysis.py` and
 `tests/test_scheduling_utility.py`:

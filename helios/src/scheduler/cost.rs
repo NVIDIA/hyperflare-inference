@@ -867,8 +867,7 @@ enum ObservationState {
     /// No valid observation in the current freshness epoch.
     #[default]
     Unmeasured,
-    /// One observation in the current freshness epoch; eligible for early staleness if a
-    /// confirmed warm sibling in the same batch is substantially faster.
+    /// One observation in the current freshness epoch, subject to sibling checks.
     SingleSample,
     /// Single-sample observation marked stale after a warm sibling contradicted it,
     /// keeping its measured cost for ranking until funded refresh re-measures it.
@@ -1207,8 +1206,7 @@ pub(super) struct ActionCosts {
     entries: Vec<(Key, Estimate)>,
     index: std::collections::HashMap<Key, usize>,
     batches: [Vec<usize>; 12],
-    /// Indices into `entries` for `GraphKind::Speculative`, grouped and sorted by `batch`
-    /// so `mark_cold_siblings_stale` only scans peers in the same batch.
+    /// Speculative entry indices grouped by increasing batch capacity.
     spec_entries_by_batch: Vec<(usize, Vec<usize>)>,
     packed_round_durations: [Vec<Vec<Option<u64>>>; 2],
     /// True once any speculative entry carries a distinct deep-context (`bin == 1`) duration,
@@ -2306,6 +2304,17 @@ impl ActionCosts {
         })
     }
 
+    pub fn is_stale_single_sample_for_spec_bin(&self, key: Key, spec_bin: usize) -> bool {
+        let bin = spec_bin.min(1);
+        self.entry(key).is_some_and(|estimate| {
+            key.kind == GraphKind::Speculative
+                && estimate.spec_bin_nanos[bin] != 0
+                && !estimate.spec_bin_seeded[bin]
+                && estimate.spec_bin_state[bin] == ObservationState::StaleSingleSample
+                && self.now_ns.saturating_sub(estimate.spec_bin_observed_at_ns[bin]) < self.ttl_ns
+        })
+    }
+
     pub fn is_fresh_for_step(&self, step: &ScheduledStep, key: Key) -> bool {
         if key.kind == GraphKind::Speculative {
             self.is_fresh_for_spec_bin(key, spec_context_bin(step))
@@ -2650,7 +2659,7 @@ impl ActionCosts {
     /// packed <= warm.packed`) stale when slower than a confirmed sibling, and invalidates
     /// confirmed strictly narrower siblings that are >5% slower (`*20 > *21`) than a confirmed
     /// wider sibling in the same batch and context bin with immediate upper-bound clamping.
-    /// Strictly wider siblings are never marked anomalous for being slower than narrower ones.
+    /// Across batches, compare only single samples with matching per-row geometry.
     fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64, bin: usize) {
         let Ok(batch_pos) = self
             .spec_entries_by_batch
@@ -2660,6 +2669,28 @@ impl ActionCosts {
         };
         let now_ns = self.now_ns;
         let ttl_ns = self.ttl_ns;
+        // With equal per-row geometry, compare time per row. A single slow replay
+        // can lose every ordinary comparison. Allow a funded recheck, but never
+        // extrapolate a larger batch's price from a smaller one.
+        for (_, indices) in &self.spec_entries_by_batch[batch_pos + 1..] {
+            for &idx in indices {
+                let (key, estimate) = &mut self.entries[idx];
+                if estimate.spec_bin_state[bin] == ObservationState::SingleSample
+                    && key.drafts == warm_key.drafts
+                    && key.tokens == warm_key.tokens
+                    && key.packed as u128 * warm_key.batch as u128
+                        == warm_key.packed as u128 * key.batch as u128
+                    && estimate.spec_bin_fresh(bin, now_ns, ttl_ns)
+                    && u128::from(estimate.spec_bin_nanos[bin]) * warm_key.batch as u128
+                        > u128::from(warm_nanos) * key.batch as u128
+                {
+                    estimate.spec_bin_state[bin] = ObservationState::StaleSingleSample;
+                    if bin == 0 {
+                        estimate.state = ObservationState::StaleSingleSample;
+                    }
+                }
+            }
+        }
         let mut touched_deep = false;
         for &idx in &self.spec_entries_by_batch[batch_pos].1 {
             let (other_key, other) = &mut self.entries[idx];
@@ -2954,6 +2985,41 @@ mod tests {
         let clamped_saved = dst.retained_durations();
         let w2_record = clamped_saved.iter().find(|r| r.key == "Speculative:8:1:2:0:16").unwrap();
         assert_eq!(w2_record.nanos, 12_000_000);
+    }
+
+    #[test]
+    fn larger_batch_recheck_requires_a_slower_single_sample_with_matching_row_geometry() {
+        let kind = GraphKind::Speculative;
+        for (drafts, width, packed, time, stale) in [
+            (3, 4, 10, 101, true),
+            (3, 4, 10, 100, false),
+            (4, 4, 10, 101, false),
+            (3, 3, 10, 101, false),
+            (3, 4, 11, 101, false),
+        ] {
+            let mut small = make_test_graph("small", kind, 2, 4);
+            small.draft_tokens = 3;
+            small.packed_token_capacity = 5;
+            let mut large = make_test_graph("large", kind, 4, width);
+            large.draft_tokens = drafts;
+            large.packed_token_capacity = packed;
+            let mut costs = ActionCosts::prepared(&[small, large], 8).unwrap();
+            let small = super::Key { kind, batch: 2, drafts: 3, tokens: 4, packed: 5, prefill: 0 };
+            let large = super::Key { kind, batch: 4, drafts, tokens: width, packed, prefill: 0 };
+            costs.advance_to(1, 1_000);
+            for bin in [0, 1] {
+                costs.observe_key_with_prefill(large, make_test_timing(time), None, bin);
+            }
+            costs.advance_to(2, 1_000);
+            costs.observe_key_with_prefill(small, make_test_timing(50), None, 1);
+            assert!(costs.is_fresh_for_spec_bin(large, 1));
+            costs.observe_key_with_prefill(small, make_test_timing(50), None, 1);
+            assert_eq!(costs.observation_for_spec_bin(large, 1), Some((time, Some(1), !stale)));
+            assert!(costs.is_fresh_for_spec_bin(large, 0));
+            costs.observe_key_with_prefill(large, make_test_timing(time), None, 1);
+            costs.observe_key_with_prefill(small, make_test_timing(50), None, 1);
+            assert!(costs.is_fresh_for_spec_bin(large, 1));
+        }
     }
 
     #[test]

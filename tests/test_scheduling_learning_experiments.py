@@ -214,8 +214,21 @@ def test_concurrent_decode_variants_cover_low_and_heterogeneous_acceptance_with_
         assert len(case.requests) == 4
         assert any(graph.prefill_batch_capacity >= 2 and graph.packed_token_capacity > 0
                    for graph in case.graphs)
-    assert len(cases) == 64
+    assert len(cases) == 65
     assert sum(case.group == "core" for case in cases.values()) == 36
+
+
+def test_offload_discovery_can_reverse_the_steady_decode_choice():
+    from scripts.scheduling_sim.model import expected_output
+
+    case = scenarios()["cold-offload-decode"]
+    assert case.group == "stress" and case.warmup_ms == 0
+    acceptance = case.requests[0].acceptance
+    rates = {g.name: g.decode_capacity * expected_output(acceptance, g.width) / g.duration_ms
+             for g in case.graphs}
+    full = rates.pop("decode-b16-w1")
+    cold = dict(case.execution["drift_multipliers"])["decode-b16-w1"]
+    assert full / cold < max(rates.values()) < full
 
 
 def test_mature_recovery_retains_one_thousand_observations_before_unused_winner_changes():
@@ -786,3 +799,21 @@ def test_interpolated_initial_discovery_cli_and_validate_rejection(tmp_path):
         main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
               "--initial-discovery", "interpolated"])
     assert error.value.code == 2
+
+
+def test_confirm_decode_cli_scopes_only_to_retained_refresh():
+    from scripts.scheduling_sim.learning import build_configurations, parser
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+
+    for argv in (
+        ["--preset", "screen", "--confirm-decode"],
+        ["--policies", "retained-refresh,ema", "--confirm-decode"],
+    ):
+        configs = build_configurations(parser().parse_args(argv), PolicyConfig)
+        by_policy = {}
+        for item in configs:
+            by_policy.setdefault(item.config.policy, []).append(item.config.confirm_decode)
+        assert by_policy["retained-refresh"] == [True]
+        for policy, flags in by_policy.items():
+            if policy != "retained-refresh":
+                assert flags == [False], (policy, flags)

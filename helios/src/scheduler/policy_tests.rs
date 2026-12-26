@@ -912,6 +912,80 @@ fn stale_graph_cost_retains_its_last_valid_observation_and_resets_the_median() {
 }
 
 #[test]
+fn funded_confirmation_recovers_an_isolated_speculative_timing() {
+    let mut s = cold_engine(4, true);
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    s.speculative_graphs(&[(2, 1), (4, 1)]).unwrap();
+    for id in 1..=4 {
+        add_active_decoder(&mut s, id, 64, 256);
+    }
+    let cold = measured_step(&mut s, 140 * MS, 0);
+    assert_eq!((cold.batch_capacity, cold.origin), (4, PlanOrigin::Discovery));
+    assert_eq!(measured_step(&mut s, 58 * MS, 0).batch_capacity, 2);
+    while s.refresh_credit_ns() < refresh::CREDIT_CAP_NS {
+        let plan = measured_step(&mut s, 58 * MS, 0);
+        assert_eq!((plan.batch_capacity, plan.origin), (2, PlanOrigin::Ordinary));
+    }
+    assert!(s.now_ns < s.policy.estimate_ttl_ns);
+    let retry = measured_step(&mut s, 88 * MS, 0);
+    assert_eq!(retry.origin, PlanOrigin::RefreshStart(cost::Key::from_step(&cold)));
+    assert_eq!(retry.estimated_duration_ns(), 140 * MS);
+    assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS - (88 * MS) as f64);
+    let winner = s.plan().unwrap();
+    assert_eq!((winner.batch_capacity, winner.origin), (4, PlanOrigin::Ordinary));
+    assert_eq!(winner.estimated_duration_ns(), 88 * MS);
+}
+
+#[test]
+fn funded_confirmation_defers_underfilled_retry_until_cohort_uses_larger_batch() {
+    let mut s = cold_engine(4, true);
+    s.configure_policy(PolicyConfig { token_fairness: 0.0, ..PolicyConfig::throughput() })
+        .unwrap();
+    s.speculative_graphs(&[(2, 1), (4, 1)]).unwrap();
+    let mut handles = Vec::new();
+    for id in 1..=4 {
+        handles.push(add_active_decoder(&mut s, id, 64, 1024));
+    }
+    let cold = measured_step(&mut s, 140 * MS, 0);
+    assert_eq!((cold.batch_capacity, cold.origin), (4, PlanOrigin::Discovery));
+
+    // Drop to 2 active decoders: the 2-row graph confirms at 58 ms and marks
+    // the 4-row single sample stale, but funded refresh must not spend credit
+    // retrying the 4-row graph while only 2 rows are active.
+    s.cancel(handles[2]).unwrap();
+    s.cancel(handles[3]).unwrap();
+    for _ in 0..4 {
+        let plan = measured_step(&mut s, 58 * MS, 0);
+        assert_eq!(plan.batch_capacity, 2);
+    }
+    while s.refresh_credit_ns() < refresh::CREDIT_CAP_NS {
+        let plan = measured_step(&mut s, 58 * MS, 0);
+        assert_eq!((plan.batch_capacity, plan.origin), (2, PlanOrigin::Ordinary));
+    }
+    assert!(s.now_ns < s.policy.estimate_ttl_ns);
+    for _ in 0..3 {
+        let plan = measured_step(&mut s, 58 * MS, 0);
+        assert_eq!((plan.batch_capacity, plan.origin), (2, PlanOrigin::Ordinary));
+        assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS);
+    }
+
+    // Once 4 decoders are active again, the 4-row graph is no longer padding-dominated,
+    // so funded refresh immediately rechecks it with all 4 rows active.
+    add_active_decoder(&mut s, 5, 64, 1024);
+    add_active_decoder(&mut s, 6, 64, 1024);
+    let retry = measured_step(&mut s, 88 * MS, 0);
+    assert_eq!(retry.origin, PlanOrigin::RefreshStart(cost::Key::from_step(&cold)));
+    assert_eq!(retry.batch_capacity, 4);
+    assert_eq!(retry.lanes.len(), 4);
+    assert_eq!(retry.estimated_duration_ns(), 140 * MS);
+    assert_eq!(s.estimated_duration_ns(&retry), Some(88 * MS));
+    assert_eq!(s.refresh_credit_ns(), refresh::CREDIT_CAP_NS - (88 * MS) as f64);
+    let winner = s.plan().unwrap();
+    assert_eq!((winner.batch_capacity, winner.origin), (4, PlanOrigin::Ordinary));
+    assert_eq!(winner.estimated_duration_ns(), 88 * MS);
+}
+
+#[test]
 fn funded_stale_graph_recheck_recovers_a_poisoned_observation() {
     let mut s = engine(1, true);
     let h = add(&mut s, 1, 1, 64);

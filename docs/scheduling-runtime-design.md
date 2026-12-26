@@ -396,6 +396,18 @@ replaces it on a follow-up replay within the freshness window. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
+When a speculative replay confirms a cost, a larger batch in the same context
+bin can qualify for early timing refresh. The larger batch must have one fresh
+sample, the same draft depth and width, equal packed capacity per row
+(`P_large * B_small == P_small * B_large`), and a strictly higher measured
+duration per row (`T_large * B_small > T_small * B_large`). Marking this sample
+`StaleSingleSample` preserves its duration and observation time. An ordinary
+replay or a funded refresh can replace it; a smaller batch supplies no price
+for a larger one. For any fresh-window `StaleSingleSample` speculative entry,
+funded refresh skips padding-dominated candidates (candidates placed past
+`prune_padding`'s partition boundary `ordinary_count`), deferring the funded
+retry until the active cohort fills past smaller matching batches.
+
 Cold pure-prefill discovery (no active age-priced stream) restricts unmeasured
 graphs to natural fit: the smallest catalog capacity achieving max single-step
 work through the next cut, atomic span, or endpoint (excluding larger padded
