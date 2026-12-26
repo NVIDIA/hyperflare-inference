@@ -62,6 +62,46 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
 }
 
 #[test]
+fn packed_row_budget_uses_ready_decoders_before_cohort_selection() {
+    let mut s = engine(16, true);
+    let mut graphs = super::tests::duration_graphs(16);
+    graphs.retain(|g| g.kind != GraphKind::Speculative ||
+        (g.batch_capacity != 12 && matches!(g.token_capacity, 1 | 8)));
+    for g in graphs.iter_mut().filter(|g| g.kind == GraphKind::Speculative && g.token_capacity == 8) {
+        g.packed_token_capacity = g.packed_token_capacity.min(64);
+        g.confidence_width = g.draft_tokens;
+        s.capabilities.speculative_allocations.push((g.batch_capacity, g.draft_tokens,
+            g.token_capacity, g.packed_token_capacity, crate::execution::PrefixAllocation::Gpu));
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+    let mut handles = Vec::new();
+    for id in 1..=16 {
+        handles.push(add_active_decoder(&mut s, id, 64, 256));
+    }
+    let defaults = PolicyConfig::default();
+    assert_eq!(defaults.row_budget(16), usize::MAX);
+    let split = PolicyConfig::parse_mtp_row_budget("8:64,16:16").unwrap();
+    let donor = PolicyConfig::parse_mtp_row_budget("16:16").unwrap();
+    // Run down to one ready decoder without changing the loaded catalog.
+    for n in (1..=16).rev() {
+        for (budget, wide) in [(&defaults.mtp_row_budget, true), (&split, n <= 8), (&donor, false)] {
+            s.policy.mtp_row_budget.clone_from(budget);
+            let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+            for optimistic in [false, true] {
+                let mut candidates = Vec::new();
+                let mut curves = policy::CurveCache::new(optimistic);
+                s.packed_round_candidates_with_curves(&mut candidates, &values, age, optimistic, &mut curves);
+                assert!(candidates.iter().any(|c| c.batch == 16 && c.capacity == 1));
+                assert!(candidates.iter().any(|c| c.batch == 2 && c.packed_token_capacity == 16));
+                assert_eq!(candidates.iter().any(|c| c.packed_token_capacity > 16), wide);
+            }
+        }
+        s.request_mut(handles[n - 1]).unwrap().window_snapshot_ready = true;
+    }
+}
+
+#[test]
 fn tight_batch_prunes_wider_padded_ragged_speculative_shapes_for_active_cohort() {
     // Disjoint ragged token grids across batch buckets (B=4 P=[5,8,13,20,32] vs wider padded
     // B=8 P=[9,11,14,18,24,31,64]): a 4-request cohort must stay on tight B=4 even if a wider

@@ -1656,6 +1656,13 @@ pub struct CoreOptions {
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
 
+    /// Cap packed rows in adaptive verification by ready decoder count. The first
+    /// matching limit applies; the final cap extends to larger counts. Width one is exempt.
+    #[arg(long, value_name = "MAX_READY:ROWS,...", help_heading = "Speculation options",
+        value_parser = |spec: &str| flare_helios::scheduler::PolicyConfig::parse_mtp_row_budget(spec)
+            .map(|_| spec.to_owned()))]
+    pub mtp_row_budget: Option<String>,
+
     /// Adapt verification width to acceptance estimates and execution cost [default: core setting].
     #[arg(
         long,
@@ -1932,6 +1939,9 @@ impl ServingOptions {
         }
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
+        }
+        if let Some(spec) = &self.mtp_row_budget {
+            options.extend(["--mtp-row-budget".into(), spec.clone()]);
         }
         if self.mtp_adaptive_verification {
             options.push("--mtp-adaptive-verification".into());
@@ -3101,6 +3111,24 @@ mod tests {
             "--roce-switch-only",
         ]);
         assert_eq!(args.rank_options(), vec!["--roce-chain", ROCE_SWITCH_ONLY]);
+    }
+
+    #[test]
+    fn packed_row_budget_forwarding_and_validation() {
+        let base = ["flare", "run", "model.safetensors"];
+        assert!(run(&base).serving.mtp_row_budget.is_none());
+        for value in ["16:16", "8:64,16:16"] {
+            let mut args = base.to_vec();
+            args.extend(["--mtp-row-budget", value]);
+            let parsed = run(&args);
+            assert_eq!(parsed.serving.mtp_row_budget.as_deref(), Some(value));
+            assert_eq!(parsed.rank_options(), vec!["--mtp-row-budget", value]);
+        }
+        for bad in ["", "0:16", "8:0", "8:64,8:16", "8:64,4:16", "16", "a:8", "16:8,"] {
+            let mut args = base.to_vec();
+            args.extend(["--mtp-row-budget", bad]);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

@@ -1143,8 +1143,15 @@ impl RequestScheduler {
         }
         let all_mask = shallow_mask | deep_mask;
         let mixed_bins = shallow_mask != 0 && deep_mask != 0;
+        // Width one remains available even when the budget is smaller than the batch.
+        let row_limit = if self.speculative_fixed_width.is_none() {
+            self.policy.row_budget(scratch.available.len())
+        } else {
+            usize::MAX
+        };
         for (shape, deep_nanos) in self.costs.packed_round_shapes_both_bins() {
-            if shape.batch > self.limits.request_slots
+            if (shape.width > 1 && shape.tokens > row_limit)
+                || shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
             let alpha = self.policy.alpha_for_batch(shape.batch);
             let alpha_bits = alpha.to_bits();

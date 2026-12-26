@@ -59,6 +59,8 @@ pub struct PolicyConfig {
     /// entry with `batch <= max_batch` and falls back to the last entry for larger batches; when
     /// empty, `adaptive_verification_alpha` applies to every batch size.
     pub adaptive_verification_alpha_by_batch: Vec<(usize, f64)>,
+    /// Inclusive ready decoder limits and maximum packed rows for adaptive verification.
+    pub mtp_row_budget: Vec<(usize, usize)>,
     pub checkpoint_extra_work_fraction: f64,
     /// Wait since arrival after which a request still awaiting its first token takes the next
     /// round; zero disables the guard.
@@ -97,6 +99,7 @@ impl Default for PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             adaptive_verification_alpha: 1.0,
             adaptive_verification_alpha_by_batch: Vec::new(),
+            mtp_row_budget: Vec::new(),
             ttft_target_ms: 0.0,
             ttft_max_chunk: 0,
             ttft_decode_interleave: 1,
@@ -110,6 +113,29 @@ impl Default for PolicyConfig {
 }
 
 impl PolicyConfig {
+    pub fn parse_mtp_row_budget(spec: &str) -> std::result::Result<Vec<(usize, usize)>, String> {
+        let mut schedule = Vec::new();
+        let mut previous = 0;
+        for part in spec.split(',') {
+            let (limit, rows) = part.split_once(':')
+                .ok_or("expected MAX_READY:ROWS pairs separated by commas")?;
+            let limit = limit.parse::<usize>().map_err(|_| "invalid ready decoder limit")?;
+            let rows = rows.parse::<usize>().map_err(|_| "invalid packed row budget")?;
+            if limit <= previous || rows == 0 {
+                return Err("ready decoder limits must increase and both values must be positive".into());
+            }
+            schedule.push((limit, rows));
+            previous = limit;
+        }
+        Ok(schedule)
+    }
+
+    pub(super) fn row_budget(&self, ready: usize) -> usize {
+        self.mtp_row_budget.iter().find(|&&(limit, _)| ready <= limit)
+            .or_else(|| self.mtp_row_budget.last())
+            .map_or(usize::MAX, |&(_, rows)| rows)
+    }
+
     /// Prefer token throughput with token-service fairness, without pricing
     /// the frequency of output bursts or their age separately.
     pub fn throughput() -> Self {

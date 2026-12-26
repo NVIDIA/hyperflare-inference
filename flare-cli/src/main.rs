@@ -689,6 +689,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let mut config = owner.server_config().clone();
     config["bind"] = bind.to_string().into();
     config["scheduler_policy"] = args.server.scheduler_policy.into();
+    if let Some(spec) = args.serving.mtp_row_budget.as_deref() {
+        config["mtp_row_budget"] = spec.into();
+    }
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
