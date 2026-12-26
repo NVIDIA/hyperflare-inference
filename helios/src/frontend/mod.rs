@@ -1121,6 +1121,9 @@ fn encode_with_budget(
 struct JsonTemplateSupport {
     json_schema: bool,
     json_object: bool,
+    response_format_json_schema: bool,
+    json_schema_alters_suffix: bool,
+    response_format_alters_suffix: bool,
 }
 
 pub struct Frontend {
@@ -1475,46 +1478,172 @@ impl Frontend {
             return JsonTemplateSupport {
                 json_schema: false,
                 json_object: false,
+                response_format_json_schema: false,
+                json_schema_alters_suffix: false,
+                response_format_alters_suffix: false,
             };
         }
         *self.json_template_support.get_or_init(|| {
+            fn probe_bracketed<const N: usize>(
+                template: &jinja::CompiledTemplate,
+                base: &Map<String, Json>,
+                variants: [Option<&Map<String, Json>>; N],
+            ) -> Option<(String, [Option<String>; N])> {
+                // Bracket probes with baseline renders so a second-boundary change in templates
+                // calling `strftime_now` cannot produce a false positive or false negative.
+                for _ in 0..2 {
+                    let before = template.render(base, &[]).ok().map(|r| r.text);
+                    let outputs = variants.map(|ctx| {
+                        ctx.and_then(|c| template.render(c, &[]).ok().map(|r| r.text))
+                    });
+                    let after = template.render(base, &[]).ok().map(|r| r.text);
+                    if let Some(before_text) = before
+                        && after.as_deref() == Some(before_text.as_str())
+                    {
+                        return Some((before_text, outputs));
+                    }
+                }
+                None
+            }
+
+            fn suffix_differs(base_text: &str, out: Option<&str>, marker: &str) -> bool {
+                match (
+                    base_text.split_once(marker),
+                    out.and_then(|text| text.split_once(marker)),
+                ) {
+                    (Some((_, base)), Some((_, variant))) => variant != base,
+                    _ => true,
+                }
+            }
+
             let template = self.template.as_ref().unwrap();
+            let user_marker = "FLARE_USER_PROBE";
+            let marker = "FLARE_JSON_SCHEMA_PROBE";
             let mut base_context = self.defaults.clone();
+            // Clear schema-formatting defaults so server configuration cannot mask template
+            // capability probes or poison baseline suffix comparisons.
+            base_context.remove("json_schema");
+            base_context.remove("response_format");
+            base_context.remove("response_schema");
             base_context.insert(
                 "messages".into(),
-                serde_json::json!([{"role":"user","content":"Hello"}]),
+                serde_json::json!([{"role":"user","content":user_marker}]),
             );
             base_context.insert("add_generation_prompt".into(), false.into());
             base_context.insert("continue_final_message".into(), false.into());
 
-            let marker = "FLARE_JSON_SCHEMA_PROBE";
-            let mut schema_context = base_context.clone();
-            schema_context.insert(
-                "json_schema".into(),
-                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}}),
-            );
-            let json_schema = template
-                .render(&schema_context, &[])
-                .is_ok_and(|rendered| rendered.text.contains(marker));
+            let schema_value =
+                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}});
+            let rf_schema_value = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": schema_value,
+                }
+            });
+            let with_entry = |base: &Map<String, Json>, key: &str, value: Json| {
+                let mut ctx = base.clone();
+                ctx.insert(key.into(), value);
+                ctx
+            };
+            let schema_context = with_entry(&base_context, "json_schema", schema_value.clone());
+            let rf_schema_context =
+                with_entry(&base_context, "response_format", rf_schema_value.clone());
+            let obj_context = with_entry(&base_context, "response_format", "json_object".into());
 
-            let mut obj_context = base_context.clone();
-            obj_context.insert("response_format".into(), "json_object".into());
-            let mut json_object = false;
-            // Bracket the probe with baseline renders so a second-boundary tick in templates
-            // calling `strftime_now` cannot produce a false positive or false negative.
-            for _ in 0..2 {
-                let before = template.render(&base_context, &[]).ok().map(|r| r.text);
-                let with_obj = template.render(&obj_context, &[]).ok().map(|r| r.text);
-                let after = template.render(&base_context, &[]).ok().map(|r| r.text);
-                if before.is_some() && before == after {
-                    json_object = with_obj.is_some() && with_obj != before;
-                    break;
+            let (
+                json_schema,
+                response_format_json_schema,
+                json_object,
+                mut json_schema_alters_suffix,
+                mut response_format_alters_suffix,
+            ) = if let Some((base_text, [with_schema, with_rf_schema, with_obj])) = probe_bracketed(
+                template,
+                &base_context,
+                [
+                    Some(&schema_context),
+                    Some(&rf_schema_context),
+                    Some(&obj_context),
+                ],
+            ) {
+                let json_schema = with_schema
+                    .as_deref()
+                    .is_some_and(|text| text.contains(marker));
+                let response_format_json_schema = with_rf_schema
+                    .as_deref()
+                    .is_some_and(|text| text.contains(marker));
+                let json_object = with_obj.as_deref().is_some_and(|text| text != base_text);
+                (
+                    json_schema,
+                    response_format_json_schema,
+                    json_object,
+                    json_schema && suffix_differs(&base_text, with_schema.as_deref(), user_marker),
+                    (response_format_json_schema
+                        && suffix_differs(&base_text, with_rf_schema.as_deref(), user_marker))
+                        || (json_object
+                            && suffix_differs(&base_text, with_obj.as_deref(), user_marker)),
+                )
+            } else {
+                let json_schema = template
+                    .render(&schema_context, &[])
+                    .is_ok_and(|r| r.text.contains(marker));
+                let response_format_json_schema = template
+                    .render(&rf_schema_context, &[])
+                    .is_ok_and(|r| r.text.contains(marker));
+                return JsonTemplateSupport {
+                    json_schema,
+                    json_object: false,
+                    response_format_json_schema,
+                    json_schema_alters_suffix: json_schema,
+                    response_format_alters_suffix: response_format_json_schema,
+                };
+            };
+
+            let check_schema = json_schema && !json_schema_alters_suffix;
+            let check_rf_schema = response_format_json_schema && !response_format_alters_suffix;
+            let check_obj = json_object && !response_format_alters_suffix;
+            if check_schema || check_rf_schema || check_obj {
+                let mut gen_base = base_context;
+                gen_base.insert("add_generation_prompt".into(), true.into());
+                let gen_schema = check_schema
+                    .then(|| with_entry(&gen_base, "json_schema", schema_value));
+                let gen_rf_schema = check_rf_schema
+                    .then(|| with_entry(&gen_base, "response_format", rf_schema_value));
+                let gen_obj = check_obj
+                    .then(|| with_entry(&gen_base, "response_format", "json_object".into()));
+                if let Some((gen_base_text, [gen_schema_out, gen_rf_schema_out, gen_obj_out])) =
+                    probe_bracketed(
+                        template,
+                        &gen_base,
+                        [gen_schema.as_ref(), gen_rf_schema.as_ref(), gen_obj.as_ref()],
+                    )
+                {
+                    if check_schema {
+                        json_schema_alters_suffix |=
+                            suffix_differs(&gen_base_text, gen_schema_out.as_deref(), user_marker);
+                    }
+                    if check_rf_schema {
+                        response_format_alters_suffix |= suffix_differs(
+                            &gen_base_text,
+                            gen_rf_schema_out.as_deref(),
+                            user_marker,
+                        );
+                    }
+                    if check_obj {
+                        response_format_alters_suffix |=
+                            suffix_differs(&gen_base_text, gen_obj_out.as_deref(), user_marker);
+                    }
+                } else {
+                    json_schema_alters_suffix |= check_schema;
+                    response_format_alters_suffix |= check_rf_schema || check_obj;
                 }
             }
 
             JsonTemplateSupport {
                 json_schema,
                 json_object,
+                response_format_json_schema,
+                json_schema_alters_suffix,
+                response_format_alters_suffix,
             }
         })
     }
@@ -1522,6 +1651,11 @@ impl Frontend {
     /// Whether a Jinja chat template natively renders a `json_schema` template variable.
     pub fn renders_json_schema(&self) -> bool {
         self.json_template_support().json_schema
+    }
+
+    /// Whether a Jinja chat template natively renders an OpenAI `response_format` JSON-schema mapping.
+    pub fn renders_response_format_json_schema(&self) -> bool {
+        self.json_template_support().response_format_json_schema
     }
 
     /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
@@ -1535,6 +1669,24 @@ impl Frontend {
     pub(crate) fn generation_prompt_is_prefix_invariant(&self, options: &Map<String, Json>) -> bool {
         if self.prompt_encoder == PromptEncoder::RawText {
             return false;
+        }
+        if self.prompt_encoder == PromptEncoder::Jinja {
+            let has_non_null = |key: &str| {
+                options
+                    .get(key)
+                    .or_else(|| self.defaults.get(key))
+                    .is_some_and(|v| !v.is_null())
+            };
+            let has_rf = has_non_null("response_format");
+            let has_schema = has_non_null("json_schema");
+            if has_rf || has_schema {
+                let support = self.json_template_support();
+                if (has_rf && support.response_format_alters_suffix)
+                    || (has_schema && support.json_schema_alters_suffix)
+                {
+                    return false;
+                }
+            }
         }
         let add_gen = options
             .get("add_generation_prompt")
@@ -2038,6 +2190,27 @@ impl Frontend {
         build_prefix: bool,
     ) -> Result<(RenderedPrompt, Option<RenderedPrefix>, usize)> {
         let mut context = self.defaults.clone();
+        // Clear sibling schema-formatting defaults so server configuration cannot shadow a
+        // request-supplied `response_format` or `json_schema` at render time.
+        let has_req_rf = options.get("response_format").is_some_and(|v| !v.is_null());
+        let has_req_schema = options.get("json_schema").is_some_and(|v| !v.is_null());
+        if has_req_rf {
+            if !options.contains_key("json_schema") {
+                context.remove("json_schema");
+            }
+            let bare_rf_schema =
+                options.get("response_format").and_then(Json::as_str) == Some("json_schema");
+            if !bare_rf_schema && !options.contains_key("response_schema") {
+                context.remove("response_schema");
+            }
+        } else if has_req_schema {
+            if !options.contains_key("response_format") {
+                context.remove("response_format");
+            }
+            if !options.contains_key("response_schema") {
+                context.remove("response_schema");
+            }
+        }
         context.extend(options.clone());
         let continuation = match context.remove("continue_final_message") {
             None | Some(Json::Null | Json::Bool(false)) => None,
