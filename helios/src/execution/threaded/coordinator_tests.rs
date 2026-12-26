@@ -2253,3 +2253,62 @@ fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_rank
     }
     assert!(coord.close().drained);
 }
+
+#[test]
+fn poll_ranks_harvests_already_completed_frames_after_host_pause_past_timeout() {
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let commit_barrier = Arc::new(TimedBarrier::new(2));
+
+    let (mut local, _local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b0 = Arc::clone(&commit_barrier);
+    local.on_submit = Some(Box::new(move |_, fence, _, _| {
+        b0.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+    let (mut peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b1 = Arc::clone(&commit_barrier);
+    peer1.on_submit = Some(Box::new(move |_, fence, _, _| {
+        b1.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+
+    // Complete both frames on rank 0 and peer 1 before simulating a host pause
+    // longer than `coord.timeout`.
+    release.store(2, Ordering::Release);
+    let wait_start = Instant::now();
+    while peer1_trace.poll_completions_sent.load(Ordering::Acquire) < 2 {
+        assert!(wait_start.elapsed() < TEST_TIMEOUT, "peer did not complete both frames");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Give the peer thread a moment to push both `Reply::Complete` messages into its channel.
+    thread::sleep(Duration::from_millis(5));
+
+    coord.timeout = Duration::from_millis(20);
+    let past = Instant::now()
+        .checked_sub(Duration::from_millis(50))
+        .unwrap();
+    for frame in &mut coord.pending {
+        frame.dispatched = past;
+    }
+
+    // Both already-completed frames must be harvested instead of triggering a false deadline error.
+    let first = coord
+        .poll()
+        .expect("already-completed front frame must not time out")
+        .expect("front frame completion must be returned");
+    assert_eq!(first.fence, Fence(1));
+    let second = coord
+        .poll()
+        .expect("second already-completed frame must not time out")
+        .expect("second frame completion must be returned");
+    assert_eq!(second.fence, Fence(2));
+    assert_eq!(coord.outstanding(), 0);
+
+    coord.timeout = TEST_TIMEOUT;
+    assert!(coord.close().drained);
+}

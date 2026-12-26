@@ -1373,17 +1373,6 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             return Ok(None);
         }
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
-        }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
             #[cfg(unix)]
@@ -1396,6 +1385,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         for frame in &mut self.pending {
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
+            if frame.dispatched.elapsed() > self.timeout { break; }
             let uploads = frame.uploads();
             if self.local.validate_submission_step(
                 frame.graph,
@@ -1434,6 +1424,17 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         self.flush_grammar_masks()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
+                let elapsed = frame.dispatched.elapsed();
+                (elapsed > self.timeout).then_some((frame, elapsed))
+            }) {
+                return Err(invalid(protocol::format_completion_deadline_error(
+                    frame,
+                    self.local.manifest(),
+                    elapsed,
+                    self.pending.len(),
+                )));
+            }
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();

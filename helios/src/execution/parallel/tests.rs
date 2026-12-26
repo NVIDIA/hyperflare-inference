@@ -1985,6 +1985,127 @@ mod coordinator_tests {
     }
 
     #[test]
+    fn parallel_poll_ranks_harvests_completed_frame_past_timeout_and_refuses_expired_commit() {
+        let manifest = crate::execution::tests::manifest();
+
+        // 1. Committed frame that already completed on both ranks during a host stall
+        //    must be harvested instead of poisoning with a completion deadline error.
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let commit_barrier = Arc::new(Barrier::new(2));
+            let (mut local, _local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b0 = Arc::clone(&commit_barrier);
+            local.on_submit = Some(Box::new(move |_fence, _graph| {
+                b0.wait();
+                Ok(())
+            }));
+            let (mut peer1, _peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b1 = Arc::clone(&commit_barrier);
+            peer1.on_submit = Some(Box::new(move |_fence, _graph| {
+                b1.wait();
+                Ok(())
+            }));
+            let peer_completed = Arc::new(AtomicBool::new(false));
+            let peer_completed_flag = Arc::clone(&peer_completed);
+            let peer_manifest = manifest.clone();
+            peer1.on_complete = Some(Box::new(move |fence, graph| {
+                peer_completed_flag.store(true, Ordering::Release);
+                Ok(ok_completion(&peer_manifest, fence, graph))
+            }));
+
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[0].committed {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Complete on both ranks, wait for peer COMPLETE to reach the socket,
+            // then backdate `dispatched` past `coord.timeout`.
+            release.store(1, Ordering::Release);
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !peer_completed.load(Ordering::Acquire) {
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            coord.timeout = Duration::from_millis(20);
+            coord.pending[0].dispatched = Instant::now()
+                .checked_sub(Duration::from_millis(50))
+                .unwrap();
+
+            let completed = coord
+                .poll()
+                .expect("already-completed frame must be harvested after host pause")
+                .expect("completed frame must be returned");
+            assert_eq!(completed.fence, Fence(1));
+
+            coord.timeout = Duration::from_secs(5);
+            let shutdown = coord.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+            let peer_shutdown = peer_handle.join().unwrap();
+            assert!(
+                peer_shutdown.drained && peer_shutdown.error.is_none(),
+                "{peer_shutdown:?}"
+            );
+        }
+
+        // 2. Uncommitted frame whose deadline already elapsed must NOT be committed/launched,
+        //    even if peer READY arrived before poll_ranks runs.
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            // Let peer receive DISPATCH and send READY, without calling poll yet.
+            std::thread::sleep(Duration::from_millis(15));
+            coord.timeout = Duration::from_millis(20);
+            coord.pending[0].dispatched = Instant::now()
+                .checked_sub(Duration::from_millis(50))
+                .unwrap();
+            let err = coord
+                .poll()
+                .expect_err("expired uncommitted frame must return deadline error");
+            assert!(
+                err.to_string()
+                    .contains("tensor-parallel graph completion deadline expired:"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                local_trace.submitted.lock().unwrap().is_empty(),
+                "expired uncommitted frame must not launch rank 0"
+            );
+            assert!(
+                peer1_trace.submitted.lock().unwrap().is_empty(),
+                "expired uncommitted frame must not commit peer"
+            );
+            coord.timeout = Duration::from_secs(5);
+            let _ = coord.close();
+            let _ = peer_handle.join().unwrap();
+        }
+    }
+
+    #[test]
     fn parallel_coordinator_and_serve_rank_pipeline_with_blocking_cross_rank_barrier() {
         let manifest = crate::execution::tests::manifest();
         let release = Arc::new(AtomicU64::new(0));
