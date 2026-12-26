@@ -4523,6 +4523,10 @@ fn observe_inbound_rate(
 }
 
 impl HostStore for DiskStore {
+    fn has_confirmed_host_copy(&self, key: PrefixKey) -> Option<bool> {
+        Some(self.index.node(&key).is_some_and(|node| node.ready))
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         self.index.touch(&key);
     }

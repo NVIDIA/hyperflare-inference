@@ -191,6 +191,7 @@ impl Client {
             download_progress: true,
             roce_hairpin: true,
             sleep: true,
+            cache_capacity: true,
             sparse_transfer: true,
             rendezvous_auth: true,
             self_update: true,

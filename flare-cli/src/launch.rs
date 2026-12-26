@@ -537,6 +537,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: false,
                         sleep: false,
+                        cache_capacity: false,
                         sparse_transfer: false,
                         rendezvous_auth: false,
                         self_update: false,

@@ -1237,6 +1237,23 @@ fn orbit_command(
         cli::OrbitCommand::Wake { cluster, group } => {
             controller.wake(cluster.as_deref(), group.as_deref())
         }
+        cli::OrbitCommand::Resize {
+            cluster,
+            target_kv_bytes,
+            delta_bytes,
+            target_device_pages,
+            timeout,
+            group,
+        } => controller.resize(
+            cluster.as_deref(),
+            group.as_deref(),
+            flare_helios::server::CacheCapacityTarget::from_fields(
+                target_kv_bytes,
+                delta_bytes,
+                target_device_pages,
+            )?,
+            timeout,
+        ),
         cli::OrbitCommand::Rm { group } => controller.remove(&group),
         cli::OrbitCommand::Forget { node } => controller.forget(&node),
         cli::OrbitCommand::Push(push) => controller.push(

@@ -4314,6 +4314,10 @@ impl MemoryStore {
 }
 
 impl HostStore for MemoryStore {
+    fn has_confirmed_host_copy(&self, key: PrefixKey) -> Option<bool> {
+        Some(self.core.index.node(&key).is_some_and(|node| node.ready))
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         self.core.reused(&key);
     }

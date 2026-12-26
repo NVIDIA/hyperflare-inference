@@ -76,6 +76,8 @@ pub mod frame {
     pub const PREPARE: u8 = 27;
     /// Pull a verified GitHub release binary, replace the agent's installed executable, and restart.
     pub const UPDATE: u8 = 28;
+    /// Resize a running group's live KV cache through rank zero.
+    pub const CACHE_CAPACITY: u8 = 29;
 }
 
 pub use crate::release::{hex, sha256, unhex, unhex32};

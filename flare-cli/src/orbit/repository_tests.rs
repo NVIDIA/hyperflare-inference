@@ -833,6 +833,7 @@ fn controller_rejects_relative_and_parent_traversal_download_replies() {
                     download_progress: false,
                     roce_hairpin: false,
                     sleep: false,
+                    cache_capacity: false,
                     sparse_transfer: false,
                     rendezvous_auth: false,
                     self_update: false,

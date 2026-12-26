@@ -642,11 +642,11 @@ read-only, so writable request and inbound-restore allocations stay within
 shared host ranges, which local rank zero writes. Page-pressure eviction and
 snapshot quoting (`evict_for_pressure_cached`, `SnapshotQuotePool`, and
 `RequestScheduler::evict` via `PrefixCheckpointCache::evict_within_page_limit`)
-filter victims and count freed tail pages strictly below `writable_page_limit()`
+filter victims and count freed tail pages strictly below `writable_page_id_end()`
 on shared host-VMM topologies for both snapshot-aliased and pure paged-KV cores
 (with snapshot-aliased page-pressure paths routing through
 `evict_for_pressure_cached`, which also clamps `snapshot_pages` alias spans to
-`< writable_page_limit()`), so read-only host-VMM checkpoints are not evicted
+`< writable_page_id_end()`), so read-only host-VMM checkpoints are not evicted
 under writable VRAM pressure.
 Admission then rejects a request whose own page reservation exceeds
 `device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
@@ -767,6 +767,67 @@ Correctness relies on read-side KV masking:
   FP8 masked reader through Helios's real `Local`, `Threaded`, and `Parallel`
   executors and `HostStore` with `0xFF`/`0x7F` tails left untouched in VRAM,
   while shipping `b12x` kernels are tested in `local-inference-lab/flashinfer`.
+
+### Live VMM KV cache resizing
+
+[`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
+changes how many device VRAM pages back the KV pool while requests keep decoding
+([runtime core](runtime-core-design.md)). The scheduler represents unmapped
+device pages as one hole `[balloon_hole_start, balloon_hole_end)` inside
+`[0, device_pages)`; `device_pages` stays the startup boundary and the active
+device capacity is `device_pages` minus the hole width. Pages above the
+resizable range stay mapped outside the hole.
+
+- **Shrink start:** `begin_balloon_shrink_range` records the hole, moves free
+  hole pages into `ballooned_device_pages`, and moves free snapshots whose
+  alias page range intersects a non-empty hole into `ballooned_snapshots`.
+  Released hole pages and snapshots return to those withheld sets instead of
+  the free sets, so selection, quotes, reservations, and the pending
+  retirement projection never offer a withheld page or snapshot row.
+  `share_snapshot_pages` re-evaluates the withheld snapshots against an
+  existing hole whenever snapshot aliases are configured.
+- **Admission during a shrink:** terminal `AdmissionError::Context` checks use
+  the pool size minus the hole (`effective_total_page_limit`). While a shrink
+  is still draining, a request that exceeds the reduced pool but fits the
+  previous one receives retryable `AdmissionError::Capacity`, and growable
+  decoders are not truncated to the provisional size.
+- **Writable capacity versus page IDs:** the hole lowers the number of
+  writable pages a demand can hold (`writable_page_capacity`: active device
+  pages under shared host-VMM backing, else every mapped page) but not the
+  page-ID range those pages occupy (`writable_page_id_end`: `device_pages`
+  under shared host-VMM backing, else every page). Snapshot selection,
+  quotes, and pending-retirement projections bound page IDs by the ID range,
+  so active pages above a hole that ends below `device_pages`, and host-VMM
+  pages above the device boundary, stay writable. The reclaim walk and
+  page-pressure victim ordering count no page inside the hole as released,
+  because releasing it parks it.
+- **Drain:** each runtime pass first retires idle, GPU-quiescent checkpoints
+  whose snapshot intersects the hole (single-node eviction or ancestor
+  compaction first, then the idle subtree of a holder with several children),
+  because a snapshot row cannot migrate with its KV pages. It then migrates
+  idle checkpoint pages out of the hole in urgent batches of up to 256 pages
+  to lower device pages or host-VMM pages through the migration path above,
+  or, without a destination or migration support, evicts cold checkpoint
+  subtrees holding hole pages. Serving, admission, and graph submission
+  continue between passes. Pinned checkpoints and active requests keep their
+  hole pages until they release them.
+- **Commit and rollback:** once every hole page is withheld and no migration,
+  export, or host-store transfer is in flight, the runtime stops submitting
+  graph steps, waits for submitted ones to complete, synchronizes the
+  executor, and unmaps the hole. A drain or quiesce timeout, shutdown, or a
+  VMM controller rejection before any unmap restores the previous hole and
+  returns every withheld page and snapshot that no longer intersects it.
+  Growing maps the backing first, then shrinks or removes the hole and
+  returns the released pages and snapshots to the free sets.
+  `set_device_pages` clears any hole.
+- **Formal lifecycle verification:** `verification/helios-lifecycle/check.py`
+  mutates the shrink-start withholding, the empty-hole guard, the withholding
+  of snapshots configured after a hole opens, release routing, quote and
+  projection reuse, the writable page-ID bound in snapshot selection and
+  shared host-VMM projections, the reclaim walk's hole exclusion, drain-loop
+  holder eviction, and the resize plan's requirement that aliased rows
+  publish a conflicting KV range. The scheduler, runtime, and resize plan
+  tests must detect each mutation.
 
 ## Policy preferences
 

@@ -1875,7 +1875,7 @@ def main():
                      "                        && *slot\n"
                      "                    {\n"
                      "                        *slot = false;\n"
-                     "                        if (page as usize) < self.scheduler.writable_page_limit() {\n"
+                     "                        if (page as usize) < self.scheduler.writable_page_id_end() {\n"
                      "                            self.available_pages -= 1;\n"
                      "                        }\n"
                      "                    }",
@@ -2099,6 +2099,151 @@ def main():
                      "                        return Err(error);\n"
                      "                    }",
                      "peer must exit to abandon immediately when wake tuning fails undrained"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::balloon_shrink_withholds_hole_snapshots_from_selection_and_restores_them_on_grow",
+                [
+                    ("balloon shrink leaves hole snapshots free",
+                     "        self.rebalance_ballooned_snapshots();\n"
+                     "        self.recompute_free_device_pages();\n"
+                     "        Ok(parked)",
+                     "        self.recompute_free_device_pages();\n"
+                     "        Ok(parked)",
+                     "free hole snapshots must be withheld when the shrink begins"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::snapshot_aliases_shared_after_balloon_shrink_withhold_rows_inside_the_hole",
+                [
+                    ("shared snapshot aliases ignore an existing hole",
+                     "        self.snapshot_pages = ranges.to_vec();\n"
+                     "        self.rebalance_ballooned_snapshots();\n",
+                     "        self.snapshot_pages = ranges.to_vec();\n",
+                     "snapshots aliasing an existing hole must be withheld"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::empty_balloon_hole_never_withholds_snapshots_spanning_its_boundary",
+                [
+                    ("empty balloon hole withholds spanning snapshots",
+                     "        self.balloon_hole_start < self.balloon_hole_end\n"
+                     "            && self\n"
+                     "                .snapshot_pages\n",
+                     "        self\n"
+                     "                .snapshot_pages\n",
+                     "an empty balloon hole must not withhold snapshots"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/sleep.rs",
+                "runtime_core::sleep::tests::balloon_plan_keeps_chunks_aliasing_snapshot_rows_without_kv_conflicts_mapped",
+                [
+                    ("balloon plan unmaps snapshot rows without KV conflicts",
+                     "            if unmappable_aliases\n"
+                     "                && aliased_rows_withheld\n",
+                     "            if unmappable_aliases\n",
+                     "aliases a snapshot row the scheduler would never withhold"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::balloon_snapshot_holder_eviction_retires_leaf_and_branching_holders_but_keeps_pinned_ones",
+                [
+                    ("released hole snapshot returns to the free set",
+                     "        let released = if self.snapshot_touches_balloon_hole(id) {",
+                     "        let released = if false {",
+                     "a released hole snapshot must be withheld"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::balloon_snapshot_quotes_and_projections_never_reuse_rows_released_into_the_hole",
+                [
+                    ("snapshot quote pool reuses hole snapshots",
+                     "            if self.scheduler.snapshot_touches_balloon_hole(snapshot) {\n"
+                     "                self.parked_snapshots += 1;\n"
+                     "            } else {\n"
+                     "                self.free_snapshots.insert(snapshot);\n"
+                     "            }\n"
+                     "            if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {\n"
+                     "                for page in range.clone() {\n"
+                     "                    self.refs[page as usize] -= 1;\n"
+                     "                    if self.refs[page as usize] == 0\n"
+                     "                        && !self.scheduler.is_ballooned_page(PageId(page))\n",
+                     "            self.free_snapshots.insert(snapshot);\n"
+                     "            if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {\n"
+                     "                for page in range.clone() {\n"
+                     "                    self.refs[page as usize] -= 1;\n"
+                     "                    if self.refs[page as usize] == 0\n",
+                     "a quote must not reuse a snapshot released into the hole"),
+                    ("pending projection offers retiring hole snapshots",
+                     "            scratch\n"
+                     "                .retiring_snapshots\n"
+                     "                .retain(|&id| !self.snapshot_touches_balloon_hole(id));\n",
+                     "",
+                     "a retiring hole snapshot must not satisfy a projection"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::balloon_hole_in_two_tier_pool_keeps_host_tier_pages_writable_for_snapshot_selection",
+                [
+                    ("snapshot selection bounds page IDs by writable capacity",
+                     "            keep_pages,\n"
+                     "            1,\n"
+                     "            self.writable_page_id_end(),\n",
+                     "            keep_pages,\n"
+                     "            1,\n"
+                     "            self.writable_page_capacity(),\n",
+                     "free host-tier pages above the hole must count toward snapshot keep pages"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::shared_host_kv_projection_counts_active_device_pages_above_a_non_terminal_balloon_hole",
+                [
+                    ("shared host-VMM projection bounds page IDs by writable capacity",
+                     "        let writable_available = if self.has_shared_host_kv() {\n"
+                     "            let limit = self.writable_page_id_end().min(scratch.available.len());\n",
+                     "        let writable_available = if self.has_shared_host_kv() {\n"
+                     "            let limit = self.writable_page_capacity().min(scratch.available.len());\n",
+                     "retiring active device pages above the hole must count as writable"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::reclaim_fits_never_counts_checkpoint_pages_released_into_the_balloon_hole",
+                [
+                    ("reclaim walk counts released balloon-hole pages",
+                     "                    found_pages += released.iter().filter(|&&page| writable.contains(page)).count();\n",
+                     "                    found_pages += released.iter().filter(|&&page| page.0 < writable.end).count();\n",
+                     "evicting a checkpoint whose pages lie in the hole frees no writable page"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_balloon_shrink_retires_checkpoints_whose_snapshot_rows_alias_the_hole",
+                [
+                    ("balloon drain skips snapshot holder eviction",
+                     "                let (holders, holder_pages) = self\n"
+                     "                    .scheduler\n"
+                     "                    .evict_balloon_snapshot_holders_range(target_hole_start, hole_end)?;",
+                     "                let (holders, holder_pages) = (0usize, 0usize);",
+                     "timed out draining upper KV pages"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

@@ -78,6 +78,9 @@ pub struct SleepStatus {
     pub reclaimed_bytes: u64,
     pub kept_mapped_bytes: u64,
     pub host_backup_bytes: u64,
+    /// Lower-bound count of host-stored prefix checkpoints confirmed at sleep
+    /// entry, populated by the serving runtime (rank controllers report zero).
+    pub warm_sleep_prefixes: usize,
 }
 
 /// Result of resetting or selectively evicting unpinned GPU prefix-cache checkpoints.
@@ -95,6 +98,74 @@ pub struct CacheResetReport {
 
 /// Neutral alias for partial or full GPU prefix-cache eviction reports.
 pub type CacheEvictionReport = CacheResetReport;
+
+/// Device KV cache geometry for live resizing across local ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CacheCapacityVmmGeometry {
+    pub max_device_pages: u32,
+    /// Exclusive upper page bound of the range eligible for resizing.
+    pub resizable_device_end: u32,
+    pub active_device_pages: u32,
+    pub page_bytes: u64,
+    pub granule_pages: u32,
+    /// Minimum active page count, including pages above the resizable range.
+    pub min_device_pages: u32,
+    pub max_device_bytes: u64,
+    pub active_device_bytes: u64,
+}
+
+/// Physical VMM transition result returned by `SleepController::resize_device_kv`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CacheResizeVmmOutcome {
+    pub active_device_pages: u32,
+    pub active_device_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub restored_bytes: u64,
+}
+
+/// Live KV cache capacity reported by `GET /v1/cache/capacity`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CacheCapacityStatus {
+    pub supported: bool,
+    pub active_device_pages: u32,
+    pub max_device_pages: u32,
+    pub active_device_bytes: u64,
+    pub max_device_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub page_bytes: u64,
+    pub granule_pages: u32,
+}
+
+/// Result of resizing the live KV cache (`POST /v1/cache/capacity`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CacheResizeOutcome {
+    pub previous_device_pages: u32,
+    pub active_device_pages: u32,
+    pub max_device_pages: u32,
+    pub active_device_bytes: u64,
+    pub max_device_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub restored_bytes: u64,
+    pub migrated_pages: usize,
+    pub evicted_pages: usize,
+    pub elapsed_ms: u64,
+}
 
 /// Sleep level policy for automatic idle sleep (`auto` selects level 2 on integrated GPUs and
 /// level 1 on discrete GPUs).
@@ -197,6 +268,65 @@ pub trait SleepController: Send + Sync {
     /// Callers must treat teardown as undrained and retain GPU and host resources until process exit.
     fn has_undrained_work(&self) -> bool {
         false
+    }
+
+    /// Return live KV cache geometry when the runtime backs KV pages with fixed VMM
+    /// virtual addresses that can be unmapped and remapped without CUDA graph recapture and at
+    /// least one device KV chunk above the minimum capacity (`min_device_pages`) can be unmapped
+    /// on every local rank. `None` means live KV cache resizing is unsupported.
+    fn cache_capacity_geometry(&self) -> Option<CacheCapacityVmmGeometry> {
+        None
+    }
+
+    /// Round `target_device_pages` up to the nearest safe VMM chunk boundary across all local
+    /// ranks and KV planes so no unmapped chunk ever straddles a live page below the ceiling.
+    /// Only eligible chunks lie in the hole: device KV chunks whose physical allocation has one
+    /// KV-plane mapping plus at most one snapshot `STATE_ROWS` alias whose every row the
+    /// scheduler withholds while the hole covers the chunk's pages. Chunks aliasing execution
+    /// rows or other allocations stay mapped.
+    fn align_cache_capacity_pages(&self, _target_device_pages: u32) -> Result<u32> {
+        Err(Error::admission(
+            AdmissionError::Invalid,
+            "live KV cache resizing is not supported by this runtime",
+        ))
+    }
+
+    /// Select the smallest attainable aligned device page capacity across all local ranks whose
+    /// total physical mapped KV bytes is at least `target_device_bytes`.
+    fn align_cache_capacity_bytes(&self, target_device_bytes: u64) -> Result<u32> {
+        let Some(geom) = self.cache_capacity_geometry() else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "live KV cache resizing is not supported by this runtime",
+            ));
+        };
+        if target_device_bytes > geom.max_device_bytes {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "target_kv_bytes ({target_device_bytes}) exceeds max device KV bytes ({})",
+                    geom.max_device_bytes
+                ),
+            ));
+        }
+        let raw_pages = u32::try_from(target_device_bytes.div_ceil(geom.page_bytes.max(1)))
+            .unwrap_or(geom.max_device_pages)
+            .min(geom.max_device_pages);
+        self.align_cache_capacity_pages(raw_pages)
+    }
+
+    /// Unmap every alias of eligible device KV cache chunks at or above
+    /// `target_device_pages` on shrink (the KV-plane mapping and any withheld snapshot
+    /// `STATE_ROWS` alias, so the driver frees the physical allocation), or allocate one physical
+    /// allocation per chunk, map it behind every alias, grant P2P access, and zero it on grow,
+    /// with zero graph recapture. Callers must drain all active and cached references above
+    /// `target_device_pages`, including snapshots whose aliased rows lie in the hole, before
+    /// shrinking.
+    fn resize_device_kv(&self, _target_device_pages: u32) -> Result<CacheResizeVmmOutcome> {
+        Err(Error::admission(
+            AdmissionError::Invalid,
+            "live KV cache resizing is not supported by this runtime",
+        ))
     }
 }
 

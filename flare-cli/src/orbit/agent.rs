@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use flare_helios::core::cache::{self as helios_cache, Entry as CacheEntry, Root as CacheRoot};
 use flare_helios::execution::roce_fabric::Selection;
 use flare_helios::runtime_core::{CoreFormat, NativeResources, Publisher, VerifiedCore};
+use flare_helios::server::{CacheCapacityTarget, DEFAULT_SLEEP_TIMEOUT_SECS, MAX_SLEEP_TIMEOUT_SECS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -81,6 +82,10 @@ pub struct Hello {
     /// rank zero's HTTP administration endpoints.
     #[serde(default)]
     pub sleep: bool,
+    /// The sender handles `frame::CACHE_CAPACITY` by forwarding authenticated KV cache resize
+    /// requests to rank zero's `POST /v1/cache/capacity` endpoint.
+    #[serde(default)]
+    pub cache_capacity: bool,
     /// The sender honors the optional `sparse` flag on `PUT` and `TRANSFER` so digest-named
     /// packed primaries and shared companions can transfer sparse rank byte ranges without
     /// triggering the legacy whole-file content-addressed blob check.
@@ -136,6 +141,17 @@ impl Hello {
         } else {
             Err(
                 "agent does not support sleep/wake (`frame::SLEEP` / `frame::WAKE`); update it with `flare agent install`"
+                    .into(),
+            )
+        }
+    }
+
+    pub fn require_cache_capacity(&self) -> Result<(), Failure> {
+        if self.cache_capacity {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support live KV cache resizing (`frame::CACHE_CAPACITY`); update it with `flare agent install`"
                     .into(),
             )
         }
@@ -2472,6 +2488,7 @@ impl Agent {
             download_progress: true,
             roce_hairpin: true,
             sleep: true,
+            cache_capacity: true,
             sparse_transfer: true,
             rendezvous_auth: true,
             self_update: true,
@@ -2885,6 +2902,10 @@ fn session(
                 } else {
                     wake_group(agent, &request)
                 }
+            }
+            frame::CACHE_CAPACITY => {
+                let request = json_body(&mut session, length)?;
+                resize_group_cache(agent, &request)
             }
             frame::REMOVE => {
                 let request = json_body(&mut session, length)?;
@@ -5462,6 +5483,23 @@ fn post_rank_zero_admin(
     Err(format!("POST {url} returned HTTP {status}: {detail}").into())
 }
 
+/// Reject invalid admin frame timeouts before forwarding the request to the HTTP server.
+fn admin_timeout_seconds(request: &Value) -> Result<u64, Failure> {
+    let timeout_seconds = match request.get("timeout_seconds") {
+        None | Some(Value::Null) => DEFAULT_SLEEP_TIMEOUT_SECS,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Failure::from("invalid timeout_seconds: expected unsigned integer"))?,
+    };
+    if !(1..=MAX_SLEEP_TIMEOUT_SECS).contains(&timeout_seconds) {
+        return Err(format!(
+            "invalid timeout_seconds {timeout_seconds}: expected 1..={MAX_SLEEP_TIMEOUT_SECS}"
+        )
+        .into());
+    }
+    Ok(timeout_seconds)
+}
+
 fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     let group = named_group(agent, request)?;
     let level = request
@@ -5471,15 +5509,7 @@ fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     if level != 1 && level != 2 {
         return Err(format!("invalid sleep level {level}: expected 1 or 2").into());
     }
-    let timeout_seconds = request
-        .get("timeout_seconds")
-        .and_then(Value::as_u64)
-        .unwrap_or(30);
-    if !(1..=3600).contains(&timeout_seconds) {
-        return Err(
-            format!("invalid timeout_seconds {timeout_seconds}: expected 1..=3600").into(),
-        );
-    }
+    let timeout_seconds = admin_timeout_seconds(request)?;
     if group.is_waking() {
         return Err(format!("group {} ({}) is currently waking", group.id, group.name).into());
     }
@@ -5567,6 +5597,55 @@ fn wake_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             Err(err)
         }
     }
+}
+
+fn resize_group_cache(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
+    let group = named_group(agent, request)?;
+    if !group.running() {
+        return Err(format!("group {} rank {} is not running", group.id, group.rank).into());
+    }
+    if group.is_sleeping() || group.is_waking() {
+        return Err(format!(
+            "cannot resize the KV cache for group {} ({}): group is sleeping or waking",
+            group.id, group.name
+        )
+        .into());
+    }
+    let target_kv_bytes = match request.get("target_kv_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| Failure::from("invalid target_kv_bytes: expected unsigned integer"))?,
+        ),
+    };
+    let delta_bytes = match request.get("delta_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| Failure::from("invalid delta_bytes: expected signed integer"))?,
+        ),
+    };
+    let target_device_pages = match request.get("target_device_pages") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let pages = v.as_u64().ok_or_else(|| {
+                Failure::from("invalid target_device_pages: expected unsigned integer")
+            })?;
+            Some(
+                u32::try_from(pages)
+                    .map_err(|_| Failure::from("target_device_pages exceeds u32"))?,
+            )
+        }
+    };
+    let target =
+        CacheCapacityTarget::from_fields(target_kv_bytes, delta_bytes, target_device_pages)?;
+    let timeout_seconds = admin_timeout_seconds(request)?;
+    let (field, value) = target.request_field();
+    let mut payload = serde_json::Map::new();
+    payload.insert(field.into(), value);
+    payload.insert("timeout_seconds".into(), json!(timeout_seconds));
+    let http_timeout = Duration::from_secs(timeout_seconds.saturating_add(60));
+    post_rank_zero_admin(&group, "/v1/cache/capacity", &Value::Object(payload), http_timeout)
 }
 
 fn stop(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
@@ -6995,6 +7074,7 @@ pub mod tests {
             download_progress: true,
             roce_hairpin: true,
             sleep: true,
+            cache_capacity: true,
             sparse_transfer: true,
             rendezvous_auth: true,
             self_update: true,
@@ -9995,6 +10075,164 @@ exit 0
         assert_eq!(body0["timeout_seconds"], 45);
         assert!(seen[1].0.starts_with("POST /v1/wake_up "), "{:?}", seen[1]);
         assert_eq!(seen[1].1, "Bearer orbit-secret-token");
+    }
+
+    #[test]
+    fn cache_capacity_frame_forwards_authenticated_request_and_rejects_sleeping_or_invalid_args() {
+        let harness = harness(99);
+        let key_path = harness.temp.path().join("resize-api-key");
+        fs::write(&key_path, "orbit-resize-token
+").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_recorded = Arc::clone(&recorded);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw_bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                raw_bytes.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw_bytes[..header_end - 4]).into_owned();
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            while raw_bytes.len() < header_end + content_len {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                raw_bytes.extend_from_slice(&buf[..n]);
+            }
+            let body = String::from_utf8_lossy(&raw_bytes[header_end..header_end + content_len])
+                .into_owned();
+            let req_line = head.lines().next().unwrap_or("").to_owned();
+            let auth = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            server_recorded
+                .lock()
+                .unwrap()
+                .push((req_line, auth, body.to_owned()));
+            let payload = r#"{"previous_device_pages":64,"active_device_pages":32,"max_device_pages":64,"active_device_bytes":67108864,"max_device_bytes":134217728,"reclaimed_bytes":67108864,"restored_bytes":0,"migrated_pages":8,"evicted_pages":0,"elapsed_ms":12}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                payload.len(),
+                payload
+            );
+            use std::io::Write;
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let group = Arc::new(Group {
+            id: "grp-resize".into(),
+            name: "grp-resize".into(),
+            rank: 0,
+            single_host: true,
+            core: "model.safetensors".into(),
+            spec_digest: None,
+            owner: None,
+            world_size: None,
+            rank_bytes: None,
+            gpus: vec!["0".into()],
+            pid: 0,
+            reap: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            metrics_url: None,
+            api_url: Some(format!("http://127.0.0.1:{port}")),
+            api_key_file: Some(key_path),
+            config_file: None,
+            started: Instant::now(),
+            log: Mutex::new(Log {
+                lines: VecDeque::new(),
+                bytes: 0,
+                exit: None,
+                subscribers: Vec::new(),
+                pins: None,
+                core_lease: None,
+                staging_lease: None,
+                rendezvous_token: None,
+            }),
+            metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Awake),
+        });
+        harness.agent.groups.lock().unwrap().push(Arc::clone(&group));
+
+        let mut session = pair_accept_first(&harness);
+        // Forward authenticated shrink request cleanly first while session is open.
+        let reply: Value = serde_json::from_slice(
+            &session
+                .request(
+                    frame::CACHE_CAPACITY,
+                    &json!({"group": "grp-resize", "target_device_pages": 32, "timeout_seconds": 15}),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["active_device_pages"], 32);
+        assert_eq!(reply["reclaimed_bytes"], 67108864);
+
+        // Reject ambiguous target fields (Orbit closes session after ERROR frame).
+        let bad = session
+            .request(
+                frame::CACHE_CAPACITY,
+                &json!({"group": "grp-resize", "target_kv_bytes": 1024, "delta_bytes": -512}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("specify exactly one"), "{bad}");
+
+        // A non-integer timeout is rejected instead of falling back to the default.
+        let mut session_timeout = connect(&harness, &harness.controller);
+        let bad_timeout = session_timeout
+            .request(
+                frame::CACHE_CAPACITY,
+                &json!({"group": "grp-resize", "target_device_pages": 16, "timeout_seconds": "abc"}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad_timeout.contains("invalid timeout_seconds"), "{bad_timeout}");
+
+        // Open a fresh paired controller session to verify sleeping rejection.
+        let mut session2 = connect(&harness, &harness.controller);
+        group.record_sleep(1);
+        let sleeping_err = session2
+            .request(
+                frame::CACHE_CAPACITY,
+                &json!({"group": "grp-resize", "target_device_pages": 16}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(sleeping_err.contains("sleeping"), "{sleeping_err}");
+
+        server.join().unwrap();
+        let seen = recorded.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /v1/cache/capacity "), "{:?}", seen[0]);
+        assert_eq!(seen[0].1, "Bearer orbit-resize-token");
+        let body: Value = serde_json::from_str(&seen[0].2).unwrap();
+        assert_eq!(body["target_device_pages"], 32);
+        assert_eq!(body["timeout_seconds"], 15);
     }
 
     #[test]

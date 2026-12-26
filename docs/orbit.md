@@ -185,7 +185,24 @@ drain). `orbit sleep [--cluster NAME] [--level 1|2] [--timeout SECS] [GROUP]` an
 authenticated `SLEEP` and `WAKE` frames (negotiated via `Hello.sleep` within protocol 7);
 rank zero's agent forwards the request to rank zero's local HTTP `/v1/sleep` or `/v1/wake_up`
 endpoint (using rank zero's configured bearer key when present), and rank zero coordinates
-peer ranks over the serving rank channel. Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
+peer ranks over the serving rank channel.
+
+`flare orbit resize [--cluster NAME] (--target-kv-bytes BYTES | --delta-bytes BYTES |
+--target-device-pages PAGES) [--timeout SECS] [GROUP]` resizes the live KV cache
+of each matching running group. The controller sends the authenticated
+`frame::CACHE_CAPACITY` (frame 29, protocol 7) only to rank-zero agents that
+advertise `Hello.cache_capacity`. The agent rejects sleeping or waking groups,
+validates that exactly one target is present and that `timeout_seconds` lies in
+`1..=3600`, and forwards the request to rank zero's local
+[`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
+with an HTTP deadline 60 seconds longer than the drain timeout. The runtime
+requires a single host with discrete GPUs for live resizing.
+
+If any node in the cluster cannot report its status, `orbit sleep`, `orbit wake`,
+and `orbit resize` fail, naming every failed node, and send no `SLEEP`, `WAKE`, or
+`CACHE_CAPACITY` frames.
+
+Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
 stops running ranks on service stop or restart (including `flare agent install`). Neither
 failed ranks nor saved groups auto-restart after failure or reboot. Run history is held in
 agent memory and lost on agent restart (including failed logs): successful runs expire after
@@ -267,9 +284,9 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, `rendezvous_auth`,
-`self_update`, and `roce_transport` flags, plus optional `cli_version`, `os`, `arch`, and
-per-process `instance_id` metadata fields within version 7.
+`sleep`, `cache_capacity`, `download_progress`, `roce_hairpin`, `sparse_transfer`,
+`rendezvous_auth`, `self_update`, and `roce_transport` flags, plus optional `executable`,
+`cli_version`, `os`, `arch`, and per-process `instance_id` metadata fields within version 7.
 `rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
 mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
 `flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
