@@ -4379,6 +4379,8 @@ SOURCE: /[\s\S]+/
 
                 let pair = format!("{call}\n{with_id}");
                 assert!(accepts(&grammar, &pair));
+                assert!(accepts(&grammar, &format!("[THINK]Plan{pair}")));
+                assert!(accepts(&grammar, &format!("[THINK]Plan{call}  ")));
                 let mut single = body.clone();
                 single["parallel_tool_calls"] = json!(false);
                 let single = prepare(single).prompt.grammar.unwrap();
@@ -4404,6 +4406,11 @@ SOURCE: /[\s\S]+/
         assert!(accepts(&auto_grammar, "Tokyo is a city."));
         assert!(accepts(&auto_grammar, &format!("{thought}Checking. {call}")));
         assert!(accepts(&auto_grammar, &format!("[THINK]Plan{call}")));
+        assert!(accepts(&auto_grammar, &format!("[THINK]Plan{call}  ")));
+        assert!(accepts(
+            &auto_grammar,
+            &format!("[THINK]Plan{call}\n[TOOL_CALLS]calculate[ARGS]{{}}")
+        ));
         let call_open = frontend.tokenizer().token_to_id("[TOOL_CALLS]").unwrap();
         let think_close = frontend.tokenizer().token_to_id("[/THINK]").unwrap();
         let mut direct_state = auto_grammar.clone();

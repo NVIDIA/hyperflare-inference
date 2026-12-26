@@ -3016,11 +3016,11 @@ impl GrammarCompiler {
         let tool_tails = tool_tail_rules.join(" | ");
         if plan.single_call {
             rules.push_str(&format!(
-                "tools: ws tool ws\ntools_after_open: ws {tool_tails} ws\n"
+                "tools: ws tool ws\ntools_after_open: ws ({tool_tails}) ws\n"
             ));
         } else {
             rules.push_str(&format!(
-                "tools: ws tool (ws tool)* ws\ntools_after_open: ws {tool_tails} (ws tool)* ws\n"
+                "tools: ws tool (ws tool)* ws\ntools_after_open: ws ({tool_tails}) (ws tool)* ws\n"
             ));
         }
         let ending = if plan.require_call {
