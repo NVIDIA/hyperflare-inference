@@ -279,11 +279,12 @@ shared Ed25519 groups plus one `RankProtection` per rank:
 
 Every signature for served ranks is mandatory; a host serving one rank of a
 multi-host core verifies only the shared groups and its own rank. Missing,
-overlapping, unclassified, or misclassified spans fail loading. The 128 MiB
+overlapping, unclassified, or misclassified spans fail loading. The 1 GiB
 limit applies to `flare.manifest`, each spilled `flare.body.<sha256>` record
-(stored and decoded), and each reconstructed rank body; aggregate reconstructed
-metadata across selected ranks is capped at 1 GiB and checked before
-decompressing external bodies or compressed weight catalogs. For multi-host
+(stored and decoded), and each reconstructed rank body. Verification checks the
+4 GiB aggregate limit on declared selected-rank lengths before decompressing
+external rank bodies and on reconstructed lengths before decompressing
+weight catalogs. For multi-host
 agent core transfers and caching, see [Orbit](orbit.md) (controllers and agents
 require matching `PROTOCOL_VERSION` 7 in `flare-cli/src/orbit/mod.rs`).
 

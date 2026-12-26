@@ -114,16 +114,15 @@ fn resource_reader(
 fn run(args: Args) -> Result<()> {
     let metadata = Metadata::open(&args.core)?;
     let envelope = protection::envelope(&metadata.envelope)?;
-    let core = wire::CoreBody::decode(envelope.core_body.as_slice())?;
+    let bodies = metadata.body_store();
+    let core = protection::decode_core_body(&envelope, Some(bodies.as_ref()))?;
     let mut catalog = schema::validate_core(&core)?;
     let deployments = envelope
         .deployments
         .iter()
         .map(|signed| {
-            Ok((
-                signed.index,
-                wire::DeploymentBody::decode(signed.body.as_slice())?,
-            ))
+            let raw = protection::read_deployment_body(signed, Some(bodies.as_ref()))?;
+            Ok((signed.index, wire::DeploymentBody::decode(raw.as_ref())?))
         })
         .collect::<Result<Vec<_>>>()?;
     let selected = deployments
@@ -147,7 +146,8 @@ fn run(args: Args) -> Result<()> {
     if selected.len() != 1 {
         return Err("selected rank is missing or duplicated".into());
     }
-    let rank = wire::RankBody::decode(selected[0].body.as_slice())?;
+    let raw_rank = protection::read_rank_body(selected[0], Some(bodies.as_ref()))?;
+    let rank = wire::RankBody::decode(raw_rank.as_ref())?;
     if rank.rank != args.rank || rank.deployment_id != deployment.deployment_id {
         return Err("rank metadata disagrees with its deployment".into());
     }

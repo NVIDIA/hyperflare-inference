@@ -162,14 +162,13 @@ impl wire::RankBody {
 /// Envelope and body format version this build understands.
 pub const FORMAT_VERSION: u32 = 2;
 /// Bound on one serialized signed body, matching the metadata tensor limit.
-pub const MAX_BODY: usize = 128 << 20;
+pub const MAX_BODY: usize = 1 << 30;
 /// Bound on the complete serialized envelope.
-pub const MAX_ENVELOPE: usize = 128 << 20;
-/// Bound on all selected, reconstructed rank bodies before inflating their
-/// compressed weight catalogs. Limits aggregate host memory committed during
-/// verification while allowing 16-rank MoE cores (~37 MiB per rank, each
-/// within `MAX_BODY`).
-pub const MAX_SELECTED_RANK_METADATA: u64 = 1 << 30;
+pub const MAX_ENVELOPE: usize = 1 << 30;
+/// Aggregate limit for selected rank metadata, checked on declared body lengths
+/// before reading external ranks and on reconstructed lengths before inflating
+/// weight catalogs. Each rank remains subject to `MAX_BODY`.
+pub const MAX_SELECTED_RANK_METADATA: u64 = 4 << 30;
 /// Executable compressed chunk size. Authentication covers chunks of exactly this size.
 pub const MAX_CHUNK: usize = 4 << 20;
 /// Bound on compressed chunks for one executable resource (4 TiB at the fixed chunk size).

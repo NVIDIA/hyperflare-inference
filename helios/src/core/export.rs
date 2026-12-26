@@ -1937,7 +1937,7 @@ mod tests {
                 root.join("absent-frontend"), 0, 1, PayloadId::of(b"x"), Some("frontend.tokenizer".into()))],
             deployments: vec![PublishDeployment {
                 body: wire::DeploymentBody { deployment_id: "device".into(), ..Default::default() },
-                payloads: vec![], ranks: (0..9).map(|i| rank(i, 120 << 20)).collect(),
+                payloads: vec![], ranks: (0..5).map(|i| rank(i, schema::MAX_BODY as u64 - 4096)).collect(),
             }],
         };
         let reject = |request: &PublishRequest, expected: &str| {
@@ -1945,7 +1945,7 @@ mod tests {
             assert!(err.to_string().contains(expected), "{err}");
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         };
-        reject(&request, "deployment device reconstructed rank metadata through rank 8");
+        reject(&request, "deployment device reconstructed rank metadata through rank 4");
         request.deployments[0].ranks = vec![rank(0, schema::MAX_BODY as u64)];
         reject(&request, "reconstructed rank body exceeds its limit");
         request.deployments[0].ranks[0].body.compressed_prepared_weights = None;

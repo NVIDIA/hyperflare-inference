@@ -476,8 +476,8 @@ impl Verified {
         let wanted = |index: usize| selected.is_none_or(|values| values.contains(&index));
         let metadata = Metadata::open(source)?;
         let envelope = protection::envelope(&metadata.envelope)?;
-        let core = wire::CoreBody::decode(envelope.core_body.as_slice())
-            .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+        let body_store = metadata.body_store();
+        let core = protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
         let mut catalog = schema::validate_core(&core)?;
 
         if let Some(values) = selected {
@@ -487,7 +487,6 @@ impl Verified {
                 }
             }
         }
-        let body_store = metadata.body_store();
         let mut scope = Catalog::new();
         scope.insert_all(&core.payloads)?;
         let mut deployments: BTreeMap<u32, wire::DeploymentBody> = BTreeMap::new();

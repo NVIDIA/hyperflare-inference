@@ -137,15 +137,15 @@ metadata. Header key `format = "flare-payload"` is an untrusted dispatch hint
 that selects the payload reader, which then requires authenticated
 `FORMAT_VERSION` 2. Parsers reject duplicates, invalid extents, overlapping
 spans, unsupported dtypes, integer overflow, and oversized metadata before
-allocating. Metadata tensors are capped at 128 MiB each; bulk payloads are not.
+allocating. Metadata tensors are capped at 1 GiB each; bulk payloads are not.
 The header is padded so tensor data begins on a 4,096-byte file boundary and
 every payload tensor begins on a 4,096-byte data offset; gaps use reserved
 `align.*` tensors, and readers reject unaligned payload tensors.
 
 | File | Tensor | Contents |
 |---|---|---|
-| `model.safetensors` | `flare.manifest` | U8 `ProtectedCore` envelope, signed shared body, and inline or external deployment/rank body references |
-| `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `DeploymentBody` or `RankBody` spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame |
+| `model.safetensors` | `flare.manifest` | U8 `ProtectedCore` envelope and inline or external shared, deployment, and rank body references |
+| `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `CoreBody`, `DeploymentBody`, or `RankBody` spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame |
 | `model.safetensors` | `flare.locations` | U8 unsigned `LocationSet` mapping payload IDs to file/tensor locations, optional `ExternalRepositoryHint` cross-commit/cross-repo references, and availability hints |
 | `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template` | Referenced frontend assets |
 | `weights/*.safetensors` and nested weight files | `flare.payload` | U8 stable, tuned, or TP-specific weight payload |
@@ -174,7 +174,7 @@ Each `CoreBody`, `DeploymentBody`, and `RankBody` is signed with Ed25519 over
 its exact serialized bytes under the frozen domain separator
 `flare-package-signature-v5` (`helios/src/core/protection.rs`), with parent
 bodies committing to child body digests. Verification checks signatures and
-parent commitments over raw bytes before parsing—never parse-then-reserialize.
+parent commitments over the original bytes, never a reserialized message.
 Metadata and signatures do not appear in the payload digest catalog. Payload
 descriptors enforce length equality across bodies; shared consumers resolve
 from `CoreBody`, rank consumers resolve from `CoreBody` or their own
@@ -207,16 +207,19 @@ Two rank-body mechanisms support mixed residency and slab sharing:
   `reserved: u32` which must be `0`, `offset: u64`, `length: u64`), validated
   at export and load against channel alignment and segment bounds.
 
-Metadata size bounds are checked in strict order before decompression:
+If the serialized envelope exceeds 1 GiB, the writer spills deployment and
+rank bodies first, then the shared `CoreBody` if necessary. The final envelope
+must fit within 1 GiB. Readers enforce these bounds:
 
 1. `flare.manifest`, each spilled `flare.body.<sha256>` (both stored compressed
    and decoded lengths), and each reconstructed rank body are individually
-   capped at 128 MiB.
-2. Aggregate reconstructed metadata across all selected ranks is capped at
-   1 GiB; verification enforces this aggregate bound before decompressing any
-   external body or compressed weight catalog.
-3. Spilled bodies (`SignedDeployment.external_body` / `SignedRank.external_body`,
-   mutually exclusive with inline `body`) and `compressed_prepared_weights`
+   capped at 1 GiB.
+2. Verification checks the 4 GiB aggregate limit on declared selected-rank
+   lengths before decompressing external rank bodies and on reconstructed
+   lengths before decompressing weight catalogs.
+3. Spilled bodies (`ProtectedCore.external_core_body` /
+   `SignedDeployment.external_body` / `SignedRank.external_body`, mutually
+   exclusive with inline `core_body` / `body`) and `compressed_prepared_weights`
    (mutually exclusive with inline `prepared_weights`) are single zstd level-3
    frames with an 8 MiB decoder window, exact decoded-length match, and no
    trailing bytes. Verification checks each external body's compressed SHA-256
@@ -485,12 +488,13 @@ triggering downloads.
 Loading resolves selected signed rank metadata, validates allocations and
 initializers, preflights open-file limits, pins all required file handles, and
 streams `Device` payload slices through runtime-sized process-wide bounded
-pinned staging (`16–128 MiB` total across ranks, scaled down under low
+pinned staging (16 to 128 MiB total across ranks, scaled down under low
 available host memory) while reading 4 KiB-aligned `MappedHost` spans directly
 into mapped host allocations (with per-worker aligned bounce buffers for
 unaligned edges and strided initializers). Format dispatch is explicit:
 `FORMAT_VERSION` 2 for payload cores and `ProtectedIndex` versions 4 and 6 for
-legacy cores.
+legacy cores. Engines that predate `ProtectedCore.external_core_body` (tag 8)
+fail closed on cores with a spilled shared `CoreBody` because the inline body is absent.
 
 Legacy cache entries use container-digest companion keys under `blobs/legacy/`
 hardlinked as direct siblings of the legacy primary (never moved into

@@ -144,8 +144,7 @@ fn unverified_payload(
     let envelope = crate::core::protection::envelope(&metadata.envelope)?;
     let body_store = metadata.body_store();
     let core =
-        crate::core::schema::wire::CoreBody::decode(envelope.core_body.as_slice())
-            .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+        crate::core::protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
     let mut deployments = Vec::with_capacity(envelope.deployments.len());
     for signed in &envelope.deployments {
         let raw = crate::core::protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
@@ -229,8 +228,7 @@ fn unverified_payload(
             deployments.into_iter().map(|(_, body)| body).collect()
         };
 
-    // Enforce the aggregate decoded rank-metadata budget before decompressing
-    // any external rank body.
+    // Check the aggregate budget before reading any external rank body.
     let candidate_ranks: Vec<&crate::core::schema::wire::SignedRank> = envelope
         .ranks
         .iter()
@@ -240,12 +238,8 @@ fn unverified_payload(
         .collect();
     let mut declared_rank_nbytes = 0u64;
     for signed in &candidate_ranks {
-        let rank_nbytes = match &signed.external_body {
-            Some(ext) => ext.decoded_nbytes,
-            None => signed.body.len() as u64,
-        };
         declared_rank_nbytes = declared_rank_nbytes
-            .checked_add(rank_nbytes)
+            .checked_add(crate::core::protection::declared_body_nbytes(signed))
             .ok_or_else(|| invalid("rank metadata length overflow"))?;
         if declared_rank_nbytes > crate::core::schema::MAX_SELECTED_RANK_METADATA {
             return Err(invalid("unverified rank metadata exceeds its limit"));
@@ -617,13 +611,77 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn write_primary(path: &std::path::Path, manifest: Vec<u8>, locations: Vec<u8>) {
+        use crate::core::{container, reader};
+
+        let file = fs::File::create_new(path).unwrap();
+        let mut writer = container::Writer::new(file, container::PAYLOAD_FORMAT).unwrap();
+        for (name, bytes) in [(reader::MANIFEST, manifest), (reader::LOCATIONS, locations)] {
+            writer
+                .add(name, bytes.len() as u64, container::Source::Bytes(bytes))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn unverified_payload_checks_stored_rank_bytes_before_reading_shared_tensor() {
+        use crate::core::schema::{self, wire};
+        use prost::Message as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "flare-unverified-rank-budget-{}.safetensors",
+            std::process::id()
+        ));
+        let limit = schema::MAX_BODY as u64;
+        let fits = (schema::MAX_SELECTED_RANK_METADATA / limit) as u32;
+        // The tensor is deliberately absent. At the limit the first read must fail;
+        // one more reference must instead fail the aggregate check, whether stored
+        // or decoded length drives the declared size.
+        for (stored_nbytes, decoded_nbytes) in [(limit, 1), (64, limit)] {
+            for (count, expected) in [
+                (fits, "container lacks tensor"),
+                (fits + 1, "unverified rank metadata exceeds its limit"),
+            ] {
+                let manifest = wire::ProtectedCore {
+                    version: schema::FORMAT_VERSION,
+                    core_id: vec![1; 32],
+                    signer: vec![2; 32],
+                    core_body: wire::CoreBody {
+                        format_version: schema::FORMAT_VERSION,
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                    ranks: (0..count)
+                        .map(|rank| wire::SignedRank {
+                            rank,
+                            external_body: Some(wire::ExternalBody {
+                                sha256: vec![7; 32],
+                                stored_nbytes,
+                                decoded_nbytes,
+                            }),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let locations = wire::LocationSet {
+                    version: schema::FORMAT_VERSION,
+                    ..Default::default()
+                };
+                write_primary(&path, manifest.encode_to_vec(), locations.encode_to_vec());
+                let err = super::unverified_metadata(&path, Default::default(), None).unwrap_err();
+                fs::remove_file(&path).unwrap();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+    }
+
     #[test]
     fn unverified_metadata_exposes_3d_strided_fields_and_external_repositories() {
         use crate::core::{
-            PayloadId,
-            container::{self, Source, Writer},
+            PayloadId, container,
             protection::EnvelopeBuilder,
-            reader,
             schema::{self, wire as pwire},
         };
         use prost::Message as _;
@@ -734,16 +792,7 @@ mod tests {
         .encode_to_vec();
 
         let primary = root.join("model.safetensors");
-        let mut out = fs::File::create(&primary).unwrap();
-        let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
-        writer
-            .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
-            .unwrap();
-        writer
-            .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
-            .unwrap();
-        writer.finish().unwrap();
-        drop(out);
+        write_primary(&primary, envelope, locations);
 
         let inspected = super::unverified_metadata(
             &root,

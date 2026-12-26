@@ -5424,7 +5424,6 @@ fn mirror_file(
 /// either canonical form, never payload bytes. `start` is the first data byte after the
 /// safetensors header.
 fn mirrored_ranges(header: &Value, size: u64, start: u64) -> Result<Vec<(u64, u64)>, String> {
-    const MAX_INDEX: u64 = 256 << 20;
     let offsets = |name: &str| -> Option<(u64, u64)> {
         let offsets = header.get(name)?.get("data_offsets")?;
         Some((offsets.get(0)?.as_u64()?, offsets.get(1)?.as_u64()?))
@@ -5436,8 +5435,11 @@ fn mirrored_ranges(header: &Value, size: u64, start: u64) -> Result<Vec<(u64, u6
         if end <= begin {
             return Ok(None);
         }
-        if end - begin > MAX_INDEX {
-            return Err(format!("{name} index exceeds {MAX_INDEX} bytes"));
+        if end - begin > flare_helios::core::schema::MAX_BODY as u64 {
+            return Err(format!(
+                "{name} index exceeds {} bytes",
+                flare_helios::core::schema::MAX_BODY
+            ));
         }
         if start.checked_add(end).is_none_or(|value| value > size) {
             return Err(format!("{name} index exceeds the core file"));
@@ -5455,7 +5457,7 @@ fn mirrored_ranges(header: &Value, size: u64, start: u64) -> Result<Vec<(u64, u6
                 }
                 end = layout_end;
             }
-            if end <= begin || end - begin > MAX_INDEX {
+            if end <= begin || end - begin > flare_helios::core::schema::MAX_BODY as u64 {
                 return Err("invalid model index range".into());
             }
             if start.checked_add(end).is_none_or(|value| value > size) {
@@ -5483,9 +5485,6 @@ fn mirrored_ranges(header: &Value, size: u64, start: u64) -> Result<Vec<(u64, u6
                     if name.starts_with(flare_helios::core::reader::EXTERNAL_BODY_PREFIX)
                         && let Some(range) = bounded(name)?
                     {
-                        if range.1 > flare_helios::core::schema::MAX_BODY as u64 {
-                            return Err(format!("{name} external body exceeds its limit"));
-                        }
                         external_total = external_total
                             .checked_add(range.1)
                             .ok_or("external metadata body length overflow")?;
@@ -7259,6 +7258,32 @@ mod tests {
         assert!(mirrored_ranges(&unknown, 1000, 8).is_err());
         let empty = json!({"__metadata__": {"format": "flare-payload"}});
         assert!(mirrored_ranges(&empty, 1000, 8).is_err());
+    }
+
+    #[test]
+    fn mirrored_ranges_bound_each_tensor_and_total_external_metadata() {
+        let gib = 1u64 << 30;
+        let mut header = json!({
+            "__metadata__": {"format": "flare-payload"},
+            "flare.manifest": {"data_offsets": [0, gib]},
+        });
+        let body = |i: u64| format!("flare.body.{i:064x}");
+        for i in 1..=4 {
+            header[body(i)] = json!({"data_offsets": [i * gib, (i + 1) * gib]});
+        }
+        let size = 8 + 5 * gib + 1;
+        let ranges = mirrored_ranges(&header, size, 8).unwrap();
+        assert_eq!(ranges, (0..5).map(|i| (8 + i * gib, gib)).collect::<Vec<_>>());
+        header[body(5)] = json!({"data_offsets": [5 * gib, 5 * gib + 1]});
+        assert!(mirrored_ranges(&header, size, 8).unwrap_err().contains("budget"));
+        for name in ["flare.manifest".to_owned(), body(1)] {
+            let mut oversized = json!({
+                "__metadata__": {"format": "flare-payload"},
+                "flare.manifest": {"data_offsets": [0, 1]},
+            });
+            oversized[name] = json!({"data_offsets": [1, gib + 2]});
+            assert!(mirrored_ranges(&oversized, size, 8).unwrap_err().contains("exceeds"));
+        }
     }
 
     #[test]

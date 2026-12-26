@@ -11,10 +11,7 @@ use super::{
 };
 use crate::Result;
 use prost::Message;
-use std::{
-    borrow::Cow,
-    io::{Cursor, Read, Write},
-};
+use std::{borrow::Cow, io::Write};
 
 const WINDOW_LOG: u32 = 23;
 
@@ -83,32 +80,11 @@ pub(crate) fn decode_compressed_catalog(
     let Some(compressed) = &body.compressed_prepared_weights else {
         return Ok(None);
     };
-    let mut decoder =
-        zstd::stream::read::Decoder::with_buffer(Cursor::new(compressed.zstd.as_slice()))
-            .map_err(|error| invalid(format!("create prepared weight decompressor: {error}")))?
-            .single_frame();
-    decoder
-        .window_log_max(WINDOW_LOG)
-        .map_err(|error| invalid(format!("set prepared weight decoder window: {error}")))?;
-    let mut decoded = vec![0; compressed.decoded_nbytes as usize];
-    decoder
-        .read_exact(&mut decoded)
-        .map_err(|error| invalid(format!("decode prepared weight catalog: {error}")))?;
-    let mut extra = [0u8; 1];
-    if decoder
-        .read(&mut extra)
-        .map_err(|error| invalid(format!("finish prepared weight catalog: {error}")))?
-        != 0
-    {
-        return Err(invalid(
-            "prepared weight catalog decoded length differs from its declaration",
-        ));
-    }
-    if decoder.finish().position() != compressed.zstd.len() as u64 {
-        return Err(invalid(
-            "compressed prepared weight catalog has trailing bytes",
-        ));
-    }
+    let decoded = super::protection::decode_metadata_frame(
+        &compressed.zstd,
+        compressed.decoded_nbytes,
+        "prepared weight catalog",
+    )?;
     let catalog = wire::PreparedWeightCatalog::decode(decoded.as_slice())
         .map_err(|error| invalid(format!("invalid prepared weight catalog: {error}")))?;
     Ok(Some(catalog))
