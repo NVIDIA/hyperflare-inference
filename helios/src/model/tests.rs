@@ -4076,3 +4076,75 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
         );
     }
 }
+
+#[test]
+fn mixed_prompt_conditioning_derives_audio_and_vision_bindings_from_contract() {
+    let mut cfg = config();
+    let m = mixed_manifest(&mut cfg, 1);
+    let mixed_64 = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Mixed && g.prefill_capacity == 64)
+        .unwrap()
+        .name
+        .clone();
+
+    // Strip vision conditioning from Mixed(2, 1, 64) so it is text-only while Mixed(2, 1, 128)
+    // retains Prefill's declared vision bindings.
+    let is_vision_input = |s: ValueSource| {
+        matches!(
+            s,
+            ValueSource::ImageFeatureIndex
+                | ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    };
+    for graph in &mut cfg.contract.graphs {
+        if graph.graph == mixed_64 {
+            graph.inputs.retain(|i| !is_vision_input(i.source));
+        }
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![(
+            (2, 1, 128),
+            crate::scheduler::MixedPromptConditioning {
+                vision: true,
+                audio: false,
+            },
+        )]
+    );
+
+    // Adding AudioFeatureSlot to Mixed(2, 1, 64) advertises audio conditioning on that shape only.
+    for graph in &mut cfg.contract.graphs {
+        if graph.graph == mixed_64 {
+            graph.inputs.push(testing::binding(
+                "audio_feature_slot",
+                ValueSource::AudioFeatureSlot,
+                InputIndexing::Scalar,
+                0,
+                -1,
+            ));
+        }
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![
+            (
+                (2, 1, 64),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: false,
+                    audio: true,
+                },
+            ),
+            (
+                (2, 1, 128),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: true,
+                    audio: false,
+                },
+            ),
+        ]
+    );
+}
