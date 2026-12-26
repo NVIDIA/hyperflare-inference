@@ -54,6 +54,7 @@ const DEFAULT_MAX_BG_IO: usize = 4;
 const DEFAULT_MAX_TOTAL_DMA: usize = 16;
 const DEFAULT_MAX_BG_DMA: usize = 4;
 const DEFAULT_MAX_D2H: usize = 2;
+const DEMAND_PAIR_BYTES: u64 = 40 << 20;
 const DEFAULT_BOUNCE_SLOTS: usize = 16;
 const MAX_BOUNCE_SLOTS: usize = 32;
 pub(crate) const MAX_BOUNCE_SLOT_BYTES: u64 = 32 << 20;
@@ -2047,14 +2048,24 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             };
             did_work = true;
             let first = resolve_h2d(first_dma);
-            let mut batch_bytes = first_dma.nbytes as usize;
+            let mut batch_bytes = first_dma.nbytes;
             let mut aliased = first.src_gpu != 0;
             h2d_batch_ops.push(first);
             if let Some(memcpy_batch) = cuda.memcpy_batch {
-                while aliased && h2d_batch_ops.len() < BATCH_ENTRIES && batch_bytes < BATCH_BYTES {
+                while aliased && h2d_batch_ops.len() < BATCH_ENTRIES {
                     let Some(next) = scheduler.pop_next_dma_if(|next| {
+                        // All signals follow the entire batch. Only a pair of demand copies
+                        // in one epoch may exceed the normal limit.
+                        let limit = if h2d_batch_ops.len() == 1
+                            && first_dma.priority == Priority::Demand
+                            && next.epoch == first_dma.epoch
+                        {
+                            DEMAND_PAIR_BYTES
+                        } else {
+                            BATCH_BYTES as u64
+                        };
                         next.priority == first_dma.priority
-                            && next.nbytes <= (BATCH_BYTES - batch_bytes) as u64
+                            && next.nbytes <= limit.saturating_sub(batch_bytes)
                             && h2d_batch_ops.iter().all(|op| {
                                 next.device_offset >= op.dma.device_offset + op.dma.nbytes
                                     || op.dma.device_offset >= next.device_offset + next.nbytes
@@ -2062,7 +2073,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     }) else {
                         break;
                     };
-                    batch_bytes += next.nbytes as usize;
+                    batch_bytes += next.nbytes;
                     let op = resolve_h2d(next);
                     aliased = op.src_gpu != 0;
                     h2d_batch_ops.push(op);
@@ -4917,6 +4928,192 @@ mod unit_tests {
             assert!(runtime.reset_control_for_wake().is_err());
             runtime.stop().unwrap();
             assert!(runtime.reset_control_for_wake().is_err());
+        }
+
+        fn demand_copy(slot: u32, offset: u64, nbytes: u64) -> TransferCommand {
+            TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                completion_slot: slot,
+                host_offset: offset,
+                device_offset: offset,
+                nbytes,
+                epoch: 1,
+                signal_value: 100 + u64::from(slot),
+                ..Default::default()
+            }
+        }
+
+        fn run_h2d_copies(
+            cmds: &[TransferCommand],
+            configure: impl FnOnce(&mut WorkerCudaOps, &FakeCudaState),
+        ) -> TestRig {
+            let mut rig = TestRig::new(8, 1);
+            for cmd in cmds {
+                if cmd.opcode == Opcode::HostToDev as u32 {
+                    let end = (cmd.host_offset + cmd.nbytes) as usize;
+                    rig.host_pool.resize(rig.host_pool.len().max(end), 0);
+                    rig.host_pool[cmd.host_offset as usize..end]
+                        .fill(cmd.completion_slot as u8 + 1);
+                    rig.dev_pool.resize(rig.dev_pool.len().max(end), 0);
+                }
+                rig.push_cmd(*cmd);
+            }
+            let mut rt = rig.runtime(Box::new(ScriptedIoBackend::new()), 1, true);
+            let cuda = &mut Arc::get_mut(&mut rt).unwrap().cuda;
+            cuda.memcpy_batch = Some(fake_memcpy_batch);
+            configure(cuda, &rig.cuda_state);
+            rt.start().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rt.state() == ChannelState::Running {
+                let snap = rt.snapshot();
+                if snap.completed_cmds + snap.canceled_cmds == cmds.len() as u64 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "queued H2D copies did not complete"
+                );
+                thread::yield_now();
+            }
+            rt.stop().unwrap();
+            assert_eq!(rig.header().active_inflight.load(Ordering::Acquire), 0);
+            assert_eq!(rt.snapshot().rejected_cmds, 0);
+            rig
+        }
+
+        #[test]
+        fn large_demand_batches_stop_at_two_copies_or_forty_mib() {
+            let cases: &[(&[u64], usize)] = &[
+                (&[13_271_040], 0),
+                (&[8_847_360, 8_847_360], 2),
+                (&[8_847_360, 13_271_040], 2),
+                (&[13_271_040, 13_271_040], 2),
+                (&[20 << 20, 20 << 20], 2),
+                (&[20 << 20, (20 << 20) + 1], 0),
+                (&[8_847_360; 3], 2),
+                (&[8 << 20, 8 << 20, 4096], 2),
+                (&[4 << 20, 4 << 20, 9 << 20], 2),
+            ];
+            for &(sizes, batched) in cases {
+                let mut offset = 0;
+                let mut cmds = Vec::new();
+                for &size in sizes {
+                    cmds.push(demand_copy(cmds.len() as u32, offset, size));
+                    offset += size;
+                }
+                let rig = run_h2d_copies(&cmds, |_, _| {});
+                let state = &rig.cuda_state;
+                let singles = sizes.len() - batched;
+                let batches = usize::from(batched != 0);
+                assert_eq!(state.batch_calls.load(Ordering::Acquire), batches);
+                assert_eq!(
+                    state.batch_entries.load(Ordering::Acquire),
+                    batched,
+                    "{sizes:?}"
+                );
+                assert_eq!(state.single_upload_calls.load(Ordering::Acquire), singles);
+                assert_eq!(
+                    state.event_record_calls.load(Ordering::Acquire),
+                    singles + batches
+                );
+                assert_eq!(
+                    state.write_value64_calls.load(Ordering::Acquire),
+                    sizes.len()
+                );
+                assert_eq!(
+                    rig.header().bytes_host_to_dev.load(Ordering::Acquire),
+                    offset
+                );
+                assert!(rig.dev_pool == rig.host_pool);
+                for cmd in cmds {
+                    assert_eq!(rig.dev_comp(cmd.completion_slot), cmd.signal_value);
+                    assert_eq!(rig.host_comp(cmd.completion_slot), cmd.signal_value);
+                }
+            }
+        }
+
+        #[test]
+        fn large_h2d_pairs_require_one_demand_epoch_disjoint_ranges_and_aliases() {
+            let first = demand_copy(0, 0, 9 << 20);
+            let second = demand_copy(1, first.nbytes, first.nbytes);
+            let priority = Priority::Prefetch as u32;
+            let prefetch = TransferCommand { priority, ..second };
+            let overlap = TransferCommand {
+                device_offset: 1,
+                ..second
+            };
+            for cmds in [
+                [first, TransferCommand { epoch: 2, ..second }],
+                [first, prefetch],
+                [TransferCommand { priority, ..first }, prefetch],
+                [first, overlap],
+            ] {
+                let rig = run_h2d_copies(&cmds, |_, _| {});
+                assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+                assert_eq!(
+                    rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                    2
+                );
+                assert_eq!(rig.host_comp(0), first.signal_value);
+                assert_eq!(rig.host_comp(1), second.signal_value);
+                let start = cmds[1].device_offset as usize;
+                assert!(
+                    rig.dev_pool[start..start + second.nbytes as usize]
+                        .iter()
+                        .all(|&b| b == 2)
+                );
+            }
+
+            unsafe extern "C" fn alias_error(_: *mut u64, _: Handle, _: c_uint) -> c_int {
+                crate::runtime_core::driver::CUDA_ERROR_INVALID_VALUE
+            }
+            let rig = run_h2d_copies(&[first, second], |cuda, _| cuda.host_device = alias_error);
+            assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+            assert_eq!(
+                rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                2
+            );
+            assert!(rig.dev_pool == rig.host_pool);
+        }
+
+        #[test]
+        fn large_demand_pair_survives_epoch_cancel_and_retires_on_event_failure() {
+            let first = demand_copy(0, 0, 8_847_360);
+            let second = demand_copy(1, first.nbytes, 13_271_040);
+            let canceled = TransferCommand {
+                priority: Priority::Warm as u32,
+                ..demand_copy(2, first.nbytes + second.nbytes, 4096)
+            };
+            let cancel = TransferCommand {
+                opcode: Opcode::CancelEpoch as u32,
+                completion_slot: 3,
+                signal_value: 103,
+                epoch: 2,
+                ..Default::default()
+            };
+            let rig = run_h2d_copies(&[first, canceled, second, cancel], |_, _| {});
+            assert_eq!(rig.header().canceled_cmds.load(Ordering::Acquire), 1);
+            assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 2);
+            assert_eq!(rig.host_comp(0), first.signal_value);
+            assert_eq!(rig.host_comp(1), second.signal_value);
+            assert_eq!(rig.host_comp(2), 0);
+            assert_eq!(rig.host_comp(3), cancel.signal_value);
+
+            let rig = run_h2d_copies(&[first, second], |_, state| {
+                state.fail_event_record_on_call.store(1, Ordering::Release);
+            });
+            assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 2);
+            assert_eq!(
+                rig.header().last_error.load(Ordering::Acquire),
+                ErrorCode::CudaFailure as u32
+            );
+            assert_eq!(rig.header().bytes_host_to_dev.load(Ordering::Acquire), 0);
+            for slot in 0..2 {
+                let sentinel = completion_error_sentinel(ErrorCode::CudaFailure);
+                assert_eq!(rig.host_comp(slot), sentinel);
+                assert_eq!(rig.dev_comp(slot), sentinel);
+            }
         }
 
         #[test]
