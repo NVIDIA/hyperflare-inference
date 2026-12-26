@@ -33,10 +33,7 @@ impl ArgumentTags {
             return Err("incomplete GLM tool call".into());
         }
         let mut rest = &body[split..];
-        let function = tools
-            .iter()
-            .filter_map(|tool| tool.get("function"))
-            .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
+        let (name, function) = crate::output::resolve_tool(tools, name);
         let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
         if eos && strict {
             return Err("incomplete strict GLM tool call".into());

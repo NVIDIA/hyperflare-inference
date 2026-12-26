@@ -372,12 +372,11 @@ impl TmlOutput {
 
         let parsed: RawCall<'_> = serde_json::from_str(body).ok()?;
         let args = parsed.args.get().trim();
+        let canonical = crate::output::resolve_tool_name(&self.tools, &parsed.name)?;
         if !args.starts_with('{')
-            || !self
-                .tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == parsed.name)
-            || self.name.as_ref().is_some_and(|header| header != &parsed.name)
+            || self.name.as_ref().is_some_and(|header| {
+                crate::output::resolve_tool_name(&self.tools, header) != Some(canonical)
+            })
         {
             return None;
         }
@@ -386,7 +385,7 @@ impl TmlOutput {
         Some(vec![
             Event::ToolBegin {
                 index,
-                name: parsed.name,
+                name: canonical.to_owned(),
                 id: None,
             },
             Event::ToolArguments {

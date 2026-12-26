@@ -82,8 +82,9 @@ admission rules, counts every request that reaches it toward
   fields or image `resolutions`, `default_resolution`, `image_editing`, and
   `steps` (`helios/src/server/models.rs`). Generation requests always run on the
   loaded model and echo its advertised `id`.
-- **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with bearer key
-  (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
+- **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with the serving
+  key (`Authorization: Bearer KEY` and/or `x-api-key: KEY`; auth errors use
+  OpenAI JSON; discovery errors use `{"error": "message"}`).
   `/api/show` accepts uncompressed `application/json` `{"model": "NAME",
   "verbose": bool?}` bounded to `64 KiB` and a `15 s` body-read timeout
   (`400` malformed, `404` unknown, `408` timeout, `413` oversized, `415`
@@ -165,9 +166,10 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `invalid_request_error`; background execution, `conversation`, and hosted tools
 are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
-api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
-Bearer and/or `x-api-key: KEY` (if both are present, both must match).
-`/health`, `/metrics`, and `/v1/worker` are unauthenticated.
+api_key`), every authenticated route accepts `Authorization: Bearer KEY` and/or
+`x-api-key: KEY` (every presented credential header must be valid and match the
+serving key; non-Bearer `Authorization` values are rejected even if `x-api-key`
+matches). `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
 
 Browser origin validation (`helios/src/server.rs`,
 `helios/src/server/websocket.rs`) rejects cross-origin browser requests with
@@ -408,9 +410,10 @@ offload, and async-transfer series. Key invariants:
 
 ## Administration: VMM sleep, wake, and cache reset
 
-Administration routes require `Authorization: Bearer KEY` when a serving key is
-configured, enforce browser origin validation on unauthenticated `POST`
-requests, bound request bodies to `64 KiB` and a `15 s` read timeout (`408` on
+Administration routes require `Authorization: Bearer KEY` and/or
+`x-api-key: KEY` when a serving key is configured, enforce browser origin
+validation on unauthenticated `POST` requests, bound request bodies to `64 KiB`
+and a `15 s` read timeout (`408` on
 timeout, `413` on oversize), and bypass generation admission limits so operators
 can manage a paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
@@ -631,9 +634,16 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
-  post-completion validation across all syntaxes) and flattens
-  namespaces to unique `namespace__name` (400 on collision/duplicate; empty
-  wrappers omitted). `parallel_tool_calls: false` / `disable_parallel_tool_use:
+  post-completion validation across all syntaxes), hoists `input` items with
+  `type: "additional_tools"` into the request tool catalog before validation,
+  flattens namespaces to unique `namespace__name` (400 on collision/duplicate;
+  empty wrappers omitted), and resolves a bare emitted tool name to a declared
+  namespaced tool when no exact `native_name()` matches and the bare match is
+  unique (leaving exact matches preferred and ambiguous or unknown names
+  unresolved). Empty `logit_bias: {}` and `logit_bias: null` are accepted as
+  absent across protocols; nonempty `logit_bias` returns HTTP 400
+  `unsupported_feature` and non-object values return HTTP 400
+  `invalid_request_error`. `parallel_tool_calls: false` / `disable_parallel_tool_use:
   true` discards any second call (before name check) and cancels at submission
   boundaries, completing normally with the first call (reader-paced cancel;
   may increment `flare_requests_cancelled_total` and include opening tokens in
@@ -1230,9 +1240,10 @@ non-special token.
 
 Helios multiplexes `flare.continuations.v1.ContinuationService`
 ([helios/proto/continuations.proto](../helios/proto/continuations.proto)) onto
-the serving listener port alongside HTTP/1.1 routes, using the same Bearer
-authentication middleware (returning gRPC `UNAUTHENTICATED` on invalid or
-missing credentials) and advertising `"continuations-grpc"` in mDNS discovery.
+the serving listener port alongside HTTP/1.1 routes, using the same API key
+authentication middleware (`Authorization: Bearer KEY` and/or `x-api-key: KEY`,
+returning gRPC `UNAUTHENTICATED` on invalid or missing credentials) and
+advertising `"continuations-grpc"` in mDNS discovery.
 See [transactional-continuations.md](transactional-continuations.md) for the
 service contract, zero-decode `Append` anchoring, and `flare-code` client
 behavior.

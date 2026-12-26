@@ -523,11 +523,14 @@ Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool
 recipients hold one ATEM `<atem:function_calls>` invocation per frame with
 parallel calls in consecutive frames; `tool` accepts any registered name, named
-tools require matching canonical registered names—both `to=` headers and
+tools require matching canonical registered names; both `to=` headers and
 `<atem:invoke name="...">` normalize independently by accepting exact matches
-or collapsing an unregistered doubled `name.name` spelling to registered bare
-tool `name` before parameter-schema lookup and recipient binding; `<|eom|>`
-closes an internal message while generation stops only on core EOS IDs). Header
+first, then resolving an unambiguous bare name to a sole declared namespaced
+tool `namespace__name` when no exact bare tool exists (ambiguous bare names do
+not resolve to any namespaced tool), or collapsing an unregistered doubled
+`name.name` spelling to `name` under the same rule before parameter-schema
+lookup and recipient binding; `<|eom|>` closes an internal message while
+generation stops only on core EOS IDs). Header
 controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
 the recipient suffix, continuation begins inside the prepared body, and
 structured-output grammars preserve frames while constraining user answers and

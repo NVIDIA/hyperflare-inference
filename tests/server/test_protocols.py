@@ -735,7 +735,10 @@ def test_authenticated_protocol_headers(clients):
         assert http.post("/v1/messages/count_tokens", json=body, headers=headers).status_code == 200
         headers["Authorization"] = "Bearer incorrect"
         assert http.post("/v1/messages/count_tokens", json=body, headers=headers).status_code == 401
-        assert http.post("/v1/completions", json={"prompt": "x", "max_tokens": 0}, headers={"x-api-key": key}).status_code == 401
+        assert http.post("/v1/completions", json={"prompt": "x", "max_tokens": 0}, headers={"x-api-key": "incorrect"}).status_code == 401
+        assert http.get("/v1/models", headers={"x-api-key": key}).status_code == 200
+        resp = http.post("/v1/completions", json={"prompt": "x", "max_tokens": 0}, headers={"x-api-key": key})
+        assert resp.status_code == 200
 
 
 def test_image_input(clients):
