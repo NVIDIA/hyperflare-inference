@@ -190,6 +190,27 @@ pub fn thp_prefault_is_nonblocking() -> bool {
     false
 }
 
+/// Reports whether Linux transparent huge page population uses buddy-gated adaptive
+/// hugepages; always `false` on Windows.
+pub fn thp_uses_adaptive_hugepages() -> bool {
+    false
+}
+
+/// Populate an already-mapped Linux anonymous span using buddy-gated adaptive THP;
+/// no-op returning `Ok(false)` on Windows.
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a live,
+/// writable, page-aligned private anonymous mapping owned by the caller.
+pub unsafe fn populate_mapped_host_adaptive(
+    _address: usize,
+    _bytes: usize,
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Advise Linux `MADV_HUGEPAGE` when THP policy is non-blocking; no-op on Windows.
 ///
 /// # Safety
