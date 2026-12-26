@@ -112,11 +112,17 @@
     SM120 / CUDA 13.2 across `fixed_core_fixture.py` legacy/payload + 5x
     `exec_handover` + 25x fresh-process replays).
 
-[ ] Qualify retained graph costs and funded remeasurement in live Helios:
-    idle/resume, concurrent decode latency, cost-change recovery, and queued
-    generation transitions. Use per-fence scheduler traces and request
-    latency measurements; measure GPU replay, queueing, and host planning separately.
-    See scheduling-runtime-design.md#funded-timing-refresh.
+[ ] Qualify retained graph costs and funded remeasurement in live Helios on
+    multi-rank tensor-parallel and discrete-GPU deployments: idle/resume,
+    concurrent decode latency, cost-change recovery, and queued generation
+    transitions. Use per-fence scheduler traces and request latency
+    measurements; measure GPU replay, queueing, and host planning separately.
+    See scheduling-runtime-design.md#funded-timing-refresh (single-GPU GB10 /
+    SM121 TP1 qualified via `retained_graph_costs_and_funded_remeasurement`
+    on `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`: cold discovery -> persisted
+    restore, C=4 concurrent decode, C=1->4->8->4->1 queued transitions, 31 s
+    idle/resume past the 30 s TTL within the 0.2% funded-refresh budget bound,
+    and isolated C=1 10x cost-change recovery).
 
 [ ] Extend the two-frame submission window to nonterminal prefill with
     device-owned continuation positions and fenced cache reservations.
