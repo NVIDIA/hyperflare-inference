@@ -180,6 +180,10 @@ def test_compile_priority_submits_largest_prefill_ahead_of_decode_and_vision(tmp
     class Pool:
         workers = 1
 
+        @staticmethod
+        def plan_single_rank_batches(device, missing_items, **kwargs):
+            return [(list(missing_items), None, None)]
+
         def __init__(self, *args, **kwargs):
             pass
 

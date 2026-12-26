@@ -925,3 +925,305 @@ def test_wedged_compiler_worker_fails_when_no_progress_exceeds_timeout(tmp_path)
         assert not any(message.startswith("Compile model forwards complete in") for message in messages)
     assert not list(root.rglob("*.forward"))
     assert not list(root.rglob("*.tmp"))
+
+
+
+
+class _StagedOwner:
+    def __init__(self, stages, variant="staged"):
+        self._stages = stages
+        self.compilation_variant = variant
+
+    def compiled_stages(self):
+        return self._stages
+
+
+def _staged_split_rank(rank, world, store, root, outcome, fail_batch0_rank=None):
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool, inductor_tuning
+    from ignition.preparation.forward_metadata import loads
+
+    messages = []
+    pool_events = []
+    active_pools = []
+    restored_replays = []
+    try:
+        hosts = ("a", "a", "b") if world == 3 else ("a", "a")
+        os.chdir(root / hosts[rank])
+        local_root = Path("forwards")
+
+        class SplitPool(_Pool):
+            compile_payload = staticmethod(compile_pool.CompilePool.compile_payload)
+            def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None):
+                self.workers = workers
+
+            def __enter__(self):
+                assert not active_pools, f"rank {rank} overlapped pools: {active_pools}"
+                active_pools.append(self.workers)
+                pool_events.append(("enter", self.workers))
+                return self
+
+            def __exit__(self, *args):
+                active_pools.pop()
+                pool_events.append(("exit", self.workers))
+
+            def submit(self, forward, path, **kwargs):
+                from ignition.preparation.forward_metadata import dumps
+
+                return self.submit_payload(dumps(forward), path)
+
+            def submit_payload(self, payload, path):
+                obj = loads(payload)
+                if isinstance(obj, aot._StageCompilePayload):
+                    fwd = obj.forward
+                    kind = "stage"
+                else:
+                    fwd = obj
+                    kind = "forward"
+                assert hosts[fwd.rank] == hosts[rank], "forward metadata crossed hosts"
+                if fail_batch0_rank is not None and rank == fail_batch0_rank:
+                    fut = Future()
+                    fut.set_exception(RuntimeError(f"stage worker failed on rank {rank}"))
+                    return fut
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_text(f"{kind}:{fwd.compilation_variant}:r{rank}")
+                fut = Future()
+                fut.set_result(None)
+                return fut
+
+        compile_pool.CompilePool = SplitPool
+        _replace_gpu_preparation()
+        # 72 GiB available, 8 GiB headroom => 64 GiB budget per host:
+        # staged (6 GiB) admits 4 workers/rank on host "a" (ranks 0,1) and "b" (rank 2);
+        # complete forwards (34 GiB) admit 1 worker on host "a" (rank 0 gets 1, rank 1 gets 0 and lends!).
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            8, 72 << 30, 8, 34 << 30, 8 << 30,
+            min_worker_bytes=4 << 30, staged_worker_bytes=6 << 30,
+        )
+
+        # Pre-seed one cached forward ("cached_fwd") on every host to exercise batch_index == 0 restored replay.
+        restored_completions = []
+        orig_next_completed = aot._CompilationHeartbeat.next_completed
+
+        def _tracking_next_completed(self, pending):
+            item = orig_next_completed(self, pending)
+            unit, bound, _path = item
+            if unit is not None and bound.pending is None:
+                restored_completions.append(unit.item_key)
+            return item
+
+        aot._CompilationHeartbeat.next_completed = _tracking_next_completed
+        cached_path = local_root / "cached_fwd.bin"
+        if not cached_path.exists():
+            cached_path.write_text("forward:cached:preexisting")
+
+        def _restore(self, fwd, *, name, signature, deferred=False, before_run=None):
+            if name.startswith("cached_fwd."):
+                restored_replays.append(name)
+                return aot.BoundForward(_Artifact(lambda owner: None, cached_path.read_bytes()), fwd, True), cached_path
+            return None, self._path(fwd, name=name, signature=signature)
+
+        def _restore_stage(self, entries, path, deferred=False, before_run=None):
+            return None, path
+
+        def _load(self, forward, path, required=False, before_run=None):
+            return aot.BoundForward(_Artifact(lambda owner: None, Path(path).read_bytes()), forward, True)
+
+        def _load_stage(self, stage, path, required=False, before_run=None):
+            return SimpleNamespace(
+                path=Path(path),
+                capture_allocation_sizes=(),
+                data=Path(path).read_bytes(),
+                artifact=None,
+                backend=SimpleNamespace(_tuning_frozen=True),
+                execution_identity="exec",
+            )
+
+        aot.ForwardCache._restore = _restore
+        aot.ForwardCache._restore_stage = _restore_stage
+        aot.ForwardCache._stage_path = lambda self, st: self.root / f"{st.key}_{st.forward.compilation_variant}.bin"
+        aot.ForwardCache._path = lambda self, fwd, *, name, signature: self.root / f"{name}_{fwd.compilation_variant}.bin"
+        aot.ForwardCache._load = _load
+        aot.ForwardCache._load_stage = _load_stage
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+        aot._composite_carry_bytes = lambda stages, templates, **kw: 0
+        aot._save_compiled_function = lambda artifact, path: None
+        aot.CompiledCompositeForward = lambda **kw: SimpleNamespace(prepare_capture=lambda: 0, **kw)
+
+        class _FakeSelections:
+            def __init__(self, *a, **kw): pass
+            def register(self, bound): pass
+            def release(self, bound): pass
+            def warm_composite(self, *a, **kw): return set()
+            def warm(self, *a, **kw): return False
+            def execution_identity(self, bound): return "exec"
+            def _check(self, failure):
+                if failure is not None:
+                    raise RuntimeError(failure)
+            def _gather(self, value):
+                gathered = [None] * world
+                dist.all_gather_object(gathered, value, group=dist.group.WORLD)
+                return gathered
+            def broadcast_selections(self, *a, **kw): pass
+            def freeze(self, bound): return bound
+            def save(self, bound, path): pass
+            def publish(self, *a, **kw): pass
+            def _save_stage_selection(self, *a, **kw): pass
+
+        inductor_tuning.InductorSelections = _FakeSelections
+
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.root = local_root
+        cache._forwards_root = Path(".")
+        cache.device, cache.headroom_bytes, cache.options = "cpu", 0, aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+
+        # Every rank declares the same catalog keys; per-rank variants make each rank own 4 stages + 1 forward.
+        stages = []
+        for idx in range(4):
+            sf = _Forward(f"r{rank}")
+            sf.rank = rank
+            stages.append(aot.CompiledStage(key=f"s{idx}", forward=sf, example_args=()))
+
+        plain_fwd = _Forward(f"r{rank}")
+        plain_fwd.rank = rank
+        cached_fwd = _Forward("cached")
+        cached_fwd.rank = rank
+        functions = {
+            "staged": _StagedOwner(tuple(stages)),
+            "plain": plain_fwd,
+            "cached_fwd": cached_fwd,
+        }
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD,
+            ranks=tuple(range(world)),
+            hosts=hosts,
+            spans_hosts=len(set(hosts)) > 1,
+            local_ranks=sum(1 for h in hosts if h == hosts[rank]),
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        selected = cache._prepare_ranks(
+            functions, {name: name for name in functions}, coordinator,
+            progress=messages.append,
+            materialize=lambda: None,
+            warmup=nullcontext,
+            before_run=None,
+        )
+        disk_files = {p.name: p.read_text() for p in sorted(local_root.glob("*.bin"))}
+        outcome.put((rank, {
+            "ok": True,
+            "selected": sorted(selected),
+            "pool_events": pool_events,
+            "restored_replays": restored_replays,
+            "restored_completions": restored_completions,
+            "disk_files": disk_files,
+            "messages": messages,
+        }))
+    except Exception:  # noqa: BLE001 - Parent inspects collective failure across all ranks.
+        import traceback
+
+        outcome.put((rank, {
+            "ok": False,
+            "error": traceback.format_exc(),
+            "pool_events": pool_events,
+            "messages": messages,
+        }))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_prepare_ranks_split_two_hosts_gloo(tmp_path):
+    """Exercise real multi-rank Gloo two-batch staged/forward split across two hosts."""
+    context = multiprocessing.get_context("fork")
+    root = tmp_path / "cluster"
+    for host in ("a", "b"):
+        (root / host / "forwards").mkdir(parents=True)
+    outcome = context.Queue()
+    processes = [
+        context.Process(target=_staged_split_rank, args=(rank, 3, tmp_path / "store", root, outcome))
+        for rank in range(3)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        results = dict(outcome.get(timeout=120) for _ in processes)
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        for rank, res in results.items():
+            assert res["ok"], f"rank {rank} failed: {res.get('error')}"
+            assert res["selected"] == ["cached_fwd", "plain", "staged"]
+            assert any("staged templates:" in m for m in res["messages"])
+            assert any("complete forwards:" in m for m in res["messages"])
+        # Rank 0 owns ("cached_fwd", "cached") and restores it once, completing it only in batch 0.
+        assert results[0]["restored_replays"] == ["cached_fwd.cached"]
+        assert results[0]["restored_completions"] == ["cached_fwd"]
+        assert results[1]["restored_replays"] == []
+        assert results[1]["restored_completions"] == []
+        assert results[2]["restored_replays"] == []
+        assert results[2]["restored_completions"] == []
+        # cached_fwd was never recompiled; its preexisting content survived on every host.
+        assert results[0]["disk_files"]["cached_fwd.bin"] == "forward:cached:preexisting"
+        # Host "a" owns 3 shared stages (s0,s2,s3) -> batch 0 allocates [2, 1] across ranks 0,1
+        # (rank 1 lends s3 to rank 0); batch 1 allocates [1, 0] (rank 1 drops to 0 and lends plain.r1 to rank 0).
+        assert results[0]["pool_events"] == [("enter", 2), ("exit", 2), ("enter", 1), ("exit", 1)]
+        assert results[1]["pool_events"] == [("enter", 1), ("exit", 1)]
+        # Host "b" (rank 2) owns 1 shared stage (s1) and 1 forward (plain.r2) -> two sequential 1-worker pools.
+        assert results[2]["pool_events"] == [("enter", 1), ("exit", 1), ("enter", 1), ("exit", 1)]
+        # Cross-host _share_artifacts must deliver both stage and complete-forward files to every host.
+        expected_files = {
+            "cached_fwd.bin",
+            "s0_r1.bin", "s1_r2.bin", "s2_r0.bin", "s3_r1.bin",
+            "plain.r0_r0.bin", "plain.r1_r1.bin", "plain.r2_r2.bin",
+        }
+        assert set(results[0]["disk_files"]) == expected_files
+        assert results[0]["disk_files"] == results[1]["disk_files"] == results[2]["disk_files"]
+        # Both batch-0 stage lending (s3 -> rank 0) and batch-1 zero-worker forward lending (plain.r1 -> rank 0) occurred.
+        assert results[0]["disk_files"]["s3_r1.bin"] == "stage:r1:r0"
+        assert results[0]["disk_files"]["plain.r1_r1.bin"] == "forward:r1:r0"
+        assert not list(root.rglob("*.forward"))
+        assert not list(root.rglob("*.tmp"))
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=30)
+
+
+def test_prepare_ranks_split_batch_zero_failure_aborts_before_batch_one_gloo(tmp_path):
+    """Verify a batch-0 failure propagates via Gloo and prevents any rank from entering batch 1."""
+    context = multiprocessing.get_context("fork")
+    root = tmp_path / "cluster"
+    (root / "a" / "forwards").mkdir(parents=True)
+    outcome = context.Queue()
+    processes = [
+        context.Process(target=_staged_split_rank, args=(rank, 2, tmp_path / "store", root, outcome, 1))
+        for rank in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        results = dict(outcome.get(timeout=120) for _ in processes)
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        for rank, res in results.items():
+            assert not res["ok"], f"rank {rank} unexpectedly succeeded"
+            assert "stage worker failed on rank 1" in res["error"]
+            assert any(m.startswith("Compile model forwards failed in") for m in res["messages"])
+            assert not any(m.startswith("Compile model forwards complete in") for m in res["messages"])
+            assert len(res["pool_events"]) == 2
+            assert res["pool_events"][0][0] == "enter" and res["pool_events"][1][0] == "exit"
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=30)

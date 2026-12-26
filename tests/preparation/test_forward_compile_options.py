@@ -183,6 +183,9 @@ def test_prepare_many_passes_snapshot_and_preserves_warmup_scope(caches, monkeyp
     policies, executed = [], []
     class Pool:
         workers = 1
+        @staticmethod
+        def plan_single_rank_batches(device, missing_items, **kwargs):
+            return [(list(missing_items), None, None)]
         def __init__(self, device, *, options, **kwargs):
             policies.append(dict(options))
         def __enter__(self):
@@ -219,6 +222,9 @@ def test_prepare_many_recompiles_a_materialized_forward_that_no_longer_binds(cac
     executed, compiled = [], []
     class Pool:
         workers = 1
+        @staticmethod
+        def plan_single_rank_batches(device, missing_items, **kwargs):
+            return [(list(missing_items), None, None)]
         def __init__(self, device, *, options, **kwargs):
             pass
         def __enter__(self):
