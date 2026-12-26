@@ -91,9 +91,40 @@ const PROACTIVE_DEMOTION_LOW_WATERMARK_DEN: usize = 10;
 const PROACTIVE_DEMOTION_TARGET_DEN: usize = 5;
 /// Maximum pages scheduled per proactive background demotion ticket.
 pub const PROACTIVE_DEMOTION_MAX_PAGES: usize = 256;
-/// Maximum host-tier leaf checkpoints evicted during one demotion call so synchronous
-/// admission and background demotion never stall the worker loop over thousands of small entries.
+/// Maximum host-tier compactions and leaf evictions performed during one demotion call so
+/// synchronous admission and background demotion never stall the worker loop over thousands of
+/// small entries.
 const MAX_DEMOTION_HOST_EVICTIONS: usize = 64;
+
+type HostEvictionHeap = BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>;
+
+struct HostReclaimState {
+    evictions_remaining: usize,
+    filter_initial_leaves: bool,
+    compact_heap: Option<HostEvictionHeap>,
+    host_heap: Option<HostEvictionHeap>,
+    deferred_compactions_aliased: Vec<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+    deferred_aliased: Vec<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+}
+
+impl HostReclaimState {
+    fn new(filter_initial_leaves: bool) -> Self {
+        Self {
+            evictions_remaining: MAX_DEMOTION_HOST_EVICTIONS,
+            filter_initial_leaves,
+            compact_heap: None,
+            host_heap: None,
+            deferred_compactions_aliased: Vec::new(),
+            deferred_aliased: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DemotionBatchRerank {
+    evicted_ancestors: HashMap<CheckpointId, (u64, bool)>,
+    force_rerank: bool,
+}
 
 /// Minimum expected decode tokens before promoting host VMM prefix pages back into device
 /// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
@@ -2332,47 +2363,15 @@ impl RequestScheduler {
         if sources.is_empty() {
             return Ok(None);
         }
-        let mut destinations = self.collect_unaliased_free_host_pages(sources.len());
-        if destinations.len() < sources.len() {
-            let need = sources.len() - destinations.len();
-            let mut evictions_remaining = MAX_DEMOTION_HOST_EVICTIONS;
-            let mut compact_heap: BinaryHeap<
-                Reverse<(crate::cache::HostEvictionKey, CheckpointId)>,
-            > = if self.snapshot_pages.is_empty() {
-                BinaryHeap::new()
-            } else {
-                self.cache
-                    .compactable_host_snapshot_ancestors(&excluded)
-                    .into_iter()
-                    .map(Reverse)
-                    .collect()
-            };
-            let mut heap: BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>> = self
-                .cache
-                .colder_host_eviction_candidates(
-                    self.device_pages,
-                    checkpoint,
-                    demotion_heat,
-                    &excluded,
-                )
-                .into_iter()
-                .map(Reverse)
-                .collect();
-            let mut deferred_aliased = Vec::new();
-            self.reclaim_colder_host_pages_for_demotion(
-                need,
-                checkpoint,
-                demotion_heat,
-                &excluded,
-                &mut evictions_remaining,
-                &mut compact_heap,
-                &mut heap,
-                &mut deferred_aliased,
-                None,
-                None,
-            )?;
-            destinations = self.collect_unaliased_free_host_pages(sources.len());
-        }
+        let mut reclaim = HostReclaimState::new(true);
+        let destinations = self.collect_or_reclaim_host_destinations(
+            sources.len(),
+            checkpoint,
+            demotion_heat,
+            &excluded,
+            &mut reclaim,
+            None,
+        )?;
         if destinations.is_empty() {
             return Ok(None);
         }
@@ -2528,44 +2527,115 @@ impl RequestScheduler {
             .collect()
     }
 
-    /// Reclaims unaliased host VMM pages for demotion up to `need_pages` or `evictions_remaining`.
+    fn collect_or_reclaim_host_destinations(
+        &mut self,
+        limit: usize,
+        candidate: CheckpointId,
+        candidate_heat: crate::cache::DemotionHeat,
+        excluded: &HashSet<CheckpointId>,
+        reclaim: &mut HostReclaimState,
+        batch_rerank: Option<&mut DemotionBatchRerank>,
+    ) -> Result<Vec<PageId>> {
+        let destinations = self.collect_unaliased_free_host_pages(limit);
+        if destinations.len() >= limit || reclaim.evictions_remaining == 0 {
+            return Ok(destinations);
+        }
+        self.reclaim_colder_host_pages_for_demotion(
+            limit - destinations.len(),
+            candidate,
+            candidate_heat,
+            excluded,
+            reclaim,
+            batch_rerank,
+        )?;
+        Ok(self.collect_unaliased_free_host_pages(limit))
+    }
+
+    fn record_evicted_ancestors(
+        &self,
+        mut cur: Option<CheckpointId>,
+        accessed: u64,
+        protected: bool,
+        evicted_ancestors: &mut HashMap<CheckpointId, (u64, bool)>,
+    ) {
+        while let Some(ancestor_id) = cur {
+            let entry = evicted_ancestors.entry(ancestor_id).or_insert((0, false));
+            entry.0 = entry.0.max(accessed);
+            entry.1 |= protected;
+            cur = self
+                .cache
+                .checkpoint(ancestor_id)
+                .ok()
+                .and_then(|cp| cp.parent());
+        }
+    }
+
+    fn complete_demotion_host_eviction(
+        &mut self,
+        retired: crate::cache::RetiredResources,
+    ) -> Result<(usize, bool)> {
+        let mut report = EvictionReport::default();
+        report.pages_scheduled += retired.pages.len();
+        report.snapshots_scheduled += 1;
+        report.retired.push(retired);
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += 1;
+        let completed = self.completed.max(self.cache.completed());
+        let update = self.cache.advance_completed(completed)?;
+        Ok(self.apply_completion_counting_freed_host(update))
+    }
+
+    /// Reclaims unaliased host VMM pages for demotion up to `need_pages` or
+    /// `reclaim.evictions_remaining`.
     ///
     /// On snapshot-aliased cores (`!self.snapshot_pages.is_empty()`), first compacts ready,
     /// unpinned, GPU-quiescent, role-preserving single-child ancestors whose snapshot frees host
     /// VMM pages (preserving all KV history while releasing aliased snapshot pages), skipping
-    /// `candidate` and its direct parent so `candidate`'s source pages stay intact. Once no
-    /// lossless compaction remains, evicts strictly colder unpinned GPU-quiescent host-tier leaf
-    /// checkpoints (outside `excluded`) from `heap`.
+    /// `candidate` and its direct parent so `candidate`'s source pages stay intact. If a
+    /// compaction removes a descendant under `candidate` that could lower `candidate_heat`,
+    /// `candidate_heat` is recomputed before destructive leaf eviction so `candidate` never
+    /// cannibalizes its remaining hottest descendant or evicts a strictly warmer host leaf.
     ///
-    /// Entries whose `(is_protected, accessed)` key is at or above `candidate_heat` remain in
-    /// `heap` untouched for later warmer candidates in the same batch. Entries rejected only by
-    /// `candidate`'s descendant guard are returned to `heap` before exit; snapshot-aliased host
-    /// leaves that currently free zero unaliased pages are stashed in `deferred_aliased` and
-    /// restored only if a subsequent eviction releases a host-range snapshot alias. When
-    /// `evicted_ancestors` is provided, each ancestor of an evicted leaf records the maximum
-    /// accessed epoch and protection bit of its evicted descendants so batch demotion only
-    /// re-ranks when a remaining candidate's subtree heat or `child_count > 0` could have changed.
-    #[allow(clippy::too_many_arguments)]
+    /// Once no lossless compaction remains, evicts strictly colder unpinned GPU-quiescent
+    /// host-tier leaf checkpoints (outside `excluded`) from `reclaim.host_heap`. Entries whose
+    /// `(is_protected, accessed)` key is at or above `candidate_heat` remain in the heap
+    /// untouched for later warmer candidates in the same batch. Entries rejected only by
+    /// `candidate`'s descendant guard are returned to the heap before exit; snapshot-aliased
+    /// ancestors or leaves that currently free zero unaliased host pages are stashed in
+    /// `reclaim.deferred_compactions_aliased` / `reclaim.deferred_aliased` and restored only if a
+    /// subsequent eviction releases a host-range snapshot alias. When `batch_rerank` is provided,
+    /// each ancestor of a compacted ancestor or evicted leaf records the maximum accessed epoch
+    /// and protection bit of its removed descendants so batch demotion re-ranks whenever a
+    /// remaining candidate's subtree heat, `child_count > 0`, or device-page ownership could have
+    /// changed.
     fn reclaim_colder_host_pages_for_demotion(
         &mut self,
         need_pages: usize,
         candidate: CheckpointId,
-        candidate_heat: crate::cache::DemotionHeat,
+        mut candidate_heat: crate::cache::DemotionHeat,
         excluded: &HashSet<CheckpointId>,
-        evictions_remaining: &mut usize,
-        compact_heap: &mut BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
-        heap: &mut BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
-        deferred_aliased: &mut Vec<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
-        mut evicted_ancestors: Option<&mut HashMap<CheckpointId, (u64, bool)>>,
-        mut force_rerank: Option<&mut bool>,
+        reclaim: &mut HostReclaimState,
+        mut batch_rerank: Option<&mut DemotionBatchRerank>,
     ) -> Result<usize> {
-        if need_pages == 0 || *evictions_remaining == 0 {
+        if need_pages == 0 || reclaim.evictions_remaining == 0 {
             return Ok(0);
         }
         let mut reclaimed = 0usize;
+        let mut candidate_heat_stale = false;
         if !self.snapshot_pages.is_empty() {
+            let compact_heap = reclaim.compact_heap.get_or_insert_with(|| {
+                self.cache
+                    .compactable_host_snapshot_ancestors(
+                        self.device_pages,
+                        &self.snapshot_pages,
+                        excluded,
+                    )
+                    .into_iter()
+                    .map(Reverse)
+                    .collect()
+            });
             let mut deferred_compactions = Vec::new();
-            while reclaimed < need_pages && *evictions_remaining > 0 {
+            while reclaimed < need_pages && reclaim.evictions_remaining > 0 {
                 let Some(Reverse((key, ancestor))) = compact_heap.pop() else {
                     break;
                 };
@@ -2588,37 +2658,40 @@ impl RequestScheduler {
                     &self.page_snapshot_refs,
                     &self.snapshot_pages,
                 ) {
+                    if PrefixCheckpointCache::snapshot_has_host_pages(
+                        node,
+                        self.device_pages,
+                        &self.snapshot_pages,
+                    ) {
+                        reclaim.deferred_compactions_aliased.push(Reverse((key, ancestor)));
+                    }
                     continue;
                 }
+                let (ancestor_protected, ancestor_accessed, _, _) = key;
+                let ancestor_parent = node.parent();
                 let had_device_pages = node.tail_pages().iter().any(|p| p.0 < self.device_pages);
+                let under_candidate = self.cache.has_ancestor(ancestor, candidate);
                 let retired = self.cache.evict_checkpoint(ancestor)?;
-                *evictions_remaining -= 1;
-                if had_device_pages && let Some(rerank) = force_rerank.as_deref_mut() {
-                    *rerank = true;
+                reclaim.evictions_remaining -= 1;
+                if under_candidate
+                    && (ancestor_accessed >= candidate_heat.subtree_accessed
+                        || (ancestor_protected && !candidate_heat.self_protected))
+                {
+                    candidate_heat_stale = true;
                 }
-                let mut report = EvictionReport::default();
-                report.pages_scheduled += retired.pages.len();
-                report.snapshots_scheduled += 1;
-                report.retired.push(retired);
-                self.record_evictions(&report);
-                self.stats.snapshot_evictions += 1;
-                let completed = self.completed.max(self.cache.completed());
-                let update = self.cache.advance_completed(completed)?;
-                let reusable_snapshots = update.reusable.snapshots.clone();
-                self.apply_completion(update);
-                let mut freed = 0usize;
-                for snapshot in reusable_snapshots {
-                    if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
-                        let start = range.start.max(self.device_pages);
-                        for page in start..range.end {
-                            if self.page_snapshot_refs[page as usize] == 0
-                                && self.free_pages.contains(&PageId(page))
-                            {
-                                freed += 1;
-                            }
-                        }
+                if let Some(rerank) = batch_rerank.as_deref_mut() {
+                    if had_device_pages {
+                        rerank.force_rerank = true;
                     }
+                    self.record_evicted_ancestors(
+                        ancestor_parent,
+                        ancestor_accessed,
+                        ancestor_protected,
+                        &mut rerank.evicted_ancestors,
+                    );
                 }
+                let (freed, freed_host_snapshot_ref) =
+                    self.complete_demotion_host_eviction(retired)?;
                 debug_assert!(
                     freed > 0,
                     "compactable host-snapshot ancestor must immediately free at least one unaliased host page"
@@ -2627,14 +2700,39 @@ impl RequestScheduler {
                     break;
                 }
                 reclaimed += freed;
-                if !deferred_aliased.is_empty() {
-                    heap.extend(deferred_aliased.drain(..));
+                if freed_host_snapshot_ref {
+                    if !reclaim.deferred_compactions_aliased.is_empty() {
+                        compact_heap.extend(reclaim.deferred_compactions_aliased.drain(..));
+                    }
+                    if !reclaim.deferred_aliased.is_empty()
+                        && let Some(heap) = reclaim.host_heap.as_mut()
+                    {
+                        heap.extend(reclaim.deferred_aliased.drain(..));
+                    }
                 }
             }
             compact_heap.extend(deferred_compactions);
         }
+        if reclaimed >= need_pages || reclaim.evictions_remaining == 0 {
+            return Ok(reclaimed);
+        }
+        if candidate_heat_stale
+            && let Some(refreshed) = self.cache.demotion_heat_for(candidate)
+        {
+            candidate_heat = refreshed;
+        }
+        let colder_than = reclaim
+            .filter_initial_leaves
+            .then_some((candidate, candidate_heat));
+        let heap = reclaim.host_heap.get_or_insert_with(|| {
+            self.cache
+                .host_leaf_eviction_candidates(self.device_pages, colder_than, excluded)
+                .into_iter()
+                .map(Reverse)
+                .collect()
+        });
         let mut deferred_descendants = Vec::new();
-        while reclaimed < need_pages && *evictions_remaining > 0 {
+        while reclaimed < need_pages && reclaim.evictions_remaining > 0 {
             let Some(&Reverse(((victim_protected, victim_accessed, _, _), _))) = heap.peek() else {
                 break;
             };
@@ -2670,67 +2768,40 @@ impl RequestScheduler {
                 &self.snapshot_pages,
             ) {
                 if !self.snapshot_pages.is_empty() {
-                    deferred_aliased.push(Reverse((key, victim)));
+                    reclaim.deferred_aliased.push(Reverse((key, victim)));
                 }
                 continue;
             }
             let parent = node.parent();
             let retired = self.cache.evict_checkpoint(victim)?;
-            *evictions_remaining -= 1;
-            if let Some(ancestors) = evicted_ancestors.as_deref_mut() {
-                let mut cur = parent;
-                while let Some(ancestor_id) = cur {
-                    let entry = ancestors.entry(ancestor_id).or_insert((0, false));
-                    entry.0 = entry.0.max(victim_accessed);
-                    entry.1 |= victim_protected;
-                    cur = self
-                        .cache
-                        .checkpoint(ancestor_id)
-                        .ok()
-                        .and_then(|cp| cp.parent());
-                }
+            reclaim.evictions_remaining -= 1;
+            if let Some(rerank) = batch_rerank.as_deref_mut() {
+                self.record_evicted_ancestors(
+                    parent,
+                    victim_accessed,
+                    victim_protected,
+                    &mut rerank.evicted_ancestors,
+                );
             }
-            let mut report = EvictionReport::default();
-            report.pages_scheduled += retired.pages.len();
-            report.snapshots_scheduled += 1;
-            report.retired.push(retired);
-            self.record_evictions(&report);
-            self.stats.snapshot_evictions += 1;
-            let completed = self.completed.max(self.cache.completed());
-            let update = self.cache.advance_completed(completed)?;
-            let reusable_pages = update.reusable.pages.clone();
-            let reusable_snapshots = update.reusable.snapshots.clone();
-            self.apply_completion(update);
-            let mut freed = reusable_pages
-                .iter()
-                .filter(|p| p.0 >= self.device_pages && self.page_snapshot_refs[p.0 as usize] == 0)
-                .count();
-            let mut freed_host_snapshot_ref = false;
-            for snapshot in reusable_snapshots {
-                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
-                    let start = range.start.max(self.device_pages);
-                    if start < range.end {
-                        freed_host_snapshot_ref = true;
-                        for page in start..range.end {
-                            if self.page_snapshot_refs[page as usize] == 0
-                                && self.free_pages.contains(&PageId(page))
-                            {
-                                freed += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            let (freed, freed_host_snapshot_ref) =
+                self.complete_demotion_host_eviction(retired)?;
             debug_assert!(
                 freed > 0,
-                "colder_host_eviction_candidate must immediately free at least one unaliased host page"
+                "host_leaf_eviction_candidates victim must immediately free at least one unaliased host page"
             );
             if freed == 0 {
                 break;
             }
             reclaimed += freed;
-            if freed_host_snapshot_ref && !deferred_aliased.is_empty() {
-                heap.extend(deferred_aliased.drain(..));
+            if freed_host_snapshot_ref {
+                if !reclaim.deferred_aliased.is_empty() {
+                    heap.extend(reclaim.deferred_aliased.drain(..));
+                }
+                if !reclaim.deferred_compactions_aliased.is_empty()
+                    && let Some(compact_heap) = reclaim.compact_heap.as_mut()
+                {
+                    compact_heap.extend(reclaim.deferred_compactions_aliased.drain(..));
+                }
             }
             if let Some(parent_id) = parent
                 && let Ok(parent_node) = self.cache.checkpoint(parent_id)
@@ -2747,6 +2818,12 @@ impl RequestScheduler {
                     && self
                         .cache
                         .is_compactable_host_snapshot_ancestor(parent_node, excluded)
+                    && PrefixCheckpointCache::snapshot_has_host_pages(
+                        parent_node,
+                        self.device_pages,
+                        &self.snapshot_pages,
+                    )
+                    && let Some(compact_heap) = reclaim.compact_heap.as_mut()
                 {
                     compact_heap.push(Reverse((
                         self.cache.compact_ancestor_key(parent_node),
@@ -2783,24 +2860,16 @@ impl RequestScheduler {
         }
         let device_pages = self.device_pages;
         let mut remaining = max_pages;
-        let mut evictions_remaining = MAX_DEMOTION_HOST_EVICTIONS;
-        let mut compact_heap: Option<
-            BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
-        > = None;
-        let mut host_heap: Option<
-            BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
-        > = None;
-        let mut deferred_aliased = Vec::new();
-        let mut evicted_ancestors: HashMap<CheckpointId, (u64, bool)> = HashMap::new();
-        let mut force_rerank = false;
+        let mut reclaim = HostReclaimState::new(false);
+        let mut batch_rerank = DemotionBatchRerank::default();
         let mut plans = Vec::new();
         let mut all_pairs = Vec::new();
         while remaining > 0 {
-            if force_rerank || !evicted_ancestors.is_empty() {
-                let needs_rerank = force_rerank
+            if batch_rerank.force_rerank || !batch_rerank.evicted_ancestors.is_empty() {
+                let needs_rerank = batch_rerank.force_rerank
                     || candidates.iter().any(|&(id, heat)| {
                         let Some(&(max_evicted_accessed, any_evicted_protected)) =
-                            evicted_ancestors.get(&id)
+                            batch_rerank.evicted_ancestors.get(&id)
                         else {
                             return false;
                         };
@@ -2820,8 +2889,8 @@ impl RequestScheduler {
                             ),
                     );
                 }
-                force_rerank = false;
-                evicted_ancestors.clear();
+                batch_rerank.force_rerank = false;
+                batch_rerank.evicted_ancestors.clear();
             }
             let Some((checkpoint, demotion_heat)) = candidates.pop_front() else {
                 break;
@@ -2838,41 +2907,14 @@ impl RequestScheduler {
             if sources.is_empty() {
                 continue;
             }
-            let mut destinations = self.collect_unaliased_free_host_pages(sources.len());
-            if destinations.len() < sources.len() && evictions_remaining > 0 {
-                let need = sources.len() - destinations.len();
-                let compact = compact_heap.get_or_insert_with(|| {
-                    if self.snapshot_pages.is_empty() {
-                        BinaryHeap::new()
-                    } else {
-                        self.cache
-                            .compactable_host_snapshot_ancestors(&excluded)
-                            .into_iter()
-                            .map(Reverse)
-                            .collect()
-                    }
-                });
-                let heap = host_heap.get_or_insert_with(|| {
-                    self.cache
-                        .evictable_host_leaf_candidates(device_pages, &excluded)
-                        .into_iter()
-                        .map(Reverse)
-                        .collect()
-                });
-                self.reclaim_colder_host_pages_for_demotion(
-                    need,
-                    checkpoint,
-                    demotion_heat,
-                    &excluded,
-                    &mut evictions_remaining,
-                    compact,
-                    heap,
-                    &mut deferred_aliased,
-                    Some(&mut evicted_ancestors),
-                    Some(&mut force_rerank),
-                )?;
-                destinations = self.collect_unaliased_free_host_pages(sources.len());
-            }
+            let destinations = self.collect_or_reclaim_host_destinations(
+                sources.len(),
+                checkpoint,
+                demotion_heat,
+                &excluded,
+                &mut reclaim,
+                Some(&mut batch_rerank),
+            )?;
             if destinations.is_empty() {
                 // This candidate is colder than every evictable host checkpoint (or hit the
                 // per-call host-eviction budget); do not skip ahead to evict warmer host
@@ -4214,6 +4256,38 @@ impl RequestScheduler {
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
+    }
+
+    fn apply_completion_counting_freed_host(&mut self, update: CompletionUpdate) -> (usize, bool) {
+        self.stats.snapshot_publications += update.published.len() as u64;
+        for id in update.published {
+            self.record_publication(id);
+        }
+        let mut freed_host_pages = 0usize;
+        for page in update.reusable.pages {
+            self.insert_free_page(page);
+            if page.0 >= self.device_pages && self.page_snapshot_refs[page.0 as usize] == 0 {
+                freed_host_pages += 1;
+            }
+        }
+        let mut freed_host_snapshot_ref = false;
+        for snapshot in update.reusable.snapshots {
+            self.release_snapshot(snapshot);
+            if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                let start = range.start.max(self.device_pages);
+                if start < range.end {
+                    freed_host_snapshot_ref = true;
+                    for page in start..range.end {
+                        if self.page_snapshot_refs[page as usize] == 0
+                            && self.free_pages.contains(&PageId(page))
+                        {
+                            freed_host_pages += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (freed_host_pages, freed_host_snapshot_ref)
     }
 
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and

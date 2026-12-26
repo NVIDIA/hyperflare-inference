@@ -1416,6 +1416,22 @@ impl PrefixCheckpointCache {
         }
     }
 
+    /// Recomputes `DemotionHeat` for a single checkpoint `id` after cache mutations (such as
+    /// compacting a hotter single-child descendant under `id`).
+    pub(crate) fn demotion_heat_for(&self, id: CheckpointId) -> Option<DemotionHeat> {
+        let node = self.nodes.get(&id)?;
+        if node.child_count == 0 {
+            let self_protected = self.is_protected(node);
+            return Some(DemotionHeat {
+                subtree_protected: self_protected,
+                subtree_accessed: node.accessed,
+                self_protected,
+            });
+        }
+        let (subtree_accessed, subtree_protected) = self.demotion_subtree_state();
+        Some(self.demotion_heat(node, &subtree_accessed, &subtree_protected))
+    }
+
     fn demotion_key(
         node: &Checkpoint,
         heat: DemotionHeat,
@@ -1580,20 +1596,6 @@ impl PrefixCheckpointCache {
             && node.tail_pages.iter().all(|p| p.0 >= device_pages)
     }
 
-    /// Whether `node` is a ready, unpinned, GPU-quiescent host-tier leaf outside `excluded`
-    /// that is strictly colder than `candidate` (`candidate_heat`).
-    pub(crate) fn is_colder_host_leaf(
-        &self,
-        node: &Checkpoint,
-        device_pages: u32,
-        candidate: CheckpointId,
-        candidate_heat: DemotionHeat,
-        excluded: &HashSet<CheckpointId>,
-    ) -> bool {
-        self.is_evictable_host_leaf(node, device_pages, excluded)
-            && self.is_strictly_colder_host_victim(node, candidate, candidate_heat)
-    }
-
     pub(crate) fn compact_ancestor_key(&self, node: &Checkpoint) -> HostEvictionKey {
         debug_assert_eq!(node.child_count, 1);
         (self.is_protected(node), node.accessed, node.role, node.id)
@@ -1612,6 +1614,17 @@ impl PrefixCheckpointCache {
             && node.last_write_fence() <= self.completed
             && !excluded.contains(&node.id)
             && self.is_role_preserving(node)
+    }
+
+    /// Whether `node`'s snapshot aliases at least one host VMM page (`page_id >= device_pages`).
+    pub(crate) fn snapshot_has_host_pages(
+        node: &Checkpoint,
+        device_pages: u32,
+        snapshot_pages: &[std::ops::Range<u32>],
+    ) -> bool {
+        snapshot_pages
+            .get(node.snapshot.0 as usize)
+            .is_some_and(|range| range.start.max(device_pages) < range.end)
     }
 
     /// Whether immediately retiring `node`'s snapshot drops at least one host VMM page
@@ -1652,48 +1665,41 @@ impl PrefixCheckpointCache {
     }
 
     /// Collects all ready, unpinned, GPU-quiescent, role-preserving single-child ancestors
-    /// outside `excluded` in a single pass, ordered coldest first by `(is_protected, accessed,
-    /// role, id)` so demotion can free host-aliased snapshot pages without losing KV history.
+    /// outside `excluded` whose snapshot overlaps host VMM pages, ordered coldest first by
+    /// `(is_protected, accessed, role, id)` so demotion can free host-aliased snapshot pages
+    /// without losing KV history.
     pub(crate) fn compactable_host_snapshot_ancestors(
         &self,
-        excluded: &HashSet<CheckpointId>,
-    ) -> Vec<(HostEvictionKey, CheckpointId)> {
-        self.nodes
-            .values()
-            .filter(|node| self.is_compactable_host_snapshot_ancestor(node, excluded))
-            .map(|node| (self.compact_ancestor_key(node), node.id))
-            .collect()
-    }
-
-    /// Collects all ready, unpinned, GPU-quiescent host-tier leaf checkpoints outside `excluded`
-    /// in a single pass, keyed by `(is_protected, accessed, role, id)` for min-heap eviction
-    /// order across a demotion batch.
-    pub(crate) fn evictable_host_leaf_candidates(
-        &self,
         device_pages: u32,
-        excluded: &HashSet<CheckpointId>,
-    ) -> Vec<(HostEvictionKey, CheckpointId)> {
-        self.nodes
-            .values()
-            .filter(|node| self.is_evictable_host_leaf(node, device_pages, excluded))
-            .map(|node| (self.host_eviction_key(node), node.id))
-            .collect()
-    }
-
-    /// Collects all ready, unpinned, GPU-quiescent host-tier leaf checkpoints strictly colder
-    /// than `candidate` (`candidate_heat`) outside `excluded` in a single pass, keyed by
-    /// `(is_protected, accessed, role, id)` for min-heap eviction order.
-    pub(crate) fn colder_host_eviction_candidates(
-        &self,
-        device_pages: u32,
-        candidate: CheckpointId,
-        candidate_heat: DemotionHeat,
+        snapshot_pages: &[std::ops::Range<u32>],
         excluded: &HashSet<CheckpointId>,
     ) -> Vec<(HostEvictionKey, CheckpointId)> {
         self.nodes
             .values()
             .filter(|node| {
-                self.is_colder_host_leaf(node, device_pages, candidate, candidate_heat, excluded)
+                self.is_compactable_host_snapshot_ancestor(node, excluded)
+                    && Self::snapshot_has_host_pages(node, device_pages, snapshot_pages)
+            })
+            .map(|node| (self.compact_ancestor_key(node), node.id))
+            .collect()
+    }
+
+    /// Collects ready, unpinned, GPU-quiescent host-tier leaf checkpoints outside `excluded` in a
+    /// single pass, keyed by `(is_protected, accessed, role, id)` for min-heap eviction order.
+    /// When `colder_than` is provided, retains only leaves strictly colder than that candidate.
+    pub(crate) fn host_leaf_eviction_candidates(
+        &self,
+        device_pages: u32,
+        colder_than: Option<(CheckpointId, DemotionHeat)>,
+        excluded: &HashSet<CheckpointId>,
+    ) -> Vec<(HostEvictionKey, CheckpointId)> {
+        self.nodes
+            .values()
+            .filter(|node| {
+                self.is_evictable_host_leaf(node, device_pages, excluded)
+                    && colder_than.is_none_or(|(candidate, heat)| {
+                        self.is_strictly_colder_host_victim(node, candidate, heat)
+                    })
             })
             .map(|node| (self.host_eviction_key(node), node.id))
             .collect()

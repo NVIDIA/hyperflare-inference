@@ -691,10 +691,13 @@ accepts, so rejected requests never mutate VRAM:
   tie-breakers—and additionally requires any descendant of the candidate to have
   a strictly older access epoch (without letting a non-protected ancestor borrow
   descendant protection), so a device ancestor never cannibalizes its own
-  hottest host-tier descendant or displaces an equally-hot host `Anchor`. If an
-  earlier eviction in a batch can lower a remaining device candidate's subtree
-  heat or drop its `child_count` to zero, or if a compaction moves device pages
-  into its heir, remaining candidates re-rank with refreshed subtree heat.
+  hottest host-tier descendant or displaces an equally-hot host `Anchor`. If a
+  compaction removes a hotter descendant under the active demotion candidate,
+  that candidate's subtree heat is refreshed before destructive leaf eviction
+  begins. If an earlier compaction or leaf eviction in a batch can lower a
+  remaining device candidate's subtree heat or drop its `child_count` to zero,
+  or if a compaction moves device pages into its heir, remaining candidates
+  re-rank with refreshed subtree heat.
   Demotion stops once no unaliased host page, no lossless host-snapshot
   compaction, and no strictly colder host leaf remain (or the per-call bound is
   reached).
