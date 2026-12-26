@@ -46,8 +46,12 @@ cargo build --locked --release --manifest-path flare-cli/Cargo.toml
 This produces `flare-cli/target/release/flare` (`flare.exe` on Windows). The
 release profile strips symbols while retaining Rust panic messages, source
 locations, and unwinding behavior, using the stable toolchain without unstable
-compiler flags. Publisher stamping via `python -m ignition.release` preserves
-the embedded verification-profile section.
+compiler flags. Release archives, containers, and Debian packages build with
+`--profile dist` (`inherits = "release"`, `lto = "thin"`, `codegen-units = 1`)
+so shipped binaries shrink without altering `[profile.release]` CI artifact
+sharing or local `cargo flare` builds. Publisher stamping via
+`python -m ignition.release` preserves the embedded verification-profile
+section under both profiles.
 
 ## 2. The preparation boundary
 
@@ -310,7 +314,7 @@ and reserve an ELF `.flare_publishers` section stamped into distribution
 binaries by:
 
 ```sh
-.venv/bin/python -m ignition.release flare-cli/target/release/flare \
+.venv/bin/python -m ignition.release flare-cli/target/dist/flare \
   --output /path/to/distribution/flare --publishers /private/publishers.json
 ```
 
