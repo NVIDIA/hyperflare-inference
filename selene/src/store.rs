@@ -289,6 +289,18 @@ pub struct StoreStats {
     pub spill_skipped_unprofitable_bytes: [u64; 2],
 }
 
+/// Options for pushing a GPU checkpoint directly to the shared Selene pool
+/// during disaggregated prefill/decode handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandoffPutOptions {
+    /// Bounded DRAM lease duration in milliseconds (clamped by the manager to
+    /// `0..=MAX_HANDOFF_LEASE_MS`).
+    pub lease_ms: u32,
+    /// When true, store as a volatile consume-once DRAM-only record hidden from
+    /// general lookups and deleted after first consumption or TTL expiry.
+    pub ephemeral: bool,
+}
+
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOutcome {
@@ -446,6 +458,36 @@ pub trait HostStore {
     /// Exact row-only lookup (`pages == 0`) for a compacted GPU ancestor `key`
     /// whose complete KV pages remain resident in GPU VRAM.
     fn lookup_row(&mut self, _history: &dyn History, _key: PrefixKey) -> Option<HostHit> {
+        None
+    }
+    /// The 32-byte Selene pool scope identity when attached and bound.
+    fn pool_scope_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Whether the attached Selene pool session is open and ready for handoffs.
+    fn pool_ready(&self) -> bool {
+        false
+    }
+    /// Push a GPU checkpoint directly to the shared Selene pool under a handoff
+    /// lease (and optionally as a volatile consume-once ephemeral record).
+    fn store_handoff(
+        &mut self,
+        checkpoint: &PublishedCheckpoint,
+        options: HandoffPutOptions,
+    ) -> Result<StoreOutcome> {
+        let _ = options;
+        self.store(checkpoint)
+    }
+    /// Build a direct `SourceId::Manager` restore hit for `[resident, key.consumed_tokens]`
+    /// without a prior `LookupTicket`, cryptographically verifying every granted
+    /// record key against `history` before any device copy.
+    fn direct_manager_hit(
+        &mut self,
+        _history: std::sync::Arc<dyn History + Send + Sync>,
+        _key: PrefixKey,
+        _resident: u64,
+        _ephemeral: bool,
+    ) -> Option<HostHit> {
         None
     }
     /// [`HostStore::lookup_row`] for a request that holds a pool lookup `ticket`.

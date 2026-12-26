@@ -3149,6 +3149,7 @@ fn inbound(scheduler: &mut RequestScheduler, spec: RequestSpec, consumed: u64) -
                 consumed_tokens: consumed,
                 pages,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap()
@@ -3423,6 +3424,7 @@ fn inbound_restore_above_a_resident_checkpoint_pins_the_ancestor_until_completio
                 consumed_tokens: 128,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();
@@ -3914,6 +3916,7 @@ fn finish_inbound_preempted_and_cancelled_tickets_remain_probationary() {
                 consumed_tokens: 64,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
             Some(accounting),
         )
@@ -3967,6 +3970,7 @@ fn finish_inbound_cancelling_fresh_waiter_leaves_preempted_waiter_probationary()
                 consumed_tokens: 64,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
             Some(accounting),
         )
@@ -4041,6 +4045,7 @@ fn finish_inbound_existing_checkpoint_requires_live_fresh_waiter_for_promotion()
                 consumed_tokens: 64,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
             Some(accounting),
         )
@@ -4103,6 +4108,7 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
             consumed_tokens: 65,
             pages: 1,
             split_child: None,
+            ephemeral: false,
         },
         InboundRequest {
             key: PrefixKey {
@@ -4112,18 +4118,21 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
             consumed_tokens: 64,
             pages: 1,
             split_child: None,
+            ephemeral: false,
         },
         InboundRequest {
             key,
             consumed_tokens: 64,
             pages: 2,
             split_child: None,
+            ephemeral: false,
         },
         InboundRequest {
             key: root,
             consumed_tokens: 0,
             pages: 0,
             split_child: None,
+            ephemeral: false,
         },
     ] {
         let plan = scheduler.plan_admission(&request).unwrap();
@@ -5681,6 +5690,7 @@ fn shared_host_kv_restricts_writable_allocations_to_device_pages_and_budgets_inb
         consumed_tokens: 128,
         pages: 2,
         split_child: None,
+        ephemeral: false,
     };
     // 2 ticket pages + 1 tail page = 3 > 2 writable device pages -> cannot admit!
     assert!(!s.can_admit_planned(&inbound_spec, &inbound_plan, Some(&inbound_2p)));
@@ -5691,6 +5701,7 @@ fn shared_host_kv_restricts_writable_allocations_to_device_pages_and_budgets_inb
         consumed_tokens: 64,
         pages: 1,
         split_child: None,
+        ephemeral: false,
     };
     // 1 ticket page + 2 tail pages = 3 > 2 -> cannot admit; shrink prompt to 128 tokens (1 ticket + 1 tail = 2).
     assert!(!s.can_admit_planned(&inbound_spec, &inbound_plan, Some(&inbound_1p)));
@@ -5703,6 +5714,7 @@ fn shared_host_kv_restricts_writable_allocations_to_device_pages_and_budgets_inb
         consumed_tokens: 64,
         pages: 1,
         split_child: None,
+        ephemeral: false,
     };
     assert!(s.can_admit_planned(&inbound_spec_2, &inbound_plan_2, Some(&inbound_fit)));
     let demand = s
@@ -5809,6 +5821,7 @@ fn shared_host_kv_oversized_inbound_admission_fails_without_evicting_checkpoints
         consumed_tokens: 128,
         pages: 2,
         split_child: None,
+        ephemeral: false,
     };
     let reserved = s.admission_pages(300, 1, false, 128);
     assert!(reserved <= s.writable_page_limit());
@@ -6105,6 +6118,7 @@ fn cache_write_policy_deferred_default_checkpoint_not_offered_by_no_store_hit() 
                 consumed_tokens: 128,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .is_err(),
@@ -6720,6 +6734,7 @@ fn inbound_gpu_cache_split_restores_row_only_with_zero_kv_pages_and_pins_child()
         consumed_tokens: 128,
         pages: 0,
         split_child: Some(c),
+        ephemeral: false,
     };
     assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
     let free_pages_before = s.free_page_count();
@@ -6834,6 +6849,7 @@ fn concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error()
             consumed_tokens: prefix_len as u64,
             pages: 0,
             split_child: Some(c),
+            ephemeral: false,
         };
         assert!(s.can_admit_planned(&req, &plan, Some(&inbound)));
         let admitted = s.admit_planned(req, plan, Some(inbound)).unwrap();
@@ -7119,6 +7135,7 @@ fn split_inbound_rejects_nonzero_pages_and_excludes_split_child_from_device_demo
         consumed_tokens: 128,
         pages: 1,
         split_child: Some(c),
+        ephemeral: false,
     };
     let free_before = s.free_page_count();
     assert!(!s.can_admit_planned(&branch_spec, &plan, Some(&bad_inbound)));
@@ -7134,6 +7151,7 @@ fn split_inbound_rejects_nonzero_pages_and_excludes_split_child_from_device_demo
         consumed_tokens: 128,
         pages: 0,
         split_child: Some(c),
+        ephemeral: false,
     };
     let demand = s
         .device_admission_demand_for_plan(&branch_spec, &plan, Some(&good_inbound))
@@ -7281,6 +7299,7 @@ fn split_admission_succeeds_when_ensure_resources_compacts_lookup_ancestor_under
         consumed_tokens: 128,
         pages: 0,
         split_child: Some(c),
+        ephemeral: false,
     };
     assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
     let admitted = s
@@ -7470,6 +7489,7 @@ fn split_admission_succeeds_when_ensure_resources_evicts_sibling_lookup_checkpoi
         consumed_tokens: 128,
         pages: 0,
         split_child: Some(c),
+        ephemeral: false,
     };
     assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
     let admitted = s
@@ -7523,6 +7543,7 @@ fn joining_inbound_ticket_succeeds_when_ensure_resources_evicts_unpinned_lookup_
         consumed_tokens: 192,
         pages: 3,
         split_child: None,
+        ephemeral: false,
     };
     let adm1 = s.admit_planned(req1, plan1, Some(inbound1)).unwrap();
     assert!(adm1.ticket.is_some());
@@ -7561,6 +7582,7 @@ fn joining_inbound_ticket_succeeds_when_ensure_resources_evicts_unpinned_lookup_
         consumed_tokens: 192,
         pages: 2,
         split_child: None,
+        ephemeral: false,
     };
     assert!(s.can_admit_planned(&req2, &plan2, Some(&inbound2)));
     let adm2 = s
@@ -9151,4 +9173,103 @@ fn host_full_demotion_compaction_guards_and_deferred_alias_recovery() {
         );
         assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
     }
+}
+
+#[test]
+fn zero_page_row_only_inbound_restores_into_resume() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    let tokens: Vec<u32> = (10..22).collect();
+    assert!(tokens.len() < 64);
+    let mut req = spec(tokens.len(), 2);
+    req.prompt = tokens.clone();
+    let plan = s.plan_admission(&req).unwrap();
+    assert_eq!(plan.lookup.consumed_tokens, 0);
+    let key = plan.history.key_at(tokens.len() as u64).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: tokens.len() as u64,
+        pages: 0,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&req, &plan, Some(&inbound)));
+    let admitted = s.admit_planned(req, plan, Some(inbound)).unwrap();
+    assert!(admitted.ticket.as_ref().is_some_and(|t| t.pages.is_empty()));
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Inbound);
+
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Restore);
+    assert!(s.has_ready_full_prefix(&tokens, &[], &Default::default(), None));
+    assert!(!s.has_ready_full_prefix(&tokens, &[], &Default::default(), Some("other-salt")));
+
+    let restore = s.plan().unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    s.commit(&restore, Fence(1)).unwrap();
+    s.complete(
+        Fence(1),
+        &records(admitted.handle, 1, tokens.len() as i64, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Resume);
+
+    let resume = s.plan().unwrap();
+    assert_eq!(resume.kind, GraphKind::Resume);
+    s.commit(&resume, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(admitted.handle, 2, tokens.len() as i64, 1, 99, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Decode);
+    s.cancel(admitted.handle).unwrap();
+}
+
+#[test]
+fn ephemeral_inbound_permits_no_store_and_suppresses_publication() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    let tokens: Vec<u32> = (1..=64).collect();
+    let mut req = spec(tokens.len(), 2);
+    req.prompt = tokens.clone();
+    req.cache_write_policy = crate::cache::PrefixCacheWritePolicy::NoStore;
+
+    let plan = s.plan_admission(&req).unwrap();
+    let key = plan.history.key_at(64).unwrap();
+
+    // Non-ephemeral NoStore inbound remains rejected.
+    let non_ephemeral = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(!s.can_admit_planned(&req, &plan, Some(&non_ephemeral)));
+    assert!(matches!(
+        s.admit_planned(req.clone(), plan.clone(), Some(non_ephemeral)),
+        Err(crate::Error::Admission(crate::AdmissionError::Invalid(_)))
+    ));
+
+    // Ephemeral NoStore inbound is permitted, publishes with offloadable = false,
+    // and emits zero background host-store publications.
+    let ephemeral = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: true,
+    };
+    assert!(s.can_admit_planned(&req, &plan, Some(&ephemeral)));
+    let admitted = s.admit_planned(req, plan, Some(ephemeral)).unwrap();
+    assert!(admitted.ticket.is_some());
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+
+    let cp_id = s.request(admitted.handle).unwrap().prefix().unwrap();
+    assert!(!s.cache.checkpoint(cp_id).unwrap().offloadable());
+    assert!(s.take_publications().is_empty());
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Restore);
+    s.cancel(admitted.handle).unwrap();
 }

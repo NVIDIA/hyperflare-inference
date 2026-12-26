@@ -441,7 +441,10 @@ one failed `Fetched`, and may try an equivalent local copy without replanning ot
 
 Normative limit fields and defaults live in [`selene.proto`](../selene/proto/selene.proto)
 (`Limits`, returned in `Hello`) and [`selene/src/shared/limits.rs`](../selene/src/shared/limits.rs)
-(`Limits::default()`; no CLI overrides outside `test-support`). Limits do not scale with
+(`Limits::default()`: `max_open_puts = 16`, `max_claims_in_flight = 16`,
+`MAX_HANDOFF_LEASE_MS = 60_000`, `DEFAULT_HANDOFF_LEASE_MS = 30_000`,
+`PROGRESS_TIMEOUT = 5 s`; no CLI overrides outside `test-support`). Limits do
+not scale with
 concurrency, and exports use the lowest-priority copy stream. Stored chains cap at 2,048 records
 (half of `MAX_CHAIN_NODES = 4,096`): at >= 2,048 records, a row-bearing put starts a new root
 while a page-only put fails `INVALID` (`page-only put has no held ancestor it can link to`).
@@ -501,6 +504,27 @@ writer                          manager
   through staging, and full/pinned storage returns `BUDGET`. `PutCommit`
   is validated against geometry, scope, parent, `first_page`, length, and manager-verified
   checksums (`INVALID` on mismatch); `Stored` means servable (arena puts ack before write-back).
+- **Handoff leases, ephemeral records, and direct manager claims.**
+  - `PutBegin.handoff_lease_ms` (tag `16`, clamped to `0..=60_000 ms`) attaches a bounded,
+    reference-counted DRAM eviction-protection lease to the committed record (and increments the
+    reference count + extends the deadline when a DRAM record returns `PRESENT`). The manager caps
+    aggregate leased + in-flight leased arena bytes at 80% of `--memory` (leaving 20% open for
+    ordinary best-effort cache traffic) and refuses overflow with `BUDGET` rather than silently
+    dropping protection; each `Claim` reaching `COPIED` decrements the reference count and releases
+    the lease when it reaches zero, or the 10 ms expiry tick clears expired leases.
+  - `PutBegin.ephemeral` (tag `17`) stores a volatile consume-once DRAM record: never queued for
+    NVMe write-back or shutdown drain, excluded from `LookupReply`, never selected as an ancestor
+    for non-ephemeral puts, and removed immediately upon first `COPIED` completion (with arena
+    memory deferred via `pending_invalidated` until window holds drop) or lease expiry (defaulting
+    to `30_000 ms` when `handoff_lease_ms == 0`). `ephemeral && !row` and
+    `(ephemeral || handoff_lease_ms > 0) && packed.is_some()` fail `INVALID`.
+  - A requester may issue a direct `Claim` against `SourceId::Manager` (empty `source.instance_id`
+    and `session_incarnation == 0`) without a prior `Lookup` for full chains, partial
+    `begin_tokens > 0` deltas, and 0-page row-only records. Claiming an ephemeral manager record
+    requires `Claim.consume_ephemeral = true` (tag `11`); omitting it refuses `UNKNOWN_SOURCE`,
+    and setting `consume_ephemeral = true` on a non-manager source refuses `INVALID_CLAIM`.
+    Requesters validate every granted `Record.key` against their local `PrefixHistory` before
+    initiating any H2D transfer.
 
 ## 12. Manager implementation notes
 

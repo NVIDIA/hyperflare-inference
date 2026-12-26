@@ -1842,6 +1842,7 @@ mod tests {
                     bytes: 4096,
                     packed: false,
                     required_profiles: Vec::new(),
+                    ephemeral: false,
                 }),
             );
             live.core.session_lost(sid);
@@ -2597,6 +2598,7 @@ mod tests {
                     row: true,
                     tier: flare_selene::shared::Tier::Dram,
                     bytes: 4096,
+                    ephemeral: false,
                 },
             );
 

@@ -414,6 +414,18 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   DRAM, `compression = auto`, bounded shutdown drain, graceful degradation under
   `--memory-limit`) remain gated on Section 4 isolation qualification
   ([TODO.txt](TODO.txt)).
+- **Disaggregated prefill delegation.** `--prefill-server URL` (repeatable,
+  `[server] prefill_servers`) configures a Decode instance to delegate prompt
+  prefill to one or more sibling Prefill `flare run` instances sharing the same
+  centralized `selene` pool (`--prefix-cache-pool` with
+  `--lossless-kv-compression off`, single-host serving). Optional
+  `--prefill-handoff-policy fallback|strict` (`[server] prefill_handoff_policy`,
+  default `fallback`) controls whether RPC or Selene claim failures fall back to
+  local prefill or return HTTP `503`. Optional `--prefill-api-key-file PATH`
+  (`[server] prefill_api_key_file`) sends a Bearer token when Prefill enforces
+  `--api-key-file`. Omitting these flags leaves single-instance zero-argument
+  `flare run <CORE>` unchanged. See
+  [disaggregated serving](disaggregated-serving.md).
 
 ### Runtime memory limits
 

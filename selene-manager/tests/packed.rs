@@ -148,6 +148,8 @@ async fn put_packed(
             published_tail_pages: u64::from(tail_pages),
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(packed_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -635,6 +637,8 @@ async fn packed_put_stores_compressed_v4_directly_in_dram_and_flushes_verbatim_t
             published_tail_pages: 2,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(packed_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -811,6 +815,8 @@ async fn mixed_cpu_and_gpu_packed_records_coexist_and_restore_by_dual_profile_re
             published_tail_pages: 1,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(parent_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept1 = writer
@@ -894,6 +900,8 @@ async fn mixed_cpu_and_gpu_packed_records_coexist_and_restore_by_dual_profile_re
             published_tail_pages: 1,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(child_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept2 = writer
@@ -1422,6 +1430,8 @@ async fn all_literal_and_literal_only_suffix_offers_retire_and_restore_as_v4() {
             published_tail_pages: 1,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(child_full_offer),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -1556,6 +1566,8 @@ async fn cancelled_accepted_put_with_fence_reclaims_granted_window_for_next_put(
             published_tail_pages: 2,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: None,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let _accept = writer
@@ -1709,6 +1721,8 @@ async fn put_packed_with_descriptor(
             published_tail_pages: u64::from(tail_pages),
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(packed_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -2333,6 +2347,8 @@ async fn multi_process_tp2_negotiates_packed_puts_claims_exports_and_isolates_ra
             published_tail_pages: 5,
             mode: v2::CopyMode::DataChannel as i32,
             packed: Some(tcp_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let tcp_accept = mp_tcp
@@ -2697,6 +2713,8 @@ async fn multi_process_tp2_negotiates_packed_puts_claims_exports_and_isolates_ra
             bucket: vec![4; 16],
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(raw_bad_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let put_refused = raw_mp

@@ -838,6 +838,9 @@ impl Core {
                 Some((id, source_session.nonce)),
             )
         };
+        if m.consume_ephemeral && source != SourceId::Manager {
+            return refuse(self, v2::ClaimReason::InvalidClaim);
+        }
         let Some(state) = self.scopes.get(&scope_id) else {
             return refuse(self, v2::ClaimReason::UnknownSource);
         };
@@ -863,6 +866,9 @@ impl Core {
         let Some(entry) = entry else {
             return refuse(self, v2::ClaimReason::UnknownSource);
         };
+        if entry.ephemeral && !m.consume_ephemeral {
+            return refuse(self, v2::ClaimReason::UnknownSource);
+        }
         if m.want_row && !entry.row {
             return refuse(self, v2::ClaimReason::InvalidClaim);
         }
@@ -1150,7 +1156,14 @@ impl Core {
         self.bind_claim_legs(&mut claim);
         self.claims.insert(key, claim);
         let chain: Vec<Key> = walk.nodes.iter().map(|node| node.key).collect();
-        if let Err(reason) = self.manager_get(key, chain, walk.skip_pages, walk.pages, m.want_row) {
+        if let Err(reason) = self.manager_get(
+            key,
+            chain,
+            walk.skip_pages,
+            walk.pages,
+            m.want_row,
+            m.consume_ephemeral,
+        ) {
             self.finish(key, v2::ClaimState::Failed, reason);
         }
         Ok(())

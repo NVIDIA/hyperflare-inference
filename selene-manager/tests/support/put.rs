@@ -19,6 +19,7 @@ use selene_manager::{
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+#[derive(Debug)]
 pub enum Outcome {
     Stored { payload: Vec<u8>, bytes: u64, first_window: Option<v2::WindowSpec> },
     Refused(v2::PutRefused),
@@ -105,6 +106,8 @@ pub async fn put(
                 v2::CopyMode::SharedWindows
             } as i32,
             packed: None,
+            handoff_lease_ms: options.handoff_lease_ms,
+            ephemeral: options.ephemeral,
         }))
         .await;
     enum Next {

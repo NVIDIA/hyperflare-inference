@@ -446,6 +446,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let key = configuration
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
+    args.validate_disaggregated()?;
+    let prefill_key = if !args.prefill_server.is_empty() {
+        configuration
+            .prefill_api_key_with_home(args.prefill_api_key_file.as_deref(), Some(&home))
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
     // Claim the one-shot swap notice after fallible setup (such as API key loading)
@@ -719,6 +727,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }
     config["api_key"] = key.into();
+    if !args.prefill_server.is_empty() {
+        config["prefill_servers"] = serde_json::json!(args.prefill_server);
+        if let Some(policy) = args.prefill_handoff_policy {
+            config["prefill_handoff_policy"] = policy.as_str().into();
+        }
+        if let Some(prefill_key) = prefill_key.filter(|k| !k.is_empty()) {
+            config["prefill_api_key"] = prefill_key.into();
+        }
+    }
     if !args.allow_origin.is_empty() {
         config["allowed_origins"] = serde_json::json!(args.allow_origin);
     }

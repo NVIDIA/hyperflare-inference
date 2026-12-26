@@ -88,6 +88,8 @@ pub struct PutOptions {
     pub corrupt_row: bool,
     pub wrong_key: bool,
     pub keep_windows: bool,
+    pub handoff_lease_ms: u32,
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -370,6 +372,8 @@ impl Client {
                 - parent.map_or(0, |parent| parent.consumed_tokens / page_tokens),
             mode: v2::CopyMode::SharedWindows as i32,
             packed: None,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }
     }
 

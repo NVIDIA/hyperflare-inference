@@ -1,0 +1,91 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+syntax = "proto3";
+package flare.prefill.v1;
+
+// Internal token-level prefill handoff service used by disaggregated Decode
+// instances to delegate prompt prefill to sibling Prefill instances sharing a
+// centralized Selene prefix-cache pool.
+service PrefillService {
+  // Verify matching model identity, offload identity, Selene scope_id, and
+  // uncompressed pool mode at startup.
+  rpc GetPrefillScope(GetPrefillScopeRequest) returns (PrefillScopeResponse);
+
+  // Execute zero-decode prefill_only over already-prepared tokens (and
+  // optional encoded vision images), push to shared Selene under a bounded
+  // handoff lease, and return once Selene confirms Stored or Present.
+  rpc PrefillHandoff(PrefillHandoffRequest) returns (PrefillHandoffResponse);
+}
+
+message GetPrefillScopeRequest {}
+
+message PrefillScopeResponse {
+  string model_id = 1;
+  bytes model_identity = 2;      // 32 bytes
+  bytes offload_identity = 3;    // 32 bytes (empty when offload is not attached)
+  bytes layout_fingerprint = 4;  // 16 bytes (empty when offload is not attached)
+  bool selene_attached = 5;
+  bool selene_ready = 6;
+  bytes selene_scope_id = 7;     // 32 bytes (empty until pool session opens)
+  string compression = 8;        // "off" | "cpu" | "gpu"
+  bool is_sleeping = 9;
+}
+
+message TokenRange {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message Position3D {
+  int64 t = 1;
+  int64 h = 2;
+  int64 w = 3;
+}
+
+message ConditioningEventProto {
+  uint64 position = 1;
+  bytes identity = 2;            // 32 bytes
+}
+
+message EncodedImageInputProto {
+  bytes identity = 1;            // 32 bytes
+  TokenRange token_span = 2;
+  TokenRange feature_range = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 grid_t = 6;
+  uint32 grid_h = 7;
+  uint32 grid_w = 8;
+  uint32 tokens = 9;
+  uint32 encoding = 10;          // 1=png, 2=jpeg, 3=webp, 4=gif
+  bytes encoded_bytes = 11;
+  uint32 patches = 12;
+}
+
+message PrefillHandoffRequest {
+  bytes expected_scope_id = 1;   // 32 bytes
+  repeated uint32 tokens = 2;
+  repeated uint64 message_boundaries = 3;
+  repeated TokenRange prefill_spans = 4;
+  repeated Position3D positions = 5;
+  repeated int32 vision_token_indices = 6;
+  repeated ConditioningEventProto conditioning = 7;
+  repeated EncodedImageInputProto images = 8;
+  map<string, float> core_parameters = 9;
+  string cache_salt = 10;        // already derived/escaped (includes ephemeral_salt if no-store)
+  uint32 handoff_lease_ms = 11;
+  bool ephemeral = 12;
+  optional int32 language_index = 13;
+}
+
+message PrefillHandoffResponse {
+  uint64 consumed_tokens = 1;
+  bytes digest = 2;              // 16 bytes (PrefixKey.digest)
+  bytes scope_id = 3;            // 32 bytes
+  uint64 reused_prompt_tokens = 4;
+  uint64 stored_bytes = 5;
+}

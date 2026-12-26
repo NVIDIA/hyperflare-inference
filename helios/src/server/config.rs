@@ -632,6 +632,59 @@ impl Bootstrap {
             wake_from_config,
             model.contract.is_diffusion_only(),
         )?;
+        let prefill_servers = match object.get("prefill_servers").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            crate::Error::from(
+                                "server configuration prefill_servers entries must be nonempty strings",
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => {
+                return Err("server configuration prefill_servers must be an array of URLs".into());
+            }
+        };
+        if !prefill_servers.is_empty() {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "prefill_servers")?;
+        }
+        let prefill_handoff_policy = match object
+            .get("prefill_handoff_policy")
+            .filter(|v| !v.is_null())
+        {
+            None => super::HandoffPolicy::Fallback,
+            Some(Value::String(text)) => text
+                .parse::<super::HandoffPolicy>()
+                .map_err(crate::Error::from)?,
+            Some(_) => {
+                return Err(
+                    "server configuration prefill_handoff_policy must be \"fallback\" or \"strict\""
+                        .into(),
+                );
+            }
+        };
+        let prefill_handoff_lease_ms = match object
+            .get("prefill_handoff_lease_ms")
+            .filter(|v| !v.is_null())
+        {
+            None => flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            Some(value) => value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v <= flare_selene::shared::MAX_HANDOFF_LEASE_MS)
+                .ok_or(
+                    "server configuration prefill_handoff_lease_ms must be a 32-bit millisecond duration up to 60000",
+                )?,
+        };
+        let prefill_api_key = Some(optional_text("prefill_api_key")?).filter(|key| !key.is_empty());
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -639,6 +692,10 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            prefill_servers,
+            prefill_handoff_policy,
+            prefill_handoff_lease_ms,
+            prefill_api_key,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()

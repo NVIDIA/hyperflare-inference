@@ -54,6 +54,9 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
     response
 }
 pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
+    if super::dashboard::is_visible() {
+        return;
+    }
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
 fn failure_log(at: SystemTime, id: &str, stage: &str, failure: &Error) -> String {
@@ -706,6 +709,29 @@ pub(super) async fn start_generation(
             };
         }
     };
+    let handoff_pipeline = if !prompts.is_empty()
+        && let Some(pool) = state.prefill_pool.get()
+    {
+        match pool
+            .delegate_prompts(model, &mut prompts, state.runtime.metrics())
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(e) => {
+                if state.log_to_stderr {
+                    log_failure(&id, "prefill_handoff", &e);
+                }
+                let (status, body) = failure_body(&state, protocol, e);
+                return StartGenerationResult::Error {
+                    status,
+                    body,
+                    request_id: Some(id),
+                };
+            }
+        }
+    } else {
+        None
+    };
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
@@ -714,7 +740,14 @@ pub(super) async fn start_generation(
         model.generate_for_output(prompts, observation)
     };
     let mut generation = match submitted {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if let Some(permit) = handoff_pipeline {
+                for item in &mut g {
+                    item.attach_handoff_pipeline(Arc::clone(&permit));
+                }
+            }
+            g
+        }
         Err(e) => {
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);

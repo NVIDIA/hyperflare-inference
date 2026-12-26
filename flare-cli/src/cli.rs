@@ -1350,6 +1350,32 @@ pub struct Run {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
 
+    /// Disaggregated Prefill server URL (e.g. http://127.0.0.1:8001) sharing the same
+    /// centralized Selene pool (repeatable; requires --prefix-cache-pool with
+    /// --lossless-kv-compression off).
+    #[arg(
+        long = "prefill-server",
+        value_name = "URL",
+        value_parser = prefill_server_url,
+        help_heading = "Serving options"
+    )]
+    pub prefill_server: Vec<String>,
+
+    /// Decode-side policy when a disaggregated Prefill handoff RPC or Selene claim fails:
+    /// fallback (run local prefill) or strict (return HTTP 503) [default: fallback].
+    #[arg(
+        long,
+        value_name = "fallback|strict",
+        value_parser = parse_prefill_handoff_policy,
+        help_heading = "Serving options"
+    )]
+    pub prefill_handoff_policy: Option<flare_helios::server::HandoffPolicy>,
+
+    /// File containing the bearer API key sent to --prefill-server endpoints when Prefill
+    /// requires authentication.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub prefill_api_key_file: Option<PathBuf>,
+
     /// Exact browser origin (http://host[:port] or https://host[:port]) permitted for
     /// cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
     /// Repeat to allow multiple origins. Wildcards and "null" are rejected.
@@ -1748,6 +1774,29 @@ fn served_model_name(value: &str) -> Result<String, String> {
     }
 }
 
+fn prefill_server_url(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            format!("invalid --prefill-server URL {trimmed:?}; expected http://HOST:PORT or https://HOST:PORT")
+        })?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err(format!(
+            "invalid --prefill-server URL {trimmed:?}; missing host"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_prefill_handoff_policy(
+    value: &str,
+) -> Result<flare_helios::server::HandoffPolicy, String> {
+    value.parse()
+}
+
 fn core_parameter(value: &str) -> Result<(String, f32), String> {
     let Some((name, raw)) = value.split_once('=') else {
         return Err(format!(
@@ -1826,6 +1875,9 @@ impl Run {
             stage_only: false,
             prestaged: false,
             api_key_file: None,
+            prefill_server: Vec::new(),
+            prefill_handoff_policy: None,
+            prefill_api_key_file: None,
             allow_origin: Vec::new(),
             video_dir: None,
             audio_voices_dir: None,
@@ -1837,6 +1889,44 @@ impl Run {
 
     pub fn bind_address(&self) -> SocketAddr {
         SocketAddr::new(self.server.host, self.server.port)
+    }
+
+    /// Validates disaggregated prefill-delegation flag combinations after config merging.
+    pub fn validate_disaggregated(&self) -> Result<(), String> {
+        if self.prefill_server.is_empty() {
+            if self.prefill_handoff_policy.is_some() {
+                return Err(
+                    "--prefill-handoff-policy requires --prefill-server (or [server].prefill_servers)"
+                        .into(),
+                );
+            }
+            if self.prefill_api_key_file.is_some() {
+                return Err(
+                    "--prefill-api-key-file requires --prefill-server (or [server].prefill_servers)"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.serving.load.prefix_cache_pool.is_none() {
+            return Err(
+                "--prefill-server requires --prefix-cache-pool pointing to a shared centralized Selene pool"
+                    .into(),
+            );
+        }
+        if self.serving.load.lossless_kv_compression.unwrap_or_default() != KvCompression::Off {
+            return Err(
+                "--prefill-server requires --lossless-kv-compression off (uncompressed raw handoff)"
+                    .into(),
+            );
+        }
+        if self.rank.is_some() || !self.hosts.is_empty() || self.rendezvous.is_some() {
+            return Err(
+                "--prefill-server is currently supported only for single-host serving (not multi-host --rank / --hosts)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Serving options every rank of a multi-host core must load with: they select the same
@@ -4678,5 +4768,108 @@ mod cache_cli_tests {
         );
         assert!(Cli::try_parse_from(["flare", "update", "--background", "--check"]).is_err());
         assert!(Cli::try_parse_from(["flare", "update", "--background", "--force"]).is_err());
+    }
+
+    #[test]
+    fn disaggregated_prefill_flags_parse_and_validate() {
+        // Zero-argument `flare run <CORE>` stays valid and unchanged.
+        let Command::Run(bare) = Cli::try_parse_from(["flare", "run", "model"]).unwrap().command
+        else {
+            panic!("expected run command");
+        };
+        assert!(bare.prefill_server.is_empty());
+        assert_eq!(bare.prefill_handoff_policy, None);
+        assert_eq!(bare.prefill_api_key_file, None);
+        bare.validate_disaggregated().unwrap();
+
+        // Repeatable --prefill-server with shared pool and uncompressed mode succeeds.
+        let Command::Run(valid) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefix-cache-pool",
+            "unix:/run/selene/pool.sock",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+            "--prefill-server",
+            "http://127.0.0.1:8002",
+            "--prefill-handoff-policy",
+            "strict",
+            "--prefill-api-key-file",
+            "/tmp/prefill.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(
+            valid.prefill_server,
+            vec!["http://127.0.0.1:8001", "http://127.0.0.1:8002"]
+        );
+        assert_eq!(
+            valid.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Strict)
+        );
+        assert_eq!(
+            valid.prefill_api_key_file,
+            Some(PathBuf::from("/tmp/prefill.key"))
+        );
+        valid.validate_disaggregated().unwrap();
+
+        // Missing --prefix-cache-pool is rejected.
+        let Command::Run(no_pool) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(no_pool.validate_disaggregated().is_err());
+
+        // Non-off compression is rejected.
+        let Command::Run(compressed) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefix-cache-pool",
+            "unix:/run/selene/pool.sock",
+            "--lossless-kv-compression",
+            "cpu",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(compressed.validate_disaggregated().is_err());
+
+        // --prefill-handoff-policy without --prefill-server is rejected.
+        let Command::Run(orphan_policy) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-handoff-policy",
+            "strict",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(orphan_policy.validate_disaggregated().is_err());
+
+        // Invalid URL scheme is rejected at parse time.
+        assert!(
+            Cli::try_parse_from(["flare", "run", "model", "--prefill-server", "ftp://127.0.0.1:8001"])
+                .is_err()
+        );
     }
 }

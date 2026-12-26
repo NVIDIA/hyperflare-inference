@@ -399,6 +399,7 @@ pub struct Resolved {
     /// The model's record directory, or `None` for no disk store.
     pub directory: Option<PathBuf>,
     pub disk_limit: u64,
+    pub compression: KvCompression,
 }
 
 /// Runtime sizing and topology inputs for [`prepare_with_inputs`].
@@ -936,6 +937,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
             memory_bytes,
             directory,
             disk_limit,
+            compression: effective.compression,
         },
         identity,
         fingerprint,
@@ -1065,9 +1067,10 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         (None, Some(disk)) => Some(Box::new(disk)),
         (None, None) => None,
     };
+    let compression_enabled = resolved.compression != KvCompression::Off;
     match pool {
         Some(pool) if direct_gpu_put => pool.attach_direct(drain_on_shutdown),
-        Some(pool) => pool.attach(local, drain_on_shutdown),
+        Some(pool) => pool.attach_with_compression(local, drain_on_shutdown, compression_enabled),
         None => {
             let store = local.ok_or("no prefix store tier is configured")?;
             Ok(store)

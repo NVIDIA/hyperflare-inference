@@ -4054,6 +4054,9 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         }
     };
 
