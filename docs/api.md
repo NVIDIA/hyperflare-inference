@@ -620,14 +620,16 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   require a completed declared call (missing -> HTTP 500 or terminal SSE
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
-  Qwen/ChatML, GLM, TMLv0 and `DELIMITED_ARGS_JSON` constrain required and
-  named calls during generation even for non-strict tools. Non-strict arguments
-  still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
-  reasoning and whitespace may precede a forced call, but prose and EOS cannot.
-  In `"auto"` mode, prose may introduce a call unless an answer format is set.
-  A forced choice alone does not add a grammar for assistant continuations,
-  custom token stops, `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content`
-  or `OutputStart::ToolBody`), or Lark answers on Qwen/ChatML and GLM.
+  Qwen/ChatML, GLM, TMLv0, ATEM, and `DELIMITED_ARGS_JSON` constrain required
+  and named calls during generation even for non-strict tools. Non-strict
+  arguments still omit schema validation (ATEM enforces closed
+  `<atem:parameter>` tags while leaving parameter values unconstrained). With
+  `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede a forced
+  call, but prose and EOS cannot. In `"auto"` mode, prose may introduce a call
+  unless an answer format is set. A forced choice alone does not add a grammar
+  for assistant continuations, custom token stops, `ignore_eos`, non-frame TMLv0
+  or ATEM starts (`OutputStart::Content` or `OutputStart::ToolBody`), or Lark
+  answers on Qwen/ChatML and GLM.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and

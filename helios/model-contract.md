@@ -531,7 +531,10 @@ closes an internal message while generation stops only on core EOS IDs). Header
 controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
 the recipient suffix, continuation begins inside the prepared body, and
 structured-output grammars preserve frames while constraining user answers and
-allowing registered tool recipients.
+allowing registered tool recipients. Forced `tool_choice` overlays a stricter
+decode-time grammar (forbidding `to=user`, enforcing closed `<atem:parameter>`
+tags, and forbidding trailing frame-resume headers before EOS); see
+[the native inference APIs](../docs/api.md).
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination
