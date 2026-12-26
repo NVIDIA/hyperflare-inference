@@ -34,7 +34,7 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
    background (disable with `[updates] auto = false` in `~/.config/flare/config.toml`
    or run `flare update` manually). Alternatively, extract a
    [binary release](docs/packaging-and-release.md#binary-releases) manually or
-   install a [Debian package](docs/packaging-and-release.md#debian-package).
+   build and install a [Debian package](docs/packaging-and-release.md#debian-package).
    Check the installation:
 
    ```sh
