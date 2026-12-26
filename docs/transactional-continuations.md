@@ -104,8 +104,9 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 
 - **Single-prefix pure-orchestrator trunk and direct full-context forks:**
   Session creation declares all tools once at token 0 (`scout`, `audit`,
-  `modify`, `read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image`
-  and `finish.image_pins` when `GetCapabilities.supports_vision == true`). The default
+  `modify`, `read`, `grep`, `search_code`, `edit`, `write`, `shell`, `finish`,
+  plus `view_image` and `finish.image_pins` when
+  `GetCapabilities.supports_vision == true`). The default
   orchestrator system prompt names each specialist's callable tools from the same
   capabilities, so a text-only core is never offered `view_image` or `image_pins`.
   It also carries the working agreements the harness keeps with the user — an
@@ -138,8 +139,9 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
     argument is strict-grammar bounded at `maxLength: 600` characters so trunk
     delegation stays concise rather than duplicating inherited KV context):
     - `scout(question)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "shell",
-      "finish"]`, `require_tool_call = true`) inside a kernel-enforced read-only
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep",
+      "search_code", "shell", "finish"]`, `require_tool_call = true`) inside a
+      kernel-enforced read-only
       bind mount over the repository source tree (with only `target/` writable
       via a discarded per-worker overlay so test builds still run without
       mutating source files). Multiple `scout` calls in
@@ -149,15 +151,17 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       `pins`.
     - `audit(question)`: shares the same kernel-enforced read-only fork
       primitive as `scout` (`require_exact_prefix = true`, `allowed_tools =
-      ["read", "grep", "shell", "finish"]`, `require_tool_call = true`), paired with a
+      ["read", "grep", "search_code", "shell", "finish"]`, `require_tool_call =
+      true`), paired with a
       dedicated audit sub-mission prompt for targeted code review and invariant
       checking across named files, symbols, or stages, returning structured
       `file:line` findings and targeted `pins` without dumping whole files,
       editing, or prototyping. Multiple `audit` calls in one turn run
       concurrently off the same trunk continuation.
     - `modify(task)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "edit",
-      "write", "shell", "finish"]`, `require_tool_call = true`) inside an
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep",
+      "search_code", "edit", "write", "shell", "finish"]`, `require_tool_call =
+      true`) inside an
       isolated copy-on-write overlay. When a single worker succeeds
       (`success: true`), its accepted CoW overlay is applied to `repo_root`
       as-is (including build caches, `.git/` operations, gitignored config or
@@ -176,18 +180,28 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       Multi-hunk Myers unified diffs inline up to 160 lines / 12 KiB into the
       tool result alongside the full changed-file summary (truncating larger
       greenfield diffs so trunk context stays compact).
-- **Worker file search:** `grep(pattern, path, glob, max_matches, offset)` searches
-  repository file contents in-process through ripgrep's own engines
-  (`grep-searcher` and `grep-regex`, single-threaded so results stay in path order)
-  and returns one `path:line:text` match per line, with the matched line clipped at
-  500 characters. Output stops at `max_matches` (default 50, maximum 500) or at
-  32 KiB, and a truncated result ends with a marker naming the limit that stopped
-  it; a search that finds nothing returns `no matches`, and `offset` pages past the
-  cap. The walk honors the repository's ignore files, skips hidden and binary files,
-  and follows the worker's overlay, so a `modify` worker also sees files it created
-  while a file deleted in its overlay is skipped. Like `read`, the search stays
-  inside the repository workspace: a path outside it or inside `.git/` is rejected,
-  and no safety screen runs.
+- **Worker file search:** Workers have two complementary read-only search
+  tools sharing the same workspace target resolution, repository-relative
+  `glob` matcher, and merged-view overlay ignore rules:
+  - `grep(pattern, path, glob, max_matches, offset)` searches repository file
+    contents in-process through ripgrep's own engines (`grep-searcher` and
+    `grep-regex`, single-threaded so results stay in path order) and returns
+    one `path:line:text` match per line, with the matched line clipped at 500
+    characters. Output stops at `max_matches` (default 50, maximum 500) or at
+    32 KiB, and a truncated result ends with a marker naming the limit that
+    stopped it; a search that finds nothing returns `no matches`, and `offset`
+    pages past the cap. Use `grep` for exhaustive path-ordered regex sweeps,
+    paginated inventories, or text files larger than 1 MiB.
+  - `search_code(query, path, glob, max_hunks, context_lines, regex)` scans
+    UTF-8 text files up to 1 MiB each and returns top-K symbol-ranked, merged
+    numbered code hunks under hard byte and wall-clock caps (`10 KiB` total /
+    `3 KiB` per hunk / `2 s` deadline). Use `search_code` to locate symbol
+    definitions and surrounding context in one call.
+  Both tools honor the repository's ignore files, skip hidden and binary files,
+  and follow the worker's overlay, so a `modify` worker also sees files it
+  created while a file deleted in its overlay is skipped. Like `read`, both
+  stay inside the repository workspace: a path outside it or inside `.git/` is
+  rejected, and no safety screen runs.
 - **Repository guidance in message 0:** `flare-code/src/agents_md.rs` reads
   `AGENTS.md` from `repo_root` and up to eight ancestor directories, spending a
   shared 32 KiB budget from the repository root outward so only the least
@@ -224,7 +238,18 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   rather than mutating message 0, and custom Lark grammars defer to a final
   tool-free `TOOL_CHOICE_ALLOWED([])` turn under `strict_tools`.
 - **Worker tools and streaming `Append`:** Workers execute `read` (capped at
-  2,000 lines / 64 KiB, rejecting binary files), `view_image` on vision-capable
+  2,000 lines / 64 KiB, rejecting binary files), `search_code` (read-only
+  ranked code search sharing `grep`'s overlay target resolution, repository-relative
+  `glob` base, and merged-view `.gitignore`/`.ignore`/exclude filtering across
+  both layers, pruning `.git/` and build/boilerplate directories, scanning UTF-8
+  text files up to `1 MiB` each—reporting explicit errors on unreadable, binary,
+  non-UTF-8, or oversized direct-file targets—supporting literal multi-term
+  (up to `64` unique terms) or explicit `regex: true` line queries (up to
+  `4 KiB`, schema-capped at `1024` characters), merging nearby matches into
+  numbered hunks, and bounded at `max_hunks <= 10`, `context_lines <= 50`,
+  `10 KiB` total / `3 KiB` per-hunk rendered output including headers, and a
+  `2 s` wall-clock deadline),
+  `view_image` on vision-capable
   cores (loading PNG/JPEG/WebP/GIF files overlay-aware inside worker workspaces,
   rejecting `.git/`, gating out-of-repo paths through `/v1/systemone`, and
   returning `ToolResultPart.image_urls` data URLs ephemerally inside the

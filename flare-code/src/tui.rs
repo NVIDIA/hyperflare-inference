@@ -3425,6 +3425,7 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         "modify" => "Modify",
         "read" => "Read",
         "grep" => "Grep",
+        "search_code" => "Search",
         "view_image" => "View",
         "edit" => "Edit",
         "write" => "Write",
@@ -3945,6 +3946,11 @@ fn preview_tool_target(name: &str, args_json: &str) -> String {
             .to_owned(),
         "grep" => val
             .get("pattern")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "search_code" => val
+            .get("query")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),

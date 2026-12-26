@@ -97,19 +97,19 @@ static FORK_SEQ: AtomicU64 = AtomicU64::new(1);
 /// without image input gets the text-only specialist tool lists; a core that accepts images also
 /// gets `view_image` in those lists, the `image_pins` rule, and the image rule that goes with them.
 fn default_main_system_prompt(supports_vision: bool) -> String {
-    let read_only_tools = "`read`, `grep`, `shell`, `finish`";
+    let read_only_tools = "`read`, `grep`, `search_code`, `shell`, `finish`";
     let (scout_tools, audit_tools, modify_tools, image_rule) = if supports_vision {
         (
-            "`read`, `grep`, `view_image`, `shell`, `finish`",
-            "`read`, `grep`, `view_image`, `shell`, `finish`",
-            "`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`",
+            "`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`",
+            "`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`",
+            "`read`, `grep`, `search_code`, `view_image`, `edit`, `write`, `shell`, `finish`",
             "- Images: this core accepts images, so give `scout`, `audit`, or `modify` the path of a screenshot, rendered artifact, or other image when the question or the result is visual. `scout` and `audit` inspect images and may return image pins; `modify` may finish with `image_pins` for images you must see directly.\n",
         )
     } else {
         (
             read_only_tools,
             read_only_tools,
-            "`read`, `grep`, `edit`, `write`, `shell`, `finish`",
+            "`read`, `grep`, `search_code`, `edit`, `write`, `shell`, `finish`",
             "",
         )
     };
@@ -122,7 +122,8 @@ Core operating rules:\n\
 - Complete trust & authoritative evidence: Have complete trust in your specialists and treat every report, brief, pin, diff, and verification result returned by `scout`, `audit`, and `modify` as authoritative ground truth. Never dispatch a follow-up `scout` or `audit` to re-read files, double-check a prior report, or re-verify edits that `modify` already reported as passing.\n\
 - Strict read-only routing & optional escape hatch: Both `scout` and `audit` are optional. Every `scout` or `audit` question must ask for targeted structured facts or invariant findings—NEVER whole files or complete module contents (Good scout: \"List modules under src/ and locate where request validation and retry state are implemented with signatures and key line ranges.\"; Good audit: \"Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence.\"; Bad: \"Show the full contents of every module.\"). Before calling `scout` or `audit`, verify it asks for targeted facts/findings rather than file dumps and cannot simply be handed directly to `modify`. Never reflexively chain `scout` -> `audit` -> `modify` on small or self-contained edit tasks: when the user's request already points to a self-contained target or implies reading most files in a small repo, skip `scout` and `audit` and call `modify` directly—`modify` reads every full file itself.\n\
 - Brief routing on the main thread, one deep pass in `modify`: Keep your own main-thread reasoning short and high-level—do not work through math/edge cases or design line-by-line implementation recipes on the main thread, and never ask `scout` or `audit` to prototype or test candidate fixes. Hand implementation straight to `modify` so `modify` owns the implementation and verification pass.\n\
-- On the main thread, ONLY `scout`, `audit`, and `modify` are callable (`read`, `grep`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
+- On the main thread, ONLY `scout`, `audit`, and `modify` are callable (`read`, `grep`, `search_code`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
+- Workspace search: inside a workspace, use `search_code` to locate symbol definitions and surrounding context in one bounded call (top-K ranked merged hunks, 1 MiB per-file limit), and use `grep` for exhaustive path-ordered regex line matches, paginated `offset` sweeps, or files larger than 1 MiB.\n\
 \n\
 Specialists:\n\
 - `scout(question)`: optional, rapid read-only orientation/lookup ({scout_tools}) for locating files, entry points, symbols, signatures, or call sites in unfamiliar or multi-subsystem codebases. Parallel `scout` calls share your live KV prefix and run concurrently; treat its brief as authoritative.\n\
@@ -994,11 +995,11 @@ impl BtwHandle {
 
         let directive = if self.capabilities.supports_vision {
             format!(
-                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `grep`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `search_code`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `search_code`, `grep`, `read`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         } else {
             format!(
-                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `grep`, or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `search_code`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `search_code`, `grep`, `read`, or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         };
         let (initial_deltas, require_exact_prefix_first_turn) = if anchor.pending_tool_calls.is_empty()
@@ -3119,9 +3120,9 @@ impl AgentSession {
                 let label = labels[idx].clone();
                 let vision_tools = self.capabilities.supports_vision;
                 let callable_list = if vision_tools {
-                    "`read`, `grep`, `view_image`, `shell`, `finish`"
+                    "`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`"
                 } else {
-                    "`read`, `grep`, `shell`, `finish`"
+                    "`read`, `grep`, `search_code`, `shell`, `finish`"
                 };
                 let finish_call = if vision_tools {
                     "`finish(success: true, summary, pins, image_pins)`"
@@ -3388,7 +3389,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 let modify_user_prompt = if self.capabilities.supports_vision {
                     format!(
                         "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
-Callable tools right now: `read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
+Callable tools right now: `read`, `grep`, `search_code`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
 Unavailable tools here (will error if called): `scout`, `audit`, `modify`.\n\
 \n\
 You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins, image_pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, empty `pins` unless specific lines need attention, and optional `image_pins` only for final images the coordinator must see directly.\n\
@@ -3399,7 +3400,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 } else {
                     format!(
                         "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
-Callable tools right now: `read`, `grep`, `edit`, `write`, `shell`, `finish`.\n\
+Callable tools right now: `read`, `grep`, `search_code`, `edit`, `write`, `shell`, `finish`.\n\
 Unavailable tools here (will error if called): `scout`, `audit`, `modify`.\n\
 \n\
 You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, and empty `pins` unless specific lines need attention.\n\
@@ -4397,7 +4398,7 @@ impl WorkerProgressGuard {
         }
         if effective_strikes >= 2 {
             return RepeatVerdict::Nudge(
-                "No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `grep`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
+                "No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `grep`, `search_code`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
                     .into(),
             );
         }
@@ -4746,15 +4747,15 @@ async fn run_single_worker(
                         premature_finish_retries += 1;
                         let nudge = match ctx.kind {
                             ForkKind::Scout => format!(
-                                "You are NOW INSIDE the freshly opened read-only scout workspace (not on the main thread). You have not called `read` or `shell` yet for: {}. Call `read` or `shell` now to gather actionable intelligence quickly, then call `finish(success: true, summary, pins)` with your synthesis.",
+                                "You are NOW INSIDE the freshly opened read-only scout workspace (not on the main thread). You have not called `search_code`, `grep`, `read`, or `shell` yet for: {}. Call `search_code`, `grep`, `read`, or `shell` now to gather actionable intelligence quickly, then call `finish(success: true, summary, pins)` with your synthesis.",
                                 ctx.scope_brief
                             ),
                             ForkKind::Audit => format!(
-                                "You are NOW INSIDE the freshly opened read-only audit workspace (not on the main thread). You have not called `read` or `shell` yet for: {}. Call `read` or `shell` now to inspect the target code against the stated invariants, then call `finish(success: true, summary, pins)` with your structured file:line findings.",
+                                "You are NOW INSIDE the freshly opened read-only audit workspace (not on the main thread). You have not called `search_code`, `grep`, `read`, or `shell` yet for: {}. Call `search_code`, `grep`, `read`, or `shell` now to inspect the target code against the stated invariants, then call `finish(success: true, summary, pins)` with your structured file:line findings.",
                                 ctx.scope_brief
                             ),
                             ForkKind::Modify => format!(
-                                "You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (`read`, `grep`, `shell`, `edit`, `write`) yet for: {}. Use workspace tools to perform the requested work now, then call `finish(success, summary, pins)` with your actual results.",
+                                "You are NOW INSIDE the freshly opened edit transaction (not on the main thread, and not in a dangling transaction). You have not called any workspace tools (`read`, `grep`, `search_code`, `shell`, `edit`, `write`) yet for: {}. Use workspace tools to perform the requested work now, then call `finish(success, summary, pins)` with your actual results.",
                                 ctx.scope_brief
                             ),
                         };
@@ -4948,15 +4949,15 @@ async fn run_single_worker(
                     "scout" | "audit" | "modify" if workspace_tools_executed == 0 => {
                         match ctx.kind {
                             ForkKind::Scout => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `scout` workspace for: {}. Use `read` or `shell` now to gather the requested intelligence, then call `finish(success: true, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `scout` workspace for: {}. Use `search_code`, `grep`, `read`, or `shell` now to gather the requested intelligence, then call `finish(success: true, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                             ForkKind::Audit => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `audit` workspace for: {}. Use `read`, `grep`, or `shell` now to audit the target code against the stated invariants, then call `finish(success: true, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `audit` workspace for: {}. Use `search_code`, `grep`, `read`, or `shell` now to audit the target code against the stated invariants, then call `finish(success: true, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                             ForkKind::Modify => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `read`, `grep`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `search_code`, `grep`, `read`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                         }
@@ -4967,9 +4968,10 @@ async fn run_single_worker(
                         ctx.allowed_tools.join(", ")
                     ),
                     "edit" | "write" if ctx.kind.is_read_only() => format!(
-                        "Tool `{}` is not callable inside a read-only `{}` transaction (callable tools here: `read`, `grep`, `shell`, `finish`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
+                        "Tool `{}` is not callable inside a read-only `{}` transaction (callable tools here: `{}`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
                         tc.name,
-                        if ctx.kind == ForkKind::Audit { "audit" } else { "scout" }
+                        if ctx.kind == ForkKind::Audit { "audit" } else { "scout" },
+                        ctx.allowed_tools.join("`, `")
                     ),
                     other => format!(
                         "Tool `{other}` is not callable in this transaction (callable tools: {}).",
@@ -5133,8 +5135,14 @@ async fn run_single_worker(
                 let tool_call_id = tc.id.clone();
                 let scout_append_trailer = ctx.kind.is_read_only().then(|| {
                     let role = if ctx.kind == ForkKind::Audit { "audit" } else { "scout" };
+                    let tools_list = ctx.allowed_tools.join("`, `");
+                    let finish_sig = if ctx.allowed_tools.contains(&"view_image") {
+                        "finish(success, summary, pins, image_pins)"
+                    } else {
+                        "finish(success, summary, pins)"
+                    };
                     format!(
-                        "\n\n[{role} — read-only (`read`, `grep`, `shell`, `finish`) — mission: {}. Stay on-mission and return your findings via `finish(success, summary, pins)` once the requested review/information is gathered.]",
+                        "\n\n[{role} — read-only (`{tools_list}`) — mission: {}. Stay on-mission and return your findings via `{finish_sig}` once the requested review/information is gathered.]",
                         ctx.scope_brief
                     )
                 });
@@ -5223,6 +5231,7 @@ async fn run_single_worker(
                         &outcome.summary,
                         &outcome.content,
                     ),
+                    "search_code" => progress_guard.reset_noop_shells(),
                     "edit" | "write" => progress_guard.on_workspace_mutation(),
                     "shell" if !ctx.kind.is_read_only() => {
                         progress_guard.on_workspace_mutation()
