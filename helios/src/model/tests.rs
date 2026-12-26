@@ -3651,7 +3651,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             cache_write_policy: Default::default(),
         })
         .unwrap();
-    scheduler.assign_audio_input(h0).unwrap();
+    scheduler.assign_audio_input(h0, None).unwrap();
     let make_adm = |h: crate::scheduler::RequestHandle, tok: u32| Admission {
         handle: h,
         sampling: SamplingParameters::default(),

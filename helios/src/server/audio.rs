@@ -1888,9 +1888,14 @@ mod tests {
         let speech_a = base_prompt(None, Some(mk_audio(pcm_a)));
         let speech_neg = base_prompt(None, Some(mk_audio(pcm_neg_zero)));
         let speech_b = base_prompt(None, Some(mk_audio(pcm_b)));
-        let salt_a = speech_a.derive_cache_salt().unwrap();
-        assert_eq!(salt_a, speech_neg.derive_cache_salt().unwrap());
-        assert_ne!(salt_a, speech_b.derive_cache_salt().unwrap());
+        let (salt_a, digest_a) = speech_a.derive_cache_salt_and_audio_digest();
+        let (salt_neg, digest_neg) = speech_neg.derive_cache_salt_and_audio_digest();
+        let (salt_b, digest_b) = speech_b.derive_cache_salt_and_audio_digest();
+        let salt_a = salt_a.unwrap();
+        assert_eq!(salt_a, salt_neg.unwrap());
+        assert_ne!(salt_a, salt_b.unwrap());
+        assert_eq!(digest_a.unwrap(), digest_neg.unwrap());
+        assert_ne!(digest_a.unwrap(), digest_b.unwrap());
 
         // Non-speech prompt passing the literal speech salt cannot collide with speech_a.
         let spoofed = base_prompt(Some(&salt_a), None);
@@ -3106,6 +3111,53 @@ mod tests {
         assert_eq!(default_speech_max_tokens(256, 20, 0, 10, 0), 1);
         assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX / 2 + 1, 2, 0), 4096);
         assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX, 1, 1), 4096);
+    }
+
+    #[tokio::test]
+    async fn speech_reuses_cached_audio_feature_slot_for_identical_reference_audio() {
+        let wav_a = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
+        let wav_b = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.25));
+        let srv = AudioTestServer::start(true, vec![], false, true, 64, 16 * 1024, 2).await;
+        let audio_encode_count = |metrics_text: &str| -> u64 {
+            metrics_text
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("flare_graph_launches_total{kind=\"audio_encode\"} ")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+
+        for (input, wav, expected_encodes) in [
+            ("first clause", &wav_a, 1u64),
+            ("second clause", &wav_a, 1u64),
+            ("different voice", &wav_b, 2u64),
+            ("back to first voice", &wav_a, 2u64),
+        ] {
+            let req = json!({
+                "input": input,
+                "ref_audio": wav,
+                "response_format": "pcm",
+            });
+            let (status, _, body) = http_call(
+                srv.addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&req).unwrap(),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let (m_status, _, m_body) = http_call(srv.addr, "GET", "/metrics", &[], &[]).await;
+            assert_eq!(m_status, 200);
+            let rendered = String::from_utf8_lossy(&m_body);
+            assert_eq!(
+                audio_encode_count(&rendered),
+                expected_encodes,
+                "unexpected audio_encode launch count after '{input}'"
+            );
+        }
+        srv.shutdown();
     }
 
     #[tokio::test]
