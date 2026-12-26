@@ -16059,3 +16059,217 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
     );
     s.cancel(po).unwrap();
 }
+
+#[test]
+fn post_ttl_prefill_spike_keeps_large_chunk_selected_over_split_chunks() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 32_768,
+            prefill_chunk_size: 8192,
+            pages: 512,
+            snapshots: 16,
+        },
+        &[4096, 8192],
+        &[],
+        false,
+        |cap| if cap == 8192 { 550 * MS } else { 300 * MS },
+        |_| MS,
+    );
+    let ttl = s.policy.estimate_ttl_ns;
+    let step_8192 = ScheduledStep {
+        kind: GraphKind::Prefill,
+        batch_capacity: 1,
+        draft_tokens: 0,
+        token_capacity: 8192,
+        packed_token_capacity: 0,
+        mixed: None,
+        requires_feedback: false,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            tokens: 8192,
+            start_position: 0,
+        }],
+    };
+    let step_4096 = ScheduledStep {
+        token_capacity: 4096,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            tokens: 4096,
+            start_position: 0,
+        }],
+        ..step_8192.clone()
+    };
+
+    let timing = |ns: u64| {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None, grammar_wait_ns: None }
+    };
+
+    // Establish confirmed baselines for p4096 (300 ms) and p8192 (550 ms).
+    s.costs.advance_to(1_000, ttl);
+    for _ in 0..3 {
+        s.costs.observe(&step_4096, timing(300 * MS));
+        s.costs.observe(&step_8192, timing(550 * MS));
+    }
+
+    // After > ttl_ns idle, an isolated 1,192 ms spike on p8192 (> 2x p4096) must not lock out
+    // Prefill(8192) in favor of two Prefill(4096) launches on the next 16K prompt.
+    s.costs.advance_to(ttl + 5_000, ttl);
+    s.costs.observe(&step_8192, timing(1192 * MS));
+
+    let req = add(&mut s, 1, 16_384, 16);
+    initialize(&mut s, req);
+    let planned = s.plan().unwrap();
+    assert_eq!(
+        (planned.kind, planned.token_capacity),
+        (GraphKind::Prefill, 8192),
+        "single post-TTL outlier spike must not lock out Prefill(8192) for 2x Prefill(4096)"
+    );
+}
+
+#[test]
+fn mixed_post_ttl_spike_refresh_requires_prefill_lane_and_confirms_on_prompt() {
+    let mut s = mixed_engine(2, false, &[(2, 1, 512, 10 * MS)]);
+    throughput_only(&mut s);
+    let d1 = add(&mut s, 1, 64, 1024);
+    let d2 = add(&mut s, 2, 64, 1024);
+    ready(&mut s, &[d1, d2]);
+
+    let ttl = s.policy.estimate_ttl_ns;
+    let mixed_prefill_step = ScheduledStep {
+        kind: GraphKind::Mixed,
+        batch_capacity: 2,
+        draft_tokens: 0,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep {
+            prefill_row: Some(0),
+            prefill_capacity: 512,
+            speculative: false,
+        }),
+        requires_feedback: false,
+        lanes: vec![
+            ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                tokens: 512,
+                start_position: 0,
+            },
+            ScheduledLane {
+                request: RequestHandle { slot: 1, generation: 1 },
+                tokens: 1,
+                start_position: 64,
+            },
+        ],
+    };
+    let mixed_key = cost::Key::from_step(&mixed_prefill_step);
+    let mixed_decode_only_step = ScheduledStep {
+        mixed: Some(MixedStep {
+            prefill_row: None,
+            prefill_capacity: 512,
+            speculative: false,
+        }),
+        lanes: vec![
+            ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                tokens: 1,
+                start_position: 64,
+            },
+            ScheduledLane {
+                request: RequestHandle { slot: 1, generation: 1 },
+                tokens: 1,
+                start_position: 64,
+            },
+        ],
+        ..mixed_prefill_step.clone()
+    };
+    let timing = |ns: u64| {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        ExecutionTiming {
+            gpu_ns,
+            wall_ns: ns,
+            queued: false,
+            readiness: None,
+            grammar_wait_ns: None,
+        }
+    };
+
+    // Establish confirmed baselines for Mixed (positive-fill 10 ms and zero-fill 3 ms),
+    // advance past TTL, refresh all non-Mixed peers, then hold Mixed in StaleSingleSample
+    // via an isolated post-TTL >20% spike.
+    let base = s.now_ns + 1_000;
+    s.advance_to(base).unwrap();
+    for _ in 0..3 {
+        s.costs.observe(&mixed_prefill_step, timing(10 * MS));
+        s.costs.observe(&mixed_decode_only_step, timing(3 * MS));
+    }
+    s.advance_to(base + ttl + 5_000).unwrap();
+    let others: Vec<_> = s
+        .costs
+        .stale_keys()
+        .filter(|candidate| *candidate != mixed_key)
+        .map(|candidate| (candidate, s.costs.duration_key(candidate).unwrap()))
+        .collect();
+    for (candidate, nanos) in others {
+        set_cost(&mut s, candidate.kind, candidate.batch, candidate.tokens, nanos);
+    }
+    for batch in [1, 2] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 2 * MS);
+    }
+    for cap in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 2 * MS);
+    }
+    s.costs.observe(&mixed_prefill_step, timing(18 * MS));
+    assert!(s.costs.needs_prefill_confirmation(mixed_key));
+    assert!(!s.costs.is_fresh(mixed_key));
+
+    // 1. Under decode-only load with full refresh credit, RefreshStart must not select a
+    //    decode-only Mixed probe that cannot confirm StaleSingleSample, and commit must
+    //    reject a synthetic decode-only RefreshStart(Mixed) plan.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+    let decode_plan = s.plan().unwrap();
+    assert_eq!(decode_plan.origin, PlanOrigin::Ordinary);
+    assert_eq!(decode_plan.kind, GraphKind::Decode);
+
+    let mut synthetic_decode_mixed = decode_plan.clone();
+    synthetic_decode_mixed.origin = PlanOrigin::RefreshStart(mixed_key);
+    synthetic_decode_mixed.step.kind = GraphKind::Mixed;
+    synthetic_decode_mixed.step.mixed = Some(MixedStep {
+        prefill_row: None,
+        prefill_capacity: 512,
+        speculative: false,
+    });
+    assert!(
+        s.commit(&synthetic_decode_mixed, Fence(s.submitted.0 + 1)).is_err(),
+        "commit must reject decode-only Mixed RefreshStart while awaiting prefill confirmation"
+    );
+
+    // 2. When a prompt is ready alongside a decoder, RefreshStart selects the prompt-bearing
+    //    Mixed candidate, commits cleanly, and confirms out of StaleSingleSample on completion.
+    s.cancel(d2).unwrap();
+    let prompt = add(&mut s, 3, 512, 16);
+    initialize(&mut s, prompt);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+    let refresh_plan = s.plan().unwrap();
+    assert_eq!(refresh_plan.origin, PlanOrigin::RefreshStart(mixed_key));
+    assert_eq!(refresh_plan.kind, GraphKind::Mixed);
+    assert!(
+        refresh_plan.mixed.as_ref().and_then(|m| m.prefill_row).is_some(),
+        "Mixed RefreshStart awaiting prefill confirmation must carry a prefill lane"
+    );
+
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&refresh_plan, fence).unwrap();
+    let records = completion_records(&s, &refresh_plan, fence, 77);
+    s.complete(fence, &records, gpu_time(10 * MS)).unwrap();
+    assert!(
+        !s.costs.needs_prefill_confirmation(mixed_key),
+        "positive-work Mixed refresh completion must confirm out of StaleSingleSample"
+    );
+    assert!(s.costs.is_fresh(mixed_key));
+}

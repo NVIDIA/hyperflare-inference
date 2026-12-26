@@ -4138,7 +4138,13 @@ impl RequestScheduler {
             let mut targets: Vec<_> = self
                 .costs
                 .stale_keys_for_refresh(has_deep_spec_candidate)
-                .filter(|key| key.kind == GraphKind::Speculative || *key != ordinary.cost_key())
+                .filter(|key| {
+                    key.kind == GraphKind::Speculative
+                        || (key.kind == GraphKind::Mixed
+                            && ordinary.prefill_slot.is_none()
+                            && self.costs.needs_prefill_confirmation(*key))
+                        || *key != ordinary.cost_key()
+                })
                 .map(|key| {
                     (
                         self.costs
@@ -4166,6 +4172,12 @@ impl RequestScheduler {
                         {
                             return false;
                         }
+                    }
+                    if candidate.kind == GraphKind::Mixed
+                        && candidate.prefill_slot.is_none()
+                        && self.costs.needs_prefill_confirmation(target)
+                    {
+                        return false;
                     }
                     if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
                         && candidate.batch == 1

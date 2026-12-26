@@ -5035,6 +5035,14 @@ impl RequestScheduler {
             if target != key {
                 return Err("refresh must execute its physical target".into());
             }
+            if step.kind == GraphKind::Mixed
+                && step.mixed.as_ref().and_then(|m| m.prefill_row).is_none()
+                && self.costs.needs_prefill_confirmation(target)
+            {
+                return Err(
+                    "mixed refresh awaiting prefill confirmation requires a prefill lane".into(),
+                );
+            }
         }
         let feedback = self.plan_requires_feedback(plan);
         let requires_empty_queue = self.plan_requires_empty_queue(plan);

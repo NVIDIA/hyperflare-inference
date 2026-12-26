@@ -392,7 +392,18 @@ and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 on the next valid sample (time never turns a measured graph unknown), except that
 a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
 (`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
-replaces it on a follow-up replay within the freshness window. Packed
+replaces it on a follow-up replay within the freshness window, and a stale
+`Confirmed` solo prefill or `MIXED` cost model with a near-full baseline
+receiving an isolated `> 20%` spike (`work > 0`, `sample * 5 > prev_predicted * 6`,
+applying any available larger-peer borrowed context slope, including restored
+peers) outside an unobserved deeper context stratum (when lacking a
+multi-stratum fitted or borrowed context slope) likewise retains its prior model
+and `observed_at_ns` in `StaleSingleSample` across any intervening decode-only
+(`work == 0`) `MIXED` replays until the next positive-work observation confirms
+recovery or a sustained slowdown into `Confirmed`; while a `MIXED` entry is
+held in `StaleSingleSample`, funded `RefreshStart` probes require a
+prompt-bearing (`prefill_row.is_some()`) `MIXED` candidate and reject
+decode-only `MIXED` refresh attempts. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
