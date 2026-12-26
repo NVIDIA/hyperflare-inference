@@ -801,19 +801,24 @@ final block that covers the requested payload) and write only declared bytes.
 
 Each rank uploads device chunks asynchronously on its own CUDA stream with
 completion events guarding staging reuse. When a rank's `DeviceLoadPlan`
-includes any 2D or 3D `StridedInitializer` field targeting `Memory::Device`
-with row width below 256 bytes, `Staging` allocates one temporary per-rank
+includes eligible narrow (< 256 B) 2D or 3D `StridedInitializer` fields
+targeting `Memory::Device`, `Staging` allocates one temporary per-rank
 device bounce buffer sized to the maximum bounce span required across those
 chunks (at most `chunk_bytes`, capped at `8 MiB` per rank), falling back to
 direct host-to-device 2D copies on `CUDA_ERROR_OUT_OF_MEMORY` and releasing
-the bounce buffer only after `cuStreamSynchronize` succeeds. Chunks whose
-device payload covers at least half of `chunk.nbytes`—or whose per-field
-sparse host-to-device upload total would meet or exceed `chunk.nbytes`—upload
-contiguously into the device bounce buffer and scatter every device field on
-the upload stream via device-to-device `cuMemcpyAsync` / `cuMemcpy2DAsync_v2`;
-sparser narrow chunks bounce only narrow 2D/3D fields while keeping wider
-fields on direct host-to-device copies. On unified-memory GPUs
-(`NativeResources::is_unified()`), the temporary device bounce buffer draws
+the bounce buffer only after `cuStreamSynchronize` succeeds. On discrete GPUs,
+chunks whose device payload covers at least half of `chunk.nbytes`—or whose
+per-field sparse host-to-device upload total would meet or exceed
+`chunk.nbytes`—upload contiguously into the device bounce buffer and scatter
+every device field on the upload stream via device-to-device `cuMemcpyAsync` /
+`cuMemcpy2DAsync_v2`; sparser narrow chunks bounce only narrow 2D/3D fields
+while keeping wider fields on direct host-to-device copies. On unified-memory
+GPUs (`NativeResources::is_unified()`), only dense chunks (`device_bytes * 2
+>= chunk.nbytes`) containing narrow fields whose width avoids the fast direct
+host-to-device path (`nbytes != 64 && nbytes % 128 != 0`) are eligible for
+whole-chunk bounce; sparse chunks and 64/128-byte widths stay on direct
+host-to-device copies, and no bounce buffer is allocated when no chunk
+qualifies. When a bounce buffer is allocated on unified memory, it draws
 from the same physical DRAM pool as pinned host staging and is deducted from
 the per-rank staging budget when sizing host staging slots (omitting the
 bounce allocation if one host slot plus the bounce buffer would exceed the

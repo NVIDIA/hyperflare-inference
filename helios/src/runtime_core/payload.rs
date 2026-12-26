@@ -801,10 +801,15 @@ fn strided_copy_2d(
     }
 }
 
-fn field_has_narrow_2d_copy(record_count: usize, field: &StridedChunkField) -> bool {
+fn field_has_narrow_2d_copy(
+    record_count: usize,
+    field: &StridedChunkField,
+    unified_memory: bool,
+) -> bool {
     matches!(field.memory, Memory::Device)
         && field.nbytes < NARROW_H2D_2D_WIDTH
         && (field.inner_count > 1 || record_count > 1)
+        && (!unified_memory || (field.nbytes != 64 && field.nbytes % 128 != 0))
 }
 
 fn narrow_field_bounce_span(
@@ -826,6 +831,19 @@ fn narrow_field_bounce_span(
     }
 }
 
+fn chunk_device_payload_bytes(record_count: usize, fields: &[StridedChunkField]) -> usize {
+    fields
+        .iter()
+        .filter(|field| matches!(field.memory, Memory::Device))
+        .fold(0usize, |acc, field| {
+            acc.saturating_add(
+                record_count
+                    .saturating_mul(field.inner_count)
+                    .saturating_mul(field.nbytes),
+            )
+        })
+}
+
 fn chunk_uses_whole_bounce(
     chunk_nbytes: usize,
     record_stride: usize,
@@ -842,7 +860,7 @@ fn chunk_uses_whole_bounce(
             .saturating_mul(field.inner_count)
             .saturating_mul(field.nbytes);
         device_bytes = device_bytes.saturating_add(payload_bytes);
-        let field_h2d = if field_has_narrow_2d_copy(record_count, field) {
+        let field_h2d = if field_has_narrow_2d_copy(record_count, field, false) {
             let span = narrow_field_bounce_span(record_stride, record_count, field);
             if field.inner_count == 1 {
                 span
@@ -859,25 +877,36 @@ fn chunk_uses_whole_bounce(
 
 /// Returns `(required_bounce_bytes, whole_bounce)` for one strided chunk.
 ///
-/// Returns `(0, false)` when the chunk has no narrow (< 256 B) 2D/3D `Memory::Device` fields.
+/// Returns `(0, false)` when the chunk is ineligible for device bounce staging. On unified-memory
+/// GPUs, only dense chunks (`device_bytes * 2 >= chunk_nbytes`) with slow narrow widths
+/// (`nbytes != 64 && nbytes % 128 != 0`) use whole-chunk bounce; sparse chunks and 64/128-byte
+/// widths stay on direct H2D copies to avoid redundant DRAM traffic and staging-slot loss.
 fn chunk_device_bounce_bytes(
     chunk_nbytes: usize,
     record_stride: usize,
     record_count: usize,
     fields: &[StridedChunkField],
+    unified_memory: bool,
 ) -> (usize, bool) {
     if !fields
         .iter()
-        .any(|field| field_has_narrow_2d_copy(record_count, field))
+        .any(|field| field_has_narrow_2d_copy(record_count, field, unified_memory))
     {
         return (0, false);
     }
-    if chunk_uses_whole_bounce(chunk_nbytes, record_stride, record_count, fields) {
+    if unified_memory {
+        let device_bytes = chunk_device_payload_bytes(record_count, fields);
+        if device_bytes.saturating_mul(2) >= chunk_nbytes {
+            (chunk_nbytes, true)
+        } else {
+            (0, false)
+        }
+    } else if chunk_uses_whole_bounce(chunk_nbytes, record_stride, record_count, fields) {
         (chunk_nbytes, true)
     } else {
         let max_span = fields
             .iter()
-            .filter(|field| field_has_narrow_2d_copy(record_count, field))
+            .filter(|field| field_has_narrow_2d_copy(record_count, field, false))
             .map(|field| narrow_field_bounce_span(record_stride, record_count, field))
             .max()
             .unwrap_or(0);
@@ -885,7 +914,7 @@ fn chunk_device_bounce_bytes(
     }
 }
 
-fn required_device_bounce_bytes(chunks: &[Chunk]) -> usize {
+fn required_device_bounce_bytes(chunks: &[Chunk], unified_memory: bool) -> usize {
     chunks
         .iter()
         .filter_map(|chunk| match &chunk.target {
@@ -894,7 +923,14 @@ fn required_device_bounce_bytes(chunks: &[Chunk]) -> usize {
                 record_count,
                 fields,
             } => Some(
-                chunk_device_bounce_bytes(chunk.nbytes, *record_stride, *record_count, fields).0,
+                chunk_device_bounce_bytes(
+                    chunk.nbytes,
+                    *record_stride,
+                    *record_count,
+                    fields,
+                    unified_memory,
+                )
+                .0,
             ),
             ChunkTarget::Contiguous { .. } => None,
         })
@@ -2435,7 +2471,7 @@ unsafe fn load_device_plan_inner(
         .map(|chunk| chunk.read_range().2)
         .max()
         .unwrap();
-    let required_bounce_bytes = required_device_bounce_bytes(chunks);
+    let required_bounce_bytes = required_device_bounce_bytes(chunks, device_plan.unified_memory);
     let device_bounce_bytes = effective_device_bounce_bytes(
         plan,
         chunk_size,
@@ -2590,6 +2626,7 @@ unsafe fn load_device_plan_inner(
                             *record_stride,
                             *record_count,
                             fields,
+                            device_plan.unified_memory,
                         );
                         let can_bounce = needed_bounce > 0
                             && staging.device_bounce != 0
@@ -2629,7 +2666,11 @@ unsafe fn load_device_plan_inner(
                                         continue;
                                     }
                                     if can_bounce
-                                        && field_has_narrow_2d_copy(*record_count, field)
+                                        && field_has_narrow_2d_copy(
+                                            *record_count,
+                                            field,
+                                            device_plan.unified_memory,
+                                        )
                                     {
                                         upload_narrow_strided_field_via_bounce(
                                             driver,
@@ -6827,31 +6868,48 @@ mod tests {
             alloc_offset_base: 0,
         };
 
-        // Narrow device 2D (record_count > 1 or inner_count > 1) triggers bounce staging.
+        // Narrow device 2D (record_count > 1 or inner_count > 1) triggers bounce staging on
+        // discrete GPUs.
         assert!(field_has_narrow_2d_copy(
             1,
-            &make_field(Memory::Device, 96, 5120, 96)
+            &make_field(Memory::Device, 96, 5120, 96),
+            false,
         ));
         assert!(field_has_narrow_2d_copy(
             4,
-            &make_field(Memory::Device, 192, 1, 0)
+            &make_field(Memory::Device, 192, 1, 0),
+            false,
+        ));
+        assert!(field_has_narrow_2d_copy(
+            4,
+            &make_field(Memory::Device, 64, 1, 0),
+            false,
+        ));
+        assert!(field_has_narrow_2d_copy(
+            4,
+            &make_field(Memory::Device, 128, 1, 0),
+            false,
         ));
         // 1D contiguous, wide >= 256 B, or MappedHost do not trigger device bounce staging.
         assert!(!field_has_narrow_2d_copy(
             1,
-            &make_field(Memory::Device, 96, 1, 0)
+            &make_field(Memory::Device, 96, 1, 0),
+            false,
         ));
         assert!(!field_has_narrow_2d_copy(
             4,
-            &make_field(Memory::Device, 256, 1, 0)
+            &make_field(Memory::Device, 256, 1, 0),
+            false,
         ));
         assert!(!field_has_narrow_2d_copy(
             1,
-            &make_field(Memory::Device, 491_520, 5, 491_520)
+            &make_field(Memory::Device, 491_520, 5, 491_520),
+            false,
         ));
         assert!(!field_has_narrow_2d_copy(
             4,
-            &make_field(Memory::MappedHost, 96, 5120, 96)
+            &make_field(Memory::MappedHost, 96, 5120, 96),
+            false,
         ));
 
         // Dense chunk chooses whole-chunk bounce.
@@ -6867,16 +6925,16 @@ mod tests {
             &dense_fields
         ));
 
-        // Single narrow 3D field in a sparse chunk stays on per-field bounce.
+        // Single narrow 3D field in a sparse chunk stays on per-field bounce on discrete GPUs.
         let sparse_3d_fields = vec![make_field(Memory::Device, 96, 4, 128)];
         assert!(!chunk_uses_whole_bounce(16384, 8192, 2, &sparse_3d_fields));
         assert_eq!(
-            chunk_device_bounce_bytes(16384, 8192, 2, &sparse_3d_fields),
+            chunk_device_bounce_bytes(16384, 8192, 2, &sparse_3d_fields, false),
             (3 * 128 + 96, false)
         );
 
         // Multi-field sparse chunks whose per-field H2D spans meet or exceed chunk_nbytes
-        // choose whole-chunk bounce instead of amplifying PCIe H2D traffic.
+        // choose whole-chunk bounce on discrete GPUs instead of amplifying PCIe H2D traffic.
         let multi_narrow_2d = vec![
             make_field(Memory::Device, 96, 1, 0),
             make_field(Memory::Device, 96, 1, 0),
@@ -6925,7 +6983,7 @@ mod tests {
                 fields: vec![make_field(Memory::Device, 512, 1, 0)],
             },
         };
-        assert_eq!(required_device_bounce_bytes(&[wide_chunk]), 0);
+        assert_eq!(required_device_bounce_bytes(&[wide_chunk], false), 0);
 
         // Sparse-only plans size the bounce buffer to the exact maximum narrow field span.
         let sparse_3d_chunk = Chunk {
@@ -6938,7 +6996,7 @@ mod tests {
                 fields: sparse_3d_fields,
             },
         };
-        assert_eq!(required_device_bounce_bytes(&[sparse_3d_chunk]), 480);
+        assert_eq!(required_device_bounce_bytes(&[sparse_3d_chunk], false), 480);
 
         let sparse_2d_chunk = Chunk {
             file: Arc::clone(&file),
@@ -6951,7 +7009,7 @@ mod tests {
             },
         };
         assert_eq!(
-            required_device_bounce_bytes(&[sparse_2d_chunk]),
+            required_device_bounce_bytes(&[sparse_2d_chunk], false),
             3 * 2048 + 96
         );
 
@@ -6968,7 +7026,10 @@ mod tests {
                 ],
             },
         };
-        assert_eq!(required_device_bounce_bytes(&[whole_bounce_chunk]), 8192);
+        assert_eq!(
+            required_device_bounce_bytes(&[whole_bounce_chunk], false),
+            8192
+        );
 
         let copy = strided_copy_2d(CopySource::Device(0x1000), 96, 0x2000, 288, 96, 5120);
         assert_eq!(copy.src_memory_type, CU_MEMORYTYPE_DEVICE);
@@ -6980,6 +7041,116 @@ mod tests {
         assert_eq!(copy.dst_pitch, 288);
         assert_eq!(copy.width_in_bytes, 96);
         assert_eq!(copy.height, 5120);
+    }
+
+    #[test]
+    fn unified_memory_narrow_bounce_gate_skips_fast_widths_and_sparse_chunks() {
+        let make_field = |nbytes, inner_count, inner_source_stride| StridedChunkField {
+            destination_base: 0x2000,
+            destination_stride: 288,
+            source_offset: 0,
+            nbytes,
+            inner_count,
+            inner_source_stride,
+            inner_destination_stride: 288,
+            memory: Memory::Device,
+            scan_span: None,
+            alloc_offset_base: 0,
+        };
+
+        // Unified memory skips fast direct-H2D widths (64 B, 128 B, >= 256 B) and keeps slow
+        // narrow widths (48 B, 96 B, 160 B, 192 B).
+        for fast_width in [64, 128, 256, 512] {
+            assert!(
+                !field_has_narrow_2d_copy(4, &make_field(fast_width, 1, 0), true),
+                "width {fast_width} should stay on direct H2D on unified memory"
+            );
+        }
+        for slow_width in [32, 48, 96, 160, 192] {
+            assert!(
+                field_has_narrow_2d_copy(4, &make_field(slow_width, 1, 0), true),
+                "width {slow_width} should remain eligible on unified memory"
+            );
+        }
+
+        // Dense 96 B and 192 B chunks remain whole-chunk bounced on unified memory.
+        let dense_96 = vec![
+            make_field(491_520, 1, 0),
+            make_field(491_520, 1, 0),
+            make_field(96, 5120, 96),
+        ];
+        assert_eq!(
+            chunk_device_bounce_bytes(3 * 491_520 * 5, 3 * 491_520, 5, &dense_96, true),
+            (3 * 491_520 * 5, true)
+        );
+        let dense_192 = vec![make_field(192, 5120, 192)];
+        assert_eq!(
+            chunk_device_bounce_bytes(192 * 5120, 192 * 5120, 1, &dense_192, true),
+            (192 * 5120, true)
+        );
+
+        // Dense 64 B and 128 B chunks stay on direct H2D on unified memory.
+        let dense_64 = vec![make_field(64, 5120, 64)];
+        assert_eq!(
+            chunk_device_bounce_bytes(64 * 5120, 64 * 5120, 1, &dense_64, true),
+            (0, false)
+        );
+        let dense_128 = vec![make_field(128, 5120, 128)];
+        assert_eq!(
+            chunk_device_bounce_bytes(128 * 5120, 128 * 5120, 1, &dense_128, true),
+            (0, false)
+        );
+
+        // Sparse 96 B chunks (single-field and multi-field) stay on direct H2D on unified memory,
+        // even when per-field spans would exceed chunk_nbytes.
+        let sparse_single = vec![make_field(96, 1, 0)];
+        assert_eq!(
+            chunk_device_bounce_bytes(8192, 2048, 4, &sparse_single, true),
+            (0, false)
+        );
+        let sparse_multi = vec![make_field(96, 1, 0), make_field(96, 1, 0)];
+        assert_eq!(
+            chunk_device_bounce_bytes(8192, 2048, 4, &sparse_multi, true),
+            (0, false)
+        );
+        let sparse_3d = vec![make_field(96, 4, 128)];
+        assert_eq!(
+            chunk_device_bounce_bytes(16384, 8192, 2, &sparse_3d, true),
+            (0, false)
+        );
+
+        // A unified-memory plan with only 64/128 B or sparse chunks allocates zero bounce bytes.
+        let path = std::env::temp_dir().join(format!(
+            "flare-unified-gate-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![0u8; BLOCK]).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        let chunks = vec![
+            Chunk {
+                file: Arc::clone(&file),
+                file_offset: 0,
+                nbytes: 128 * 5120,
+                target: ChunkTarget::Strided {
+                    record_stride: 128 * 5120,
+                    record_count: 1,
+                    fields: dense_128,
+                },
+            },
+            Chunk {
+                file: Arc::clone(&file),
+                file_offset: 0,
+                nbytes: 8192,
+                target: ChunkTarget::Strided {
+                    record_stride: 2048,
+                    record_count: 4,
+                    fields: sparse_multi,
+                },
+            },
+        ];
+        assert_eq!(required_device_bounce_bytes(&chunks, true), 0);
+        assert_eq!(required_device_bounce_bytes(&chunks, false), 128 * 5120);
     }
 
     #[test]
@@ -7215,7 +7386,13 @@ mod tests {
         ];
 
         assert_eq!(
-            chunk_device_bounce_bytes(dense_bytes, dense_rec_stride, dense_records, &dense_fields),
+            chunk_device_bounce_bytes(
+                dense_bytes,
+                dense_rec_stride,
+                dense_records,
+                &dense_fields,
+                false,
+            ),
             (dense_bytes, true)
         );
         assert_eq!(
@@ -7223,7 +7400,8 @@ mod tests {
                 sparse_2d_bytes,
                 sparse_2d_rec_stride,
                 sparse_2d_records,
-                &sparse_2d_fields
+                &sparse_2d_fields,
+                false,
             ),
             (sparse_2d_rec_stride + 96, false)
         );
@@ -7232,12 +7410,13 @@ mod tests {
                 sparse_3d_bytes,
                 sparse_3d_rec_stride,
                 sparse_3d_records,
-                &sparse_3d_fields
+                &sparse_3d_fields,
+                false,
             ),
             (3 * 128 + 96, false)
         );
         assert_eq!(
-            chunk_device_bounce_bytes(dense_1d_bytes, dense_rec_stride, 1, &dense_1d_fields),
+            chunk_device_bounce_bytes(dense_1d_bytes, dense_rec_stride, 1, &dense_1d_fields, false),
             (dense_1d_bytes, true)
         );
 
