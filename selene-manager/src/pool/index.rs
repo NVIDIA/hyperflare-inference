@@ -140,6 +140,7 @@ impl ScopeIndex {
     }
 
     /// The entries whose bucket is `bucket`, ordered by `(key, source, tier)`.
+    #[cfg(test)]
     pub fn in_bucket(&self, bucket: &Bucket) -> impl DoubleEndedIterator<Item = EntryRef> + '_ {
         self.buckets
             .get(bucket)

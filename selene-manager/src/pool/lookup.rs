@@ -26,6 +26,14 @@ const SCAN_BUDGET: usize = 65_536;
 const WALK_STEP_BUDGET: usize = 65_536;
 /// Lookups answered per pass of the clock.
 const PER_PASS: usize = 64;
+/// Retry hint in milliseconds for transient not-ready or overloaded lookup replies.
+/// Clients clamp non-OK lookup pauses to at least 100 ms.
+const LOOKUP_RETRY_AFTER_MS: u32 = 50;
+
+#[cfg(test)]
+thread_local! {
+    static RANKS_READY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) struct Queued {
     pub sid: u64,
@@ -54,7 +62,7 @@ impl Core {
                 request.lookup_id,
                 v2::LookupStatus::LookupNotReady,
                 vec![],
-                50,
+                LOOKUP_RETRY_AFTER_MS,
             );
             return Ok(());
         }
@@ -67,7 +75,7 @@ impl Core {
                 request.lookup_id,
                 v2::LookupStatus::LookupOverloaded,
                 vec![],
-                50,
+                LOOKUP_RETRY_AFTER_MS,
             );
             return Ok(());
         }
@@ -102,7 +110,7 @@ impl Core {
             let lookup_id = request.lookup_id;
             let (status, candidates) = self.answer_lookup(sid, request);
             let retry_after_ms = if status == v2::LookupStatus::LookupOverloaded {
-                50
+                LOOKUP_RETRY_AFTER_MS
             } else {
                 0
             };
@@ -186,6 +194,7 @@ impl Core {
         let mut step_budget = WALK_STEP_BUDGET;
         let mut selected: Vec<Selected> = Vec::with_capacity(max.min(64));
         let mut seen = std::collections::HashSet::new();
+        let mut ranks_ready_cache = std::collections::HashMap::new();
         'scan: for boundary in boundaries.iter().rev() {
             // Unrelated prompts share the root bucket. A page can span several hash
             // blocks, so later buckets can still supply row-only matches.
@@ -217,9 +226,13 @@ impl Core {
                 if !entry.row {
                     continue;
                 }
-                let Some((mut level, source_ref)) =
-                    self.reach(session.shm, session.instance, source, tier)
-                else {
+                let Some((mut level, source_ref)) = self.reach_cached(
+                    session.shm,
+                    session.instance,
+                    source,
+                    tier,
+                    &mut ranks_ready_cache,
+                ) else {
                     continue;
                 };
                 let begin = request.resident_tokens;
@@ -251,7 +264,7 @@ impl Core {
                 };
                 let source_sid = match source {
                     SourceId::Manager => None,
-                    SourceId::Instance(id) => self.instances.get(&id).and_then(|inst| inst.current),
+                    SourceId::Instance(_) => Some(source_ref.session_incarnation),
                 };
                 let packed_caps = super::core::packed_caps(&self.sessions, sid, source_sid);
                 if walk.nodes.iter().any(|n| {
@@ -290,10 +303,10 @@ impl Core {
                 let pos =
                     selected.partition_point(|existing| existing.sort_key() <= item.sort_key());
                 if pos < max {
-                    selected.insert(pos, item);
-                    if selected.len() > max {
+                    if selected.len() == max {
                         selected.pop();
                     }
+                    selected.insert(pos, item);
                 }
             }
         }
@@ -323,6 +336,7 @@ impl Core {
 
     /// The level a source's entry has for a requester, and the reference a claim
     /// names. `None` when the requester cannot use that source.
+    #[cfg(test)]
     pub(super) fn reach(
         &self,
         requester_shm: bool,
@@ -330,13 +344,30 @@ impl Core {
         source: SourceId,
         tier: Tier,
     ) -> Option<(v2::Level, v2::SourceRef)> {
+        let mut cache = std::collections::HashMap::new();
+        self.reach_cached(requester_shm, requester, source, tier, &mut cache)
+    }
+
+    fn reach_cached(
+        &self,
+        requester_shm: bool,
+        requester: super::index::InstanceId,
+        source: SourceId,
+        tier: Tier,
+        ranks_ready_cache: &mut std::collections::HashMap<u64, bool>,
+    ) -> Option<(v2::Level, v2::SourceRef)> {
         match source {
             SourceId::Instance(id) => {
                 if id == requester {
                     return None;
                 }
                 let sid = self.instances.get(&id)?.current?;
-                if !self.ranks_ready(sid) {
+                let ready = *ranks_ready_cache.entry(sid).or_insert_with(|| {
+                    #[cfg(test)]
+                    RANKS_READY_PROBES.with(|count| count.set(count.get() + 1));
+                    self.ranks_ready(sid)
+                });
+                if !ready {
                     return None;
                 }
                 let source_session = self.sessions.get(&sid)?;
@@ -1732,5 +1763,304 @@ mod tests {
         assert_eq!(cands_b.len(), 1);
         assert_eq!(cands_b[0].key, Some(key_to(dram_winner)));
         assert_eq!(cands_b[0].level, v2::Level::HostDram as i32);
+    }
+
+    #[test]
+    fn reach_cached_reuses_per_session_ranks_ready_result_across_entries() {
+        let (mut core, _req_sid) = open_session(64);
+        let scope_msg = v2::Scope {
+            model_identity: vec![7; 32],
+            layout_fingerprint: vec![8; 16],
+            geometry: Some(v2::Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    v2::RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    },
+                    v2::RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    },
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            }),
+        };
+        let (tx_r, _rx_r) = mpsc::channel(64);
+        let mp_req = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: vec![2; 16],
+                    process_nonce: vec![2; 16],
+                    scope: Some(scope_msg.clone()),
+                    rank_secret: vec![7; 32],
+                    ..Default::default()
+                },
+                tx_r,
+            )
+            .unwrap();
+        let (tx_s, _rx_s) = mpsc::channel(64);
+        let mp_src = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: vec![3; 16],
+                    process_nonce: vec![3; 16],
+                    scope: Some(scope_msg.clone()),
+                    export_slots: 2,
+                    rank_secret: vec![8; 32],
+                    ..Default::default()
+                },
+                tx_s,
+            )
+            .unwrap();
+        let (tx_ok, _rx_ok) = mpsc::channel(64);
+        let ready_src = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: vec![4; 16],
+                    process_nonce: vec![4; 16],
+                    scope: Some(scope_msg),
+                    export_slots: 2,
+                    rank_secret: vec![9; 32],
+                    ..Default::default()
+                },
+                tx_ok,
+            )
+            .unwrap();
+        let (tx_agent, _rx_agent) = mpsc::channel(64);
+        let _aid = core
+            .rank_open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::RankAttach {
+                    manager_incarnation: core.incarnation,
+                    instance_id: vec![4; 16],
+                    rank0_nonce: vec![4; 16],
+                    agent_nonce: vec![44; 16],
+                    rank: 1,
+                    rank_secret: vec![9; 32],
+                    ..Default::default()
+                },
+                tx_agent,
+            )
+            .unwrap();
+
+        let mut cache = std::collections::HashMap::new();
+        // Detached-rank peer is rejected and cached as `false`.
+        assert!(
+            core.reach_cached(
+                true,
+                [2; 16],
+                SourceId::Instance([3; 16]),
+                Tier::Gpu,
+                &mut cache
+            )
+            .is_none()
+        );
+        assert_eq!(cache.get(&mp_src), Some(&false));
+
+        // Cached value is authoritative within a lookup (avoids re-scanning `self.agents`).
+        cache.insert(mp_src, true);
+        let (lvl, sref) = core
+            .reach_cached(
+                true,
+                [2; 16],
+                SourceId::Instance([3; 16]),
+                Tier::Gpu,
+                &mut cache,
+            )
+            .expect("cached true bypasses repeated agent scans");
+        assert_eq!(lvl, v2::Level::NeighbourGpu);
+        assert_eq!(sref.session_incarnation, mp_src);
+
+        // Ready multi-process peer caches as `true`, and a `false` cache entry short-circuits.
+        assert!(
+            core.reach_cached(
+                true,
+                [2; 16],
+                SourceId::Instance([4; 16]),
+                Tier::Dram,
+                &mut cache
+            )
+            .is_some()
+        );
+        assert_eq!(cache.get(&ready_src), Some(&true));
+        cache.insert(ready_src, false);
+        assert!(
+            core.reach_cached(
+                true,
+                [2; 16],
+                SourceId::Instance([4; 16]),
+                Tier::Dram,
+                &mut cache
+            )
+            .is_none()
+        );
+
+        // In `answer_lookup`, many entries from the detached-rank peer are skipped while the
+        // reachable peer's entry is still returned.
+        let scope = core.sessions[&mp_req].scope;
+        let idx = &mut core.scopes.get_mut(&scope).unwrap().index;
+        for i in 0..128u64 {
+            let mut digest = [0xAAu8; 16];
+            digest[8..16].copy_from_slice(&i.to_le_bytes());
+            idx.upsert(
+                SourceId::Instance([3; 16]),
+                Entry {
+                    packed: false,
+                    required_profiles: Default::default(),
+                    key: Key {
+                        consumed_tokens: 128,
+                        digest,
+                    },
+                    parent: None,
+                    bucket: [0xC1; 16],
+                    tail_pages: 2,
+                    row: true,
+                    tier: Tier::Gpu,
+                    bytes: 4096,
+                },
+            );
+        }
+        let good_key = Key {
+            consumed_tokens: 64,
+            digest: [0x55; 16],
+        };
+        idx.upsert(
+            SourceId::Instance([4; 16]),
+            Entry {
+                packed: false,
+                required_profiles: Default::default(),
+                key: good_key,
+                parent: None,
+                bucket: [0xC1; 16],
+                tail_pages: 1,
+                row: true,
+                tier: Tier::Dram,
+                bytes: 4096,
+            },
+        );
+        RANKS_READY_PROBES.with(|count| count.set(0));
+        let (status, cands) = core.answer_lookup(
+            mp_req,
+            v2::LookupRequest {
+                boundaries: vec![v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![0xC1; 16],
+                }],
+                before_tokens: 256,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status, v2::LookupStatus::LookupOk);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].key, Some(key_to(good_key)));
+        assert_eq!(
+            cands[0].source.as_ref().unwrap().session_incarnation,
+            ready_src
+        );
+        assert_eq!(
+            RANKS_READY_PROBES.with(|count| count.get()),
+            2,
+            "ranks_ready must be evaluated once per distinct source session during a lookup"
+        );
+    }
+
+    #[test]
+    fn downgraded_tied_manager_entry_at_top_k_boundary_does_not_displace_or_panic() {
+        let (mut core, sid) = open_session(64);
+        core.cfg.limits.max_candidates = 1;
+        let scope = core.sessions[&sid].scope;
+        let idx = &mut core.scopes.get_mut(&scope).unwrap().index;
+        let nvme_root = Key {
+            consumed_tokens: 64,
+            digest: [0xD0; 16],
+        };
+        idx.upsert(
+            SourceId::Manager,
+            Entry {
+                packed: false,
+                required_profiles: Default::default(),
+                key: nvme_root,
+                parent: None,
+                bucket: [0xD1; 16],
+                tail_pages: 1,
+                row: false,
+                tier: Tier::Nvme,
+                bytes: 4096,
+            },
+        );
+        let first_downgraded = Key {
+            consumed_tokens: 128,
+            digest: [0xFF; 16],
+        };
+        let second_downgraded = Key {
+            consumed_tokens: 128,
+            digest: [0x00; 16],
+        };
+        for key in [first_downgraded, second_downgraded] {
+            idx.upsert(
+                SourceId::Manager,
+                Entry {
+                    packed: false,
+                    required_profiles: Default::default(),
+                    key,
+                    parent: Some(nvme_root),
+                    bucket: [0xD1; 16],
+                    tail_pages: 1,
+                    row: true,
+                    tier: Tier::Dram,
+                    bytes: 4096,
+                },
+            );
+        }
+        // Reverse bucket iteration visits `first_downgraded` first, downgrades it to
+        // `HostNvme`, and inserts it at slot 0. `second_downgraded` passes optimistic
+        // `HostDram` pruning, also downgrades to `HostNvme`, and yields `pos == max == 1`.
+        let (status, cands) = core.answer_lookup(
+            sid,
+            v2::LookupRequest {
+                boundaries: vec![v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![0xD1; 16],
+                }],
+                before_tokens: 256,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status, v2::LookupStatus::LookupOk);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].key, Some(key_to(first_downgraded)));
+        assert_eq!(cands[0].level, v2::Level::HostNvme as i32);
     }
 }
