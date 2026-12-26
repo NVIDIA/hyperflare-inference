@@ -6129,6 +6129,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 functions: vec![0],
                 min_compute_sms: 1,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             graph_bytes: direct_bytes,
             functions: vec![Function {
@@ -6177,6 +6178,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 functions: vec![0],
                 min_compute_sms: 1,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             graph_bytes: fallback_bytes,
             functions: vec![Function {

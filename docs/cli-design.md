@@ -281,6 +281,34 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   verification token budget and alpha curves are calibrated in code and
   `scripts/scheduling_sim/`. Execution ABI labels do not gate loading, and
   `COPY_DRAFT` graphs are ignored.
+- **Vision and prefill-chunk narrowing.** `--no-vision` drops vision encoder
+  graphs at load, replaces the loaded `model_contract.vision` with the disabled
+  capability, removes vision frontend settings (`frontend.image`,
+  `frontend.video`, `image_placeholder_token_id`, and `model_contract.frontend`
+  image preparation, layout, and token fields), and rejects image requests at
+  admission as unsupported. `--max-prefill-chunk N` (`N >= 1`) selects the
+  largest capacity `C <= N` held by a batch-1 general-sampling `prefill` graph
+  and, when the core captures `scored_prefill` graphs, also by a batch-1
+  `scored_prefill` graph; graphs whose prompt capacity exceeds `C` are dropped
+  and `C` becomes the effective prefill chunk size. A limit at or above the
+  prepared chunk keeps it. Loading fails before GPU allocation when no such `C`
+  exists, when no prefill or terminal prefill graph survives, or when vision
+  stays enabled and `C` cannot hold the contract's declared atomic image span
+  (`frontend.image_tokens.span.max_tokens`, which bootstrap validates against
+  the processor's `Bracketed` or `RowBroken` envelope). Both options use the
+  same graph selection as
+  `--max-concurrency` and the speculation options, may prune unreachable
+  device allocations
+  ([runtime cores](runtime-core-design.md)), and are forwarded by `flare run`
+  to rank workers and by `flare orbit run` to Orbit-launched workers. They
+  exist only as `flare run` and `flare orbit run` flags: no configuration-file
+  key, desktop-client setting, or `ignition debug-serve` option sets them.
+  Pre-load deployment selection (including Orbit pool selection and
+  `describe`) applies the same selection under every set of load options,
+  sizes speculative state rows, draft pages, and the SM120 tensor-map reserve
+  from the graphs it selects, and marks a deployment incompatible with the
+  error loading would report. Omitting both flags preserves the core's vision
+  setting and prepared prefill chunk size.
 - **Dynamic pools & online KV extension.** `--pool-vram` caps
   `Capacity::DEVICE_POOL` per GPU; `--pool-ram` caps pinned
   `Execution.async_transfers` per host (split evenly across local discrete
@@ -460,7 +488,9 @@ that many total tokens across the shared physical KV pool, including private
 draft storage. It rounds down to complete logical pages and uses fewer pages
 when memory or a prepared extent limits capacity. A value too small for the
 selected requests and their draft pages fails startup. A numeric limit below the
-prepared prefill chunk size is rejected before GPU allocation.
+effective prefill chunk size (the prepared chunk, or the chunk selected by
+`--max-prefill-chunk`) is rejected before GPU allocation, and pre-load
+deployment selection marks such a deployment incompatible.
 
 When `--max-concurrency` is omitted, automatic concurrency fitting sheds
 concurrency from the device-class ceiling down to `min(2, ceiling)` before

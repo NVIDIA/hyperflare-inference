@@ -246,6 +246,55 @@ impl Fixture {
 }
 
 #[test]
+fn legacy_plan_checks_the_kv_limit_against_the_selected_prefill_chunk() {
+    use crate::runtime_core::{DeviceCapability, DeviceMemoryClass, KvCacheLimit, LoadOptions};
+    use std::num::NonZeroU64;
+
+    let fixture = Fixture::new(6, 256);
+    let mut legacy = fixture.verify().unwrap();
+    let contract = legacy.index.contract.as_mut().unwrap();
+    contract.prefill_chunk_size = 16384;
+    contract.page_tokens = 64;
+    let rank = &mut legacy.index.ranks[0];
+    rank.architecture = vec![12, 0];
+    let mut execution = wire::Execution { max_active: 1, ..Default::default() };
+    for (kind, tokens) in [
+        ("init", 1), ("restore", 1), ("snapshot", 1), ("resume", 1), ("decode", 1),
+        ("prefill", 2048), ("prefill", 4096), ("prefill", 16384),
+        ("scored_prefill", 2048), ("scored_prefill", 16384),
+    ] {
+        let name = format!("{kind}_{tokens}");
+        rank.graphs.push(wire::GraphIndex { name: name.clone(), ..Default::default() });
+        execution.graphs.push(wire::ExecutionGraph {
+            name,
+            kind: kind.into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: tokens,
+            ..Default::default()
+        });
+    }
+    rank.execution = Some(execution);
+    let core = VerifiedCore::Legacy(legacy);
+    let devices = [DeviceCapability {
+        architecture: [12, 0],
+        memory_class: DeviceMemoryClass::Discrete,
+        memory: Default::default(),
+        multi_processor_count: None,
+    }];
+    let mut options = LoadOptions::default();
+    assert_eq!(core.serving_profile(&options).unwrap().prefill_chunk_tokens(), 16384);
+    options.max_prefill_chunk = Some(4096);
+    options.kv_cache_limit = KvCacheLimit::Tokens(NonZeroU64::new(2048).unwrap());
+    let profile = core.serving_profile(&options).unwrap();
+    assert_eq!(profile.prefill_chunk_tokens(), 2048);
+    assert!(profile.estimate(&devices, Default::default(), &options).unwrap().is_none());
+    options.kv_cache_limit = KvCacheLimit::Tokens(NonZeroU64::new(2047).unwrap());
+    let error = profile.estimate(&devices, Default::default(), &options).unwrap_err();
+    assert!(error.to_string().contains("cannot hold one prepared prefill chunk of 2048"));
+}
+
+#[test]
 fn signed_formats_four_and_six_load_from_directories_with_companions() {
     for version in [4, 6] {
         let mut fixture = Fixture::new(version, 256);

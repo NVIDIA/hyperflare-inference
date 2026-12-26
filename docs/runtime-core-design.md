@@ -422,8 +422,8 @@ diagnostics; qualification of that contribution is tracked in [TODO.txt](TODO.tx
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
 [asynchronous extent transfers](../helios/manifest.md#asynchronous-extent-transfers)
 for ABI rules, SM splitting (`cuDevSmResourceSplit` / CUDA 13.0
-`cuDevSmResourceSplitByCount`), and channel protocols. Two driver and teardown
-constraints govern native loading:
+`cuDevSmResourceSplitByCount`), and channel protocols. Native loading and
+shutdown obey these driver and lifetime constraints:
 
 - `Stream::open` and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx`
   once and route Green Context streams through `cuMemcpyAsync` inside
@@ -439,6 +439,10 @@ constraints govern native loading:
   count individual transfers, not batches. `ModelRuntime` opens the host prefix store
   before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
   codec kernels finishes before any persistent worker graph launches.
+- Each rank waits for each graph upload to finish before destroying its
+  template and preparing the next graph. Because primary-context synchronization
+  does not cover Green Context streams, teardown checks both partition streams
+  in their own contexts even if loading failed before the worker started.
 - Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
   stops persistent workers and async-transfer workers without short-circuiting
   and synchronizes its CUDA context before freeing shared memory; (2) while
@@ -469,7 +473,8 @@ within the same concurrency and KV fit by `(has_external_extents, has_async_tran
 has_mapped_host_weights, deployment_id)` ascending using pre-context
 `NativeResources::visible_device_capabilities` probes, host RAM, and configured
 options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
-`--max-concurrency`, `--mtp-draft-tokens`, `--embedding-table-*`, and
+`--max-concurrency`, `--no-vision`, `--max-prefill-chunk`,
+`--mtp-draft-tokens`, `--embedding-table-*`, and
 `--prefix-cache-*`) without interpreting `deployment_id` names. Pre-context
 feasibility shares sizing helpers with `helios/src/runtime_core/memory.rs`:
 per-KV-plane alignment with `(draft_page_offset + 1) * active` minimum pages
@@ -508,6 +513,39 @@ numeric `--kv-cache-limit` sets both the preferred capacity and its ceiling in
 total tokens across all requests. Whole logical pages, the prepared extents,
 and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
 specify how explicit pool limits interact with the target.
+
+**Graph reachability and allocation pruning.** Each exported `GraphIndex`
+lists in `allocations` every allocation reachable from that graph: allocations
+touched by graph nodes, reached through kernel pointer arguments and
+relocations, reached transitively through pointer tables, and explicit export
+roots. Every graph also lists every allocation that a pointer stored in any
+module global reaches, because loading keeps every module that has globals and
+a kernel can reach a global through an opaque argument. Cores exported without
+reachability data leave `allocations` empty. When `--no-vision` drops a
+captured vision graph, or `--max-prefill-chunk` drops a graph that the
+concurrency and speculation rules keep, Helios omits device allocations that no
+retained graph reaches. Pruning applies only when every retained graph on every
+rank carries reachability data; otherwise all allocations are kept and the core
+loads without the memory saving. Graphs dropped by `--max-concurrency`,
+`--mtp-draft-tokens`, or verification budgets never enable pruning, including
+when one of the two options is also given but drops no graph itself. Pruning
+always keeps:
+
+- allocations referenced by execution buffers, persistent-worker stop flags
+  and metrics, async transfer pools, control blocks, and completions;
+- module global relocation targets, `strided_initializers` destinations,
+  runtime-sized (`sizing`) allocations, mapped-host allocations, and
+  allocations backing RoCE regions or counters;
+- when a host loads one rank of a multi-host core, every peer allocation and
+  every device allocation exported to peers. An export with initialized data
+  keeps the entire owner rank because remote pointer use is not visible locally;
+- relocation targets of kept allocations, transitively.
+
+On multi-rank loads, a device allocation owned by one rank is kept while any
+other rank keeps a peer import of it; when such an allocation carries
+initialized data, its owner rank keeps all of its allocations even if a local
+buffer already pins the owner. `peer_memory` entries whose owner allocation
+was pruned are removed.
 
 Automatic concurrency uses the ordinary KV minimum on resident-only deployments
 and with explicit device-pool limits in named KV modes. For automatic device

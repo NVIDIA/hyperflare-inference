@@ -1643,6 +1643,7 @@ impl Controller {
                     &authorized,
                     &primary,
                     publisher,
+                    &run_args.load_options(),
                     Holder::Controller {
                         primary: primary.clone(),
                     },
@@ -1674,6 +1675,7 @@ impl Controller {
                     &authorized,
                     &primary,
                     publisher,
+                    &run_args.load_options(),
                     Holder::Node { node, path },
                 )
             }
@@ -5801,6 +5803,9 @@ fn plan_deployment_on_pool(
     rank_directories: Vec<String>,
     source_node: Option<String>,
 ) -> Result<Vec<plan::Placement>, Failure> {
+    if let Some(reason) = &cand.option_incompatibility {
+        return Err(format!("{}: {reason}", cand.deployment_id).into());
+    }
     let revision = super::gpu::core_revision(
         &cand.hardware_identity,
         cand.architecture[0],
@@ -6081,7 +6086,13 @@ fn select_pool_deployment(
     }
     let profiles =
         controller_publisher_profiles(&args.publisher_keys, args.trust_store.as_deref())?;
-    let candidates = match runtime_core::VerifiedCore::deployment_capabilities(primary, &profiles, None) {
+    let options = args.load_options();
+    let candidates = match runtime_core::VerifiedCore::deployment_capabilities_with_options(
+        primary,
+        &profiles,
+        None,
+        Some(&options),
+    ) {
         Ok(candidates) => candidates,
         Err(_) => {
             let Ok(resolved) = flare::trust::resolve_identity(
@@ -6092,10 +6103,11 @@ fn select_pool_deployment(
             ) else {
                 return Ok(None);
             };
-            let Ok(candidates) = runtime_core::VerifiedCore::deployment_capabilities(
+            let Ok(candidates) = runtime_core::VerifiedCore::deployment_capabilities_with_options(
                 primary,
                 &resolved.profiles,
                 None,
+                Some(&options),
             ) else {
                 return Ok(None);
             };
@@ -6103,7 +6115,6 @@ fn select_pool_deployment(
         }
     };
     let requested_tp = args.hub.tensor_parallel.first().copied();
-    let options = args.load_options();
     choose_pool_deployment(
         candidates,
         requested_tp,
@@ -6153,11 +6164,13 @@ fn verify_mode(
     loaded.map_err(|e| Failure::from(e.to_string()))
 }
 
-/// A verified core's files and every rank's byte ranges.
+/// A verified core's files and every rank's byte ranges, with deployment capabilities sized under
+/// the load `options` ranks will launch with.
 fn describe(
     authorized: &AuthorizedCore,
     primary: &Path,
     publisher: Publisher,
+    options: &runtime_core::LoadOptions,
     holder: Holder,
 ) -> Result<ResolvedCore, Failure> {
     let rank_needs = runtime_core::rank_needs(authorized);
@@ -6181,7 +6194,7 @@ fn describe(
     let tensor_parallel = (identity.tensor_parallel > 0).then_some(identity.tensor_parallel);
     let deployment_id = authorized.deployment_id().map(str::to_owned);
     let capabilities = authorized
-        .deployment_capabilities()
+        .deployment_capabilities_with_options(Some(options))
         .map_err(|e| e.to_string())?;
     let needs = CoreNeeds {
         revision: super::gpu::core_revision(
@@ -7515,6 +7528,7 @@ mod tests {
                 &authorized,
                 &primary,
                 publisher.clone(),
+                &flare_helios::runtime_core::LoadOptions::default(),
                 Holder::Controller {
                     primary: primary.clone(),
                 },
@@ -8576,6 +8590,9 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
+            selected_prefill_chunk: None,
             ranks,
         }
     }
@@ -8692,6 +8709,45 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(single_err.contains("--include-no-mtp"), "{single_err}");
+
+        // A deployment whose pre-load graph selection rejects the requested load options is never
+        // chosen or placed, even when its footprint fits the pool.
+        let opts_chunk = runtime_core::LoadOptions {
+            max_prefill_chunk: Some(1024),
+            ..Default::default()
+        };
+        let mut chunk_incompatible = make_cap("dep-chunk", 6, false, true);
+        chunk_incompatible.option_incompatibility =
+            Some("rank 0 lacks prefill graph within max_prefill_chunk 1024".into());
+        assert_eq!(
+            choose_pool_deployment(
+                vec![chunk_incompatible.clone(), make_cap("dep-fitting", 6, true, true)],
+                Some(1),
+                &opts_chunk,
+                Some(&ctx_96),
+                None,
+            )
+            .unwrap(),
+            Some("dep-fitting".into())
+        );
+        let pool_names: Vec<String> = nodes_96.iter().map(|n| n.name.clone()).collect();
+        let plan_err = plan_deployment_on_pool(
+            &chunk_incompatible,
+            &pool_names,
+            &statuses_96,
+            &statuses_96,
+            &plan::Constraints {
+                nodes: vec![],
+                gpus: vec![],
+            },
+            &opts_chunk,
+            String::new(),
+            vec![String::new()],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(plan_err.contains("max_prefill_chunk 1024"), "{plan_err}");
 
         // 72 GiB free covers `fixed_device_bytes (69 GiB) + reserve (2 GiB) = 71 GiB`,
         // but fails once state rows + KV cache + overhead (~4.8 GiB) are included -> picks pooled.
@@ -9821,6 +9877,7 @@ mod tests {
             } else {
                 None
             };
+            let (graphs, execution) = crate::hub::tests::text_serving_catalog(1, execution);
             publish::PublishDeployment {
                 body: wire::DeploymentBody {
                     deployment_id: id.into(),
@@ -9847,13 +9904,8 @@ mod tests {
                                 role: wire::PayloadRole::Weights as i32,
                             }),
                         }],
-                        execution,
-                        graphs: vec![wire::Graph {
-                            name: "decode".into(),
-                            resource: 0,
-                            node_count: 1,
-                            ..Default::default()
-                        }],
+                        execution: Some(execution),
+                        graphs,
                         ..Default::default()
                     },
                     payloads: vec![publish::PublishPayload {
@@ -10795,6 +10847,13 @@ mod tests {
                     ..Default::default()
                 });
             }
+            let (graphs, execution) = crate::hub::tests::text_serving_catalog(
+                16,
+                Some(rwire::Execution {
+                    async_transfers,
+                    ..Default::default()
+                }),
+            );
             publish::PublishDeployment {
                 body: wire::DeploymentBody {
                     deployment_id: id.into(),
@@ -10809,24 +10868,8 @@ mod tests {
                         deployment_id: id.into(),
                         context: Some(Default::default()),
                         allocations,
-                        graphs: vec![wire::Graph {
-                            name: "decode".into(),
-                            resource: 0,
-                            node_count: 1,
-                            ..Default::default()
-                        }],
-                        execution: Some(rwire::Execution {
-                            max_active: 16,
-                            graphs: vec![rwire::ExecutionGraph {
-                                name: "decode".into(),
-                                kind: "decode".into(),
-                                batch_capacity: 16,
-                                token_capacity: 1,
-                                ..Default::default()
-                            }],
-                            async_transfers,
-                            ..Default::default()
-                        }),
+                        graphs,
+                        execution: Some(execution),
                         ..Default::default()
                     },
                     resources: vec![publish::PublishResource {
@@ -14068,6 +14111,9 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
+            selected_prefill_chunk: None,
             ranks: vec![make_rank(0), make_rank(1)],
         };
         let core_tp2 = ResolvedCore {

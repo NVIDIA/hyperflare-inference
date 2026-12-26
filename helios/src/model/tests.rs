@@ -1712,8 +1712,8 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
     contract.frontend.image_tokens = Some(ImageTokenLayout {
         feature_token: 42,
         span: None,
-            video_feature_token: None,
-        });
+        video_feature_token: None,
+    });
     let scalar_binding = |name: &str, source: ValueSource, tensor: &str| ValueBinding {
         buffer: name.into(),
         source,
@@ -2997,8 +2997,8 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
         feature_token: 18,
         span: None,
-            video_feature_token: None,
-        });
+        video_feature_token: None,
+    });
 
     let positions = |len: usize| (0..len).map(|p| [p as i64; 3]).collect();
 
@@ -3088,8 +3088,8 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
             interior_tokens: vec![19],
             unscoped_tokens: vec![],
         }),
-            video_feature_token: None,
-        });
+        video_feature_token: None,
+    });
     let span_tokens = vec![1, 16, 18, 19, 17, 2, 16, 18, 19, 17];
     let span_data = PromptData {
         positions: positions(10),
@@ -4075,4 +4075,120 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             "validate_prompt must reject ({max_new}, {plp}, {po})"
         );
     }
+}
+
+#[test]
+fn no_vision_rejects_image_spans_in_initial_and_continued_prompts() {
+    let config = config();
+    let mut data = PromptData {
+        positions: vec![[0; 3], [1; 3], [2; 3]],
+        ..Default::default()
+    };
+    let tokens = [7, 8, 9];
+    validate_prompt_data(&config, &tokens, &data).unwrap();
+    validate_continuation_prompt_data(&config, &tokens, &data, 2).unwrap();
+
+    data.spans.push(0..2);
+    for result in [
+        validate_prompt_data(&config, &tokens, &data),
+        validate_continuation_prompt_data(&config, &tokens, &data, 2),
+    ] {
+        let error = result.expect_err("a text-only prompt cannot contain image spans");
+        assert!(error.to_string().contains("prompt arrays violate prepared geometry"));
+    }
+}
+
+#[test]
+fn no_vision_prefill_packs_negative_one_for_empty_vision_token_indices() {
+    let mut disabled = config();
+    disabled.contract.vision = crate::model::VisionCapabilities::disabled();
+    disabled.contract.frontend.image_layout = None;
+    disabled.contract.frontend.image_tokens = None;
+    let disabled_manifest = manifest(&disabled);
+    let mut scheduler = RequestScheduler::new(
+        disabled.identity,
+        disabled.limits,
+        scheduler_capabilities(&disabled),
+    )
+    .unwrap();
+    scheduler
+        .measured_graph_durations(&disabled_manifest.graphs)
+        .unwrap();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![7; 4],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let handle = scheduler.admit(spec).unwrap();
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 2,
+        prompt: vec![7; 4],
+        data: PromptData {
+            positions: (0..4).map(|position| [position; 3]).collect(),
+            vision_token_indices: vec![],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+    });
+    let mut inputs = Inputs::new(&disabled, &disabled_manifest).unwrap();
+    let init = scheduler.plan().unwrap();
+    scheduler.commit(&init, Fence(1)).unwrap();
+    pack_inputs(&mut inputs, &disabled, &scheduler, &init, &admissions).unwrap();
+    let mut initialized = vec![CompletionRecord::default(); disabled.limits.request_capacity()];
+    initialized[handle.slot as usize] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: 1,
+        status: 1,
+        token_id: -1,
+        ..Default::default()
+    };
+    scheduler
+        .complete(Fence(1), &initialized, Default::default())
+        .unwrap();
+
+    let prefill = scheduler.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    scheduler.commit(&prefill, Fence(2)).unwrap();
+    pack_inputs(&mut inputs, &disabled, &scheduler, &prefill, &admissions).unwrap();
+    let uploads = inputs.uploads();
+    let upload = uploads
+        .iter()
+        .find(|u| u.buffer == "vision_token_indices")
+        .expect("multimodal prefill graph still uploads vision_token_indices");
+    let expected: Vec<u8> = std::iter::repeat_n((-1i32).to_le_bytes(), 4)
+        .flatten()
+        .collect();
+    assert_eq!(&upload.bytes[..expected.len()], expected.as_slice());
+
+    // When vision remains enabled, empty vision_token_indices still fails closed.
+    let mut enabled = config();
+    enabled.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 16,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![16],
+        patch_features: 0,
+    };
+    assert!(enabled.contract.vision.enabled());
+    let err = pack_inputs(&mut inputs, &enabled, &scheduler, &prefill, &admissions)
+        .expect_err("enabled vision must reject missing vision_token_indices");
+    assert!(
+        err.to_string().contains("image indices exceed admission"),
+        "unexpected error: {err}"
+    );
 }
