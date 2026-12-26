@@ -7,21 +7,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Allocation, ExportResult, Kernel, invalid, wire};
+pub(crate) use helios_core::core::prepared_weights::merge_ranges;
 
-pub(crate) fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.retain(|(start, end)| start < end);
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    merged
-}
+use super::{Allocation, ExportResult, Kernel, invalid, wire};
 
 pub(crate) fn subtract_ranges(start: u64, end: u64, excluded: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut cursor = start;

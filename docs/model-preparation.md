@@ -136,6 +136,36 @@ are authoritative; use ordinary export after changing weight values or packing.
 exclusive with `--reuse-weights`). See
 [export flags](cli-design.md#31-ignition-command-line-flags).
 
+### Refitting replicated BF16 weights in a development core
+
+`ignition.preparation.core_snapshot.refit_replicated` creates a separate directory
+from a local, single-deployment core signed by the active development key. A
+recipe supplies the base directory as `source_checkpoint`, prepared owner names,
+shapes and the expected and replacement BF16 bytes in serving order. The base
+path must match the signed local preparation record. The caller checks shared
+checkpoint files and any ordering constraints. Use a full export for changes to
+geometry, packing, executable code or any value that affected graph construction.
+
+Each rank must have a contiguous, unaliased mapping for every requested owner
+in one standalone weight payload. In a deployment with several ranks, each
+requested owner must record the same checkpoint sources on every rank. Equal
+bytes are not enough, because two different shards can hold the same values.
+Ranks sharing a companion must request the same edits at the same offsets. The
+converter writes that file once. It rejects weights that overlap a driver
+relocation, non-weight consumers, companion files that hold any other tensor,
+and output digests that collide with another payload. The third recorded
+reproduction argument must name the base model; the output records the
+replacement checkpoint there.
+
+The converter authenticates all ranks and compares the supplied original bytes
+on every rank. It streams each affected companion to a fresh file, preserves the
+captured executables and updates checkpoint metadata. The output is signed with
+a fresh core identity. Its serving contract takes the replacement checkpoint's
+name as the model ID, keeps the serving aliases and gets a new prefix-cache
+identity, so prefix state stored for the base model is not reused. The converter
+verifies every stored payload in the staged directory before installing it. This
+path uses no GPU.
+
 ## Official model recipes
 
 Official recipes, export commands, hardware profiles, and qualification notes

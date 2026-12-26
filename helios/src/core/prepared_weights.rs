@@ -9,14 +9,18 @@ use super::{
     invalid,
     schema::{self, wire},
 };
-use crate::Result;
+use crate::{Result, runtime_core::wire as runtime};
 use prost::Message;
 use std::{
     borrow::Cow,
     io::{Cursor, Read, Write},
 };
 
+/// Prepared weight catalog version written by exporters and accepted by readers.
+pub const CATALOG_VERSION: u32 = 1;
 const WINDOW_LOG: u32 = 23;
+/// Bound on the separate byte runs of one strided layout.
+const MAX_RUNS: usize = 1 << 20;
 
 /// Check the catalog representation without decompressing untrusted bytes.
 pub fn validate_wrapper(body: &wire::RankBody) -> Result<()> {
@@ -150,6 +154,172 @@ pub fn compact(body: &mut wire::RankBody) -> Result<()> {
         body.compressed_prepared_weights = Some(compressed);
     }
     Ok(())
+}
+
+/// Bytes the loader rewrites for one relocation.
+pub fn relocation_width(kind: i32) -> Result<u64> {
+    match runtime::RelocationKind::try_from(kind) {
+        Ok(runtime::RelocationKind::Pointer) => Ok(8),
+        Ok(runtime::RelocationKind::TensorMap) => Ok(128),
+        Err(_) => Err(invalid(format!("unknown relocation kind {kind}"))),
+    }
+}
+
+/// Sorted, disjoint union of half-open ranges.
+pub fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|(start, end)| start < end);
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Extent of a tensor layout, validating shape, stride and element width.
+pub fn element_extent(
+    name: &str,
+    element_bytes: u64,
+    shape: &[u64],
+    stride: &[u64],
+) -> Result<u64> {
+    if element_bytes == 0 {
+        return Err(invalid(format!("weight view {name:?} has no element width")));
+    }
+    if shape.len() != stride.len() {
+        return Err(invalid(format!(
+            "weight view {name:?} shape and stride ranks differ"
+        )));
+    }
+    if shape.iter().any(|size| *size == 0) {
+        return Err(invalid(format!(
+            "weight view {name:?} has an empty dimension"
+        )));
+    }
+    let extent = shape
+        .iter()
+        .zip(stride)
+        .try_fold(1u64, |extent, (&size, &stride)| {
+            (size - 1)
+                .checked_mul(stride)
+                .and_then(|span| extent.checked_add(span))
+        })
+        .and_then(|extent| extent.checked_mul(element_bytes))
+        .ok_or_else(|| invalid(format!("weight view {name:?} extent overflow")))?;
+    Ok(extent)
+}
+
+/// Exact occupied byte intervals of a tensor layout, relative to offset 0.
+/// A strided dimension contributes separate runs; a view never owns its holes.
+pub fn occupied_runs(
+    name: &str,
+    element_bytes: u64,
+    shape: &[u64],
+    stride: &[u64],
+) -> Result<Vec<(u64, u64)>> {
+    let _ = element_extent(name, element_bytes, shape, stride)?;
+    let mut dimensions: Vec<(u64, u64)> = shape
+        .iter()
+        .copied()
+        .zip(stride.iter().copied())
+        .filter(|(size, _)| *size > 1)
+        .collect();
+    for (size, stride) in &dimensions {
+        if *stride == 0 {
+            return Err(invalid(format!(
+                "weight view {name:?} broadcasts dimension {size} over one address"
+            )));
+        }
+    }
+    if dimensions.is_empty() {
+        return Ok(vec![(0, element_bytes)]);
+    }
+    // Fold dimensions by byte stride so a transposed or permuted contiguous
+    // view becomes one run instead of one run per element.
+    dimensions.sort_unstable_by_key(|(_, stride)| *stride);
+    let mut run_elements = 1u64;
+    let mut folded = 0;
+    while folded < dimensions.len() {
+        let (size, stride) = dimensions[folded];
+        if stride != run_elements {
+            break;
+        }
+        run_elements = run_elements
+            .checked_mul(size)
+            .ok_or_else(|| invalid("weight view run overflow"))?;
+        folded += 1;
+    }
+    let run = run_elements
+        .checked_mul(element_bytes)
+        .ok_or_else(|| invalid("weight view run overflow"))?;
+    let outer = &dimensions[folded..];
+    if outer.is_empty() {
+        return Ok(vec![(0, run)]);
+    }
+    let count = outer.iter().try_fold(1u64, |count, (size, _)| {
+        count
+            .checked_mul(*size)
+            .ok_or_else(|| invalid("weight view run count overflow"))
+    })?;
+    if count > MAX_RUNS as u64 {
+        return Err(invalid(format!(
+            "weight view {name:?} needs {count} runs, above the {MAX_RUNS} run limit"
+        )));
+    }
+    let mut runs = Vec::with_capacity(count as usize);
+    let mut indices = vec![0u64; outer.len()];
+    loop {
+        let mut start = 0u64;
+        for (index, (_, stride)) in indices.iter().zip(outer) {
+            start = start
+                .checked_add(
+                    index
+                        .checked_mul(*stride)
+                        .ok_or_else(|| invalid("weight view offset overflow"))?,
+                )
+                .ok_or_else(|| invalid("weight view offset overflow"))?;
+        }
+        let begin = start
+            .checked_mul(element_bytes)
+            .ok_or_else(|| invalid("weight view offset overflow"))?;
+        let end = begin
+            .checked_add(run)
+            .ok_or_else(|| invalid("weight view offset overflow"))?;
+        runs.push((begin, end));
+        let mut dimension = 0;
+        loop {
+            if dimension == outer.len() {
+                return Ok(merge_ranges(runs));
+            }
+            indices[dimension] += 1;
+            if indices[dimension] < outer[dimension].0 {
+                break;
+            }
+            indices[dimension] = 0;
+            dimension += 1;
+        }
+    }
+}
+
+/// True when any half-open interval `(offset + lo, offset + hi)` in a sorted,
+/// non-overlapping slice overlaps `[start, end)`.
+pub fn sorted_ranges_overlap(
+    sorted_ranges: &[(u64, u64)],
+    offset: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if start >= end || sorted_ranges.is_empty() {
+        return false;
+    }
+    let idx = sorted_ranges.partition_point(|&(_, rel_end)| offset.saturating_add(rel_end) <= start);
+    sorted_ranges
+        .get(idx)
+        .is_some_and(|&(rel_start, _)| offset.saturating_add(rel_start) < end)
 }
 
 #[cfg(test)]
