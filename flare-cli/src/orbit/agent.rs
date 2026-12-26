@@ -13333,9 +13333,13 @@ exit 0
             )
             .unwrap_err()
             .to_string();
+        // The agent closes the connection without replying once the frame header
+        // declares a body over PREAUTH_FRAME_LIMIT. The client may still be sending
+        // that body, so either its write or its read can fail.
         assert!(
             err.contains("exceeds")
                 || err.contains("Connection reset")
+                || err.contains("Broken pipe")
                 || err.contains("unexpected eof")
                 || err.contains("failed to fill whole buffer"),
             "{err}"
