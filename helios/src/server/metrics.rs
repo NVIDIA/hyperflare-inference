@@ -3183,18 +3183,20 @@ impl Metrics {
         );
         text.push_str(
             "# HELP flare_request_phase Anonymous current phase by reusable physical slot: 0=inactive, 1=unknown, 2=prefill, 3=decode/thinking, 4=decode/writing, 5=decode/tool_use.\n\
-             # TYPE flare_request_phase gauge\n\
-             # HELP flare_request_live_generated_tokens Visible model-generated tokens for the current request in each slot.\n\
-             # TYPE flare_request_live_generated_tokens gauge\n\
-             # HELP flare_request_slot_generation Opaque per-admission generation used only for telemetry baseline invalidation.\n\
-             # TYPE flare_request_slot_generation gauge\n",
+             # TYPE flare_request_phase gauge\n",
         );
-        for row in live.phases.0 {
+        for row in &live.phases.0 {
             let _ = writeln!(
                 text,
                 "flare_request_phase{{slot=\"{}\"}} {}",
                 row.slot, row.phase
             );
+        }
+        text.push_str(
+            "# HELP flare_request_live_generated_tokens Visible model-generated tokens for the current request in each slot.\n\
+             # TYPE flare_request_live_generated_tokens gauge\n",
+        );
+        for row in &live.phases.0 {
             if let Some(generated) = row.generated {
                 let _ = writeln!(
                     text,
@@ -3202,6 +3204,12 @@ impl Metrics {
                     row.slot, generated
                 );
             }
+        }
+        text.push_str(
+            "# HELP flare_request_slot_generation Opaque per-admission generation used only for telemetry baseline invalidation.\n\
+             # TYPE flare_request_slot_generation gauge\n",
+        );
+        for row in &live.phases.0 {
             if let Some(generation) = row.request_generation {
                 let _ = writeln!(
                     text,
@@ -4914,6 +4922,17 @@ mod telemetry_tests {
         assert!(text.contains("flare_request_slot_generation{slot=\"1\"} 12\n"));
         assert!(text.contains("flare_live_prefill_tokens_total 45\n"));
         assert!(text.contains("flare_live_decode_tokens_total 5\n"));
+
+        let phase_header = text.find("# HELP flare_request_phase ").unwrap();
+        let live_header = text.find("# HELP flare_request_live_generated_tokens ").unwrap();
+        let generation_header = text.find("# HELP flare_request_slot_generation ").unwrap();
+        let last_phase_sample = text.rfind("flare_request_phase{slot=").unwrap();
+        let last_live_sample = text.rfind("flare_request_live_generated_tokens{slot=").unwrap();
+        let first_generation_sample = text.find("flare_request_slot_generation{slot=").unwrap();
+        assert!(phase_header < live_header && live_header < generation_header);
+        assert!(last_phase_sample < live_header);
+        assert!(last_live_sample < generation_header);
+        assert!(first_generation_sample > generation_header);
     }
 
     #[test]

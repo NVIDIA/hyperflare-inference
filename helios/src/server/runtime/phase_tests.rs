@@ -17332,6 +17332,24 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
 }
 
 #[test]
+fn sleep_rejection_preserves_cancelled_text_accounting() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, generation) = fixture.incoming(vec![1, 2], 4);
+    drop(generation);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    drop(sender);
+
+    let mut worker = fixture.worker(receiver);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    assert_eq!(fixture.metrics.cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
     let fixture = Fixture::new();
     let manifest = crate::model::testing::manifest(&fixture.config);

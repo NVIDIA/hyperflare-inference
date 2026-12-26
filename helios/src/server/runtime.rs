@@ -4667,7 +4667,12 @@ impl<'a> Worker<'a> {
                     self.note_ingress_decrement(group.len());
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
-                        incoming.reject_admission(err.clone());
+                        if incoming.is_cancelled() {
+                            incoming.cancel_for_teardown(Carried::default(), &err);
+                            incoming.outcome.queue_removed();
+                        } else {
+                            incoming.reject_admission(err.clone());
+                        }
                     }
                     drop(_transition);
                     self.update_metrics();
