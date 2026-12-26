@@ -235,7 +235,10 @@ A `PublishedCheckpoint`
 carries up to 256 offered ancestors (nearest first, strictly decreasing tokens),
 complete page chain, tail count, bucket digest, and row slot.
 
-- `Queued` holds one GPU pin until `Stored` or `Deferred`; `Present` requires a
+- `Queued` holds one GPU pin until `SourceReleased`, `Stored`, or `Deferred`
+  (stores that run asynchronous host-side compression emit `SourceReleased` once
+  GPU D2H copy-out finishes so the GPU pin releases before `Stored` arrives);
+  `Present` requires a
   committed local copy (lookup hints never suffice); `Unprofitable` is a
   terminal skip for a disk-only store; `Oversize` covers records (with required
   ancestors) that cannot fit the disk limit.
@@ -845,7 +848,12 @@ worker hooks:
 - **Exports and counterfactual headroom:** `ExportRequested` runs atomically on
   the worker (`Busy`/`NotFound`/`ChainGap`/`NoHeadroom` -> `pin_checkpoint` ->
   `export_pinned`; `ExportEnded` is the sole unpin, and undrained exports keep
-  their pin). The store refuses chains exceeding `reserved_bytes` (`NoWindows`).
+  their pin). New exports are refused with `ExportRefusal::Busy` while the
+  worker is sleeping, draining for sleep, draining outbound GPU pins during
+  an idle `POST /v1/cache/reset`, or holding a request in
+  `AdmissionBlock::DevicePinWait` (which also diverts newly published
+  checkpoints into `deferred_copyouts` until the waiter clears). The store refuses chains exceeding
+  `reserved_bytes` (`NoWindows`).
   `RequestScheduler::export_fits` and
   `PrefixCheckpointCache::reclaimable_if_pinned` check read-only whether free,
   retiring, and reclaimable pages/rows with the export pinned still cover the

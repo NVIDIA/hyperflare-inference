@@ -2739,6 +2739,7 @@ impl Core {
                             page_addrs: Vec::new(),
                             row_addrs,
                         });
+                        events.push(StoreEvent::SourceReleased { checkpoint });
                         return;
                     } else if let Some(direct) = captures.first().and_then(|c| c.take_direct()) {
                         match direct {
@@ -2820,6 +2821,7 @@ impl Core {
                             page_addrs,
                             row_addrs,
                         });
+                        events.push(StoreEvent::SourceReleased { checkpoint });
                         return;
                     } else {
                         let mut direct_err = None;
@@ -7629,6 +7631,7 @@ mod tests {
     #[cfg(feature = "codec")]
     #[test]
     fn async_host_codec_counts_outbound_records_until_stored() {
+        use std::collections::{HashMap, HashSet};
         use crate::shared::codec::Plan;
         use crate::testing::{CodecCopier, GpuMemory};
 
@@ -7640,24 +7643,109 @@ mod tests {
             .shared();
         let pool = SlabPool::new(PAGE, 4, 0).unwrap();
         let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+        let mut checkpoints = Vec::new();
         for id in 1..=2 {
             gpu.pages.lock().unwrap().insert(id, vec![1; PAGE as usize]);
             gpu.rows.lock().unwrap().insert(id, vec![2; PAGE as usize]);
             let checkpoint = published(&history(PT, id), PT, None, id, id);
+            checkpoints.push(checkpoint.id);
             assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut events = Vec::new();
-        while events.len() < 2 {
+        let mut stored_count = 0usize;
+        let mut stored_ids = HashSet::new();
+        let mut released_ids = HashSet::new();
+        let mut released_polls = HashMap::new();
+        let mut stored_polls = HashMap::new();
+        let mut poll = 0usize;
+        while stored_count < 2 {
+            assert!(Instant::now() < deadline, "{events:?}");
+            let mut polled = Vec::new();
+            store.poll(&mut polled).unwrap();
+            poll += 1;
+            for event in &polled {
+                match event {
+                    StoreEvent::SourceReleased { checkpoint } => {
+                        assert!(released_ids.insert(*checkpoint));
+                        released_polls.insert(*checkpoint, poll);
+                    }
+                    StoreEvent::Stored { checkpoint, result: Ok(_), .. } => {
+                        assert!(stored_ids.insert(*checkpoint));
+                        stored_polls.insert(*checkpoint, poll);
+                        stored_count += 1;
+                    }
+                    other => panic!("unexpected store event: {other:?}"),
+                }
+            }
+            assert_eq!(store.stats().outbound_in_flight + stored_count, 2);
+            events.extend(polled);
+            if stored_count < 2 {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(released_ids, stored_ids);
+        for checkpoint in checkpoints {
+            assert!(
+                released_polls
+                    .get(&checkpoint)
+                    .is_some_and(|poll| poll <= stored_polls.get(&checkpoint).unwrap())
+            );
+        }
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_host_codec_emits_source_released_before_stored() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let layout = Layout::new(&[geometry(PT, &[("kv", PAGE)], PAGE)]).unwrap();
+        let gpu = GpuMemory::default();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier = CodecCopier::new(layout, [9; 32], plan.clone(), plan, gpu.clone())
+            .with_async_host_codec(true)
+            .shared();
+        let pool = SlabPool::new(PAGE, 4, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+        gpu.pages.lock().unwrap().insert(1, vec![1; PAGE as usize]);
+        gpu.rows.lock().unwrap().insert(1, vec![2; PAGE as usize]);
+        let checkpoint = published(&history(PT, 1), PT, None, 1, 1);
+        assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while !events.iter().any(|event| {
+            matches!(event, StoreEvent::Stored { checkpoint: id, result: Ok(_), .. } if *id == checkpoint.id)
+        }) {
             assert!(Instant::now() < deadline, "{events:?}");
             store.poll(&mut events).unwrap();
-            assert_eq!(store.stats().outbound_in_flight + events.len(), 2);
             std::thread::yield_now();
         }
-        for event in events {
-            assert!(matches!(event, StoreEvent::Stored { result: Ok(_), .. }));
-        }
+        let released = events
+            .iter()
+            .position(|event| {
+                matches!(event, StoreEvent::SourceReleased { checkpoint: id } if *id == checkpoint.id)
+            })
+            .expect("compression must release the GPU source before Stored");
+        let stored = events
+            .iter()
+            .position(|event| {
+                matches!(event, StoreEvent::Stored { checkpoint: id, key, result: Ok(_) } if *id == checkpoint.id && *key == checkpoint.key)
+            })
+            .expect("async compression must report Stored");
+        assert!(released < stored);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(event, StoreEvent::SourceReleased { checkpoint: id } if *id == checkpoint.id)
+                })
+                .count(),
+            1
+        );
         store.close().unwrap();
     }
 

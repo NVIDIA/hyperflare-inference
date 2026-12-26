@@ -1664,6 +1664,207 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::source_released_unpins_outbound_checkpoint_before_stored_without_double_unpin",
+                [
+                    ("OutboundPins::finish double-unpins an early release",
+                     "        let needs_unpin = if entry.released > 0 {\n"
+                     "            entry.released -= 1;\n"
+                     "            false\n"
+                     "        } else if entry.pinned > 0 {\n"
+                     "            entry.pinned -= 1;\n"
+                     "            true\n"
+                     "        } else {\n"
+                     "            false\n"
+                     "        };",
+                     "        let needs_unpin = true;",
+                     "early SourceReleased must suppress double unpin before Stored"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::duplicate_source_released_does_not_steal_unrelated_checkpoint_pin",
+                [
+                    ("OutboundPins::release_source fails open on duplicate release",
+                     "        if entry.pinned == 0 {\n"
+                     "            return false;\n"
+                     "        }\n"
+                     "        entry.pinned -= 1;",
+                     "        entry.pinned = entry.pinned.saturating_sub(1);",
+                     "duplicate SourceReleased must not steal an unrelated checkpoint pin"),
+                    ("OutboundPins::finish fails open on duplicate terminal event",
+                     "    fn finish(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {\n"
+                     "        let Some(entry) = self.0.get_mut(&checkpoint) else {\n"
+                     "            return false;\n"
+                     "        };",
+                     "    fn finish(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {\n"
+                     "        let Some(entry) = self.0.get_mut(&checkpoint) else {\n"
+                     "            return true;\n"
+                     "        };",
+                     "duplicate Stored must not steal an unrelated checkpoint pin"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "server::runtime::phase_tests::non_quiescent_unpinned_vram_with_free_host_pages_still_waits_for_outbound_pins",
+                [
+                    ("unpinned_device_vram_covers_tail counts non-quiescent VRAM when free host pages cover tail",
+                     "        if self.free_writable_page_count() >= tail_pages {\n"
+                     "            return false;\n"
+                     "        }",
+                     "        let _ = self.free_writable_page_count();",
+                     "non-quiescent unpinned VRAM with free host pages must not suppress DevicePinWait into a host-VMM spill"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::source_released_demotes_offload_gate_urgency_during_host_only_compression",
+                [
+                    ("update_offload_gate_urgency sustains urgency across host-only async compression",
+                     "        let sustain = self.offload_background_urgent && self.store_outbound_pins.has_active();",
+                     "        let sustain = self.offload_background_urgent && self.store_in_flight;",
+                     "CopyEngineGate urgency must demote after SourceReleased even during host-only async compression"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::cache_reset_drains_outbound_offload_pins_and_reclaims_vram",
+                [
+                    ("cache reset drain accepts new exports",
+                     "                    if self.draining_for_sleep\n"
+                     "                        || self.draining_for_cache_reset\n"
+                     "                        || is_sleeping\n"
+                     "                        || had_device_pin_waiter\n"
+                     "                    {",
+                     "                    if self.draining_for_sleep || is_sleeping || had_device_pin_waiter {",
+                     "cache reset drain must refuse new exports with Busy"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::service_store_suppresses_exports_and_diverts_publications_during_device_pin_wait",
+                [
+                    ("DevicePinWait accepts new exports",
+                     "                    if self.draining_for_sleep\n"
+                     "                        || self.draining_for_cache_reset\n"
+                     "                        || is_sleeping\n"
+                     "                        || had_device_pin_waiter\n"
+                     "                    {",
+                     "                    if self.draining_for_sleep || self.draining_for_cache_reset || is_sleeping {",
+                     "export during DevicePinWait must be refused with Busy"),
+                    ("DevicePinWait fails to invalidate copyout_resources on diverted publications",
+                     "            if !publications.is_empty() {\n"
+                     "                self.copyout_resources = None;",
+                     "            if !publications.is_empty() {",
+                     "copyout_resources must be cleared when publications are diverted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::cache_reset_skips_blocking_drain_when_requests_are_pending_or_parked",
+                [
+                    ("cache reset drains while pending or parked work exists",
+                     "        if !self.has_active_work() && (self.store.is_some() || self.kv_migration.is_some()) {",
+                     "        if self.store.is_some() || self.kv_migration.is_some() {",
+                     "cache reset must skip blocking drain while work is active, parked, or queued"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::cache_reset_drains_in_flight_proactive_kv_migration_without_outbound_store_pins",
+                [
+                    ("cache reset drain ignores in-flight kv_migration without outbound pins",
+                     "        if self.has_outbound_gpu_pins() || self.kv_migration.is_some() {",
+                     "        if self.has_outbound_gpu_pins() {",
+                     "idle cache reset must drain in-flight KV migration"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::two_tier_vmm_prefix_hit_fitting_tail_in_vram_does_not_wait_for_unrelated_pin",
+                [
+                    ("prepare_async_kv_migration_for_admission waits for optional promotion",
+                     "                && !self\n"
+                     "                    .scheduler\n"
+                     "                    .unpinned_device_vram_covers_tail(demand.hit_checkpoint, demand.tail_pages)",
+                     "                && !self\n"
+                     "                    .scheduler\n"
+                     "                    .unpinned_device_vram_covers_tail(demand.hit_checkpoint, target_device)",
+                     "prefix hit whose tail fits in VRAM must not defer into DevicePinWait for optional promotion"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::unpinned_reclaimable_vram_covering_tail_skips_device_pin_wait_when_host_vmm_full",
+                [
+                    ("prepare_async_kv_migration_for_admission ignores unpinned reclaimable VRAM",
+                     "                && !self\n"
+                     "                    .scheduler\n"
+                     "                    .unpinned_device_vram_covers_tail(demand.hit_checkpoint, demand.tail_pages)",
+                     "                && self.scheduler.free_device_page_count() < demand.tail_pages",
+                     "unpinned reclaimable VRAM covering tail must skip DevicePinWait even when host VMM is full"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::requeue_clears_device_pin_wait_deadline",
+                [
+                    ("Worker::requeue retains stale device_pin_wait_deadline",
+                     "        incoming.clear_pre_token_submission();\n"
+                     "        incoming.device_pin_wait_deadline = None;\n"
+                     "        incoming.readmitted = true;",
+                     "        incoming.clear_pre_token_submission();\n"
+                     "        incoming.readmitted = true;",
+                     "Worker::requeue must clear device_pin_wait_deadline"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::device_pin_wait_wakes_immediately_when_active_request_finishes",
+                [
+                    ("DevicePinWait ignores resource and free-device-page progress",
+                     "            Self::DevicePinWait(saved_resources, saved_free_device_pages) => {\n"
+                     "                saved_resources == resources && saved_free_device_pages == free_device_pages\n"
+                     "            }",
+                     "            Self::DevicePinWait(..) => true,",
+                     "active-request completion must wake DevicePinWait without waiting for timeout"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::host_only_outbound_pin_does_not_trigger_device_pin_wait_on_active_request_device_pin",
+                [
+                    ("prepare_async_kv_migration_for_admission counts non-outbound device pins",
+                     "                && self.outbound_pinned_device_pages_excluding(demand.hit_checkpoint) > 0",
+                     "                && self.scheduler.has_pinned_checkpoints()",
+                     "host-only outbound pin must not trigger DevicePinWait on an active request's device pin"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "server::runtime::phase_tests::co_pinned_outbound_checkpoint_does_not_trigger_device_pin_wait",
+                [
+                    ("pinned_device_pages_in_chains_excluding ignores non-outbound co-pins",
+                     "            if node.ready && node.pins > 0 && node.pins <= held {",
+                     "            if node.ready && node.pins > 0 {",
+                     "co-pinned outbound checkpoint held by an active request must not trigger DevicePinWait"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/execution/manifest.rs",
                 "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
                 [
