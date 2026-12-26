@@ -342,7 +342,16 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   (passing `pool=None` unbinds future allocations while retaining prior pools
   for `retire_declaration_pools()`).
 - `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
-  scope tighter per-worker and tuning-growth estimates without changing defaults.
+  scope tighter per-worker and tuning-growth estimates without changing defaults;
+  while `worker_device_bytes_override` is active on an integrated GPU,
+  `compiler_resources` lowers the `> 16 GiB` headroom floor to 2 GiB (while still
+  honoring larger explicit `headroom_bytes`), and a single-worker `CompilePool`
+  compiles in-process on a single-daemon-thread executor to reuse the parent CUDA
+  primary context instead of spawning a second context (evicting newly added
+  Inductor/Triton process caches and calling `release_unused(generation=0)` after
+  each forward, and cancelling unstarted queued forwards on shutdown without
+  registering an atexit join; an active in-process forward compile cannot be
+  preempted mid-forward).
 - `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra
   side streams for cuBLAS workspace seeding outside transient pools,
   `RecordedPreparationSession.set_skip_arena_aux_cublas_seed(skip=True)` omits
