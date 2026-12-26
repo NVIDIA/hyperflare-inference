@@ -359,8 +359,6 @@ struct Core {
     /// Per-node count of direct children whose subtree contains a `!locally_evictable` node
     /// (maintained when `!flat`; empty otherwise).
     blocked_children: HashMap<PrefixKey, u32>,
-    /// Monotonic counter incremented when any memory record's pin count transitions `1 -> 0`.
-    unpin_epoch: u64,
     /// Monotonic counter incremented whenever indexed record presence, readiness,
     /// or row presence changes (used by `CompositeStore` to cache `startable_spill_state`).
     record_epoch: u64,
@@ -396,8 +394,8 @@ struct Core {
     held: HashMap<PrefixKey, usize>,
     /// Records whose moves ended and that leave once nothing reads them.
     finishing: Vec<PrefixKey>,
-    /// Parents whose committed child made their row redundant, waiting for pins.
-    thinning: HashSet<PrefixKey>,
+    /// Parents whose committed child made their row redundant.
+    thinning: crate::shared::index::ThinningQueue,
     /// Checksum-backed holdings announced to the pool.
     announced: std::collections::HashSet<PrefixKey>,
     /// Announced records whose current local shape and role were acknowledged by
@@ -425,13 +423,13 @@ impl Core {
 
     fn new(identity: [u8; 32], pool: SlabPool, layout: Layout, flat: bool) -> Self {
         let pack_shares = pool.rank_parts().is_none() && layout.ranks.len() > 1;
+        let index = Index::new(layout.page_tokens);
         Self {
-            index: Index::new(layout.page_tokens),
+            index,
             pool,
             clean_slots: 0,
             reclaimable_clean_slots: 0,
             blocked_children: HashMap::new(),
-            unpin_epoch: 0,
             record_epoch: 0,
             #[cfg(test)]
             ancestry_walk_steps: std::cell::Cell::new(0),
@@ -457,7 +455,7 @@ impl Core {
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
-            thinning: HashSet::new(),
+            thinning: crate::shared::index::ThinningQueue::default(),
             announced: Default::default(),
             persisted_in_pool: HashMap::new(),
             evicted: Vec::new(),
@@ -1262,6 +1260,7 @@ impl Core {
     }
 
     fn release_removed(&mut self, nodes: &[Node<MemoryRecord>]) {
+        self.drain_collapsed_parents();
         if nodes.is_empty() {
             return;
         }
@@ -1483,8 +1482,10 @@ impl Core {
             return Err(invalid("the retirement still holds this host record"));
         }
         self.update_clean_slots(key, |core| core.index.unpin(key))?;
-        if self.index.node(key).is_none_or(|node| !node.pinned()) {
-            self.unpin_epoch += 1;
+        if !self.flat {
+            for key in self.index.drain_unpinned() {
+                self.thinning.wake_unpinned(&key);
+            }
         }
         #[cfg(any(debug_assertions, test))]
         self.assert_clean_slots_invariant();
@@ -1596,16 +1597,22 @@ impl Core {
     /// inside `self.thinning`), with `is_thinnable_row_node` checking
     /// `Index::has_row_below` in O((depth + |thinning|) * suffix_depth) worst case.
     fn has_uncounted_thinnable_row(&self, pinned: Option<PrefixKey>) -> bool {
+        let unpinned = self.index.unpinned_keys();
+        if self.thinning.ready_is_empty() && unpinned.is_empty() {
+            return false;
+        }
         if !self.flat {
             let mut cursor = pinned.and_then(|key| self.index.node(&key).and_then(|n| n.parent));
             while let Some(anc) = cursor {
-                if self.thinning.contains(&anc) && self.is_thinnable_row_node(&anc, pinned) {
+                if self.thinning.is_probe_candidate(&anc, unpinned)
+                    && self.is_thinnable_row_node(&anc, pinned)
+                {
                     return true;
                 }
                 cursor = self.index.node(&anc).and_then(|n| n.parent);
             }
         }
-        self.thinning.iter().any(|key| {
+        self.thinning.probe_candidates(unpinned).any(|key| {
             self.index.node(key).is_some_and(|node| {
                 (!self.locally_evictable(node) || (!self.flat && self.is_blocked(key)))
                     && self.is_thinnable_row_node(key, pinned)
@@ -2050,8 +2057,13 @@ impl Core {
                 self.update_clean_slots(key, |core| core.index.set_ready(key, true))?;
                 self.record_epoch = self.record_epoch.wrapping_add(1);
             }
+            self.thinning.wake_writing(key);
             if let Some(parent) = self.index[key].parent {
-                self.thinning.insert(parent);
+                self.thinning.queue(parent);
+            }
+            if self.index[key].row {
+                self.thinning
+                    .wake_waiting_row_ancestors(&self.index, *key, |n| n.ready && n.row);
             }
             self.thin_rows();
             #[cfg(any(debug_assertions, test))]
@@ -2159,10 +2171,46 @@ impl Core {
             .saturating_sub(self.pool.intake_slots())
     }
 
+    #[cfg(test)]
+    fn thinning_contains(&self, key: &PrefixKey) -> bool {
+        self.thinning.contains(key)
+    }
+
+    #[cfg(test)]
+    fn thinning_total_len(&self) -> usize {
+        self.thinning.total_len()
+    }
+
+    #[cfg(test)]
+    fn thinning_all_in_index(&self) -> bool {
+        self.thinning.all_in_index(&self.index)
+    }
+
+    fn drain_collapsed_parents(&mut self) {
+        if self.flat {
+            let _ = self.index.drain_collapsed_parents();
+            return;
+        }
+        let collapsed: Vec<PrefixKey> = self.index.drain_collapsed_parents().collect();
+        for parent in collapsed {
+            self.thinning.wake_collapsed_parent(
+                &self.index,
+                parent,
+                |node| {
+                    node.row
+                        && node.parent.is_some()
+                        && node.location.capture_role == crate::CaptureRole::Endpoint
+                },
+                |node| node.ready && node.row,
+            );
+        }
+    }
+
     fn thin_rows_for(&mut self, headroom: usize) {
+        self.drain_collapsed_parents();
         // Intake slots belong to transfers, not checkpoint retention. Reclaim
         // redundant rows before an incoming record evicts reusable endpoints.
-        if self.free_retention_slots() > headroom {
+        if self.thinning.ready_is_empty() || self.free_retention_slots() > headroom {
             return;
         }
         // A single child does not prove its parent's row useless: a request that
@@ -2170,7 +2218,7 @@ impl Core {
         // differently) leaves the parent as the only resume point of the main
         // conversation. Reclaim the least recently used rows first, and only as
         // many as the headroom needs, so recently used parents keep theirs.
-        let mut queued = self.index.thinning_order(&mut self.thinning);
+        let mut queued = self.index.thinning_order(self.thinning.ready_mut());
         for key in queued.by_ref() {
             if !self.index[&key].row
                 || self.index[&key].location.capture_role != crate::CaptureRole::Endpoint
@@ -2180,17 +2228,25 @@ impl Core {
                 continue;
             }
             if !self.index.has_row_below(&key, |n| n.ready && n.row) {
-                self.thinning.insert(key);
+                self.thinning.defer_waiting_row(key);
                 continue;
             }
             if !self.thin(&key) {
-                self.thinning.insert(key);
+                if self.index.node(&key).is_some_and(|n| n.pinned()) {
+                    self.thinning.defer_pinned(key);
+                } else {
+                    debug_assert!(
+                        self.index.node(&key).is_some_and(|n| !n.ready),
+                        "unpinned ready memory record unexpectedly refused thin"
+                    );
+                    self.thinning.defer_writing(key);
+                }
             }
             if self.free_retention_slots() > headroom {
                 break;
             }
         }
-        self.thinning.extend(queued);
+        self.thinning.ready_mut().extend(queued);
     }
 
     fn mark_durable(&mut self, key: &PrefixKey) -> Result<()> {
@@ -2758,6 +2814,7 @@ impl Core {
                                 self.index
                                     .set_ready(&key, true)
                                     .expect("refill holds the indexed record");
+                                self.thinning.wake_writing(&key);
                                 self.record_epoch = self.record_epoch.wrapping_add(1);
                                 self.unpin_record(&key).expect("refill owns a pin");
                                 events.push(StoreEvent::Stored {
@@ -2787,8 +2844,13 @@ impl Core {
             self.index
                 .set_ready(&key, true)
                 .expect("refill holds the indexed record");
+            self.thinning.wake_writing(&key);
             self.record_epoch = self.record_epoch.wrapping_add(1);
             self.unpin_record(&key).expect("refill owns a pin");
+            if result.is_ok() {
+                self.thinning
+                    .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+            }
             #[cfg(any(debug_assertions, test))]
             self.assert_clean_slots_invariant();
             result
@@ -3622,8 +3684,16 @@ impl MemoryStore {
                 }
             };
             let _ = self.core.index.set_ready(&rec.key, true);
+            self.core.thinning.wake_writing(&rec.key);
             self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
             let _ = self.core.unpin_record(&rec.key);
+            if result.is_ok() {
+                self.core.thinning.wake_waiting_row_ancestors(
+                    &self.core.index,
+                    rec.key,
+                    |n| n.ready && n.row,
+                );
+            }
             #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
             events.push(StoreEvent::Stored {
@@ -3986,8 +4056,28 @@ impl MemoryStore {
         Ok(())
     }
 
+    pub(crate) fn pack_shares(&self) -> bool {
+        self.core.pack_shares
+    }
+
+    pub(crate) fn async_host_codec(&self) -> bool {
+        self.core.async_host_codec
+    }
+
+    pub(crate) fn codec_enabled(&self) -> bool {
+        self.core.codec_enabled
+    }
+
     pub(crate) fn unpin_epoch(&self) -> u64 {
-        self.core.unpin_epoch
+        self.core.index.unpin_epoch()
+    }
+
+    pub(crate) fn drain_unpinned(&mut self) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.core.index.drain_unpinned()
+    }
+
+    pub(crate) fn unpinned_keys(&self) -> &HashSet<PrefixKey> {
+        self.core.index.unpinned_keys()
     }
 
     pub(crate) fn record_epoch(&self) -> u64 {
@@ -5059,13 +5149,13 @@ mod tests {
         assert!(core.store(&child).unwrap());
         finish(&mut core);
         assert!(core.index[&parent.key].row);
-        assert!(core.thinning.contains(&parent.key));
+        assert!(core.thinning_contains(&parent.key));
         let before = core.pool.free_slots();
         core.unpin_record(&parent.key).unwrap();
         core.settle(&mut Vec::new());
         assert!(!core.index[&parent.key].row);
         assert_eq!(core.pool.free_slots(), before + core.layout.row_slots());
-        assert!(!core.thinning.contains(&parent.key));
+        assert!(!core.thinning_contains(&parent.key));
         assert_clean_slots(&core);
     }
 
@@ -5093,10 +5183,10 @@ mod tests {
                     }
                 }
                 assert!(
-                    core.thinning.iter().all(|key| core.index.contains(key)),
+                    core.thinning_all_in_index(),
                     "stale thinning keys after chain {salt}, explicit removal={remove_explicitly}"
                 );
-                assert!(core.thinning.len() <= core.index.len());
+                assert!(core.thinning_total_len() <= core.index.len());
                 assert_clean_slots(&core);
             }
         }
@@ -8872,7 +8962,7 @@ mod tests {
         spill_core.pin_record(&filler.key).unwrap();
         assert_eq!(spill_core.reclaimable_clean_slots(), 0);
         assert!(spill_core.index[&mid.key].row);
-        assert!(spill_core.thinning.contains(&mid.key));
+        assert!(spill_core.thinning_contains(&mid.key));
         assert!(
             spill_core.has_uncounted_thinnable_row(None),
             "unpersisted thinnable parent row must be recognized as uncounted thinnable capacity"
@@ -9058,7 +9148,7 @@ mod tests {
                         store.core.held.len(),
                         store.core.retiring.len(),
                         store.core.index.nodes().count(),
-                        store.core.thinning.len(),
+                        store.core.thinning.total_len(),
                         rows_before,
                         store.stats().progress,
                     );
@@ -9076,7 +9166,7 @@ mod tests {
                             store.core.held.len(),
                             store.core.retiring.len(),
                             store.core.index.nodes().count(),
-                            store.core.thinning.len(),
+                            store.core.thinning.total_len(),
                             rows_after,
                             store.stats().progress,
                         ),
@@ -9675,6 +9765,58 @@ mod tests {
                 .unwrap()
                 .sums
                 .contains_key(&cp_b.key)
+        );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn standalone_row_refill_wakes_waiting_row_ancestor() {
+        let (mut store, _) = announced_store(32, 0, false);
+        let chain = history(6 * PT, 91);
+        let root = published(&chain, 2 * PT, None, 10, 1);
+        let mid = published(&chain, 4 * PT, Some(2 * PT), 20, 2);
+        let mut leaf_no_row = published(&chain, 6 * PT, Some(4 * PT), 30, 3);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for cp in [&root, &mid, &leaf_no_row] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        // Drop `leaf`'s row so `mid` has a single ready page-only child and enters `waiting_row`.
+        // Wait for the background announcer hasher to release its pin on `leaf` first.
+        while store.core.index[&leaf_no_row.key].pinned() {
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(Instant::now() < deadline, "leaf remained pinned");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(store.core.drop_row(&leaf_no_row.key));
+        assert!(!store.core.index[&leaf_no_row.key].row);
+        store.core.thinning.queue(mid.key);
+        store.core.thin_rows_for(usize::MAX);
+        assert!(
+            store.core.index[&mid.key].row,
+            "mid must keep its row while its only child is page-only"
+        );
+        assert!(
+            store.core.thinning.waiting_row_contains(&mid.key),
+            "mid must park in waiting_row until a descendant gains a row"
+        );
+
+        // Reoffering `leaf` as a `Message` refills `leaf`'s row and must wake `mid`.
+        leaf_no_row.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&leaf_no_row).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == leaf_no_row.key)
+        });
+        assert!(store.core.index[&leaf_no_row.key].row);
+        assert!(store.core.index[&leaf_no_row.key].ready);
+
+        // Next pressure pass must reclaim `mid`'s now-redundant row without further captures.
+        store.core.thin_rows_for(usize::MAX);
+        assert!(
+            !store.core.index[&mid.key].row,
+            "successful row refill on child must wake waiting_row ancestor"
         );
         store.close().unwrap();
     }

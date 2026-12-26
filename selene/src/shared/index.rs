@@ -131,6 +131,9 @@ pub struct Index<L> {
     nodes: HashMap<PrefixKey, Node<L>>,
     buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
     clock: u64,
+    unpin_epoch: u64,
+    unpinned: HashSet<PrefixKey>,
+    collapsed_parents: HashSet<PrefixKey>,
     order: BTreeSet<(u64, PrefixKey)>,
     pub max_age: Duration,
     swept: Option<Instant>,
@@ -144,10 +147,44 @@ impl<L> Index<L> {
             nodes: HashMap::new(),
             buckets: HashMap::new(),
             clock: 0,
+            unpin_epoch: 0,
+            unpinned: HashSet::new(),
+            collapsed_parents: HashSet::new(),
             order: BTreeSet::new(),
             max_age: Duration::ZERO,
             swept: None,
             notices: None,
+        }
+    }
+
+    pub(crate) fn unpin_epoch(&self) -> u64 {
+        self.unpin_epoch
+    }
+
+    pub(crate) fn drain_unpinned(&mut self) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.unpinned.drain()
+    }
+
+    pub(crate) fn drain_collapsed_parents(
+        &mut self,
+    ) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.collapsed_parents.drain()
+    }
+
+    pub(crate) fn unpinned_keys(&self) -> &HashSet<PrefixKey> {
+        &self.unpinned
+    }
+
+    pub(crate) fn collapsed_parents(&self) -> &HashSet<PrefixKey> {
+        &self.collapsed_parents
+    }
+
+    fn record_collapse(&mut self, parent_key: PrefixKey, before_children: usize, before_ready: u32) {
+        if let Some(parent) = self.nodes.get(&parent_key)
+            && ((before_children > 1 && parent.children.len() == 1)
+                || (before_ready > 1 && parent.ready_children == 1))
+        {
+            self.collapsed_parents.insert(parent_key);
         }
     }
 
@@ -191,13 +228,21 @@ impl<L> Index<L> {
             .ok_or_else(|| invalid("cannot change the readiness of an unindexed host record"))?;
         if node.ready != ready {
             node.ready = ready;
-            if let Some(parent) = node.parent {
-                let parent = self.nodes.get_mut(&parent).unwrap();
+            let parent_collapse = if let Some(parent_key) = node.parent {
+                let parent = self.nodes.get_mut(&parent_key).unwrap();
+                let before_children = parent.children.len();
+                let before_ready = parent.ready_children;
                 if ready {
                     parent.ready_children += 1;
                 } else {
                     parent.ready_children -= 1;
                 }
+                Some((parent_key, before_children, before_ready))
+            } else {
+                None
+            };
+            if let Some((parent_key, before_children, before_ready)) = parent_collapse {
+                self.record_collapse(parent_key, before_children, before_ready);
             }
             let node = &self.nodes[key];
             self.notify(
@@ -220,13 +265,21 @@ impl<L> Index<L> {
             .get(key)
             .map(|node| (node.parent, node.ready))
             .unwrap_or((None, false));
-        if let Some(parent_key) = old_parent
+        let parent_collapse = if let Some(parent_key) = old_parent
             && let Some(parent) = self.nodes.get_mut(&parent_key)
         {
+            let before_children = parent.children.len();
+            let before_ready = parent.ready_children;
             parent.children.retain(|child| child != key);
             if was_ready {
                 parent.ready_children = parent.ready_children.saturating_sub(1);
             }
+            Some((parent_key, before_children, before_ready))
+        } else {
+            None
+        };
+        if let Some((parent_key, before_children, before_ready)) = parent_collapse {
+            self.record_collapse(parent_key, before_children, before_ready);
         }
         let mut stack = Vec::new();
         if let Some(node) = self.nodes.get_mut(key) {
@@ -537,16 +590,21 @@ impl<L> Index<L> {
         }
         let node = self.nodes.remove(key).unwrap();
         self.order.remove(&(node.accessed, *key));
+        self.unpinned.remove(key);
+        self.collapsed_parents.remove(key);
         if let Some(keys) = self.buckets.get_mut(&node.bucket) {
             keys.retain(|k| k != key);
             if keys.is_empty() {
                 self.buckets.remove(&node.bucket);
             }
         }
-        if let Some(parent) = node.parent {
-            let parent = self.nodes.get_mut(&parent).unwrap();
+        if let Some(parent_key) = node.parent {
+            let parent = self.nodes.get_mut(&parent_key).unwrap();
+            let before_children = parent.children.len();
+            let before_ready = parent.ready_children;
             parent.children.retain(|child| child != key);
             parent.ready_children -= u32::from(node.ready);
+            self.record_collapse(parent_key, before_children, before_ready);
         }
         self.notify(NodeEvent::Gone, &node);
         Ok(node)
@@ -582,6 +640,8 @@ impl<L> Index<L> {
         for key in unique {
             let node = self.nodes.remove(&key).unwrap();
             self.order.remove(&(node.accessed, key));
+            self.unpinned.remove(&key);
+            self.collapsed_parents.remove(&key);
             affected_buckets.insert(node.bucket);
             if let Some(parent) = node.parent
                 && !removed.contains(&parent)
@@ -600,9 +660,17 @@ impl<L> Index<L> {
             }
         }
         for (parent_key, ready_removed) in affected_parents {
-            if let Some(parent) = self.nodes.get_mut(&parent_key) {
+            let collapse = if let Some(parent) = self.nodes.get_mut(&parent_key) {
+                let before_children = parent.children.len();
+                let before_ready = parent.ready_children;
                 parent.children.retain(|child| !removed.contains(child));
                 parent.ready_children -= ready_removed;
+                Some((before_children, before_ready))
+            } else {
+                None
+            };
+            if let Some((before_children, before_ready)) = collapse {
+                self.record_collapse(parent_key, before_children, before_ready);
             }
         }
         Ok(out)
@@ -665,6 +733,9 @@ impl<L> Index<L> {
             .pins
             .checked_add(1)
             .ok_or_else(|| invalid("host record pin count exhausted"))?;
+        if node.pins == 1 {
+            self.unpinned.remove(key);
+        }
         Ok(())
     }
 
@@ -677,6 +748,10 @@ impl<L> Index<L> {
             .pins
             .checked_sub(1)
             .ok_or_else(|| invalid("host record has no pin to release"))?;
+        if node.pins == 0 {
+            self.unpin_epoch = self.unpin_epoch.wrapping_add(1);
+            self.unpinned.insert(*key);
+        }
         Ok(())
     }
 
@@ -866,6 +941,8 @@ impl<L> Index<L> {
         while let Some(key) = next {
             let node = self.nodes.remove(&key).unwrap();
             self.order.remove(&(node.accessed, key));
+            self.unpinned.remove(&key);
+            self.collapsed_parents.remove(&key);
             if let Some(keys) = self.buckets.get_mut(&node.bucket) {
                 keys.retain(|k| *k != key);
                 if keys.is_empty() {
@@ -874,15 +951,22 @@ impl<L> Index<L> {
             }
             next = None;
             if let Some(parent) = node.parent {
-                let parent_node = self.nodes.get_mut(&parent).unwrap();
-                parent_node.children.retain(|child| *child != key);
-                parent_node.ready_children -= u32::from(node.ready);
-                if parent_node.children() == 0
-                    && !parent_node.row
-                    && parent_node.pins == 0
-                    && !keep(parent_node)
-                {
+                let (before_children, before_ready, cascade) = {
+                    let parent_node = self.nodes.get_mut(&parent).unwrap();
+                    let before_children = parent_node.children.len();
+                    let before_ready = parent_node.ready_children;
+                    parent_node.children.retain(|child| *child != key);
+                    parent_node.ready_children -= u32::from(node.ready);
+                    let cascade = parent_node.children() == 0
+                        && !parent_node.row
+                        && parent_node.pins == 0
+                        && !keep(parent_node);
+                    (before_children, before_ready, cascade)
+                };
+                if cascade {
                     next = Some(parent);
+                } else {
+                    self.record_collapse(parent, before_children, before_ready);
                 }
             }
             self.notify(NodeEvent::Gone, &node);
@@ -935,6 +1019,247 @@ impl<L> std::ops::Index<&PrefixKey> for Index<L> {
 impl<L> std::ops::IndexMut<&PrefixKey> for Index<L> {
     fn index_mut(&mut self, key: &PrefixKey) -> &mut Self::Output {
         self.nodes.get_mut(key).unwrap()
+    }
+}
+
+/// Partitioned row-thinning candidate queue shared by `MemoryStore`, `DiskStore`,
+/// and `CompositeStore`.
+///
+/// Candidates blocked on pins, active spills/writes, missing single-child descendant
+/// rows, or active drain eviction are parked out of `ready` and woken per-key (or
+/// along the bounded affected suffix), avoiding repeated O(T log T) sorts under
+/// steady-state captures, fetches, and unpins.
+#[derive(Default)]
+pub(crate) struct ThinningQueue {
+    ready: HashSet<PrefixKey>,
+    pinned: HashSet<PrefixKey>,
+    writing: HashSet<PrefixKey>,
+    waiting_row: HashSet<PrefixKey>,
+    drain_blocked: HashSet<PrefixKey>,
+    #[cfg(test)]
+    ancestor_walk_steps: std::cell::Cell<usize>,
+}
+
+impl ThinningQueue {
+    pub(crate) fn queue(&mut self, key: PrefixKey) {
+        self.pinned.remove(&key);
+        self.writing.remove(&key);
+        self.waiting_row.remove(&key);
+        self.drain_blocked.remove(&key);
+        self.ready.insert(key);
+    }
+
+    pub(crate) fn remove(&mut self, key: &PrefixKey) {
+        self.ready.remove(key);
+        self.pinned.remove(key);
+        self.writing.remove(key);
+        self.waiting_row.remove(key);
+        self.drain_blocked.remove(key);
+    }
+
+    pub(crate) fn defer_pinned(&mut self, key: PrefixKey) {
+        self.pinned.insert(key);
+    }
+
+    pub(crate) fn defer_writing(&mut self, key: PrefixKey) {
+        self.writing.insert(key);
+    }
+
+    pub(crate) fn defer_waiting_row(&mut self, key: PrefixKey) {
+        self.waiting_row.insert(key);
+    }
+
+    pub(crate) fn defer_drain_blocked(&mut self, key: PrefixKey) {
+        self.drain_blocked.insert(key);
+    }
+
+    pub(crate) fn wake_unpinned(&mut self, key: &PrefixKey) -> bool {
+        if self.pinned.remove(key) {
+            self.ready.insert(*key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn wake_writing(&mut self, key: &PrefixKey) -> bool {
+        if self.writing.remove(key) {
+            self.ready.insert(*key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn wake_drain_blocked(&mut self) {
+        if !self.drain_blocked.is_empty() {
+            self.ready.extend(self.drain_blocked.drain());
+        }
+    }
+
+    /// Wake `waiting_row` ancestors strictly above `start` whose `has_row_below`
+    /// predicate can flip to `true` after `start` gains a usable row or collapses
+    /// to a single child.
+    ///
+    /// Walks only the unbranched suffix above `start`, stopping at any intact fork
+    /// (`children() != 1`) because `Index::has_row_below` cannot cross a fork, and
+    /// stopping after any ancestor that already satisfies `has_row` because it
+    /// already shields ancestors above it.
+    pub(crate) fn wake_waiting_row_ancestors<L>(
+        &mut self,
+        index: &Index<L>,
+        start: PrefixKey,
+        has_row: impl Fn(&Node<L>) -> bool,
+    ) {
+        if self.waiting_row.is_empty() {
+            return;
+        }
+        let mut cursor = index.node(&start).and_then(|node| node.parent);
+        while let Some(key) = cursor {
+            let Some(node) = index.node(&key) else {
+                break;
+            };
+            #[cfg(test)]
+            self.ancestor_walk_steps
+                .set(self.ancestor_walk_steps.get() + 1);
+            if node.children() != 1 {
+                break;
+            }
+            if self.waiting_row.remove(&key) {
+                self.ready.insert(key);
+                if self.waiting_row.is_empty() {
+                    break;
+                }
+            }
+            if has_row(node) {
+                break;
+            }
+            cursor = node.parent;
+        }
+    }
+
+    /// Re-queue a fork parent that just collapsed (`>1 -> 1`) when `eligible`,
+    /// and wake any `waiting_row` ancestors above it if it does not already
+    /// shield them via `provides_row`.
+    pub(crate) fn wake_collapsed_parent<L>(
+        &mut self,
+        index: &Index<L>,
+        parent: PrefixKey,
+        eligible: impl Fn(&Node<L>) -> bool,
+        provides_row: impl Fn(&Node<L>) -> bool,
+    ) {
+        if let Some(node) = index.node(&parent) {
+            if eligible(node) {
+                self.queue(parent);
+            }
+            if !provides_row(node) {
+                self.wake_waiting_row_ancestors(index, parent, provides_row);
+            }
+        }
+    }
+
+    pub(crate) fn ready_mut(&mut self) -> &mut HashSet<PrefixKey> {
+        &mut self.ready
+    }
+
+    pub(crate) fn ready_is_empty(&self) -> bool {
+        self.ready.is_empty()
+    }
+
+    pub(crate) fn is_probe_candidate(
+        &self,
+        key: &PrefixKey,
+        pending_unpins: &HashSet<PrefixKey>,
+    ) -> bool {
+        self.ready.contains(key)
+            || (!self.pinned.is_empty()
+                && self.pinned.contains(key)
+                && pending_unpins.contains(key))
+    }
+
+    pub(crate) fn probe_candidates<'a>(
+        &'a self,
+        pending_unpins: &'a HashSet<PrefixKey>,
+    ) -> impl Iterator<Item = &'a PrefixKey> {
+        let unpinned = (!self.pinned.is_empty()).then_some(pending_unpins);
+        self.ready.iter().chain(
+            unpinned
+                .into_iter()
+                .flat_map(|keys| keys.iter().filter(|k| self.pinned.contains(*k))),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ancestor_walk_steps(&self) -> usize {
+        self.ancestor_walk_steps.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_ancestor_walk_steps(&self) {
+        self.ancestor_walk_steps.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: &PrefixKey) -> bool {
+        self.ready.contains(key)
+            || self.pinned.contains(key)
+            || self.writing.contains(key)
+            || self.waiting_row.contains(key)
+            || self.drain_blocked.contains(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_len(&self) -> usize {
+        self.ready.len()
+            + self.pinned.len()
+            + self.writing.len()
+            + self.waiting_row.len()
+            + self.drain_blocked.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_len() == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &PrefixKey> {
+        self.ready
+            .iter()
+            .chain(&self.pinned)
+            .chain(&self.writing)
+            .chain(&self.waiting_row)
+            .chain(&self.drain_blocked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.ready.clear();
+        self.pinned.clear();
+        self.writing.clear();
+        self.waiting_row.clear();
+        self.drain_blocked.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_in_index<L>(&self, index: &Index<L>) -> bool {
+        self.ready
+            .iter()
+            .chain(&self.pinned)
+            .chain(&self.writing)
+            .chain(&self.waiting_row)
+            .chain(&self.drain_blocked)
+            .all(|key| index.contains(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_len(&self) -> usize {
+        self.pinned.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_row_contains(&self, key: &PrefixKey) -> bool {
+        self.waiting_row.contains(key)
     }
 }
 
