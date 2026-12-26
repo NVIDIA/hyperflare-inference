@@ -28,6 +28,7 @@ use super::{
     invalid, is_packed_content_error, lock, packed_window_range, plan_windows,
     record::Header,
 };
+use crate::slab::SlabPool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct SharedSegmentId(u64);
@@ -257,6 +258,35 @@ impl DeviceInbound {
         })
     }
 
+    fn first_impossible_raw_window(
+        &self,
+        layout: &Layout,
+        pool_capacity: Option<usize>,
+    ) -> Option<Error> {
+        for (plan_index, plan) in self.plans.iter().enumerate() {
+            if self.started[plan_index] {
+                continue;
+            }
+            let header = self.segments[plan.segment].segment.expected.header();
+            if header.packed.is_some() {
+                continue;
+            }
+            let Some(needed) = RawWindow::new(layout, header, *plan).and_then(|raw| raw.slots())
+            else {
+                return Some(invalid(
+                    "raw fetch window slot geometry is invalid or overflows",
+                ));
+            };
+            if pool_capacity.is_none_or(|cap| needed > cap) {
+                let cap = pool_capacity.unwrap_or(0);
+                return Some(invalid(format!(
+                    "fetch window requires {needed} staging slots; pool capacity is {cap}"
+                )));
+            }
+        }
+        None
+    }
+
     fn fail(&mut self, error: Error) {
         self.error.get_or_insert(error);
     }
@@ -272,31 +302,39 @@ struct RawWindow {
 }
 
 impl RawWindow {
-    fn new(layout: &Layout, header: &Header, plan: WindowPlan) -> Self {
+    fn new(layout: &Layout, header: &Header, plan: WindowPlan) -> Option<Self> {
         let replication = header.replication();
         let (page_bytes, per_slot) = if replication.pages {
             let share = layout.page_share(0);
-            (share, (layout.page_record_bytes / share) as usize)
+            if share == 0 || share > layout.page_record_bytes {
+                return None;
+            }
+            let per_slot = usize::try_from(layout.page_record_bytes / share).ok()?;
+            (share, per_slot)
         } else {
             (layout.page_record_bytes, 1)
         };
+        let page_bytes = usize::try_from(page_bytes).ok()?;
         let row_slots = if !plan.row {
             0
         } else if replication.row {
-            layout.row_share(0).div_ceil(layout.page_record_bytes) as usize
+            if layout.page_record_bytes == 0 {
+                return None;
+            }
+            usize::try_from(layout.row_share(0).div_ceil(layout.page_record_bytes)).ok()?
         } else {
             layout.row_slots()
         };
-        Self {
-            page_bytes: page_bytes as usize,
+        Some(Self {
+            page_bytes,
             per_slot,
             page_slots: plan.count.div_ceil(per_slot),
             row_slots,
-        }
+        })
     }
 
-    fn slots(&self) -> usize {
-        self.page_slots + self.row_slots
+    fn slots(&self) -> Option<usize> {
+        self.page_slots.checked_add(self.row_slots)
     }
 }
 
@@ -305,12 +343,24 @@ fn allocate_raw(resources: &mut Resources, header: &Header, plan: WindowPlan) ->
         return resources.allocate(plan.count, plan.row);
     }
     let pool = resources.pool.as_ref()?;
-    let raw = RawWindow::new(lock(&resources.transfers).layout(), header, plan);
-    let mut slots = pool.allocate(raw.slots())?;
+    let raw = RawWindow::new(lock(&resources.transfers).layout(), header, plan)?;
+    let total_slots = raw.slots()?;
+    let mut slots = pool.allocate(total_slots)?;
+    let mut pages = Vec::with_capacity(plan.count);
+    for i in 0..plan.count {
+        let Some(addr) = (i % raw.per_slot)
+            .checked_mul(raw.page_bytes)
+            .and_then(|offset| {
+                pool.slot_address(slots[i / raw.per_slot])
+                    .checked_add(offset)
+            })
+        else {
+            pool.release(slots);
+            return None;
+        };
+        pages.push(addr);
+    }
     let row = plan.row.then(|| slots.split_off(raw.page_slots));
-    let pages = (0..plan.count)
-        .map(|i| pool.slot_address(slots[i / raw.per_slot]) + (i % raw.per_slot) * raw.page_bytes)
-        .collect();
     Some(Buffers {
         pages,
         row: row.as_ref().map(|slots| pool.addresses(slots)),
@@ -450,7 +500,18 @@ impl DeviceCoalescer {
         plan: Vec<FetchSegment>,
         ticket: &InboundTicket,
     ) -> Result<()> {
-        let pages: usize = plan.iter().map(|segment| segment.pages as usize).sum();
+        if self.device_inbound.contains_key(&id) {
+            return Err(invalid(format!(
+                "device fetch job {} is already in flight",
+                id.0
+            )));
+        }
+        let pages: usize = plan
+            .iter()
+            .try_fold(0usize, |acc, segment| {
+                acc.checked_add(segment.pages as usize)
+            })
+            .ok_or_else(|| invalid("fetch plan page count overflow"))?;
         if pages != ticket.pages.len() {
             return Err(invalid(format!(
                 "fetch plan covers {pages} pages; the ticket reserved {}",
@@ -608,15 +669,19 @@ impl DeviceCoalescer {
                 return;
             };
             win.disk_referenced = win.disk_referenced.saturating_sub(1);
-            if matches!(
+            let is_packed = matches!(
                 reply.operation,
                 Operation::ReadPacked | Operation::ReadPackedWindow
-            ) {
+            );
+            if is_packed {
                 win.packed_buf = reply.payload;
             }
             match reply.result {
+                Ok(()) if is_packed && win.packed_buf.is_none() => {
+                    Some(invalid("packed window missing disk payload").with_record_read())
+                }
                 Ok(()) => {
-                    win.read_bytes += reply.bytes;
+                    win.read_bytes = win.read_bytes.saturating_add(reply.bytes);
                     if win.phase == SharedWindowPhase::Reading
                         && win.pages_submitted
                         && win.row_submitted
@@ -777,15 +842,16 @@ impl DeviceCoalescer {
             if record.error.is_some() {
                 continue;
             }
-            let mut seen_in_record: HashSet<(usize, u32, usize, bool)> = HashSet::new();
-            for (idx, plan) in record.plans.iter().enumerate() {
+            let mut seen_in_record: HashSet<WindowKey> = HashSet::new();
+            for idx in 0..record.plans.len() {
                 if record.started[idx] {
                     continue;
                 }
-                if !seen_in_record.insert((plan.segment, plan.first, plan.count, plan.row)) {
+                let key = record.window_key(idx);
+                if !seen_in_record.insert(key.clone()) {
                     continue;
                 }
-                *demand.entry(record.window_key(idx)).or_insert(0) += 1;
+                *demand.entry(key).or_insert(0) += 1;
             }
         }
         demand
@@ -807,7 +873,7 @@ impl DeviceCoalescer {
         outbound_slots: usize,
     ) -> Option<usize> {
         let record = self.device_inbound.get(&id)?;
-        resources.pool.as_ref()?;
+        let pool_capacity = resources.pool.as_ref().map(SlabPool::slot_count);
         let free = resources.free_slots();
         let reachable_free =
             free.saturating_add(self.staged_slots().saturating_add(outbound_slots));
@@ -823,7 +889,11 @@ impl DeviceCoalescer {
             let needed = if header.packed.is_some() {
                 0
             } else {
-                RawWindow::new(layout, header, *plan).slots()
+                let needed = RawWindow::new(layout, header, *plan).and_then(|raw| raw.slots())?;
+                if pool_capacity.is_none_or(|cap| needed > cap) {
+                    return None;
+                }
+                needed
             };
             let peer_demand = demand
                 .get(&record.window_key(plan_index))
@@ -856,7 +926,7 @@ impl DeviceCoalescer {
                 if record.active[index].upload_done {
                     let active = record.active.remove(index);
                     if let Some(win) = self.shared_windows.get_mut(&active.shared) {
-                        record.bytes += win.read_bytes;
+                        record.bytes = record.bytes.saturating_add(win.read_bytes);
                         win.followers.retain(|f| !f.matches(id, active.plan_index));
                     }
                     record.done += 1;
@@ -928,7 +998,20 @@ impl DeviceCoalescer {
         outbound_slots: usize,
     ) {
         let mut demand = None;
+        let pool_capacity = resources.pool.as_ref().map(SlabPool::slot_count);
         for &id in ids {
+            if self.device_inbound.get(&id).is_none_or(|r| r.error.is_some()) {
+                continue;
+            }
+            let impossible = {
+                let transfers = lock(&resources.transfers);
+                self.device_inbound[&id]
+                    .first_impossible_raw_window(transfers.layout(), pool_capacity)
+            };
+            if let Some(error) = impossible {
+                self.device_inbound.get_mut(&id).unwrap().fail(error);
+                continue;
+            }
             while self.has_window_credit(id) {
                 if self.attach_pending(id, demand.as_mut(), resources) {
                     continue;
@@ -1117,8 +1200,21 @@ impl DeviceCoalescer {
                 }
             }
         }
+        let mut buffers = if packed {
+            Buffers {
+                pages: Vec::new(),
+                row: None,
+                slots: None,
+            }
+        } else {
+            let Some(buffers) = allocate_raw(resources, key.segment.expected.header(), plan) else {
+                return false;
+            };
+            buffers
+        };
         if seg_state == SharedFileState::Unopened {
             if !resources.read_space() {
+                resources.release(&mut buffers);
                 return false;
             }
             let disk = resources.disk_id();
@@ -1141,6 +1237,7 @@ impl DeviceCoalescer {
                     }
                 }
                 Err(error) => {
+                    resources.release(&mut buffers);
                     let seg = self.shared_segments.get_mut(&seg_id).unwrap();
                     seg.state = SharedFileState::Closed;
                     let err = seg.open_error.get_or_insert(error).clone();
@@ -1149,18 +1246,6 @@ impl DeviceCoalescer {
                 }
             }
         }
-        let buffers = if packed {
-            Buffers {
-                pages: Vec::new(),
-                row: None,
-                slots: None,
-            }
-        } else {
-            let Some(buffers) = allocate_raw(resources, key.segment.expected.header(), plan) else {
-                return false;
-            };
-            buffers
-        };
         let win_id = self.next_shared_window_id();
         if let Some(demand_map) = demand
             && let Some(count) = demand_map.get_mut(&key)
@@ -1385,31 +1470,49 @@ impl DeviceCoalescer {
     fn build_upload_job(&self, id: JobId, active: DeviceActiveWindow) -> Result<copier::Job> {
         let record = &self.device_inbound[&id];
         let plan = record.plans[active.plan_index];
+        let page_end = plan
+            .offset
+            .checked_add(plan.count)
+            .ok_or_else(|| invalid("fetch window page slice overflow"))?;
+        let page_slice = record
+            .pages
+            .get(plan.offset..page_end)
+            .ok_or_else(|| invalid("fetch window page slice out of bounds"))?;
         let win = &self.shared_windows[&active.shared];
         if let Some(layout) = &win.key.segment.expected.header().packed {
             let buf = win
                 .packed_buf
                 .as_ref()
-                .ok_or_else(|| invalid("packed window missing disk payload"))?;
+                .ok_or_else(|| invalid("packed window missing disk payload").with_record_read())?;
             let units = layout
                 .units(plan.first as usize, plan.count, plan.row)
-                .ok_or_else(|| invalid("packed window out of layout range"))?;
+                .ok_or_else(|| invalid("packed window out of layout range").with_record_read())?;
             let base = buf.as_ptr() as usize;
             let mut cursor = 0usize;
             let mut packets = Vec::with_capacity(units.len());
             for unit in units {
                 let len = usize::try_from(unit.stored_length)
-                    .map_err(|_| invalid("packed unit length overflow"))?;
-                if cursor + len > buf.len() {
-                    return Err(invalid("packed disk payload truncated"));
+                    .map_err(|_| invalid("packed unit length overflow").with_record_read())?;
+                let end = cursor.checked_add(len).ok_or_else(|| {
+                    invalid("packed disk payload offset overflow").with_record_read()
+                })?;
+                if end > buf.len() {
+                    return Err(invalid("packed disk payload truncated").with_record_read());
                 }
+                let span_ptr = base.checked_add(cursor).ok_or_else(|| {
+                    invalid("packed disk payload address overflow").with_record_read()
+                })?;
                 packets.push(crate::codec_copy::PinnedPacket {
                     unit: unit.clone(),
-                    spans: vec![(base + cursor, len)],
+                    spans: vec![(span_ptr, len)],
                 });
-                cursor += len;
+                cursor = end;
             }
-            let first_logical = layout.offer().first_page + plan.first as u64;
+            let first_logical = layout
+                .offer()
+                .first_page
+                .checked_add(plan.first as u64)
+                .ok_or_else(|| invalid("packed window logical page overflow").with_record_read())?;
             return Ok(copier::Job {
                 codec: Some(crate::codec_copy::Window::restore_pinned(
                     first_logical,
@@ -1419,11 +1522,7 @@ impl DeviceCoalescer {
                 id,
                 window: plan.index,
                 direction: Direction::In,
-                pages: record.pages[plan.offset..plan.offset + plan.count]
-                    .iter()
-                    .copied()
-                    .map(|p| (p, 0))
-                    .collect(),
+                pages: page_slice.iter().copied().map(|p| (p, 0)).collect(),
                 row: plan.row.then_some((record.slot, vec![0])),
             });
         }
@@ -1435,7 +1534,7 @@ impl DeviceCoalescer {
             id,
             window: plan.index,
             direction: Direction::In,
-            pages: record.pages[plan.offset..plan.offset + plan.count]
+            pages: page_slice
                 .iter()
                 .copied()
                 .zip(win.buffers.pages.iter().copied())
@@ -1470,10 +1569,22 @@ impl DeviceCoalescer {
                 if !resources.transfer_space() {
                     continue;
                 }
-                match self
-                    .build_upload_job(id, active)
-                    .and_then(|job| resources.submit_transfer(job))
-                {
+                let job = match self.build_upload_job(id, active) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        if error.is_record_read() {
+                            self.device_inbound
+                                .get_mut(&id)
+                                .unwrap()
+                                .fail(error.clone());
+                            self.fail_window(active.shared, error);
+                        } else {
+                            self.device_inbound.get_mut(&id).unwrap().fail(error);
+                        }
+                        break;
+                    }
+                };
+                match resources.submit_transfer(job) {
                     Ok(()) => {
                         let record = self.device_inbound.get_mut(&id).unwrap();
                         record.active[index].upload_submitted = true;
