@@ -283,7 +283,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Doctor(args) => {
-            return Ok(if doctor::run(args, &configuration.roce_selection())? {
+            let ok = doctor::run(args, &configuration.roce_selection(), configuration.doctor)?;
+            return Ok(if ok {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
