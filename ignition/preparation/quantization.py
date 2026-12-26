@@ -5,71 +5,51 @@
 """Supported checkpoint projection and expert quantization declarations."""
 
 from collections.abc import Mapping
-import fnmatch
-import re
 
-_GLOB_CHARS = frozenset("*?[")
 _MODELOPT_OR_MXFP8_ERROR = "expected modelopt MIXED_PRECISION or mxfp8 with unquantized KV"
 
 
 def _compile_exclusions(patterns):
+    if isinstance(patterns, (str, bytes)):
+        raise ValueError("mxfp8 excluded modules must be a list of module names")
     exact = set()
-    globs = []
-    regexes = []
     normalized = []
     for pattern in patterns:
         if not isinstance(pattern, str) or not pattern:
-            raise ValueError(f"mxfp8 modules_to_not_convert entry must be a nonempty string, got {pattern!r}")
+            raise ValueError(f"mxfp8 excluded module entry must be a nonempty string, got {pattern!r}")
         normalized.append(pattern)
-        if pattern.startswith("re:"):
-            expr = pattern[3:]
-            if not expr:
-                raise ValueError("mxfp8 modules_to_not_convert regex must not be empty")
-            try:
-                regexes.append(re.compile(expr).fullmatch)
-            except re.error as exc:
-                raise ValueError(f"invalid mxfp8 modules_to_not_convert regex {pattern!r}: {exc}") from exc
-        elif any(ch in _GLOB_CHARS for ch in pattern):
-            globs.append(pattern)
-        else:
-            exact.add(pattern)
-    return tuple(normalized), frozenset(exact), tuple(globs), tuple(regexes)
+        exact.add(pattern)
+    return tuple(normalized), frozenset(exact)
 
 
 class MXFP8QuantizedLayers(Mapping):
-    """Dynamic per-prefix quantization view for native Hugging Face MXFP8 checkpoints.
+    """Immutable per-prefix quantization view for native Hugging Face MXFP8 checkpoints.
 
     Every non-excluded module prefix resolves to E4M3 weights with per-32 UE8M0
     block scales stored under ``weight_scale_inv``. Exclusions from
-    ``modules_to_not_convert`` match exact module names, dotted parent module
-    prefixes, glob patterns, or ``re:`` regular expressions.
+    ``modules_to_not_convert`` or ``ignored_layers`` match exact module names
+    and dotted parent module prefixes.
     """
 
+    __slots__ = ("_modules_to_not_convert", "_exact")
     weight_scale_name = "weight_scale_inv"
 
     def __init__(self, modules_to_not_convert=()):
-        normalized, exact, globs, regexes = _compile_exclusions(modules_to_not_convert)
-        self.modules_to_not_convert = normalized
+        normalized, exact = _compile_exclusions(modules_to_not_convert)
+        self._modules_to_not_convert = normalized
         self._exact = exact
-        self._globs = globs
-        self._regexes = regexes
 
-    def _matches_candidate(self, candidate: str) -> bool:
-        if candidate in self._exact:
-            return True
-        if self._regexes and any(match(candidate) is not None for match in self._regexes):
-            return True
-        if self._globs and any(fnmatch.fnmatchcase(candidate, pattern) for pattern in self._globs):
-            return True
-        return False
+    @property
+    def modules_to_not_convert(self) -> tuple[str, ...]:
+        return self._modules_to_not_convert
 
     def is_excluded(self, prefix: str) -> bool:
-        """Return True when ``prefix`` or any dotted parent module matches ``modules_to_not_convert``."""
+        """Return True when ``prefix`` or any dotted parent module is excluded."""
         if not isinstance(prefix, str) or not prefix:
             return False
         candidate = prefix
         while True:
-            if self._matches_candidate(candidate):
+            if candidate in self._exact:
                 return True
             if "." not in candidate:
                 return False
@@ -94,19 +74,19 @@ class MXFP8QuantizedLayers(Mapping):
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, MXFP8QuantizedLayers):
-            return self.modules_to_not_convert == other.modules_to_not_convert
-        return False
+            return self._exact == other._exact
+        return NotImplemented
 
     def __repr__(self) -> str:
-        return f"MXFP8QuantizedLayers(modules_to_not_convert={len(self.modules_to_not_convert)})"
+        return f"MXFP8QuantizedLayers(modules_to_not_convert={len(self._modules_to_not_convert)})"
 
 
 def _mxfp8_quantized_layers(quant: Mapping) -> MXFP8QuantizedLayers:
     if quant.get("kv_cache_quant_algo") is not None or quant.get("kv_cache_scheme") is not None:
         raise ValueError(_MODELOPT_OR_MXFP8_ERROR)
-    if quant.get("fmt") != "e4m3":
+    if quant.get("fmt") not in (None, "e4m3"):
         raise ValueError(f"unsupported mxfp8 fmt {quant.get('fmt')!r}; expected 'e4m3'")
-    if quant.get("scale_fmt") != "ue8m0":
+    if quant.get("scale_fmt") not in (None, "ue8m0"):
         raise ValueError(f"unsupported mxfp8 scale_fmt {quant.get('scale_fmt')!r}; expected 'ue8m0'")
     block = quant.get("weight_block_size")
     if (not isinstance(block, list) or len(block) != 2
@@ -123,11 +103,15 @@ def _mxfp8_quantized_layers(quant: Mapping) -> MXFP8QuantizedLayers:
         raise ValueError(f"unsupported mxfp8 quant_algo {quant.get('quant_algo')!r}")
     if quant.get("weight_scale_encoding") is not None:
         raise ValueError(f"unsupported mxfp8 weight_scale_encoding {quant.get('weight_scale_encoding')!r}")
-    raw_excluded = quant.get("modules_to_not_convert")
+    modules = quant.get("modules_to_not_convert")
+    ignored = quant.get("ignored_layers")
+    if modules is not None and ignored is not None:
+        raise ValueError("mxfp8 config must not declare both modules_to_not_convert and ignored_layers")
+    raw_excluded = modules if modules is not None else ignored
     if raw_excluded is None:
         raw_excluded = ()
     elif not isinstance(raw_excluded, (list, tuple)):
-        raise ValueError("mxfp8 modules_to_not_convert must be a list of module patterns")
+        raise ValueError("mxfp8 excluded modules must be a list of module names")
     return MXFP8QuantizedLayers(raw_excluded)
 
 
@@ -150,20 +134,8 @@ def quantized_layers(config):
 
 def weight_scale_name(layers, prefix=None):
     """Return the checkpoint scale tensor suffix declared for ``layers``."""
-    if hasattr(layers, "weight_scale_name"):
-        declared = layers.weight_scale_name
-        if declared is not None:
-            if not isinstance(declared, str) or not declared:
-                raise ValueError(f"invalid weight_scale_name {declared!r}")
-            return declared
-    if prefix is not None and isinstance(layers, Mapping):
-        entry = layers.get(prefix)
-        if isinstance(entry, Mapping):
-            entry_scale = entry.get("weight_scale_name")
-            if entry_scale is not None:
-                if not isinstance(entry_scale, str) or not entry_scale:
-                    raise ValueError(f"{prefix}: invalid weight_scale_name {entry_scale!r}")
-                return entry_scale
+    if isinstance(layers, MXFP8QuantizedLayers):
+        return MXFP8QuantizedLayers.weight_scale_name
     return "weight_scale"
 
 
