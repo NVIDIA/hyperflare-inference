@@ -340,8 +340,12 @@ fn prepare_inference_inner(
             None,
         )
     } else if capture_prefix || previous_prefix.is_some() {
-        let (rendered, next_prefix, _) =
-            frontend.render_chat_with_prefix(&normalized, &options, previous_prefix)?;
+        let (rendered, next_prefix, _) = frontend.render_chat_with_prefix_capture(
+            &normalized,
+            &options,
+            previous_prefix,
+            capture_prefix,
+        )?;
         (rendered, String::new(), next_prefix)
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
