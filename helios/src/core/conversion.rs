@@ -96,11 +96,8 @@ fn unique_companion_path(
     identity: PayloadId,
     used: &mut BTreeSet<String>,
 ) -> Result<String> {
-    let candidate = crate::core::container::normalized_payload_companion(file, tensor, identity);
-    if candidate != "model.safetensors"
-        && container::validate_relative_path(&candidate).is_ok()
-        && !container::path_conflicts(&candidate, used)
-    {
+    let candidate = container::normalized_payload_companion(file, tensor, identity);
+    if !container::path_conflicts(&candidate, used) {
         used.insert(candidate.clone());
         return Ok(candidate);
     }
@@ -1181,23 +1178,6 @@ fn engram_payload_ids(engram: &wire::Engram) -> Vec<Vec<u8>> {
     ids
 }
 
-fn normalized_relative(file: &str, tensor: &str, identity: PayloadId) -> Option<String> {
-    let valid = |relative: &str| {
-        schema::location_path(relative).is_ok()
-            && container::validate_relative_path(relative).is_ok()
-    };
-    let relative = container::normalized_payload_companion(file, tensor, identity);
-    if valid(&relative) {
-        return Some(relative);
-    }
-    let fallback = container::normalized_payload_companion(
-        "",
-        &format!("packed.{}", identity.to_hex()),
-        identity,
-    );
-    valid(&fallback).then_some(fallback)
-}
-
 struct AssembledSource {
     metadata: Metadata,
     core: wire::CoreBody,
@@ -1961,8 +1941,8 @@ pub fn assemble_deployments_with(
                 },
             );
         } else {
-            let preferred = normalized_relative(&location.file, &location.tensor, id)
-                .unwrap_or_else(|| format!("weights/assembled/{id}.safetensors"));
+            let preferred =
+                container::normalized_payload_companion(&location.file, &location.tensor, id);
             let candidate = CompanionCandidate {
                 priority: companion_path_priority(&preferred),
                 order: companion_order,
@@ -2008,8 +1988,8 @@ pub fn assemble_deployments_with(
             }
             return Ok(());
         };
-        let preferred = normalized_relative(&location.file, &location.tensor, id)
-            .unwrap_or_else(|| format!("weights/assembled/{id}.safetensors"));
+        let preferred =
+            container::normalized_payload_companion(&location.file, &location.tensor, id);
         let candidate = CompanionCandidate {
             priority: companion_path_priority(&preferred),
             order: companion_order,
