@@ -548,7 +548,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     """Hand captured handles and preparation metadata to the native exporter."""
     import flare_heliopause
     from .tensor_metadata import live_metadata
-    from .core_snapshot import _OPTIONS
+    from .core_snapshot import _OPTIONS, should_embed_gpu_kv_codec
     from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
     from .host_memory import release_unused
     from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
@@ -645,7 +645,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         and isinstance(model_contract.get("cache"), dict)
         and bool(model_contract["cache"].get("codec_layout"))
     )
-    if has_codec_layout:
+    if has_codec_layout and should_embed_gpu_kv_codec():
         from .kv_codec import (
             GPU_CODEC_MODULE_NAME,
             codec_sm_headroom_warning,

@@ -524,6 +524,138 @@ def test_cli_export_reserves_kv_codec_sms_only_for_paged_kv_recipes(monkeypatch,
     assert _run_with_page_tokens(0) is False
 
 
+def test_cli_export_no_gpu_kv_codec_skips_sm_reservation_and_cubin(monkeypatch, tmp_path):
+    from ignition.cli import export_option_arities, serve
+    from ignition.preparation import kv_codec, runtime_core
+    from ignition.preparation.core_snapshot import (
+        _OPTIONS,
+        export_options,
+        should_embed_gpu_kv_codec,
+        should_reserve_kv_codec_sms,
+    )
+
+    assert "--no-gpu-kv-codec" in export_option_arities()
+
+    captured = []
+    recipe = SimpleNamespace(
+        export_repository=None,
+        page_tokens=64,
+        parameters=SimpleNamespace(
+            max_concurrency_limit=64,
+            unified_export_entries=lambda *_a, **_kw: None,
+        ),
+    )
+    resolved_model = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=SimpleNamespace(alias="demo"),
+        model_id="demo",
+    )
+    cfg = SimpleNamespace(directory=lambda name: tmp_path / name)
+    monkeypatch.setattr(serve.Configuration, "load", staticmethod(lambda _p: cfg))
+    monkeypatch.setattr(serve, "_check_host_shape", lambda _a: None)
+    monkeypatch.setattr(serve, "resolve_model", lambda *_a, **_kw: resolved_model)
+    monkeypatch.setattr(serve, "_checkpoint_fabric", lambda _a: None)
+    monkeypatch.setattr(serve, "resolve_parameters", lambda *_a, **_kw: recipe.parameters)
+
+    def _fake_prepare(_args, **_kw):
+        opts = _OPTIONS.get()
+        captured.append((opts.reserve_kv_codec_sms, opts.embed_gpu_kv_codec, should_reserve_kv_codec_sms(), should_embed_gpu_kv_codec()))
+        return 0, SimpleNamespace(entry_path=tmp_path / "entry")
+
+    monkeypatch.setattr(serve, "_prepare", _fake_prepare)
+    args = SimpleNamespace(
+        config=None,
+        model="demo",
+        ranks=1,
+        tuning_gpus=None,
+        tp=None,
+        no_weights=False,
+        reuse_weights=False,
+        no_gpu_kv_codec=True,
+        export_destination=None,
+        lcm_atom_dir=None,
+        lcm_shards=None,
+        command="export",
+        max_concurrency=None,
+        gpus=None,
+        repo_id=None,
+        session_parent_pid=None,
+    )
+    assert serve.export(args) == 0
+    assert captured == [(False, False, False, False)]
+
+    import sys
+    import torch
+    from ignition.preparation import memory_inventory, provenance, tensor_metadata
+
+    compile_called = []
+    captured_requests = []
+    monkeypatch.setattr(
+        kv_codec,
+        "compile_gpu_codec_cubin",
+        lambda **_kw: compile_called.append(True) or (tmp_path / "unused.cubin"),
+    )
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **_kw: [])
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
+    monkeypatch.setattr(memory_inventory, "summarize_cuda_segments", lambda *_a, **_kw: {})
+    monkeypatch.setattr(memory_inventory, "collect_inventory", lambda *_a, **_kw: {})
+    monkeypatch.setattr(runtime_core, "_graphs", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        runtime_core.RuntimeCore,
+        "_capture",
+        lambda self, req, *_a, **_kw: captured_requests.append(req) or setattr(self, "external", {}),
+    )
+    fake_heliopause = SimpleNamespace(
+        current_context=lambda: (0x1000, 0),
+        export_synchronize=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setitem(sys.modules, "flare_heliopause", fake_heliopause)
+
+    storage = SimpleNamespace(
+        error=None,
+        has_unmapped_persistent=False,
+        dynamic_regions=(),
+        graph_pool=SimpleNamespace(id=(0, 1)),
+        device=0,
+        unused_ranges=lambda **_kw: [],
+        transports=(),
+        mappings={},
+        granularity=2 << 20,
+        peer_storage=None,
+        host_regions=(),
+        numeric_storage=None,
+        rank=0,
+        world=1,
+        local_ranks=1,
+        EXTERNAL_FLOOR=0,
+        integrated=True,
+    )
+    images = SimpleNamespace(allocations={}, native=None)
+    prepared = SimpleNamespace(
+        _consumed=False,
+        export_zero_ranges=(),
+        buffers={},
+        graphs={"prefill8192": SimpleNamespace(_flare_min_compute_sms=48)},
+        server_config={"model_contract": {"cache": {"codec_layout": {"revision": 1}}}},
+        export_manifest=lambda: {"graphs": []},
+        export_events={},
+        core_data=None,
+        persistent_workers=(),
+    )
+    with export_options(tmp_path, reserve_kv_codec_sms=False, embed_gpu_kv_codec=False):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            runtime_core.export_model(prepared, images, storage, tmp_path / "rank0_nogpu", options={})
+    assert compile_called == []
+    assert [str(item.message) for item in caught] == []
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert kv_codec.GPU_CODEC_MODULE_NAME not in req["modules"]
+    assert req["server"]["model_contract"]["cache"]["codec_layout"] == {"revision": 1}
+    assert "gpu_module" not in req["server"]["model_contract"]["cache"]["codec_layout"]
+
+
 def test_query_and_reserve_codec_sm_budget_live_gpu():
     import os
     import torch
@@ -551,3 +683,32 @@ def test_query_and_reserve_codec_sm_budget_live_gpu():
         assert active_codec_sm_budget(0) == budget
         assert get_active_sm_count(0) == min(baseline, budget.target_compute_sms)
     assert get_active_sm_count(0) == baseline
+
+
+def test_export_options_rejects_reserving_codec_sms_without_embedding_and_records_repro_arg(tmp_path):
+    from ignition.parameters import RecipeParameters
+    from ignition.preparation.core_snapshot import ExportOptions, export_options
+    from ignition.preparation.rebuild_manifest import reproduction_arguments
+
+    with pytest.raises(ValueError, match="cannot reserve KV codec SMs"):
+        ExportOptions(None, reserve_kv_codec_sms=True, embed_gpu_kv_codec=False)
+
+    with pytest.raises(ValueError, match="cannot reserve KV codec SMs"):
+        with export_options(tmp_path, reserve_kv_codec_sms=True, embed_gpu_kv_codec=False):
+            pass
+
+    params = RecipeParameters()
+    model = SimpleNamespace(directory=None)
+    plan = SimpleNamespace(
+        checkpoint=SimpleNamespace(repository="org/demo", revision="a" * 40),
+        parameters=params,
+        recipe=SimpleNamespace(parameters=params, page_tokens=64),
+        gpus=(),
+        world_size=1,
+    )
+    default_repro = reproduction_arguments(model, plan, prog="ignition")
+    assert "--no-gpu-kv-codec" not in default_repro
+
+    with export_options(tmp_path, reserve_kv_codec_sms=False, embed_gpu_kv_codec=False):
+        nogpu_repro = reproduction_arguments(model, plan, prog="ignition")
+    assert "--no-gpu-kv-codec" in nogpu_repro
