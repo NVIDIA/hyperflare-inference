@@ -28,6 +28,10 @@ use crate::{Error, ExecutionError, Result};
 /// Actionable CLI hint appended when GPU prefix-cache compression cannot form a Green Context partition.
 pub(super) const CPU_CODEC_HINT: &str = "; use --lossless-kv-compression cpu";
 
+/// Minimum SM count and co-scheduled alignment floor enforced for every Green Context partition
+/// (worker, GPU codec, and compute) in [`plan_sm_split`].
+pub(super) const MIN_GREEN_PARTITION_SMS: u32 = 2;
+
 /// Requested SM partition topology for [`GreenContextPartition::create`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PartitionRequest {
@@ -155,7 +159,9 @@ fn plan_sm_split(
     if total_sms == 0 {
         return Err(invalid("device reported zero streaming multiprocessors"));
     }
-    let coscheduled = device_sm.sm_coscheduled_alignment.max(2);
+    let coscheduled = device_sm
+        .sm_coscheduled_alignment
+        .max(MIN_GREEN_PARTITION_SMS);
     let min_partition = device_sm.min_sm_partition_size.max(coscheduled);
     let required_compute_coscheduled = if max_cluster_size > coscheduled {
         max_cluster_size

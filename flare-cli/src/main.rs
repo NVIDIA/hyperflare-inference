@@ -1985,6 +1985,9 @@ mod tests {
                 fixed_device_bytes: 54 * gib,
                 fixed_mapped_host_bytes: 0,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: Vec::new(),
                 kv_planes: vec![KvPlaneBounds {
                     name: "kv".into(),
