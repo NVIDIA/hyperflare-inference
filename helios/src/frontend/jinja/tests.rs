@@ -896,6 +896,61 @@ fn prepared_context(marker: &str, serialized: bool) -> Json {
         "bos_token":"<s>","eos_token":"</s>","add_generation_prompt":true,"preserve_thinking":true})
 }
 
+/// A fork closes the pending tool call and opens its assignment with a user message, so every
+/// prepared template must keep the reasoning its parent's prompt already holds.
+#[test]
+fn retained_reasoning_options_keep_the_prompt_a_fork_extends() {
+    let call = |plan: &str| {
+        json!({"role":"assistant","content":"","reasoning_content":plan,"tool_calls":[
+            {"id":"call","type":"function","function":{"name":"scout","arguments":{"question":"where"}}}]})
+    };
+    let result = json!({"role":"tool","tool_call_id":"call","name":"scout","content":"active"});
+    let tools = json!([{"type":"function","function":{"name":"scout","description":"Search",
+        "parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}}]);
+    let first_round = vec![
+        json!({"role":"system","content":"Be precise."}),
+        json!({"role":"user","content":"Fix the bug"}),
+    ];
+    let mut second_round = first_round.clone();
+    second_round.extend([call("First plan"), result.clone()]);
+
+    let mut dropped_by_default = Vec::new();
+    for (recipe, name, _) in PREPARED_TEMPLATES {
+        let template =
+            CompiledTemplate::compile(&crate::template_fixtures::template(recipe, name)).unwrap();
+        let render = |messages: &[Json], retain: bool| {
+            let mut context = json!({"messages":messages,"tools":tools,"documents":null,
+                "bos_token":"<s>","eos_token":"</s>","add_generation_prompt":true,"enable_thinking":true});
+            if retain {
+                for (option, value) in crate::frontend::RETAINED_REASONING_OPTIONS {
+                    context[option] = value.into();
+                }
+            }
+            template
+                .render(context.as_object().unwrap(), &[])
+                .unwrap()
+                .text
+        };
+        for parent in [&first_round, &second_round] {
+            let mut fork = parent.clone();
+            fork.extend([
+                call("Next plan"),
+                result.clone(),
+                json!({"role":"user","content":"Your assignment"}),
+            ]);
+            assert!(
+                render(&fork, true).starts_with(&render(parent, true)),
+                "{recipe}/{name}: a fork rewrites its parent's prompt"
+            );
+            if !render(&fork, false).starts_with(&render(parent, false)) {
+                dropped_by_default.push(recipe);
+            }
+        }
+    }
+    // Without a template that drops reasoning by default, the assertion above proves nothing.
+    assert!(!dropped_by_default.is_empty());
+}
+
 #[test]
 fn string_format_supports_positional_keyword_escapes_and_provenance() {
     let context = json!({"tag": ":opensource", "user": "alice", "n": 42});
