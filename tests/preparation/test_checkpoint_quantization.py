@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Indexed checkpoint total_size bounds and ModelOpt quantization declarations."""
+"""Indexed checkpoint total_size bounds and ModelOpt/native HF MXFP8 quantization declarations."""
 
 import json
 import struct
@@ -10,7 +10,14 @@ import struct
 import pytest
 
 from ignition.preparation.checkpoint import CheckpointError, inspect_indexed_checkpoint
-from ignition.preparation.quantization import projection_group_format, quantized_layers
+from ignition.preparation.quantization import (
+    MXFP8QuantizedLayers,
+    expert_format,
+    linear_format,
+    projection_group_format,
+    quantized_layers,
+    weight_scale_name,
+)
 
 
 def _write_indexed(directory, total_size):
@@ -312,3 +319,226 @@ def test_projection_group_format_allows_uniform_tensor_fp8_and_rejects_mixed():
         projection_group_format(layers, ("q", "nv"))
     with pytest.raises(ValueError, match="nonempty"):
         projection_group_format(layers, ())
+
+
+def _glm54_mxfp8_config(**overrides):
+    """Representative excerpt of quantization_config from zai-org/GLM-5.4@e123c583."""
+    quant = {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "mxfp8",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.layers.0.input_layernorm",
+            "model.language_model.layers.0.post_attention_layernorm",
+            "model.language_model.layers.0.self_attn.indexer.k_norm",
+            "model.language_model.layers.0.self_attn.indexer.k_norm.bias",
+            "model.language_model.layers.0.self_attn.indexer.weights_proj",
+            "model.language_model.layers.0.self_attn.kv_a_layernorm",
+            "model.language_model.layers.3.mlp.gate",
+            "model.language_model.layers.78.eh_proj",
+            "model.language_model.loop_damp_gates.0",
+            "model.visual",
+            "visual",
+        ],
+    } | overrides
+    return {"quantization_config": quant}
+
+
+def _minimax_m3_mxfp8_config(**overrides):
+    """Representative excerpt of quantization_config from MiniMaxAI/MiniMax-M3-MXFP8."""
+    quant = {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "ignored_layers": [
+            "lm_head",
+            "model.embed_tokens",
+            "vision_tower",
+            "multi_modal_projector",
+            "patch_merge_mlp",
+            "language_model.model.layers.10.block_sparse_moe.gate",
+            "language_model.model.layers.11.block_sparse_moe.gate",
+        ],
+    } | overrides
+    return {"quantization_config": quant}
+
+
+def test_quantized_layers_accepts_official_hf_mxfp8_checkpoints():
+    # Official zai-org/GLM-5.4 payload: explicit fmt/scale_fmt + modules_to_not_convert.
+    glm = quantized_layers(_glm54_mxfp8_config())
+    assert isinstance(glm, MXFP8QuantizedLayers)
+    assert bool(glm) is True
+    assert weight_scale_name(glm) == "weight_scale_inv"
+    assert weight_scale_name({"q": {"quant_algo": "MXFP8", "group_size": 32}}) == "weight_scale"
+    assert weight_scale_name({}) == "weight_scale"
+
+    glm_quantized = (
+        "model.language_model.layers.0.self_attn.q_a_proj",
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa",
+        "model.language_model.layers.0.self_attn.kv_b_proj",
+        "model.language_model.layers.0.self_attn.indexer.wk",
+        "model.language_model.layers.0.self_attn.indexer.wq_b",
+        "model.language_model.layers.3.mlp.gate_proj",
+        "model.language_model.layers.3.mlp.experts.0.down_proj",
+    )
+    for prefix in glm_quantized:
+        assert prefix in glm
+        assert glm[prefix] == {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
+        assert linear_format(glm, prefix) == "mxfp8"
+
+    assert projection_group_format(
+        glm,
+        (
+            "model.language_model.layers.0.self_attn.q_a_proj",
+            "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa",
+        ),
+    ) == "mxfp8"
+    assert expert_format(glm, "model.language_model.layers.3.mlp.experts.0.gate_proj") == ("mxfp8", "a8")
+
+    # Exact names and dotted-parent prefixes (e.g. model.visual -> model.visual.blocks.0.attn.qkv) are excluded,
+    # while sibling names sharing a string prefix without a dot boundary (gate vs gate_proj) remain quantized.
+    glm_excluded = (
+        "lm_head",
+        "model.language_model.embed_tokens",
+        "model.language_model.layers.0.input_layernorm",
+        "model.language_model.layers.0.self_attn.indexer.weights_proj",
+        "model.language_model.layers.3.mlp.gate",
+        "model.language_model.layers.3.mlp.gate.e_score_correction_bias",
+        "model.language_model.layers.78.eh_proj",
+        "model.language_model.loop_damp_gates.0",
+        "model.visual",
+        "model.visual.blocks.0.attn.qkv",
+    )
+    for prefix in glm_excluded:
+        assert prefix not in glm
+        assert glm.get(prefix) is None
+        with pytest.raises(ValueError, match="missing quantized_layers declaration"):
+            linear_format(glm, prefix)
+
+    # Official MiniMaxAI/MiniMax-M3-MXFP8 payload: omitted fmt/scale_fmt + ignored_layers.
+    minimax = quantized_layers(_minimax_m3_mxfp8_config())
+    assert isinstance(minimax, MXFP8QuantizedLayers)
+    assert weight_scale_name(minimax) == "weight_scale_inv"
+    for prefix in (
+        "language_model.model.layers.10.self_attn.q_proj",
+        "language_model.model.layers.10.block_sparse_moe.experts.0.w1",
+    ):
+        assert prefix in minimax
+        assert linear_format(minimax, prefix) == "mxfp8"
+    assert expert_format(minimax, "language_model.model.layers.10.block_sparse_moe.experts.0.w2") == ("mxfp8", "a8")
+    for prefix in (
+        "lm_head",
+        "model.embed_tokens",
+        "vision_tower",
+        "vision_tower.blocks.0.attn",
+        "multi_modal_projector.linear_1",
+        "patch_merge_mlp.fc1",
+        "language_model.model.layers.10.block_sparse_moe.gate",
+    ):
+        assert prefix not in minimax
+        assert minimax.get(prefix) is None
+
+    # Empty and non-string keys are never quantized; is_excluded handles them safely;
+    # MXFP8QuantizedLayers does not advertise Mapping (no fixed length or enumeration).
+    from collections import ChainMap, UserDict
+    from collections.abc import Mapping
+
+    assert not isinstance(glm, Mapping)
+    assert "" not in glm
+    assert None not in glm
+    assert glm.get("") is None
+    assert glm.get(None, "fallback") == "fallback"
+    assert glm.get("model.language_model.layers.0.self_attn.q_a_proj") == {
+        "quant_algo": "MXFP8",
+        "group_size": 32,
+        "weight_block_size": [1, 32],
+    }
+    assert glm.is_excluded("") is False
+    assert glm.is_excluded(None) is False
+    assert (UserDict() == glm) is False
+    assert (ChainMap() == glm) is False
+    with pytest.raises(TypeError):
+        len(glm)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        iter(glm)  # type: ignore[arg-type]
+
+    # Omitted or None exclusion list accepts every nonempty prefix.
+    for omitted in ({}, {"modules_to_not_convert": None}, {"ignored_layers": None}):
+        cfg = _glm54_mxfp8_config()
+        del cfg["quantization_config"]["modules_to_not_convert"]
+        cfg["quantization_config"].update(omitted)
+        all_layers = quantized_layers(cfg)
+        assert "lm_head" in all_layers
+        assert linear_format(all_layers, "lm_head") == "mxfp8"
+
+
+def test_mxfp8_quantized_layers_immutability_equality_and_direct_construction():
+    a = MXFP8QuantizedLayers(["lm_head", "model.visual"])
+    b = MXFP8QuantizedLayers(["model.visual", "lm_head", "lm_head"])
+    c = MXFP8QuantizedLayers(["lm_head"])
+    assert a == b
+    assert len(a.modules_to_not_convert) == len(b.modules_to_not_convert) == 2
+    assert repr(a) == repr(b)
+    assert b.modules_to_not_convert == ("model.visual", "lm_head")
+    assert a != c
+    assert a.__eq__({"lm_head": {}}) is NotImplemented
+
+    class ReflectEqual:
+        def __eq__(self, other):
+            return isinstance(other, MXFP8QuantizedLayers)
+
+    assert a == ReflectEqual()
+
+    # Read-only property and __slots__ prevent mutating exclusions out of sync with _exact.
+    assert a.modules_to_not_convert == ("lm_head", "model.visual")
+    with pytest.raises(AttributeError):
+        a.modules_to_not_convert = ()  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        a.extra = 1  # type: ignore[attr-defined]
+
+    # Non-list/tuple containers (strings, bytes, sets, non-iterables) are rejected directly.
+    for bad_container in ("lm_head", b"lm_head", 123, {"lm_head"}):
+        with pytest.raises(ValueError, match="must be a list or tuple"):
+            MXFP8QuantizedLayers(bad_container)
+
+
+@pytest.mark.parametrize(
+    "override, match",
+    [
+        ({"kv_cache_quant_algo": "FP8"}, "unquantized KV"),
+        ({"kv_cache_scheme": "fp8"}, "unquantized KV"),
+        ({"fmt": "e5m2"}, "unsupported mxfp8 fmt"),
+        ({"scale_fmt": "e4m3"}, "unsupported mxfp8 scale_fmt"),
+        ({"weight_block_size": [128, 128]}, "unsupported mxfp8 weight_block_size"),
+        ({"weight_block_size": [1, 16]}, "unsupported mxfp8 weight_block_size"),
+        ({"weight_block_size": [True, 32]}, "unsupported mxfp8 weight_block_size"),
+        ({"weight_block_size": (1, 32)}, "unsupported mxfp8 weight_block_size"),
+        ({"activation_scheme": "static"}, "unsupported mxfp8 activation_scheme"),
+        ({"activation_scheme": None}, "unsupported mxfp8 activation_scheme"),
+        ({"group_size": 16}, "unsupported mxfp8 group_size"),
+        ({"group_size": True}, "unsupported mxfp8 group_size"),
+        ({"quant_algo": "NVFP4"}, "unsupported mxfp8 quant_algo"),
+        ({"weight_scale_encoding": "csf"}, "unsupported mxfp8 weight_scale_encoding"),
+        ({"modules_to_not_convert": "lm_head"}, "must be a list"),
+        ({"modules_to_not_convert": [""]}, "nonempty string"),
+        ({"modules_to_not_convert": [123]}, "nonempty string"),
+        ({"modules_to_not_convert": [".lm_head"]}, "empty dot segments"),
+        ({"modules_to_not_convert": ["model.visual."]}, "empty dot segments"),
+        ({"modules_to_not_convert": ["a..b"]}, "empty dot segments"),
+        ({"ignored_layers": ["lm_head"]}, "both modules_to_not_convert and ignored_layers"),
+    ],
+)
+def test_quantized_layers_rejects_invalid_mxfp8_config(override, match):
+    with pytest.raises(ValueError, match=match):
+        quantized_layers(_glm54_mxfp8_config(**override))
+
+
+def test_quantized_layers_rejects_invalid_ignored_layers():
+    with pytest.raises(ValueError, match="must be a list"):
+        quantized_layers(_minimax_m3_mxfp8_config(ignored_layers="lm_head"))
+    with pytest.raises(ValueError, match="nonempty string"):
+        quantized_layers(_minimax_m3_mxfp8_config(ignored_layers=[""]))
