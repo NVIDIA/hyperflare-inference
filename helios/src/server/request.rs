@@ -583,6 +583,28 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
+    // Empty `ToolChoice::Allowed` keeps declared tools at token 0 for prefix reuse while
+    // forbidding calls. Without a structured answer constraint, attach a no-tool wire grammar so
+    // the model cannot emit raw tool markup that output parsing would pass through as text.
+    let forbid_calls = matches!(
+        &request.tool_choice,
+        ToolChoice::Allowed { tools, required: false } if tools.is_empty()
+    ) && !request.tools.is_empty();
+    let constrain_no_tools = forbid_calls
+        && opts.constraint.is_none()
+        && !count_only
+        && !opts.compaction
+        && raw.is_none()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax.as_ref().is_some_and(|syntax| {
+            crate::grammar::strict::compiles_no_tool_choice(
+                syntax.0,
+                envelope.as_ref(),
+                dsml_token.as_ref(),
+            )
+        });
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
@@ -608,6 +630,8 @@ fn prepare_inference_inner(
                 output.as_mut().map(|o| &mut o.content)
             },
         )?)
+    } else if constrain_no_tools {
+        Some(compiler.compile_no_tools(envelope.as_ref(), tool_syntax, dsml_token)?)
     } else {
         match &opts.constraint {
             Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(

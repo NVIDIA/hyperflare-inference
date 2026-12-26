@@ -5052,6 +5052,278 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
+    fn empty_allowed_tools_compiles_no_tool_grammar_and_preserves_prefix_and_opt_outs() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let eos = config.eos_token_ids[0];
+        let accepts = |grammar: &crate::grammar::RequestGrammar, text: &str| {
+            let mut grammar = grammar.clone();
+            frontend
+                .encode(text, false)
+                .unwrap()
+                .into_iter()
+                .chain([eos])
+                .all(|id| grammar.advance(id).is_ok())
+        };
+        let auto_decoded = decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+        let auto_prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &auto_decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+
+        for strict in [false, true] {
+            let mut decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), strict), false).unwrap();
+            decoded.request.tool_choice = ToolChoice::Allowed {
+                tools: Vec::new(),
+                required: false,
+            };
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.rendered_prompt, auto_prepared.rendered_prompt,
+                "empty ToolChoice::Allowed must preserve rendered prompt prefix (strict={strict})"
+            );
+            assert_eq!(prepared.prompt.tokens, auto_prepared.prompt.tokens);
+            assert!(prepared.output.as_ref().unwrap().content.tools.is_empty());
+            let grammar = prepared
+                .prompt
+                .grammar
+                .as_ref()
+                .expect("empty ToolChoice::Allowed must compile a no-tool wire grammar");
+            assert!(accepts(grammar, "Plain synthesis without tools."));
+            assert!(accepts(grammar, "[THINK]Plan[/THINK]\nFinal answer."));
+            assert!(!accepts(
+                grammar,
+                r#"[TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}"#
+            ));
+            assert!(!accepts(
+                grammar,
+                r#"[THINK]Plan[/THINK][TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}"#
+            ));
+
+            // count_only skips throwaway grammar compilation.
+            let counted = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                true,
+            )
+            .unwrap();
+            assert!(counted.prompt.grammar.is_none());
+        }
+
+        // Standard servability opt-outs skip the no-tool grammar.
+        for case in 0..3 {
+            let mut decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+            decoded.request.tool_choice = ToolChoice::Allowed {
+                tools: Vec::new(),
+                required: false,
+            };
+            match case {
+                0 => decoded.request.options.token_stops.push(vec![eos]),
+                1 => decoded.request.options.ignore_eos = true,
+                _ => {
+                    decoded
+                        .request
+                        .options
+                        .template
+                        .insert("continue_final_message".into(), json!(true));
+                }
+            }
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert!(prepared.prompt.grammar.is_none());
+        }
+
+        // ToolChoice::None retains its prompt-stripping, no-grammar contract.
+        let none_decoded =
+            decode(Protocol::Chat, weather_request(json!("none"), false), false).unwrap();
+        let none_prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &none_decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_ne!(none_prepared.rendered_prompt, auto_prepared.rendered_prompt);
+        assert!(none_prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
+    fn empty_allowed_tools_qwen_and_glm_block_tool_call_inside_open_reasoning() {
+        use crate::model::contract::{
+            ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind,
+        };
+        use crate::output::tagged::OutputStart;
+
+        const TEMPLATE: &str = concat!(
+            "{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}",
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% mark %}{% endfor %}",
+            "<assistant><think>\n"
+        );
+        let (frontend, _base_compiler, base_config) =
+            renderer(PromptEncoder::Jinja, Some(TEMPLATE), TemplateEncoding::Text);
+        let eos = base_config.eos_token_ids[0];
+        let think_open = frontend.tokenizer().token_to_id("<think>").unwrap();
+        let think_close = frontend.tokenizer().token_to_id("</think>").unwrap();
+        let delimiters = vec![
+            (think_open, "<think>".to_owned()),
+            (think_close, "</think>".to_owned()),
+        ];
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            base_config.contract.vocabulary,
+            &base_config.eos_token_ids,
+            &delimiters,
+        )
+        .unwrap();
+        let accepts = |grammar: &crate::grammar::RequestGrammar, text: &str| {
+            let mut grammar = grammar.clone();
+            frontend
+                .encode(text, false)
+                .unwrap()
+                .into_iter()
+                .chain([eos])
+                .all(|id| grammar.advance(id).is_ok())
+        };
+
+        for (kind, in_reasoning_call, post_reasoning_call) in [
+            (
+                ToolParserKind::QwenCoder,
+                "plan<tool_call><function=get_weather></function></tool_call></think>Final answer.",
+                "plan</think><tool_call><function=get_weather><parameter=city>Tokyo</parameter></function></tool_call>",
+            ),
+            (
+                ToolParserKind::GlmArgumentTags,
+                "plan<tool_call>get_weather</tool_call></think>Final answer.",
+                "plan</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>",
+            ),
+        ] {
+            let mut config = base_config.clone();
+            config.contract.frontend.assistant_marker = "<assistant>".into();
+            config.contract.frontend.tools = Some(ToolParser {
+                kind,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            config.contract.frontend.reasoning = Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<think>".into(),
+                close: "</think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["<tool_call>".into()],
+            });
+
+            let mut auto_decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+            auto_decoded
+                .request
+                .options
+                .template
+                .insert("add_generation_prompt".into(), json!(true));
+            let auto_prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &auto_decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+
+            let mut decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+            decoded
+                .request
+                .options
+                .template
+                .insert("add_generation_prompt".into(), json!(true));
+            decoded.request.tool_choice = ToolChoice::Allowed {
+                tools: Vec::new(),
+                required: false,
+            };
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(prepared.rendered_prompt, auto_prepared.rendered_prompt);
+            assert_eq!(prepared.prompt.tokens, auto_prepared.prompt.tokens);
+            let output = prepared.output.as_ref().unwrap();
+            assert_eq!(output.content.start, OutputStart::Reasoning);
+            assert!(output.content.tools.is_empty());
+            let envelope = crate::output::OutputPipeline::grammar_envelope(output).unwrap();
+            assert!(envelope.tool.is_none());
+            assert!(
+                envelope.tool_ends_reasoning,
+                "empty ToolChoice::Allowed must preserve tool_ends_reasoning for {kind:?}"
+            );
+
+            let grammar = prepared
+                .prompt
+                .grammar
+                .as_ref()
+                .expect("empty ToolChoice::Allowed must compile a no-tool wire grammar");
+            assert!(
+                accepts(grammar, "plan</think>Final answer."),
+                "{kind:?} no-tool grammar must accept normal reasoning + answer"
+            );
+            assert!(
+                accepts(grammar, "plan</think>Mentioning <tool_call> in prose works."),
+                "{kind:?} no-tool grammar must allow non-call <tool_call> prose mentions"
+            );
+            assert!(
+                !accepts(grammar, in_reasoning_call),
+                "{kind:?} no-tool grammar must block <tool_call> inside open reasoning before </think>"
+            );
+            assert!(
+                !accepts(grammar, post_reasoning_call),
+                "{kind:?} no-tool grammar must block tool calls after </think>"
+            );
+        }
+    }
+
+    #[test]
     fn large_free_delimited_catalog_and_answer_schema_compile_for_required_choice() {
         let (frontend, compiler, config) = delimited_args_renderer();
         let eos = config.eos_token_ids[0];
