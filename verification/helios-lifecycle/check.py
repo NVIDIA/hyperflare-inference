@@ -1923,10 +1923,8 @@ def main():
                      "                }",
                      "released snapshot-aliased page must return directly to free_pages"),
                     ("reserved aliased page retained in free_pages",
-                     "                self.remove_free_page(PageId(page));\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
-                     "                let _ = page;\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                self.remove_free_page(PageId(page));\n",
+                     "",
                      "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
