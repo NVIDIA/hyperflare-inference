@@ -2218,7 +2218,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     for (name, help, value) in [
         (
             "http_inflight_requests",
-            "Reserved HTTP admission slots; a batch holds one slot per generation.",
+            "Reserved HTTP admission slots held from ingress until the response delivery stream finishes or drops (a batch holds one slot per generation); may remain non-zero briefly after flare_active_requests drops to zero.",
             state.ingress_capacity - state.ingress_slots.available_permits(),
         ),
         (

@@ -5,7 +5,7 @@
  */
 
 use super::contract::*;
-use super::testing::manifest;
+use super::testing::{manifest, mixed_manifest};
 use super::*;
 use crate::{
     cache::Fence,
@@ -1419,83 +1419,6 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                 .is_err()
         );
     }
-}
-
-fn mixed_manifest(config: &mut ModelConfig, width: usize) -> crate::execution::ExecutionManifest {
-    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
-    let mut manifest = manifest(config);
-    let address = manifest
-        .buffers
-        .iter()
-        .map(|b| b.address + b.nbytes)
-        .max()
-        .unwrap()
-        .next_multiple_of(8);
-    manifest.buffers.push(BufferDescriptor {
-        name: "prefill_row".into(),
-        address,
-        nbytes: 4,
-        dtype: Dtype::Int32,
-        shape: vec![1],
-        strides: vec![1],
-    });
-    let mut bindings = manifest
-        .graphs
-        .iter()
-        .find(|g| g.kind == GraphKind::Prefill)
-        .unwrap()
-        .input_bindings
-        .clone();
-    bindings.push(InputBinding {
-        buffer_name: "prefill_row".into(),
-        host_offset: manifest.input_frame_bytes,
-        nbytes: 4,
-    });
-    manifest.input_frame_bytes += 8;
-    let prefill = config
-        .contract
-        .graphs
-        .iter()
-        .find(|g| g.kind == GraphOperation::Prefill)
-        .unwrap()
-        .clone();
-    let decode = config
-        .contract
-        .graphs
-        .iter()
-        .find(|g| g.kind == GraphOperation::Decode)
-        .unwrap()
-        .clone();
-    for capacity in [64, 128] {
-        let name = format!("mixed-{capacity}");
-        let mut semantics = prefill.clone();
-        semantics.graph = name.clone();
-        semantics.kind = GraphOperation::Mixed;
-        semantics.pending_token = decode.pending_token.clone();
-        semantics.inputs.push(testing::binding(
-            "prefill_row",
-            ValueSource::PrefillRow,
-            InputIndexing::Scalar,
-            0,
-            -1,
-        ));
-        config.contract.graphs.push(semantics);
-        manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0,
-            packed_token_capacity: 0,
-            output_bindings: vec![],
-            grammar_delivery: false,
-            name,
-            kind: GraphKind::Mixed,
-            sampling_mode: SamplingMode::General,
-            handle: manifest.graphs.len() + 1,
-            batch_capacity: 2,
-            token_capacity: width,
-            prefill_capacity: capacity,
-            estimated_duration_ns: if capacity == 64 { 1 } else { 10_000_000 },
-            input_bindings: bindings.clone(),
-        });
-    }
-    manifest
 }
 
 #[test]

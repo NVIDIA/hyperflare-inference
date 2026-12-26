@@ -4208,9 +4208,10 @@ fn pinned_checkpoints_survive_eviction_pressure_until_unpinned() {
     scheduler.cancel(admitted).unwrap();
     // A checkpoint retired before its publication is taken is omitted.
     assert!(scheduler.take_publications().is_empty());
-    scheduler.record_host_lookup();
-    scheduler.record_host_lookup();
+    scheduler.record_host_lookup_tokens(64);
+    scheduler.record_host_lookup_tokens(129);
     assert_eq!(scheduler.stats().host_lookups, 2);
+    assert_eq!(scheduler.stats().host_lookup_tokens, 193);
 }
 
 fn prefill_to_publication_boundary(tokens: usize, boundary: usize) -> (RequestScheduler, RequestHandle) {
