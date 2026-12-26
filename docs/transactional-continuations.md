@@ -52,7 +52,11 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `failed_precondition`). `TOOL_CHOICE_ALLOWED` restricts callable tools solely
   in the grammar and output validator without modifying rendered `tools`,
   `tool_choice`, or message 0 (`system`), even when paired with an
-  `AnswerConstraint`. Setting `StartTurn.require_exact_prefix = true` verifies
+  `AnswerConstraint`; passing an empty `allowed_tools` list with
+  `require_tool_call = false` and no `AnswerConstraint` compiles a no-tool wire
+  grammar on supported tool syntaxes (`DelimitedArgsJson`, `Dsml`, `QwenCoder`,
+  `GlmArgumentTags`; `TmlJson` enforces it via `TmlFrameGuard`) unless opted
+  out by custom token stops, `ignore_eos`, or `continue_final_message`. Setting `StartTurn.require_exact_prefix = true` verifies
   token-for-token before admission that the rendered prompt starts with the
   parent continuation's exact token prefix and fails closed with
   `failed_precondition` on any divergence, while `TurnStarted` reports both
