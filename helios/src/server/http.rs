@@ -728,7 +728,14 @@ pub(super) async fn start_generation(
         }
     };
     let mut pending_clamps = if !decoded.stream {
-        if let Err(e) = runtime::await_admission(&mut generation).await {
+        if let Err((failed_index, e)) = runtime::await_admission(&mut generation).await {
+            for (index, generation) in generation.iter().enumerate() {
+                if index == failed_index {
+                    generation.fail_output();
+                } else {
+                    generation.cancel();
+                }
+            }
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
             }
@@ -797,11 +804,16 @@ pub(super) async fn start_generation(
         let _ingress = ingress;
         let _extra = extra;
         let mut captured_prefix = captured_prefix;
+        let eos_ids: &[u32] = if decoded.request.options.ignore_eos {
+            &[]
+        } else {
+            &state.runtime.config().eos_token_ids
+        };
         let mut decoders: Vec<_> = configs
             .into_iter()
             .map(|config| {
                 let mut decoder = output::Decoder::<crate::output::OutputPipeline>::new(
-                    &state.frontend, &state.runtime.config().eos_token_ids, config);
+                    &state.frontend, eos_ids, config);
                 if decoded.request.options.logprobs.is_some() { decoder.track_logprobs(&state.frontend, protocol == Protocol::Responses); }
                 decoder
             })

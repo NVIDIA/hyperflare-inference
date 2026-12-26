@@ -81,6 +81,18 @@ impl RecipientOutput {
         matches!(self.state, State::Reasoning)
     }
 
+    pub fn output_phase(&self) -> super::OutputPhase {
+        if !self.pending_controls.is_empty() || !self.pending_text.is_empty() {
+            return super::OutputPhase::Unknown;
+        }
+        match self.state {
+            State::Reasoning if self.buffer.is_empty() => super::OutputPhase::Thinking,
+            State::Content if self.buffer.is_empty() => super::OutputPhase::Writing,
+            State::Tool => super::OutputPhase::ToolUse,
+            _ => super::OutputPhase::Unknown,
+        }
+    }
+
     pub fn content_spans(&self) -> Vec<Option<std::ops::Range<usize>>> {
         self.spans.clone()
     }
@@ -854,5 +866,17 @@ mod tests {
                 "expected error for recipient={recipient} invoke={invoke}"
             );
         }
+    }
+
+    #[test]
+    fn pending_recipient_input_is_unknown() {
+        let mut parser = parser_with_start(OutputStart::Content);
+        parser.pending_text.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        parser.pending_text.clear();
+        parser.buffer.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        parser.buffer.clear();
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Writing);
     }
 }

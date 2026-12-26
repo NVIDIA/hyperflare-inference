@@ -378,7 +378,7 @@ fn render_pane(
     match effective_pane {
         Pane::Overview => render_overview(frame, history, worker, metrics, rows[2]),
         Pane::Scheduler => {
-            scheduler.render(frame, rows[2], history.snapshot, &metrics.scheduler_trace)
+            scheduler.render(frame, rows[2], history.snapshot.clone(), &metrics.scheduler_trace)
         }
         Pane::Worker => worker.render_full(frame, rows[2]),
     }
@@ -416,7 +416,7 @@ impl History {
     pub fn new(start: Instant, snapshot: Snapshot) -> Self {
         Self {
             start,
-            previous: VecDeque::from([(start, snapshot)]),
+            previous: VecDeque::from([(start, snapshot.clone())]),
             points: VecDeque::new(),
             snapshot,
             rates: Rates::default(),
@@ -433,7 +433,7 @@ impl History {
             self.previous.pop_front();
         }
         // After a polling gap, this sample is its own baseline.
-        self.previous.push_back((now, snapshot));
+        self.previous.push_back((now, snapshot.clone()));
         let (then, before) = &self.previous[0];
         let elapsed = now.duration_since(*then).as_secs_f64();
         let per_second = |after: u64, before: u64| {
@@ -478,7 +478,7 @@ impl History {
 
     /// Most recently sampled snapshot.
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot
+        self.snapshot.clone()
     }
 
     /// Rates at the most recent sample.
@@ -534,7 +534,7 @@ pub fn kv_cache_lines(s: Snapshot) -> [Line<'static>; 1] {
 }
 
 fn render_header(frame: &mut Frame, title: &str, history: &History, area: Rect) {
-    let s = history.snapshot;
+    let s = &history.snapshot;
     let age = history.points.back().map_or(0, |(t, _)| *t as u64);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -575,13 +575,13 @@ fn render_overview(
         Block::default().style(Style::default().bg(BACKGROUND).fg(TEXT)),
         area,
     );
-    let s = history.snapshot;
+    let s = &history.snapshot;
     let r = history.rates;
     let acceptance = r
         .acceptance
         .map_or_else(|| "—".into(), |v| format!("{v:.2}"));
     let depth = r.depth.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-    let [kv_tokens] = kv_cache_lines(s);
+    let [kv_tokens] = kv_cache_lines(history.snapshot.clone());
     if area.width < 64 || area.height < 22 {
         let mut lines = vec![
             Line::from(format!(" Prefill      {} tok/s", rate(r.prefill))),
@@ -589,7 +589,10 @@ fn render_overview(
             Line::from(format!(" Verify       {} steps/s", rate(r.verify))),
             Line::from(format!(" Acceptance   {acceptance} drafts/round")),
             Line::from(format!(" Verify depth {depth} drafts/step")),
-            Line::from(format!(" Weights      {}", weight_bandwidth(s, r))),
+            Line::from(format!(
+                " Weights      {}",
+                weight_bandwidth(history.snapshot.clone(), r)
+            )),
             Line::from(format!(" Active {}  Queued {}", s.active, s.pending)),
             kv_tokens,
         ];
@@ -966,14 +969,14 @@ mod tests {
             draft_rounds: 3,
             ..Default::default()
         };
-        history.sample(start + Duration::from_secs(2), last);
+        history.sample(start + Duration::from_secs(2), last.clone());
         assert_eq!(history.rates.prefill, 150.0);
         assert_eq!(history.rates.generated, 5.0);
         assert_eq!(history.rates.depth, Some(2.0));
         assert_eq!(history.rates.verify, 1.0);
         assert_eq!(history.rates.acceptance, Some(7.0 / 3.0));
         for tick in 3..=130 {
-            history.sample(start + Duration::from_secs(tick), last);
+            history.sample(start + Duration::from_secs(tick), last.clone());
         }
         assert_eq!(history.rates.generated, 0.0);
         assert_eq!(history.rates.acceptance, None);
@@ -1007,7 +1010,7 @@ mod tests {
             decode_weight_bytes: 1000,
             ..Default::default()
         };
-        history.sample(resumed, burst);
+        history.sample(resumed, burst.clone());
         let baseline = history.rates();
 
         // One round after polling resumes accepts one of two drafts.
@@ -1020,7 +1023,7 @@ mod tests {
             draft_rounds: 2,
             ..burst
         };
-        history.sample(resumed + Duration::from_secs(1), next);
+        history.sample(resumed + Duration::from_secs(1), next.clone());
         let rates = history.rates();
         assert_eq!(rates.generated, 2.0);
         assert_eq!(rates.prefill, 0.0);
@@ -1031,9 +1034,9 @@ mod tests {
         assert_eq!(baseline.generated, 0.0);
         assert_eq!(baseline.acceptance, None);
 
-        history.sample(resumed + Duration::from_secs(2), next);
+        history.sample(resumed + Duration::from_secs(2), next.clone());
         assert_eq!(history.rates().generated, 1.0);
-        history.sample(resumed + Duration::from_millis(2500), next);
+        history.sample(resumed + Duration::from_millis(2500), next.clone());
         assert_eq!(history.rates().generated, 0.0);
         assert_eq!(history.rates().depth, None);
         assert_eq!(history.rates().acceptance, None);
@@ -1049,8 +1052,8 @@ mod tests {
             ..Default::default()
         });
         let cache = metrics.snapshot(false);
-        let mut history = History::new(start, cache);
-        history.sample(start, cache);
+        let mut history = History::new(start, cache.clone());
+        history.sample(start, cache.clone());
         for tick in 1..=120 {
             history.sample(
                 start + Duration::from_secs(tick),
@@ -1063,7 +1066,7 @@ mod tests {
                     verification_rounds: tick * 6,
                     accepted_drafts: tick * 7,
                     draft_rounds: tick * 3,
-                    ..cache
+                    ..cache.clone()
                 },
             );
         }

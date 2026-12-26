@@ -206,6 +206,14 @@ impl Decoder<'_, crate::output::OutputPipeline> {
             .as_ref()
             .is_some_and(|parser| parser.reasoning_open())
     }
+
+    pub fn output_phase(&self) -> crate::output::OutputPhase {
+        self.parser
+            .as_ref()
+            .map_or(crate::output::OutputPhase::Unknown, |parser| {
+                parser.output_phase()
+            })
+    }
 }
 
 impl<'a, P: ModelOutput> Decoder<'a, P> {
@@ -294,7 +302,7 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
                 crate::output::Piece::Logprob(entry) => self.entries([entry]),
                 crate::output::Piece::Token(token) => {
                     let parsed = self.parse(Input::Token(token))?;
-                    self.attribute(1, &parsed);
+                    self.attribute(u32::from(!self.eos.contains(&token)), &parsed);
                     events.extend(parsed);
                 }
                 crate::output::Piece::Text(text) => {
@@ -967,6 +975,22 @@ pub(crate) mod tests {
         decoder.push_protocol(vec![Piece::Token(99)]).unwrap();
         decoder.finish(Termination::Eos).unwrap();
         assert_eq!(decoder.reasoning_tokens(), 3, "the unpublished end-of-turn token stays uncredited");
+    }
+
+    #[test]
+    fn protocol_eos_attribution_uses_the_effective_eos_set() {
+        let frontend = frontend(&["Ra", "R?", "x", "Ca"]);
+        let mut ignored = Decoder::<Regions>::new(&frontend, &[], Some(()));
+        ignored
+            .push_protocol(vec![crate::output::Piece::Token(99)])
+            .unwrap();
+        assert_eq!(ignored.unattributed_tokens, 1);
+
+        let mut terminated = Decoder::<Regions>::new(&frontend, &[99], Some(()));
+        terminated
+            .push_protocol(vec![crate::output::Piece::Token(99)])
+            .unwrap();
+        assert_eq!(terminated.unattributed_tokens, 0);
     }
 
     /// Withholds every span until termination, publishing them together as

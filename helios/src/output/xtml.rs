@@ -64,6 +64,18 @@ impl XtmlOutput {
         matches!(self.channel, Channel::Reasoning)
     }
 
+    pub fn output_phase(&self) -> super::OutputPhase {
+        if !self.pending_controls.is_empty() || !self.pending_text.is_empty() {
+            return super::OutputPhase::Unknown;
+        }
+        match self.channel {
+            Channel::Reasoning if self.buffer.is_empty() => super::OutputPhase::Thinking,
+            Channel::Response if self.buffer.is_empty() => super::OutputPhase::Writing,
+            Channel::Tools => super::OutputPhase::ToolUse,
+            _ => super::OutputPhase::Unknown,
+        }
+    }
+
     pub fn content_spans(&self) -> Vec<Option<std::ops::Range<usize>>> {
         self.spans.clone()
     }
@@ -807,5 +819,24 @@ mod tests {
                 .to_string()
                 .contains("invalid XTML JSON arguments")
         );
+    }
+
+    #[test]
+    fn pending_xtml_input_is_unknown() {
+        let mut parser = XtmlOutput::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![],
+            },
+            vec![],
+        );
+        parser.pending_text.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        parser.pending_text.clear();
+        parser.buffer.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        parser.buffer.clear();
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Writing);
     }
 }

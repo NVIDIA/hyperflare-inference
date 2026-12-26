@@ -9,6 +9,8 @@ use crate::{AdmissionError, Error, Result};
 pub(super) struct TokenStops {
     sequences: Vec<Vec<u32>>,
     held: Vec<u32>,
+    held_model: Vec<bool>,
+    visible_model_tokens: u32,
 }
 impl TokenStops {
     pub fn new(sequences: Vec<Vec<u32>>, vocabulary: usize) -> Result<Self> {
@@ -27,10 +29,16 @@ impl TokenStops {
         Ok(Self {
             sequences,
             held: Vec::with_capacity(64),
+            held_model: Vec::with_capacity(64),
+            visible_model_tokens: 0,
         })
     }
     pub fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
+        self.push_with_origin(token, true)
+    }
+    pub fn push_with_origin(&mut self, token: u32, model_generated: bool) -> (Vec<u32>, bool) {
         self.held.push(token);
+        self.held_model.push(model_generated);
         if let Some(length) = self
             .sequences
             .iter()
@@ -38,8 +46,16 @@ impl TokenStops {
             .map(Vec::len)
             .max()
         {
-            let visible = self.held.drain(..self.held.len() - length).collect();
+            let visible_len = self.held.len() - length;
+            let model_count = self.held_model[..visible_len]
+                .iter()
+                .filter(|model| **model)
+                .count() as u32;
+            let visible = self.held.drain(..visible_len).collect();
+            self.held_model.drain(..visible_len);
             self.held.clear();
+            self.held_model.clear();
+            self.visible_model_tokens = self.visible_model_tokens.saturating_add(model_count);
             return (visible, true);
         }
         let retain = self
@@ -53,10 +69,24 @@ impl TokenStops {
             })
             .max()
             .unwrap_or(0);
-        (self.held.drain(..self.held.len() - retain).collect(), false)
+        let visible_len = self.held.len() - retain;
+        let model_count = self.held_model[..visible_len]
+            .iter()
+            .filter(|model| **model)
+            .count() as u32;
+        let visible = self.held.drain(..visible_len).collect();
+        self.held_model.drain(..visible_len);
+        self.visible_model_tokens = self.visible_model_tokens.saturating_add(model_count);
+        (visible, false)
     }
     pub fn finish(&mut self) -> Vec<u32> {
+        let model_count = self.held_model.iter().filter(|model| **model).count() as u32;
+        self.visible_model_tokens = self.visible_model_tokens.saturating_add(model_count);
+        self.held_model.clear();
         std::mem::take(&mut self.held)
+    }
+    pub fn take_visible_model_tokens(&mut self) -> u32 {
+        std::mem::take(&mut self.visible_model_tokens)
     }
 }
 
@@ -130,6 +160,7 @@ impl StringStops {
 
 struct Span {
     tokens: Vec<u32>,
+    model_tokens: Vec<bool>,
     text: String,
     entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
 }
@@ -140,8 +171,12 @@ pub(super) struct TextStops<'a> {
     pending_entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
     stops: StringStops,
     pending_tokens: Vec<u32>,
+    pending_model_tokens: Vec<bool>,
+    pending_origins: std::collections::VecDeque<bool>,
+    last_token: Option<u32>,
     spans: std::collections::VecDeque<Span>,
     visible_bytes: usize,
+    visible_model_tokens: u32,
 }
 impl<'a> TextStops<'a> {
     pub fn matched(&self) -> Option<&str> {
@@ -154,8 +189,12 @@ impl<'a> TextStops<'a> {
             pending_entries: vec![],
             stops: StringStops::new(strings)?,
             pending_tokens: Vec::new(),
+            pending_model_tokens: Vec::new(),
+            pending_origins: std::collections::VecDeque::new(),
+            last_token: None,
             spans: std::collections::VecDeque::new(),
             visible_bytes: 0,
+            visible_model_tokens: 0,
         })
     }
     pub fn track(&mut self, frontend: &'a crate::frontend::Frontend) {
@@ -167,14 +206,26 @@ impl<'a> TextStops<'a> {
         value: crate::execution::TokenLogprobs,
         silent: bool,
     ) -> Result<(Vec<crate::output::Piece>, bool)> {
-        self.push_tracked(token, Some(value), silent)
+        self.push_logprob_with_origin(token, value, silent, true)
+    }
+    pub fn push_logprob_with_origin(
+        &mut self,
+        token: u32,
+        value: crate::execution::TokenLogprobs,
+        silent: bool,
+        model_generated: bool,
+    ) -> Result<(Vec<crate::output::Piece>, bool)> {
+        self.push_tracked(token, Some(value), silent, model_generated)
     }
     fn push_tracked(
         &mut self,
         token: u32,
         value: Option<crate::execution::TokenLogprobs>,
         silent: bool,
+        model_generated: bool,
     ) -> Result<(Vec<crate::output::Piece>, bool)> {
+        self.last_token = Some(token);
+        self.pending_origins.push_back(model_generated);
         let tracked = self
             .tracked
             .as_mut()
@@ -186,11 +237,19 @@ impl<'a> TextStops<'a> {
         };
         Ok(span.map_or((vec![], false), |span| self.accept_span(span, false)))
     }
+    fn sync_pending_model_tokens(&mut self) {
+        while self.pending_model_tokens.len() < self.pending_tokens.len() {
+            self.pending_model_tokens.push(self.pending_origins.pop_front().unwrap_or(false));
+        }
+    }
+
     fn accept_span(&mut self, span: super::token_spans::Span, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+        self.sync_pending_model_tokens();
         let silent = !span.tokens.is_empty()
             && span.tokens.iter().all(|token| token.logprob.as_ref().is_some_and(|e| e.silent));
         for token in span.tokens {
             self.pending_tokens.push(token.token);
+            self.pending_model_tokens.push(self.pending_origins.pop_front().unwrap_or(false));
             if let Some(entry) = token.logprob {
                 self.pending_entries.push((token.start, entry));
             }
@@ -198,20 +257,29 @@ impl<'a> TextStops<'a> {
         if silent && span.text.is_empty() {
             self.spans.push_back(Span {
                 text: String::new(), tokens: std::mem::take(&mut self.pending_tokens),
+                model_tokens: std::mem::take(&mut self.pending_model_tokens),
                 entries: std::mem::take(&mut self.pending_entries),
             });
         }
         self.accept_text(span.text, finish)
     }
     pub fn push(&mut self, token: u32) -> Result<(Vec<crate::output::Piece>, bool)> {
+        self.push_with_origin(token, true)
+    }
+    pub fn push_with_origin(&mut self, token: u32, model_generated: bool) -> Result<(Vec<crate::output::Piece>, bool)> {
         if self.tracked.is_some() {
-            return self.push_tracked(token, None, false);
+            return self.push_tracked(token, None, false, model_generated);
         }
+        self.last_token = Some(token);
         self.pending_tokens.push(token);
+        self.pending_origins.push_back(model_generated);
         let text = self.decoder.push(&[token])?;
         Ok(self.accept_text(text.unwrap_or_default(), false))
     }
     pub fn finish(&mut self, eos: Option<u32>) -> Result<(Vec<crate::output::Piece>, bool)> {
+        // A token pushed through the tracked path may already have produced the
+        // terminal piece. Do not append a second EOS during the final flush.
+        let eos_already_pushed = eos.is_some_and(|token| self.last_token == Some(token));
         let (mut pieces, matched) = if let Some(tracked) = &mut self.tracked {
             let span = tracked.finish()?;
             self.accept_span(span, true)
@@ -220,23 +288,37 @@ impl<'a> TextStops<'a> {
             self.accept_text(text, true)
         };
         if !matched {
+            self.sync_pending_model_tokens();
+            let model_count = self
+                .pending_tokens
+                .iter()
+                .zip(&self.pending_model_tokens)
+                .filter(|(_, model)| **model)
+                .count() as u32;
+            self.visible_model_tokens = self.visible_model_tokens.saturating_add(model_count);
             pieces.extend(self.pending_entries.drain(..).map(|(_, entry)| crate::output::Piece::Logprob(entry)));
             pieces.extend(
                 self.pending_tokens
                     .drain(..)
                     .map(crate::output::Piece::Token),
             );
-            pieces.extend(eos.map(crate::output::Piece::Token));
+            self.pending_model_tokens.clear();
+            self.pending_origins.clear();
+            if !eos_already_pushed {
+                pieces.extend(eos.map(crate::output::Piece::Token));
+            }
         }
         Ok((pieces, matched))
     }
     fn accept_text(&mut self, text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
         use crate::output::Piece;
+        self.sync_pending_model_tokens();
         let (visible, matched) = self.stops.push(&text);
         self.visible_bytes += visible.len();
         if !text.is_empty() {
             self.spans.push_back(Span {
                 tokens: std::mem::take(&mut self.pending_tokens),
+                model_tokens: std::mem::take(&mut self.pending_model_tokens),
                 entries: std::mem::take(&mut self.pending_entries),
                 text,
             });
@@ -252,6 +334,8 @@ impl<'a> TextStops<'a> {
         {
             let span = self.spans.pop_front().unwrap();
             self.visible_bytes -= span.text.len();
+            let model_count = span.model_tokens.iter().filter(|model| **model).count() as u32;
+            self.visible_model_tokens = self.visible_model_tokens.saturating_add(model_count);
             pieces.extend(span.entries.into_iter().map(|(_, entry)| Piece::Logprob(entry)));
             pieces.extend(span.tokens.into_iter().map(Piece::Token));
             pieces.push(Piece::Text(span.text));
@@ -273,10 +357,122 @@ impl<'a> TextStops<'a> {
             }
             self.visible_bytes = 0;
             self.pending_tokens.clear();
+            self.pending_model_tokens.clear();
+            self.pending_origins.clear();
             self.pending_entries.clear();
             self.spans.clear();
         }
         (pieces, matched)
+    }
+    pub fn take_visible_model_tokens(&mut self) -> u32 {
+        std::mem::take(&mut self.visible_model_tokens)
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn token_origin_survives_buffering_and_stop_matching() {
+        let mut stops = TokenStops::new(vec![vec![1, 2, 3]], 10).unwrap();
+        stops.push_with_origin(1, false);
+        stops.push_with_origin(2, true);
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+
+        let (visible, matched) = stops.push_with_origin(4, true);
+        assert!(!matched);
+        assert_eq!(visible, vec![1, 2, 4]);
+        assert_eq!(stops.take_visible_model_tokens(), 2);
+    }
+
+    #[test]
+    fn token_stop_hidden_and_finish_counts_are_exact() {
+        let mut stops = TokenStops::new(vec![vec![1, 2]], 10).unwrap();
+        stops.push_with_origin(1, true);
+        stops.push_with_origin(2, true);
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+
+        let mut unfinished = TokenStops::new(vec![vec![1, 2]], 10).unwrap();
+        unfinished.push_with_origin(1, true);
+        assert_eq!(unfinished.finish(), vec![1]);
+        assert_eq!(unfinished.take_visible_model_tokens(), 1);
+
+        let mut forced = TokenStops::new(vec![vec![1, 2]], 10).unwrap();
+        forced.push_with_origin(1, false);
+        assert_eq!(forced.finish(), vec![1]);
+        assert_eq!(forced.take_visible_model_tokens(), 0);
+    }
+
+    #[test]
+    fn text_origin_survives_buffering_and_stop_matching() {
+        let frontend = string_tests::frontend();
+        let mut stops = TextStops::new(&frontend, vec!["STOPX".into()]).unwrap();
+        stops.push_with_origin(9, false).unwrap();
+        stops.push_with_origin(10, true).unwrap();
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+        stops.push_with_origin(8, true).unwrap();
+        assert_eq!(stops.take_visible_model_tokens(), 2);
+    }
+
+    #[test]
+    fn text_stop_hidden_and_finish_counts_are_exact() {
+        let frontend = string_tests::frontend();
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        stops.push_with_origin(9, true).unwrap();
+        stops.push_with_origin(10, true).unwrap();
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+
+        let mut unfinished = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        unfinished.push_with_origin(9, true).unwrap();
+        unfinished.finish(None).unwrap();
+        assert_eq!(unfinished.take_visible_model_tokens(), 1);
+    }
+
+    #[test]
+    fn token_eos_is_non_publishing_and_stop_hidden_tokens_stay_uncounted() {
+        let mut stops = TokenStops::new(vec![], 10).unwrap();
+        assert_eq!(stops.push_with_origin(1, true), (vec![1], false));
+        assert_eq!(stops.take_visible_model_tokens(), 1);
+        assert_eq!(stops.push_with_origin(2, false), (vec![2], false));
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+        assert!(stops.finish().is_empty());
+
+        let mut matched = TokenStops::new(vec![vec![2]], 10).unwrap();
+        assert_eq!(matched.push_with_origin(2, false), (vec![], true));
+        assert_eq!(matched.take_visible_model_tokens(), 0);
+        assert!(matched.finish().is_empty());
+    }
+
+    #[test]
+    fn text_eos_is_flushed_once_without_joining_visible_model_tokens() {
+        let frontend = string_tests::frontend();
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        let mut pieces = stops.push_with_origin(0, true).unwrap().0;
+        assert_eq!(stops.take_visible_model_tokens(), 1);
+        pieces.extend(stops.push_with_origin(1, false).unwrap().0);
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+        pieces.extend(stops.finish(Some(1)).unwrap().0);
+        assert_eq!(
+            pieces
+                .iter()
+                .filter(|piece| **piece == crate::output::Piece::Token(1))
+                .count(),
+            1
+        );
+        assert_eq!(stops.take_visible_model_tokens(), 0);
+
+        let mut forced = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        forced.push_with_origin(0, false).unwrap();
+        forced.push_with_origin(1, false).unwrap();
+        forced.finish(Some(1)).unwrap();
+        assert_eq!(forced.take_visible_model_tokens(), 0);
+
+        let mut matched = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        matched.push_with_origin(1, true).unwrap();
+        let (_, matched_stop) = matched.finish(Some(1)).unwrap();
+        assert!(matched_stop);
+        assert_eq!(matched.take_visible_model_tokens(), 0);
     }
 }
 

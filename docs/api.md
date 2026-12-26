@@ -246,7 +246,23 @@ state only:
   fields deserialized by `flare_helios::server::Snapshot` alongside
   `first_response`, input/image metrics, optional `persistent_worker`, and
   `sleep: {"is_sleeping": bool, "level": 1 | 2 | null}`;
-  `flare_helios::server::view` keeps rate history. Prometheus text includes the
+  `flare_helios::server::view` keeps rate history. The snapshot also exposes
+  `time_to_first_token_ns_sum` and `time_to_first_token_count` (nanoseconds; a
+  zero count means TTFT is unknown), the capacity-variable `request_phase` array,
+  its `request_phase_capacity`, and `live_prefill_tokens`/`live_decode_tokens`, and
+  `instance_epoch_ns` (zero when the process-start source is unavailable). The
+  array contains exactly `request_phase_capacity` rows, with slot IDs from zero
+  through capacity minus one; any other row count is incomplete. Each phase row
+  contains `slot`, `phase`, an optional `generated` value, and an optional opaque
+  `request_generation` used only to invalidate rate baselines when the active
+  request population changes. It is not a request identifier. `generated` is the current
+  request's visible model-generated token count, excluding host-forced,
+  stop-hidden, and non-publishing end-of-turn tokens when EOS termination is
+  enabled; with `ignore_eos`, EOS tokens are ordinary generated tokens instead.
+  This is a user-visible distinction in text, token-ID, logprob, and usage output,
+  not only a metrics change. The value is unknown when not explicitly available
+  and is never inferred from the cumulative `generated_tokens` counter. Prometheus
+  text includes `flare_request_phase_capacity` with the same row count and the
   `flare_sleeping` gauge (`1` while VMM physical backing is released for sleep,
   `0` while awake).
 
@@ -304,13 +320,20 @@ offload, and async-transfer series. Key invariants:
 - **Queue, lookup, and admission counters/gauges.**
   `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
   lookups, paired with `flare_cache_reused_tokens_total`),
-  `flare_pending_requests` (waiting for first admission),
-  `flare_parked_requests` (live RAII count of requests waiting for readmission
-  after preemption, reasoning budget cut, speculative-grammar transition, TML
-  frame guard transition, or failed/retried host restore;
+  `flare_pending_requests` (waiting for first admission, excluding the worker
+  ingress channel), `flare_parked_requests` (live RAII count of requests waiting
+  for readmission after preemption, reasoning budget cut, speculative-grammar
+  transition, TML frame guard transition, or failed/retried host restore;
   `flare_swapped_requests` is its KV-page preemption subset, so do not sum
-  `parked + swapped`), and `flare_admission_rejections_total{reason}`
-  (`http_slots`, `generation_capacity`, `request_queue`).
+  `parked + swapped`), `flare_ingress_pending_requests` (requests waiting in the
+  worker receiver ingress queue), and `flare_admission_rejections_total{reason}`
+  (`http_slots`, `generation_capacity`, `request_queue`). The queued view is
+  `pending + parked + ingress_pending`, and the total-request view is
+  `completed + active + queued`; both are used only when every component is
+  present and valid. `admitted` and HTTP inflight gauges are not substitutes for
+  these queue components. `queue_stable` in JSON and `flare_queue_stable` in
+  Prometheus report whether derived queue values are coherent; consumers must
+  leave flying, queued, total, and Flare TPS unknown while it is false or absent.
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
@@ -322,8 +345,15 @@ offload, and async-transfer series. Key invariants:
   after output validation; direct native generations count at worker completion.
   `abort` covers cancellation, including unread streams and tool limits that
   cancel the worker, and `error` covers admission, execution, or output failure.
-  The labels never contain request text. Image generations contribute only to
-  the aggregate counters.
+  For a registered producer, a synchronous `generate*` error before request
+  pairs are constructed rejects the whole submission group: every text member
+  records `failed` and an `error` finish sample, while every diffusion member
+  records only aggregate `failed`. An unregistered producer rejected by a closed
+  gate creates no request or terminal metrics. Once handles have been returned,
+  one choice failure fails that choice and cancels its siblings. Frontend and
+  ingress rejections before native `generate*` remain outside these runtime
+  counters. The labels never contain request text.
+  Image generations contribute only to the aggregate counters.
 - **Preemption (Prometheus text only).** `flare_swapped_requests` counts requests
   waiting for readmission after KV page preemption, not physical copies to host
   memory. It excludes first admissions, restore retries, and continuations parked
@@ -347,7 +377,21 @@ offload, and async-transfer series. Key invariants:
   from graph or gather times: workers run concurrently and also serve warming.
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
-  (HTTP admission to first offered answer or reasoning text).
+  (HTTP admission to first offered answer or reasoning text). It is a fallback
+  TTFT source only when `samples` is positive; the first-generated-token
+  histogram mean takes precedence when its sum and count are available.
+- **Per-slot live output.** Prometheus exposes `flare_request_phase_capacity`
+  and `flare_request_phase{slot=...}`, and, only when known,
+  `flare_request_live_generated_tokens{slot=...}`. The
+  latter is a gauge for visible model-generated tokens in the current request,
+  not a cumulative counter; rows with unknown or inactive output omit it. The
+  completed-request `flare_request_generated_tokens` histogram is a separate
+  metric family. `flare_request_slot_generation{slot=...}` carries the optional
+  opaque per-admission generation for rate-baseline invalidation only; missing
+  or contradictory generation data suppresses TPS rather than attributing work
+  across request replacements. TPS also requires `instance_epoch_ns` in
+  JSON or the standard `process_start_time_seconds` series in Prometheus; a
+  changed process epoch starts a new baseline instead of crossing restarts.
 - **Configured draft length (Prometheus text only).** `flare_speculative_draft_tokens`
   reports the maximum proposal depth of the selected speculative graphs before
   any requests run, or zero with speculation disabled. The `depth` series of

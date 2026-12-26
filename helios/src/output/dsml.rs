@@ -241,6 +241,27 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
         self.reasoning_open
     }
 
+    pub fn output_phase(&self) -> super::OutputPhase {
+        if !self.pending.is_empty() {
+            return super::OutputPhase::Unknown;
+        }
+        if self.reasoning_open {
+            return super::OutputPhase::Thinking;
+        }
+        if self.call.is_some() {
+            return super::OutputPhase::ToolUse;
+        }
+        if self.verbatim
+            || matches!(
+                self.last_action,
+                OutputAction::Content | OutputAction::Label(_) | OutputAction::ToSpace
+            )
+        {
+            return super::OutputPhase::Writing;
+        }
+        super::OutputPhase::Unknown
+    }
+
     pub fn with_special_tokens(mut self, tokens: Vec<(u32, String)>) -> Self {
         self.special_tokens = tokens;
         self
@@ -1022,5 +1043,12 @@ mod rejection_tests {
         );
         let err = parser.push(Input::Text(&text[first_value..])).unwrap_err();
         assert!(err.to_string().contains("unique"), "{err}");
+    }
+
+    #[test]
+    fn pending_dsml_input_is_unknown() {
+        let mut parser = parser();
+        parser.pending.push_str("<");
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
     }
 }

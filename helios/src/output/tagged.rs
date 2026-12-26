@@ -487,6 +487,39 @@ impl<D: ToolDialect> TaggedOutput<D> {
         matches!(self.mode, Mode::Reasoning) && !self.reasoning.tool_undecided
     }
 
+    pub fn output_phase(&self) -> super::OutputPhase {
+        // Token/text input which has not reached a parser region yet is not
+        // evidence for either writing or tool use.
+        if !self.pending_delimiters.is_empty() || !self.pending_text.is_empty() {
+            return super::OutputPhase::Unknown;
+        }
+        match self.mode {
+            Mode::Reasoning
+                if !self.reasoning.tool_undecided
+                    && self.reasoning.buffer.is_empty()
+                    && self.reasoning.trim_newlines == 0 =>
+            {
+                super::OutputPhase::Thinking
+            }
+            Mode::Reasoning => super::OutputPhase::Unknown,
+            Mode::Content
+                if self.initial_close
+                    || self.outer_tool_pending
+                    || self.structured
+                    || self.trim_newlines > 0
+                    || self.tool.as_ref().is_some_and(|tool| !tool.outer_closed)
+                    || self.reasoning.tool_undecided
+                    || !self.buffer.is_empty() =>
+            {
+                // Content can still be a partial delimiter or an undecided
+                // tool opener. Do not label that unresolved state as writing.
+                super::OutputPhase::Unknown
+            }
+            Mode::Content | Mode::Verbatim => super::OutputPhase::Writing,
+            Mode::Tool => super::OutputPhase::ToolUse,
+        }
+    }
+
     /// Override the tool envelope delimiters for dialects whose tags come from the contract.
     pub fn with_tool_delimiters(mut self, open: &str, close: &str) -> Self {
         self.tool_open = open.to_owned();
@@ -1567,5 +1600,43 @@ mod tests {
             assert!(!p.in_json_string, "split={split}");
             assert_eq!(p.finish(Termination::Eos).unwrap().len(), 3, "split={split}");
         }
+    }
+
+    #[test]
+    fn output_phase_is_unknown_for_undecided_content_delimiters() {
+        for input in ["<", "<T>maybe"] {
+            let mut parser = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![serde_json::json!({"function": {"name": "a"}})],
+            });
+            parser.push(Input::Text(input)).unwrap();
+            assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
+        }
+
+        let mut content = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![],
+        });
+        content.push(Input::Text("answer")).unwrap();
+        assert_eq!(content.output_phase(), super::super::OutputPhase::Writing);
+    }
+
+    #[test]
+    fn output_phase_is_unknown_for_partial_reasoning_tool_delimiters() {
+        let mut parser = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Reasoning,
+            tools: vec![serde_json::json!({"function": {"name": "a"}})],
+        });
+        parser.reasoning.tool_ends_reasoning = true;
+        parser.push(Input::Text("plan")).unwrap();
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Thinking);
+
+        parser.push(Input::Text("<T")).unwrap();
+        assert_eq!(parser.reasoning.buffer, "<T");
+        assert!(!parser.reasoning.tool_undecided);
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Unknown);
     }
 }

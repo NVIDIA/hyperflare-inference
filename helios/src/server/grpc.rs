@@ -2186,9 +2186,10 @@ async fn run_session_turn(
         cleanup: abort_cleanup,
     };
 
-    if let Err(err) =
+    if let Err((_, err)) =
         runtime::await_admission(std::slice::from_mut(&mut turn_guard.generation)).await
     {
+        turn_guard.generation.fail_output();
         let _ = emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
         return;
     }

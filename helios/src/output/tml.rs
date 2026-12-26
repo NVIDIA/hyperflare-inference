@@ -166,6 +166,27 @@ impl TmlOutput {
     pub fn reasoning_open(&self) -> bool {
         self.state == State::Body { kind: Body::Thinking, model: true }
     }
+
+    pub fn output_phase(&self) -> super::OutputPhase {
+        if !self.pending_controls.is_empty() || !self.pending_text.is_empty() {
+            return super::OutputPhase::Unknown;
+        }
+        match self.state {
+            State::Body { kind: Body::Thinking, model: true } if self.buffer.is_empty() => {
+                super::OutputPhase::Thinking
+            }
+            State::Body { kind: Body::Text | Body::Visible, model: true }
+                if self.buffer.is_empty() =>
+            {
+                super::OutputPhase::Writing
+            }
+            State::Body { kind: Body::Call, model: true } => super::OutputPhase::ToolUse,
+            // Non-model bodies are suppressed presentation input, not model
+            // output, and must not label a scheduler decode slot.
+            _ => super::OutputPhase::Unknown,
+        }
+    }
+
     pub fn content_spans(&self) -> Vec<Option<std::ops::Range<usize>>> {
         self.spans.clone()
     }
@@ -1002,6 +1023,19 @@ mod tests {
     }
 
     #[test]
+    fn non_model_bodies_never_export_model_output_phases() {
+        for marker in [THINK, TEXT, JSON_CALL] {
+            let mut output = parser(OutputStart::RecipientFrame);
+            feed(&mut output, USER, false).unwrap();
+            feed(&mut output, marker, false).unwrap();
+            assert!(matches!(output.state, State::Body { model: false, .. }));
+            assert_eq!(output.output_phase(), crate::output::OutputPhase::Unknown);
+            assert!(output.push(Input::Text("hidden")).unwrap().is_empty());
+            assert_eq!(output.output_phase(), crate::output::OutputPhase::Unknown);
+        }
+    }
+
+    #[test]
     fn ordinary_delimiter_spellings_remain_content() {
         let mut p = parser(OutputStart::Content);
         let text = "literal <|end_message|><|message_model|><|content_thinking|> &lt;|";
@@ -1497,5 +1531,17 @@ mod tests {
         assert!(reasoning2.is_empty());
         assert!(content2.is_empty(), "truncated unclosed call must not leak: {content2:?}");
         assert!(calls2.is_empty(), "truncated unclosed call must not execute: {calls2:?}");
+    }
+
+    #[test]
+    fn pending_tml_input_is_unknown() {
+        let mut parser = parser(OutputStart::Content);
+        parser.pending_text.push_str("<");
+        assert_eq!(parser.output_phase(), crate::output::OutputPhase::Unknown);
+        parser.pending_text.clear();
+        parser.buffer.push_str("<");
+        assert_eq!(parser.output_phase(), crate::output::OutputPhase::Unknown);
+        parser.buffer.clear();
+        assert_eq!(parser.output_phase(), crate::output::OutputPhase::Writing);
     }
 }

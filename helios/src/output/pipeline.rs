@@ -378,6 +378,10 @@ impl OutputPipeline {
         dispatch!(self, parser => parser.reasoning_open())
     }
 
+    pub fn output_phase(&self) -> super::OutputPhase {
+        dispatch!(self, parser => parser.output_phase())
+    }
+
     pub fn push(&mut self, input: Input<'_>) -> Result<Vec<Event>> {
         dispatch!(self, parser => parser.push(input))
     }
@@ -504,6 +508,29 @@ mod tests {
                 assert!(!parser.reasoning_open(), "{boundary}");
             }
         }
+    }
+
+    #[test]
+    fn output_phase_uses_only_explicit_parser_regions() {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = None;
+        let config = |start| OutputConfig {
+            syntax: syntax.clone(),
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start,
+                tools: vec![json!({"function":{"name":"lookup"}})],
+            },
+        };
+        let mut parser = OutputPipeline::new(config(crate::output::tagged::OutputStart::Reasoning));
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Thinking);
+        parser.push(Input::Text("</think>answer")).unwrap();
+        assert_eq!(parser.output_phase(), super::super::OutputPhase::Writing);
+
+        let tool = OutputPipeline::new(config(crate::output::tagged::OutputStart::ToolBody));
+        assert_eq!(tool.output_phase(), super::super::OutputPhase::ToolUse);
     }
 
     #[test]

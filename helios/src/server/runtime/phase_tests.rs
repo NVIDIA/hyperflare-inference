@@ -180,6 +180,14 @@ impl Fixture {
 
     fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         let manifest = crate::model::testing::manifest(&self.config);
+        self.worker_with_manifest(receiver, manifest)
+    }
+
+    fn worker_with_manifest(
+        &self,
+        receiver: mpsc::Receiver<WorkerMessage>,
+        manifest: ExecutionManifest,
+    ) -> Worker<'_> {
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
             self.config.limits,
@@ -204,7 +212,7 @@ impl Fixture {
             4,
         );
         worker.inputs = Some(
-            crate::model::Inputs::new(&self.config, &crate::model::testing::manifest(&self.config))
+            crate::model::Inputs::new(&self.config, &manifest)
                 .unwrap(),
         );
         worker
@@ -234,6 +242,7 @@ impl Fixture {
             core_parameters: Default::default(),
             max_new_tokens: limit,
             reasoning_cut: None,
+            output: None,
             stop_sequences: vec![],
             stop_strings: vec![],
             logprobs: false,
@@ -281,6 +290,7 @@ impl Fixture {
                 observation: Some(false),
                 timings: Default::default(),
                 record: Default::default(),
+                flying_tokens: 0,
                 host_lookup: true,
                 readmitted: false,
                 prompt_score_end: 0,
@@ -1037,6 +1047,10 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         assert_eq!(tokens, vec![model_tok, think_tok, 0, end_tok, model_tok, text_tok]);
         let (parked_in, parked) = worker.parked.front().unwrap();
         assert_eq!(
+            parked.phase_decoder.as_ref().unwrap().output_phase(),
+            crate::output::OutputPhase::Writing
+        );
+        assert_eq!(
             parked_in.prompt.tokens,
             vec![0, model_tok, think_tok, 0, end_tok, model_tok, text_tok]
         );
@@ -1086,7 +1100,10 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         let (parked_in, parked) = worker.parked.front().unwrap();
         assert_eq!(parked_in.prompt.max_new_tokens, 5);
         assert_eq!(parked.carried.generated_tokens, 3);
+        assert!(parked.phase_decoder.is_some(), "unforced continuation must retain its phase decoder");
         assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, cuts_before);
+        let _ = worker.admit().unwrap();
+        assert!(worker.active[0].as_ref().unwrap().phase_decoder.is_some());
     }
 }
 
@@ -1583,6 +1600,223 @@ fn all_lanes_validate_before_scheduler_or_observation_mutation() {
 }
 
 #[test]
+fn post_commit_completion_error_preserves_live_deltas_for_both_publication_modes() {
+    for defer_publication in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
+        let mut scored_graph = fixture
+            .config
+            .contract
+            .graphs
+            .iter()
+            .find(|graph| {
+                graph.kind == crate::model::contract::GraphOperation::Prefill
+                    && graph.graph == "Prefill-1-1"
+            })
+            .unwrap()
+            .clone();
+        scored_graph.graph = "ScoredPrefill-1-64".into();
+        scored_graph.kind = crate::model::contract::GraphOperation::ScoredPrefill;
+        scored_graph
+            .inputs
+            .push(crate::model::contract::ValueBinding {
+                buffer: "prompt_target_tokens".into(),
+                source: crate::model::contract::ValueSource::PromptTargetToken,
+                indexing: crate::model::contract::InputIndexing::PackedToken,
+                value_offset: 0,
+                padding: -1,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        scored_graph.outputs = vec![
+            crate::model::contract::OutputBinding {
+                buffer: "completion_records".into(),
+                kind: crate::model::contract::OutputKind::TextTokens,
+                rate_hz: 0,
+                default_variant: false,
+            },
+            crate::model::contract::OutputBinding {
+                buffer: "completion_logprobs".into(),
+                kind: crate::model::contract::OutputKind::Logprobs,
+                rate_hz: 0,
+                default_variant: false,
+            },
+            crate::model::contract::OutputBinding {
+                buffer: "prompt_logprobs".into(),
+                kind: crate::model::contract::OutputKind::PromptLogprobs,
+                rate_hz: 0,
+                default_variant: false,
+            },
+        ];
+        fixture.config.contract.graphs.push(scored_graph);
+
+        let mut scored_manifest = crate::model::testing::manifest(&fixture.config);
+        let prompt_cap = fixture.config.limits.prefill_chunk_size;
+        let next_addr = scored_manifest
+            .buffers
+            .iter()
+            .map(|buffer| buffer.address + buffer.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(8);
+        let target_buf = scored_manifest
+            .buffers
+            .iter_mut()
+            .find(|buffer| buffer.name == "prompt_target_tokens")
+            .unwrap();
+        target_buf.dtype = crate::execution::Dtype::Int32;
+        target_buf.nbytes = prompt_cap * 4;
+        for graph in &mut scored_manifest.graphs {
+            if graph.kind == GraphKind::ScoredPrefill {
+                graph.token_capacity = prompt_cap;
+                if let Some(binding) = graph
+                    .input_bindings
+                    .iter_mut()
+                    .find(|binding| binding.buffer_name == "prompt_target_tokens")
+                {
+                    binding.nbytes = prompt_cap * 4;
+                }
+            }
+        }
+        scored_manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "prompt_logprobs".into(),
+            address: next_addr,
+            nbytes: 2 * prompt_cap * crate::execution::PROMPT_FIELDS * 4,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![2, prompt_cap, crate::execution::PROMPT_FIELDS],
+            strides: vec![
+                prompt_cap * crate::execution::PROMPT_FIELDS,
+                crate::execution::PROMPT_FIELDS,
+                1,
+            ],
+        });
+        for (index, graph) in scored_manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        scored_manifest.validate().unwrap();
+        fixture.config.contract.validate(&scored_manifest).unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 8);
+        incoming.prompt.prompt_logprobs = true;
+        incoming.prompt_score_end = incoming.prompt.tokens.len();
+        sender
+            .send(WorkerMessage::Text(vec![incoming]))
+            .unwrap();
+        let mut worker = fixture.worker_with_manifest(receiver, scored_manifest);
+        worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        let step = planned(&mut worker, GraphKind::ScoredPrefill, 2);
+        let frame = completion(&worker, &step, 2, None);
+        let error = if defer_publication {
+            worker.complete_deferred(GraphKind::ScoredPrefill, frame)
+        } else {
+            worker.complete(GraphKind::ScoredPrefill, frame)
+        }
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("scored prefill lacks results"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(worker.scheduler.completed(), Fence(2));
+        let expected = step.lanes[0].tokens as u64;
+        assert!(expected > 0);
+
+        if defer_publication {
+            assert_eq!(worker.pending_live_prefill, expected);
+            assert_eq!(worker.pending_live_decode, 0);
+            worker.publish_telemetry();
+        }
+        let snapshot = fixture.metrics.snapshot(false);
+        assert_eq!(snapshot.live_prefill_tokens, expected);
+        assert_eq!(snapshot.live_decode_tokens, 0);
+        worker.publish_telemetry();
+        assert_eq!(
+            fixture.metrics.snapshot(false).live_prefill_tokens,
+            expected,
+            "live prefill delta was counted more than once"
+        );
+    }
+}
+
+#[test]
+fn post_commit_decode_error_preserves_live_decode_for_both_publication_modes() {
+    for defer_publication in [false, true] {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            true,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0, ids.end], 16);
+        incoming.prompt.tml_guard = Some(guard);
+        sender
+            .send(WorkerMessage::Text(vec![incoming]))
+            .unwrap();
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let prefill_baseline = fixture.metrics.snapshot(false).live_prefill_tokens;
+        assert!(prefill_baseline > 0);
+
+        let handle = worker.active[0].as_ref().unwrap().request;
+        worker.active[handle.slot as usize]
+            .as_mut()
+            .unwrap()
+            .incoming
+            .prompt
+            .data
+            .positions
+            .pop()
+            .unwrap();
+
+        let step = planned(&mut worker, GraphKind::Decode, 4);
+        let frame = completion(&worker, &step, 4, Some(4));
+        let expected_decode = (frame.records[handle.slot as usize].generated_tokens
+            - worker.scheduler.request(handle).unwrap().generated_tokens as i64) as u64;
+        assert_eq!(expected_decode, 1);
+        let error = if defer_publication {
+            worker.complete_deferred(GraphKind::Decode, frame)
+        } else {
+            worker.complete(GraphKind::Decode, frame)
+        }
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("text continuation metadata does not match its token history"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(worker.scheduler.completed(), Fence(4));
+
+        if defer_publication {
+            assert_eq!(worker.pending_live_prefill, 0);
+            assert_eq!(worker.pending_live_decode, expected_decode);
+            worker.publish_telemetry();
+        }
+        let snapshot = fixture.metrics.snapshot(false);
+        assert_eq!(snapshot.live_prefill_tokens, prefill_baseline);
+        assert_eq!(snapshot.live_decode_tokens, expected_decode);
+        worker.publish_telemetry();
+        let final_snapshot = fixture.metrics.snapshot(false);
+        assert_eq!(
+            final_snapshot.live_decode_tokens,
+            expected_decode,
+            "live decode delta was counted more than once"
+        );
+        assert_eq!(final_snapshot.live_prefill_tokens, prefill_baseline);
+    }
+}
+
+#[test]
 fn worker_observes_prefill_decode_and_prerequisite_timings() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
@@ -1947,30 +2181,44 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
 
 #[test]
 fn ignored_eos_at_the_output_limit_finishes_for_length() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::reasoning();
+    let eos = fixture.config.eos_token_ids[0];
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 2);
+    let mut output = reasoning_output_config(
+        &fixture,
+        crate::output::tagged::OutputStart::Content,
+    );
+    output.syntax.reasoning = None;
+    output.control_tokens.clear();
+    output.content.structured = false;
+    incoming.prompt.output = Some(output);
     incoming.prompt.ignore_eos = true;
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(5));
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
     advance(&mut worker, GraphKind::Snapshot, 3, None);
-    advance(&mut worker, GraphKind::Decode, 4, Some(5));
+    advance(&mut worker, GraphKind::Decode, 4, Some(eos));
+    assert_eq!(worker.active[0].as_ref().unwrap().incoming.flying_tokens, 2);
     assert!(worker.publish().unwrap());
     let mut finished = Vec::new();
+    let mut tokens = Vec::new();
     while let Ok(event) = generation.events.try_recv() {
-        if let GenerationEvent::Finished {
-            generated_tokens,
-            reason,
-            termination,
-            ..
-        } = event
-        {
-            finished.push((generated_tokens, reason, termination));
+        match event {
+            GenerationEvent::Token(token) => tokens.push(token),
+            GenerationEvent::LogprobToken(value) => tokens.push(value.token),
+            GenerationEvent::Finished {
+                generated_tokens,
+                reason,
+                termination,
+                ..
+            } => finished.push((generated_tokens, reason, termination)),
+            _ => {}
         }
     }
+    assert_eq!(tokens, vec![0, eos]);
     assert_eq!(
         finished,
         vec![(2, "length", crate::output::Termination::OutputLimit)]
@@ -4848,7 +5096,8 @@ fn unread_responses_finish_and_release_model_resources_but_retain_admission_capa
         assert!(finished);
         assert_eq!(presented, tokens);
         assert_eq!(observed, tokens);
-        assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 1);
+        assert_finish_counts(&fixture.metrics.render(), &[("length", 2), ("error", 1)]);
         drop(slow);
         assert_eq!(runtime.capacity.available_permits(), 2);
     }
@@ -4877,6 +5126,25 @@ fn unread_response_keeps_its_budget_through_a_reasoning_continuation() {
     assert_eq!(finished, vec![(1, 161, "length")]);
     assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
     assert!(!generation.cancelled.load(Ordering::Acquire));
+}
+
+#[test]
+fn closed_producer_gate_rejection_does_not_create_terminal_metrics() {
+    let fixture = Fixture::new();
+    let (runtime, _receiver) = group_runtime(&fixture, 1);
+    fixture.metrics.close_producer_gate();
+    let prompt = Fixture::prompt_for(
+        vec![1, 2],
+        4,
+        PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1; 2],
+            ..Default::default()
+        },
+    );
+    assert!(runtime.generate(prompt).is_err());
+    assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
+    assert_finish_counts(&fixture.metrics.render(), &[]);
 }
 
 #[test]
@@ -4910,6 +5178,8 @@ fn full_runtime_queue_limits_count_admission_rejections() {
     ] {
         assert!(text.lines().any(|value| value == line), "{line}");
     }
+    assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 3);
+    assert_finish_counts(&text, &[("error", 3)]);
     drop(held);
 }
 
@@ -7201,6 +7471,10 @@ fn image_materialization_failure_retires_only_its_request() {
         GenerationEvent::Error(_)
     ));
     assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), 1);
+    let snapshot = worker.metrics.snapshot(false);
+    assert!(snapshot.queue_stable);
+    assert_eq!(snapshot.active, 1);
+    assert_eq!(snapshot.failed, 1);
 }
 
 #[test]
@@ -7526,6 +7800,45 @@ fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_co
             "{mapped}"
         );
     }
+}
+
+#[test]
+fn handle_sleep_fatal_error_keeps_producer_gate_closed() {
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+
+    struct FatalSleep;
+    impl SleepController for FatalSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            Err(Error::execution(
+                ExecutionError::Worker,
+                "injected fatal sleep failure",
+            ))
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            unreachable!("wake is not called by this test")
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(FatalSleep));
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let error = worker
+        .handle_sleep_inner(
+            &mut executor,
+            SleepLevel::Level1,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::Execution(_)));
+    assert!(!worker.metrics.lock_producer_gate().accepting);
 }
 
 #[test]
@@ -8175,6 +8488,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         core_parameters: Default::default(),
         max_new_tokens: 4,
         reasoning_cut: None,
+        output: None,
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -10203,6 +10517,8 @@ fn grammar_with_reasoning_stays_device_constrained_and_integrates_with_thinking_
     worker.complete(GraphKind::Speculative, frame).unwrap();
     assert!(worker.publish().unwrap());
     assert_eq!(worker.parked.len(), 1);
+    assert!(worker.parked.front().unwrap().1.phase_decoder.is_some());
+    assert!(worker.parked.front().unwrap().1.reasoning.is_none());
     let (parked_in, _) = worker.parked.front().unwrap();
     assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, 0, 1, think_end]);
     assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2)); // "c" allowed after </think>
@@ -13893,6 +14209,51 @@ async fn http_client_disconnect_without_output_error_still_counts_as_cancelled()
 }
 
 #[tokio::test]
+async fn http_nonstreaming_admission_failure_cancels_only_siblings() {
+    for sibling_finished in [false, true] {
+        let (response, incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": false,
+                "n": 2
+            }),
+            &[],
+        )
+        .await;
+        incoming[0].notify_admission(Ok(()));
+        if sibling_finished {
+            incoming[0].emit_finished(GenerationEvent::Finished {
+                prompt_tokens: 1,
+                generated_tokens: 0,
+                reused_prompt_tokens: 0,
+                reason: "stop",
+                stop_sequence: None,
+                termination: crate::output::Termination::Eos,
+            });
+        }
+        incoming[1].reject_admission(Error::admission(AdmissionError::Capacity, "full"));
+        let response = response.await.unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "sibling_finished={sibling_finished}"
+        );
+        incoming[0].finish_cancelled(Carried::default());
+        drop(incoming);
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+        assert_finish_counts(
+            &state.runtime.metrics().render(),
+            &[("error", 1), ("abort", 1)],
+        );
+    }
+}
+
+#[tokio::test]
 async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     use futures_util::StreamExt;
     // Normal streaming and non-streaming completions across all protocols.
@@ -15865,6 +16226,25 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
         // Budget pass has max_new_tokens = 2: token 1 is MODEL (remaining=1), token 2 is illegal
         // THINK -> InjectToken(TEXT) must transition into cut.after = 6 answer tokens!
         let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 2);
+        let mut syntax = fixture.config.contract.frontend.clone();
+        syntax.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        incoming.prompt.output = Some(crate::output::OutputConfig {
+            syntax,
+            control_tokens: ids.controls.clone(),
+            content: crate::output::tagged::OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::RecipientFrame,
+                tools: vec![serde_json::json!({"type":"function","function":{"name":"lookup"}})],
+            },
+        });
         incoming.prompt.tml_guard = Some(guard);
         incoming.prompt.reasoning_cut = Some(ReasoningCut {
             close: vec![ids.end, ids.model, ids.text],
@@ -15881,6 +16261,7 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
         advance(&mut worker, GraphKind::Decode, 4, Some(ids.think));
 
         assert_eq!(worker.parked.len(), 1, "must park into cut.after answer budget");
+        assert!(worker.parked.front().unwrap().1.phase_decoder.is_some());
         let (parked_in, _) = worker.parked.front().unwrap();
         assert_eq!(parked_in.prompt.tokens, vec![0, ids.end, ids.model, ids.text]);
         assert_eq!(parked_in.prompt.max_new_tokens, 6);
@@ -16948,6 +17329,24 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let _ = serving.await;
     drop(state);
     worker_handle.join().unwrap();
+}
+
+#[test]
+fn sleep_rejection_preserves_cancelled_text_accounting() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, generation) = fixture.incoming(vec![1, 2], 4);
+    drop(generation);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    drop(sender);
+
+    let mut worker = fixture.worker(receiver);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    assert_eq!(fixture.metrics.cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.metrics.failed.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -22212,6 +22611,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         core_parameters: Default::default(),
         max_new_tokens: max_new,
         reasoning_cut: None,
+        output: None,
         stop_sequences: Vec::new(),
         stop_strings: Vec::new(),
         grammar: None,
@@ -22729,4 +23129,37 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
     assert_eq!(report.evicted_pages, 1);
     assert_eq!(report.remaining_checkpoints, 1);
     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+}
+
+#[test]
+fn ordinary_requests_retain_output_decoder_for_phase_telemetry() {
+    let fixture = Fixture::reasoning();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0], 4);
+    let mut output = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Content);
+    output.content.structured = false;
+    incoming.prompt.output = Some(output);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.active[0].as_ref().unwrap().phase_decoder.is_some());
+    assert!(worker.active[0].as_ref().unwrap().reasoning.is_none());
+}
+
+#[test]
+fn rejected_only_request_clears_queue_gauges() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![1, 2], 4);
+    incoming.prompt.stop_sequences = vec![vec![fixture.config.contract.vocabulary as u32]];
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let _ = worker.admit().unwrap();
+    let snapshot = worker.metrics.snapshot(false);
+    assert_eq!(snapshot.pending, 0);
+    assert_eq!(snapshot.ingress_pending, 0);
+    assert!(snapshot.queue_stable);
+    assert!(worker.active.iter().all(Option::is_none));
 }

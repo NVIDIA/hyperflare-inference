@@ -2710,6 +2710,39 @@ impl RequestScheduler {
             .filter(|request| request.handle == handle)
             .ok_or_else(|| "stale or retired request handle".into())
     }
+
+    /// Number of physical request slots available to telemetry snapshots.
+    pub fn request_capacity(&self) -> usize {
+        self.limits.request_capacity()
+    }
+
+    /// Returns the request currently occupying an opaque physical slot.
+    /// Telemetry uses the slot index without exposing the request generation.
+    pub fn request_at(&self, slot: usize) -> Option<&LiveRequest> {
+        self.slots.get(slot).and_then(|slot| slot.request.as_ref())
+    }
+
+    /// Whether a physical slot is occupied by text or diffusion work. Telemetry
+    /// uses this to distinguish an occupied non-text slot from a free slot.
+    pub fn slot_has_live_request(&self, slot: usize) -> bool {
+        self.slots.get(slot).is_some_and(Slot::has_live_request)
+    }
+
+    /// Opaque per-admission generation for telemetry baseline invalidation.
+    /// This is not a request identifier and is never used for display identity.
+    pub fn slot_request_generation(&self, slot: usize) -> Option<u64> {
+        self.slots.get(slot).and_then(|slot| {
+            slot.request
+                .as_ref()
+                .map(|request| request.handle.generation)
+                .or_else(|| {
+                    slot.diffusion
+                        .as_ref()
+                        .map(|request| request.handle.generation)
+                })
+        })
+    }
+
     fn request_mut(&mut self, handle: RequestHandle) -> Result<&mut LiveRequest> {
         let request = self
             .slots

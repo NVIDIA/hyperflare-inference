@@ -4041,6 +4041,7 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             core_parameters: Default::default(),
             max_new_tokens,
             reasoning_cut: None,
+            output: None,
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,

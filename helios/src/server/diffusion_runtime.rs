@@ -11,7 +11,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -762,17 +762,135 @@ pub enum DiffusionEvent {
     Error(Error),
 }
 
+const DIFFUSION_OUTCOME_PENDING: u8 = 0;
+const DIFFUSION_OUTCOME_COMPLETED: u8 = 1;
+const DIFFUSION_OUTCOME_CANCELLED: u8 = 2;
+const DIFFUSION_OUTCOME_FAILED: u8 = 3;
+
+struct DiffusionDeliveryState {
+    outcome: AtomicU8,
+    queue_terminal_pending: AtomicBool,
+    queue_detached: AtomicBool,
+    transition_lock: Mutex<()>,
+}
+
+/// Diffusion has no text finish-reason labels, but its terminal counters and
+/// queue-detachment state have the same exactly-once requirements as text.
+#[derive(Clone)]
+struct DiffusionOutcome {
+    state: Arc<DiffusionDeliveryState>,
+    metrics: Arc<super::metrics::Metrics>,
+}
+
+impl DiffusionOutcome {
+    fn new(metrics: Arc<super::metrics::Metrics>) -> Self {
+        Self {
+            state: Arc::new(DiffusionDeliveryState {
+                outcome: AtomicU8::new(DIFFUSION_OUTCOME_PENDING),
+                queue_terminal_pending: AtomicBool::new(false),
+                queue_detached: AtomicBool::new(false),
+                transition_lock: Mutex::new(()),
+            }),
+            metrics,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state.outcome.load(Ordering::Acquire) == DIFFUSION_OUTCOME_CANCELLED
+    }
+
+    /// Wins one terminal transition and publishes its aggregate counter while
+    /// holding the queue lock. A terminal request remains dirty until its
+    /// incoming queue entry is detached and the worker publishes again.
+    fn transition(&self, target: u8) -> bool {
+        let _transition_guard = self
+            .state
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _queue_guard = self.metrics.lock_queue();
+        if self.state.outcome.load(Ordering::Acquire) != DIFFUSION_OUTCOME_PENDING {
+            return false;
+        }
+        let queue_was_clean = self.metrics.queue_publication_clean();
+        let mut queue_transition = self.metrics.transition_unlocked();
+        match self.state.outcome.compare_exchange(
+            DIFFUSION_OUTCOME_PENDING,
+            target,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let queue_detached = self.state.queue_detached.load(Ordering::Acquire);
+                if !queue_detached
+                    && !self
+                        .state
+                        .queue_terminal_pending
+                        .swap(true, Ordering::AcqRel)
+                {
+                    self.metrics
+                        .queue_terminal_pending
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                match target {
+                    DIFFUSION_OUTCOME_COMPLETED => self.metrics.increment_completed_unlocked(),
+                    DIFFUSION_OUTCOME_CANCELLED => self.metrics.increment_cancelled_unlocked(),
+                    DIFFUSION_OUTCOME_FAILED => self.metrics.increment_failed_unlocked(),
+                    _ => unreachable!("invalid diffusion terminal outcome"),
+                }
+                queue_transition.complete_unlocked(queue_was_clean && queue_detached);
+                true
+            }
+            Err(_) => {
+                queue_transition.complete_unlocked(false);
+                false
+            }
+        }
+    }
+
+    fn cancel(&self) -> bool {
+        self.transition(DIFFUSION_OUTCOME_CANCELLED)
+    }
+
+    fn fail(&self) -> bool {
+        self.transition(DIFFUSION_OUTCOME_FAILED)
+    }
+
+    fn complete(&self) -> bool {
+        self.transition(DIFFUSION_OUTCOME_COMPLETED)
+    }
+
+    fn queue_removed(&self) {
+        let _transition_guard = self
+            .state
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _queue_guard = self.metrics.lock_queue();
+        let first_detachment = !self.state.queue_detached.swap(true, Ordering::AcqRel);
+        let release_terminal = self
+            .state
+            .queue_terminal_pending
+            .swap(false, Ordering::AcqRel);
+        if first_detachment || release_terminal {
+            self.metrics.queue_removal_unlocked(release_terminal);
+        }
+    }
+}
+
 /// Handle for one child image generation item. Dropping it cancels unfinished work.
 pub struct DiffusionGeneration {
     pub events: async_mpsc::Receiver<DiffusionEvent>,
     _capacity: Option<Arc<OwnedSemaphorePermit>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
+    outcome: DiffusionOutcome,
 }
 
 impl DiffusionGeneration {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.outcome.cancel();
     }
 
     pub fn failure(&self) -> Error {
@@ -801,6 +919,7 @@ pub(super) struct IncomingDiffusion {
     events: async_mpsc::Sender<DiffusionEvent>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
+    outcome: DiffusionOutcome,
 }
 
 impl IncomingDiffusion {
@@ -809,20 +928,63 @@ impl IncomingDiffusion {
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || self.events.is_closed()
+        self.cancelled.load(Ordering::Acquire)
+            || self.events.is_closed()
+            || self.outcome.is_cancelled()
     }
 
     pub(super) fn emit(&self, event: DiffusionEvent) {
         let _ = self.events.try_send(event);
     }
 
-    pub(super) fn fail(&self, error: Error) {
-        let mut guard = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(error.clone());
+    pub(super) fn settle_cancelled(&self) -> bool {
+        self.outcome.cancel()
+    }
+
+    /// Fails and accounts for the item only if the failure transition wins.
+    /// Cancellation wins instead by suppressing the error event entirely.
+    pub(super) fn fail(&self, error: Error) -> bool {
+        if self.is_cancelled() {
+            self.settle_cancelled();
+            return false;
         }
+        let mut guard = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return false;
+        }
+        *guard = Some(error.clone());
+        // Outcome transitions may acquire the queue lock; never hold the
+        // failure mutex across that transition.
         drop(guard);
+        let won = self.outcome.fail();
+        if !won {
+            let mut guard = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            return false;
+        }
         self.emit(DiffusionEvent::Error(error));
+        true
+    }
+
+    /// Completes and accounts for the item only if completion wins the CAS.
+    pub(super) fn complete(&self, event: DiffusionEvent) -> bool {
+        if self.is_cancelled() {
+            self.settle_cancelled();
+            return false;
+        }
+        if self.outcome.complete() {
+            self.emit(event);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for IncomingDiffusion {
+    fn drop(&mut self) {
+        self.settle_cancelled();
+        self.outcome.queue_removed();
     }
 }
 
@@ -965,6 +1127,7 @@ pub(super) fn build_diffusion_generations(
     requests: Vec<DiffusionRequest>,
     permits: Vec<Arc<OwnedSemaphorePermit>>,
     event_capacity: usize,
+    metrics: Arc<super::metrics::Metrics>,
 ) -> (Vec<IncomingDiffusion>, Vec<DiffusionGeneration>) {
     let mut incoming = Vec::with_capacity(requests.len());
     let mut generations = Vec::with_capacity(requests.len());
@@ -976,18 +1139,21 @@ pub(super) fn build_diffusion_generations(
         let (tx, rx) = async_mpsc::channel(channel_cap);
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let outcome = DiffusionOutcome::new(metrics.clone());
         incoming.push(IncomingDiffusion {
             _capacity: Some(permit.clone()),
             request: req,
             events: tx,
             cancelled: cancelled.clone(),
             failure: failure.clone(),
+            outcome: outcome.clone(),
         });
         generations.push(DiffusionGeneration {
             events: rx,
             _capacity: Some(permit),
             cancelled,
             failure,
+            outcome,
         });
     }
     (incoming, generations)
@@ -1004,8 +1170,9 @@ pub(super) fn reap_cancelled_diffusion(
     let mut idx = 0;
     while idx < waiting.len() {
         if waiting[idx].is_cancelled() {
-            waiting.remove(idx);
-            metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            let _transition = metrics.transition();
+            let item = waiting.remove(idx).unwrap();
+            item.settle_cancelled();
             changed = true;
         } else {
             idx += 1;
@@ -1015,6 +1182,7 @@ pub(super) fn reap_cancelled_diffusion(
         if let Some(entry) = slot.as_ref()
             && entry.incoming.is_cancelled()
         {
+            let _transition = metrics.transition();
             let entry = slot.take().unwrap();
             if entry.prepared_image.is_some()
                 && let Some(preparing) = preparing_image.as_deref_mut()
@@ -1023,7 +1191,7 @@ pub(super) fn reap_cancelled_diffusion(
                 *preparing = None;
             }
             let _ = scheduler.cancel_diffusion(entry.handle);
-            metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            entry.incoming.settle_cancelled();
             changed = true;
         }
     }
@@ -1044,8 +1212,9 @@ pub(super) fn admit_one_diffusion(
     let mut index = 0;
     while index < waiting.len() {
         if waiting[index].is_cancelled() {
-            waiting.remove(index);
-            metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            let _transition = metrics.transition();
+            let item = waiting.remove(index).unwrap();
+            item.settle_cancelled();
             return Ok(true);
         }
         let needs_vision = !waiting[index].request.vision_images.is_empty();
@@ -1053,6 +1222,7 @@ pub(super) fn admit_one_diffusion(
             index += 1;
             continue;
         }
+        let _transition = metrics.transition();
         let item = waiting.remove(index).unwrap();
         let prompt_tokens = item.request.prompt_tokens.len();
         let vision_patches = item
@@ -1088,7 +1258,6 @@ pub(super) fn admit_one_diffusion(
             }
             Err(error) => {
                 item.fail(Error::admission(AdmissionError::Invalid, error.to_string()));
-                metrics.failed.fetch_add(1, Ordering::Relaxed);
                 return Ok(true);
             }
         }
@@ -1111,6 +1280,11 @@ pub(super) fn apply_diffusion_completion(
         ));
     }
     scheduler.advance_to(now_ns)?;
+    let removes_slots = scheduler.diffusion_completion_removes_slots(
+        completion.fence,
+        &completion.records,
+    );
+    let _transition = removes_slots.then(|| metrics.transition());
     let events = scheduler.complete_diffusion(completion.fence, &completion.records, timing)?;
     metrics.replay_completed(now_ns, timing, 0);
 
@@ -1126,6 +1300,7 @@ pub(super) fn apply_diffusion_completion(
             continue;
         }
         if event.failed {
+            let _transition = metrics.transition();
             let entry = active[slot].take().unwrap();
             let stage = match event.kind {
                 GraphKind::Vision => "vision",
@@ -1138,7 +1313,6 @@ pub(super) fn apply_diffusion_completion(
                 ExecutionError::Completion,
                 format!("{stage} failed on device"),
             ));
-            metrics.failed.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         match event.kind {
@@ -1160,6 +1334,7 @@ pub(super) fn apply_diffusion_completion(
                 }
             }
             GraphKind::DiffusionDecode => {
+                let _transition = metrics.transition();
                 let entry = active[slot].take().unwrap();
                 let res_idx = entry.incoming.request.resolution_index;
                 let catalog = scheduler
@@ -1183,7 +1358,6 @@ pub(super) fn apply_diffusion_completion(
                             ExecutionError::Completion,
                             "diffusion_decode completed without bound video output",
                         ));
-                        metrics.failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let clip = match encoded.result {
@@ -1193,7 +1367,6 @@ pub(super) fn apply_diffusion_completion(
                                 ExecutionError::Completion,
                                 format!("video NVENC encoding failed: {message}"),
                             ));
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                     };
@@ -1206,7 +1379,6 @@ pub(super) fn apply_diffusion_completion(
                             ExecutionError::Completion,
                             "diffusion_decode video output geometry does not match requested variant",
                         ));
-                        metrics.failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let audio = if let Some(audio_spec) = catalog.audio_output(res_idx).cloned() {
@@ -1220,7 +1392,6 @@ pub(super) fn apply_diffusion_completion(
                                 ExecutionError::Completion,
                                 "diffusion_decode completed without bound audio output readback",
                             ));
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
                         let expected_audio_shape = [
@@ -1240,7 +1411,6 @@ pub(super) fn apply_diffusion_completion(
                                 ExecutionError::Completion,
                                 "diffusion_decode audio layout does not match declared contract",
                             ));
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let planar: Vec<f32> = audio_rb
@@ -1256,14 +1426,9 @@ pub(super) fn apply_diffusion_completion(
                     } else {
                         None
                     };
-                    if entry.incoming.is_cancelled() {
-                        metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        entry
-                            .incoming
-                            .emit(DiffusionEvent::CompletedVideo(DecodedVideo { clip, audio }));
-                        metrics.completed.fetch_add(1, Ordering::Relaxed);
-                    }
+                    entry.incoming.complete(DiffusionEvent::CompletedVideo(
+                        DecodedVideo { clip, audio },
+                    ));
                     continue;
                 }
                 let expected_channels = expected_res.channels() as usize;
@@ -1281,7 +1446,6 @@ pub(super) fn apply_diffusion_completion(
                         ExecutionError::Completion,
                         "diffusion_decode completed without bound image output readback",
                     ));
-                    metrics.failed.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 let expected_shape = [
@@ -1298,20 +1462,14 @@ pub(super) fn apply_diffusion_completion(
                         ExecutionError::Completion,
                         "diffusion_decode output layout does not match requested resolution",
                     ));
-                    metrics.failed.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                if entry.incoming.is_cancelled() {
-                    metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
-                        width: expected_res.width,
-                        height: expected_res.height,
-                        channels: expected_res.channels(),
-                        bytes: readback.bytes,
-                    }));
-                    metrics.completed.fetch_add(1, Ordering::Relaxed);
-                }
+                entry.incoming.complete(DiffusionEvent::Completed(DecodedImage {
+                    width: expected_res.width,
+                    height: expected_res.height,
+                    channels: expected_res.channels(),
+                    bytes: readback.bytes,
+                }));
             }
             _ => {}
         }
@@ -1325,18 +1483,16 @@ pub(super) fn fail_diffusion_queues(
     metrics: &super::metrics::Metrics,
     error: &Error,
 ) {
+    if waiting.is_empty() && active.iter().all(Option::is_none) {
+        return;
+    }
+    let _transition = metrics.transition();
     while let Some(item) = waiting.pop_front() {
-        if !item.is_cancelled() {
-            item.fail(error.clone());
-            metrics.failed.fetch_add(1, Ordering::Relaxed);
-        }
+        item.fail(error.clone());
     }
     for slot in active {
-        if let Some(entry) = slot.take()
-            && !entry.incoming.is_cancelled()
-        {
+        if let Some(entry) = slot.take() {
             entry.incoming.fail(error.clone());
-            metrics.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1738,15 +1894,25 @@ impl DiffusionWorker {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
-    fn update_metrics(&self) {
-        self.metrics.diffusion_scheduler(
+    fn update_metrics(&mut self) {
+        let _queue_guard = self.metrics.lock_queue();
+        self.update_metrics_unlocked();
+        let scheduler = self.scheduler.as_request_scheduler();
+        let expected_capacity = scheduler.request_capacity();
+        self.metrics.update_request_phases_with_capacity(
+            super::runtime::diffusion_request_phases(scheduler),
+            expected_capacity,
+        );
+        self.metrics.queue_update_complete_unlocked();
+    }
+
+    fn update_metrics_unlocked(&self) {
+        self.metrics.diffusion_scheduler_with_pending_unlocked(
             self.scheduler.active_count(),
             self.scheduler.free_slots(),
             self.scheduler.retiring_count(),
+            self.waiting.len(),
         );
-        self.metrics
-            .pending
-            .store(self.waiting.len() as u64, Ordering::Relaxed);
     }
 
     fn check_async_transfers(&self) -> Result<()> {
@@ -1773,13 +1939,17 @@ impl DiffusionWorker {
             match self.receiver.try_recv() {
                 Ok(batch) => {
                     received = true;
+                    let _transition = self.metrics.transition();
+                    super::runtime::decrement_ingress(&self.metrics, batch.len());
                     for item in batch {
                         if item.is_cancelled() {
-                            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                            item.settle_cancelled();
                         } else {
                             self.waiting.push_back(item);
                         }
                     }
+                    drop(_transition);
+                    self.update_metrics();
                 }
                 Err(mpsc::TryRecvError::Empty) => return ControlFlow::Continue(received),
                 Err(mpsc::TryRecvError::Disconnected) => return ControlFlow::Break(()),
@@ -1822,12 +1992,13 @@ impl DiffusionWorker {
                     }
                     Err(error) => {
                         self.preparing_image = None;
+                        let _transition = self.metrics.transition();
                         let _ = self.scheduler.cancel(handle);
                         let removed = self.active[slot].take().unwrap();
                         removed
                             .incoming
                             .fail(super::runtime::classify_image_preparation_error(error));
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        drop(_transition);
                     }
                 }
             } else {
@@ -2117,19 +2288,30 @@ impl DiffusionWorker {
             };
             return Ok(self.commit_sleep_outcome(level, local, peer, transition));
         }
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
-            ));
-        }
-        controller.validate(level)?;
-        let started = Instant::now();
-        // Close direct request admission atomically with the enqueue lock before draining so
-        // every request accepted before cutoff completes and no new work can enter during drain.
+        let metrics = self.metrics.clone();
+        let _sleep_guard = super::runtime::ProducerSleepGuard::new(metrics.as_ref());
+        // Close direct request admission atomically with the enqueue lock before validation and
+        // draining so every request accepted before cutoff completes and no new work can enter.
         // Admission stays closed by default on fatal errors or panics and reopens only on an
         // explicit recoverable rejection or successful rollback.
         let admission_pause = AdmissionPauseGuard::pause(self.admission_gate.clone());
+        let validation = (|| -> Result<()> {
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
+            controller.validate(level)
+        })();
+        if let Err(error) = validation {
+            if matches!(error, Error::Admission(_)) {
+                admission_pause.reopen();
+                _sleep_guard.reopen();
+            }
+            return Err(error);
+        }
+        let started = Instant::now();
         let drain_result: Result<()> = (|| {
             if self.drain_incoming().is_break() {
                 return Err(Error::admission(
@@ -2206,6 +2388,7 @@ impl DiffusionWorker {
         if let Err(err) = drain_result {
             if matches!(err, Error::Admission(_)) {
                 admission_pause.reopen();
+                _sleep_guard.reopen();
             }
             return Err(err);
         }
@@ -2216,6 +2399,7 @@ impl DiffusionWorker {
                 if matches!(err, Error::Admission(_)) {
                     transition.rollback();
                     admission_pause.reopen();
+                    _sleep_guard.reopen();
                 }
                 return Err(err);
             }
@@ -2244,6 +2428,7 @@ impl DiffusionWorker {
                     }
                     transition.rollback();
                     admission_pause.reopen();
+                    _sleep_guard.reopen();
                 }
                 return Err(err);
             }
@@ -2257,6 +2442,11 @@ impl DiffusionWorker {
     ) -> Result<super::runtime::WakeReport> {
         let controller = require_sleep_controller(&self.sleep_controller)?;
         let Some(current_level) = self.sleeping_level() else {
+            self.metrics.reopen_producer_gate();
+            self.admission_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .accepting = true;
             return Ok(super::runtime::WakeReport { restored_bytes: 0 });
         };
         super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
@@ -2303,12 +2493,13 @@ impl DiffusionWorker {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
-        self.set_sleep_status(SleepStatus::default());
-        transition.commit(SLEEP_PHASE_AWAKE);
         self.admission_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .accepting = true;
+        self.metrics.reopen_producer_gate();
+        self.set_sleep_status(SleepStatus::default());
+        transition.commit(SLEEP_PHASE_AWAKE);
         Ok(super::runtime::WakeReport { restored_bytes })
     }
 
@@ -2318,15 +2509,14 @@ impl DiffusionWorker {
         loop {
             match self.receiver.try_recv() {
                 Ok(batch) => {
+                    let _transition = self.metrics.transition();
+                    super::runtime::decrement_ingress(&self.metrics, batch.len());
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for item in batch {
-                        if item.is_cancelled() {
-                            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            item.fail(err.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                        }
+                        item.fail(err.clone());
                     }
+                    drop(_transition);
+                    self.update_metrics();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(ControlFlow::Break(())),
@@ -2370,7 +2560,9 @@ impl DiffusionWorker {
             progressed |= self.admit_waiting(now_ns)?;
             progressed |= self.start_image_preparation()?;
             progressed |= self.submit_ready(executor)?;
-            self.update_metrics();
+            if progressed || !self.metrics.queue_publication_clean() {
+                self.update_metrics();
+            }
 
             if progressed {
                 continue;
@@ -2385,13 +2577,17 @@ impl DiffusionWorker {
             {
                 match self.receiver.recv_timeout(Duration::from_millis(5)) {
                     Ok(batch) => {
+                        let _transition = self.metrics.transition();
+                        super::runtime::decrement_ingress(&self.metrics, batch.len());
                         for item in batch {
                             if item.is_cancelled() {
-                                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                                item.settle_cancelled();
                             } else {
                                 self.waiting.push_back(item);
                             }
                         }
+                        drop(_transition);
+                        self.update_metrics();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2404,15 +2600,22 @@ impl DiffusionWorker {
     }
 
     fn fail_all(&mut self, error: &Error) {
+        self.metrics.close_producer_gate();
+        self.admission_gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = false;
+        self.metrics.queue_reconcile_started();
         while let Ok(batch) = self.receiver.try_recv() {
+            let _transition = self.metrics.transition();
+            super::runtime::decrement_ingress(&self.metrics, batch.len());
             for item in batch {
-                if !item.is_cancelled() {
-                    item.fail(error.clone());
-                    self.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                }
+                item.fail(error.clone());
             }
+            drop(_transition);
+            self.update_metrics();
         }
+        let _transition = self.metrics.transition();
         fail_diffusion_queues(&mut self.waiting, &mut self.active, &self.metrics, error);
+        drop(_transition);
+        self.update_metrics();
     }
 }
 
@@ -2681,10 +2884,12 @@ impl DiffusionRuntime {
                     worker.sleep_controller.get(),
                 );
                 if shutdown.drained {
-                    let _ = worker.scheduler.release_after_shutdown(true);
+                    let released = worker.scheduler.release_after_shutdown(true);
+                    if released.is_ok() {
+                        worker.metrics.queue_reconcile_completed();
+                    }
                     worker.update_metrics();
                 }
-                worker_metrics.pending.store(0, Ordering::Relaxed);
                 if shutdown.error.is_none() {
                     shutdown.error = error;
                 }
@@ -2911,6 +3116,34 @@ impl DiffusionRuntime {
     }
 
     pub fn generate(&self, requests: Vec<DiffusionRequest>) -> Result<Vec<DiffusionGeneration>> {
+        let submission_count = requests.len();
+        let mut settled = false;
+        let mut producer_registered = false;
+        let result = (|| -> Result<Vec<DiffusionGeneration>> {
+        let producer_guard = self.metrics.begin_producer();
+        producer_registered = producer_guard.is_registered();
+        if !producer_guard.is_registered() {
+            let snapshot = producer_guard.snapshot();
+            let sleep_paused = snapshot.sleep_paused;
+            let unavailable = self.stop.load(Ordering::Acquire)
+                || !self.healthy()
+                || (!snapshot.accepting && !sleep_paused);
+            let sleeping = self.sleep_or_transitioning() || sleep_paused;
+            let error = if unavailable {
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared diffusion runtime is unavailable",
+                )
+            } else if sleeping {
+                Error::admission(AdmissionError::Unavailable, "server is sleeping")
+            } else {
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared diffusion runtime is unavailable",
+                )
+            };
+            return Err(error);
+        }
         if requests.is_empty() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -2942,33 +3175,73 @@ impl DiffusionRuntime {
             permits.push(Arc::new(permit));
         }
 
-        let (incoming, generations) =
-            build_diffusion_generations(requests, permits, self.event_capacity);
+        let (incoming, generations) = build_diffusion_generations(
+            requests,
+            permits,
+            self.event_capacity,
+            self.metrics.clone(),
+        );
+        settled = true;
 
         let gate = self.admission_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
-            return Err(Error::admission(
+        let snapshot = producer_guard.current_snapshot();
+        let sleep_paused = snapshot.sleep_paused;
+        let producer_closed = !snapshot.accepting && !sleep_paused;
+        let sleeping = self.sleep_or_transitioning() || sleep_paused;
+        let gate_error = if producer_closed
+            || !self.healthy.load(Ordering::Acquire)
+            || self.stop.load(Ordering::Acquire)
+        {
+            Some(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared diffusion runtime is unavailable",
-            ));
-        }
-        if !gate.accepting || self.sleep_or_transitioning() {
-            return Err(Error::admission(
+            ))
+        } else if !gate.accepting || sleeping {
+            Some(Error::admission(
                 AdmissionError::Unavailable,
                 "server is sleeping",
-            ));
+            ))
+        } else {
+            None
+        };
+        if let Some(error) = gate_error {
+            super::runtime::settle_diffusion_requests(incoming, &self.metrics, &error);
+            return Err(error);
         }
-        match gate.sender.try_send(incoming) {
+        let ingress_count = incoming.len();
+        let send_result = {
+            let _queue_guard = self.metrics.lock_queue();
+            super::runtime::increment_ingress_unlocked(&self.metrics, ingress_count);
+            let result = gate.sender.try_send(incoming);
+            if result.is_err() {
+                super::runtime::decrement_ingress_unlocked(&self.metrics, ingress_count);
+            }
+            result
+        };
+        match send_result {
             Ok(()) => Ok(generations),
-            Err(mpsc::TrySendError::Full(_)) => Err(Error::admission(
-                AdmissionError::Capacity,
-                "native diffusion request queue is full",
-            )),
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(Error::admission(
-                AdmissionError::Unavailable,
-                "prepared diffusion runtime is unavailable",
-            )),
+            Err(mpsc::TrySendError::Full(message)) => {
+                let error = Error::admission(
+                    AdmissionError::Capacity,
+                    "native diffusion request queue is full",
+                );
+                super::runtime::settle_diffusion_requests(message, &self.metrics, &error);
+                Err(error)
+            }
+            Err(mpsc::TrySendError::Disconnected(message)) => {
+                let error = Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared diffusion runtime is unavailable",
+                );
+                super::runtime::settle_diffusion_requests(message, &self.metrics, &error);
+                Err(error)
+            }
         }
+        })();
+        if result.is_err() && !settled && producer_registered {
+            super::runtime::settle_unconstructed_submission(&self.metrics, 0, submission_count);
+        }
+        result
     }
 
     pub fn close(&self) -> Shutdown {
@@ -3929,6 +4202,7 @@ pub(crate) mod tests {
         assert!(shutdown.drained);
         assert!(shutdown.error.is_some());
         assert!(closed.load(Ordering::Acquire));
+        assert_eq!(runtime.metrics().snapshot(false).ingress_pending, 0);
     }
 
     #[test]
@@ -5115,6 +5389,251 @@ pub(crate) mod tests {
         }
     }
 
+    fn diffusion_outcome_pair() -> (
+        IncomingDiffusion,
+        DiffusionGeneration,
+        Arc<super::super::metrics::Metrics>,
+    ) {
+        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.try_acquire_owned().unwrap();
+        let (mut incoming, mut generations) = build_diffusion_generations(
+            vec![simple_diffusion_request(1)],
+            vec![Arc::new(permit)],
+            16,
+            metrics.clone(),
+        );
+        (incoming.remove(0), generations.remove(0), metrics)
+    }
+
+    fn assert_no_diffusion_finish_reasons(metrics: &super::super::metrics::Metrics) {
+        assert!(metrics
+            .finished
+            .iter()
+            .all(|value| value.load(Ordering::Relaxed) == 0));
+    }
+
+    fn assert_terminal_counts(
+        metrics: &super::super::metrics::Metrics,
+        completed: u64,
+        cancelled: u64,
+        failed: u64,
+    ) {
+        assert_eq!(metrics.completed.load(Ordering::Relaxed), completed);
+        assert_eq!(metrics.cancelled.load(Ordering::Relaxed), cancelled);
+        assert_eq!(metrics.failed.load(Ordering::Relaxed), failed);
+        assert_no_diffusion_finish_reasons(metrics);
+        assert_eq!(metrics.queue_terminal_pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn diffusion_cancel_then_fail_emits_no_error_and_counts_once() {
+        let (incoming, mut generation, metrics) = diffusion_outcome_pair();
+        generation.cancel();
+        assert!(!incoming.fail(Error::execution(
+            ExecutionError::Completion,
+            "cancelled before failure",
+        )));
+        assert!(generation.events.try_recv().is_err());
+        drop(incoming);
+        drop(generation);
+        assert_terminal_counts(&metrics, 0, 1, 0);
+    }
+
+    #[test]
+    fn diffusion_drop_cancels_exactly_once() {
+        let (incoming, generation, metrics) = diffusion_outcome_pair();
+        drop(generation);
+        assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
+        drop(incoming);
+        assert_terminal_counts(&metrics, 0, 1, 0);
+    }
+
+    #[test]
+    fn diffusion_fail_then_cancel_emits_one_error_and_counts_failed_once() {
+        let (incoming, mut generation, metrics) = diffusion_outcome_pair();
+        assert!(incoming.fail(Error::execution(
+            ExecutionError::Completion,
+            "failure wins",
+        )));
+        assert!(!incoming.fail(Error::execution(
+            ExecutionError::Completion,
+            "later failure",
+        )));
+        generation.cancel();
+        assert!(matches!(
+            generation.events.try_recv(),
+            Ok(DiffusionEvent::Error(_))
+        ));
+        assert!(generation.events.try_recv().is_err());
+        drop(generation);
+        drop(incoming);
+        assert_terminal_counts(&metrics, 0, 0, 1);
+    }
+
+    #[test]
+    fn diffusion_complete_and_cancel_are_mutually_exclusive() {
+        for complete_first in [true, false] {
+            let (incoming, mut generation, metrics) = diffusion_outcome_pair();
+            let event = || {
+                DiffusionEvent::Completed(DecodedImage {
+                    width: 1,
+                    height: 1,
+                    channels: 3,
+                    bytes: vec![0; 3],
+                })
+            };
+            if complete_first {
+                assert!(incoming.complete(event()));
+                generation.cancel();
+                assert!(matches!(
+                    generation.events.try_recv(),
+                    Ok(DiffusionEvent::Completed(_))
+                ));
+                drop(generation);
+                drop(incoming);
+                assert_terminal_counts(&metrics, 1, 0, 0);
+            } else {
+                generation.cancel();
+                assert!(!incoming.complete(event()));
+                assert!(generation.events.try_recv().is_err());
+                drop(incoming);
+                drop(generation);
+                assert_terminal_counts(&metrics, 0, 1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn diffusion_fail_and_complete_are_mutually_exclusive() {
+        for fail_first in [true, false] {
+            let (incoming, mut generation, metrics) = diffusion_outcome_pair();
+            let event = || {
+                DiffusionEvent::Completed(DecodedImage {
+                    width: 1,
+                    height: 1,
+                    channels: 3,
+                    bytes: vec![0; 3],
+                })
+            };
+            if fail_first {
+                assert!(incoming.fail(Error::execution(
+                    ExecutionError::Completion,
+                    "failure before completion",
+                )));
+                assert!(!incoming.complete(event()));
+                generation.cancel();
+                assert!(matches!(
+                    generation.events.try_recv(),
+                    Ok(DiffusionEvent::Error(_))
+                ));
+                drop(generation);
+                drop(incoming);
+                assert_terminal_counts(&metrics, 0, 0, 1);
+            } else {
+                assert!(incoming.complete(event()));
+                assert!(!incoming.fail(Error::execution(
+                    ExecutionError::Completion,
+                    "completion before failure",
+                )));
+                assert!(generation.failure.lock().unwrap().is_none());
+                generation.cancel();
+                assert!(matches!(
+                    generation.events.try_recv(),
+                    Ok(DiffusionEvent::Completed(_))
+                ));
+                drop(generation);
+                drop(incoming);
+                assert_terminal_counts(&metrics, 1, 0, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn diffusion_fail_releases_failure_mutex_before_queue_transition() {
+        let (incoming, mut generation, metrics) = diffusion_outcome_pair();
+        let failure = incoming.failure.clone();
+        let queue_guard = metrics.lock_queue();
+        let worker = std::thread::spawn(move || {
+            let won = incoming.fail(Error::execution(
+                ExecutionError::Completion,
+                "failure while queue is locked",
+            ));
+            (incoming, won)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let published = loop {
+            match failure.try_lock() {
+                Ok(guard) if guard.is_some() => break true,
+                Ok(_) => {}
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    panic!("failure mutex poisoned: {error}")
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(queue_guard);
+        let (incoming, won) = worker.join().unwrap();
+        let event = generation.events.try_recv();
+        drop(generation);
+        drop(incoming);
+
+        assert!(published, "failure mutex remained held while the queue transition was blocked");
+        assert!(won, "failure transition did not win");
+        assert!(matches!(event, Ok(DiffusionEvent::Error(_))));
+        assert_terminal_counts(&metrics, 0, 0, 1);
+    }
+
+    #[test]
+    fn diffusion_terminal_outcome_waits_for_queue_removal_before_stable_publication() {
+        let (incoming, generation, metrics) = diffusion_outcome_pair();
+        generation.cancel();
+        assert!(!metrics.queue_is_stable());
+        drop(incoming);
+        assert!(!metrics.queue_is_stable());
+        {
+            let _guard = metrics.lock_queue();
+            metrics.queue_update_complete_unlocked();
+        }
+        assert!(metrics.queue_is_stable());
+        drop(generation);
+        assert_terminal_counts(&metrics, 0, 1, 0);
+    }
+
+    #[test]
+    fn diffusion_fail_and_cancel_race_records_one_terminal_outcome() {
+        for _ in 0..32 {
+            let (incoming, generation, metrics) = diffusion_outcome_pair();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let worker_barrier = barrier.clone();
+            let consumer_barrier = barrier.clone();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    worker_barrier.wait();
+                    incoming.fail(Error::execution(
+                        ExecutionError::Completion,
+                        "concurrent failure",
+                    ));
+                });
+                scope.spawn(move || {
+                    consumer_barrier.wait();
+                    generation.cancel();
+                });
+            });
+            let completed = metrics.completed.load(Ordering::Relaxed);
+            let cancelled = metrics.cancelled.load(Ordering::Relaxed);
+            let failed = metrics.failed.load(Ordering::Relaxed);
+            assert_eq!(completed + cancelled + failed, 1);
+            assert_no_diffusion_finish_reasons(&metrics);
+            assert_eq!(metrics.queue_terminal_pending.load(Ordering::Acquire), 0);
+        }
+    }
+
     fn simple_diffusion_request(seed: u64) -> DiffusionRequest {
         DiffusionRequest {
             prompt_tokens: vec![1, 2, 3],
@@ -5244,6 +5763,7 @@ pub(crate) mod tests {
             Error::Admission(AdmissionError::Unavailable(_))
         ));
         assert!(while_sleeping.to_string().contains("sleeping"));
+        assert_eq!(runtime.metrics().snapshot(false).ingress_pending, 0);
 
         // Idempotent Level1 sleep does not re-invoke SleepController::sleep.
         let again = runtime.sleep(SleepLevel::Level1, Duration::from_secs(1)).unwrap();
@@ -5592,6 +6112,8 @@ pub(crate) mod tests {
             );
             assert_eq!(controller.sleep_calls.load(Ordering::Acquire), 0);
             assert!(runtime.healthy());
+            assert!(runtime.admission_gate.lock().unwrap().accepting);
+            assert!(runtime.metrics.lock_producer_gate().accepting);
             assert!(runtime.close().drained);
         }
 
@@ -5772,6 +6294,7 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert!(matches!(err, Error::Execution(_)));
             assert!(!runtime.healthy());
+            assert!(!runtime.metrics.lock_producer_gate().accepting);
             let shutdown = runtime.close();
             assert!(shutdown.error.is_some());
         }
@@ -5926,6 +6449,7 @@ pub(crate) mod tests {
             // Must already be unhealthy and keep admission closed at the instant the caller receives the reply.
             assert!(!runtime.healthy());
             assert!(!runtime.admission_gate.lock().unwrap().accepting);
+            assert!(!runtime.metrics.lock_producer_gate().accepting);
             assert!(runtime.sleep_or_transitioning());
             let shutdown = runtime.close();
             assert!(shutdown.error.is_some());

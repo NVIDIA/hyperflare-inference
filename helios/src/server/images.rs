@@ -3968,6 +3968,7 @@ pub(crate) mod tests {
             core_parameters: Default::default(),
             max_new_tokens: 6,
             reasoning_cut: None,
+            output: None,
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,
