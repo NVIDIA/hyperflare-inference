@@ -5,7 +5,7 @@
  */
 
 //! OpenAI & vLLM-Omni Speech HTTP API (`/v1/audio/speech`, `/v1/audio/voices`)
-//! backed by autoregressive `AUDIO_PCM_F32` streaming and a filesystem voice store.
+//! backed by autoregressive or standalone diffusion `AUDIO_PCM_F32` outputs and a filesystem voice store.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -30,6 +30,7 @@ use serde_json::json;
 
 use super::{
     HttpState, ServingRuntime,
+    diffusion_runtime::{DiffusionEvent, DiffusionRequest},
     protocol::Protocol,
     runtime::{GenerationEvent, ModelRuntime, Prompt},
 };
@@ -655,19 +656,81 @@ struct SpeechRequest {
     core_parameters: Option<CoreParameters>,
 }
 
-fn require_audio_speech(state: &HttpState) -> Result<&Arc<ModelRuntime>> {
+fn require_audio_speech(state: &HttpState) -> Result<()> {
     if !state.capabilities.serves_audio_speech() {
         return Err(Error::admission(
             AdmissionError::Feature,
             "audio speech generation is not supported by this model core",
         ));
     }
-    match &state.runtime {
-        ServingRuntime::Text { model, .. } => Ok(model),
-        ServingRuntime::Diffusion(_) => Err(Error::admission(
-            AdmissionError::Feature,
-            "autoregressive audio speech generation is not supported by this model core",
-        )),
+    Ok(())
+}
+
+fn resolve_speech_core_parameters(
+    contract: &crate::model::PreparedContract,
+    speed: Option<f32>,
+    core_parameters: Option<CoreParameters>,
+) -> Result<CoreParameters> {
+    let mut requested_core_params = core_parameters.unwrap_or_default();
+    if let Some(speed) = speed {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "speed must be a positive finite number",
+            ));
+        }
+        if contract.core_parameter("speed").is_some() {
+            if let Some(&explicit) = requested_core_params.get("speed")
+                && (explicit - speed).abs() > 1e-6
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "speed and core_parameters.speed cannot specify different values",
+                ));
+            }
+            requested_core_params.insert("speed".to_owned(), speed);
+        } else if (speed - 1.0).abs() > 1e-4 {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "speed adjustment is not supported by this model core",
+            ));
+        }
+    }
+    contract
+        .resolve_core_parameters(&requested_core_params)
+        .map_err(|error| Error::admission(AdmissionError::Invalid, error.to_string()))
+}
+
+fn encode_buffered_audio(
+    format: AudioResponseFormat,
+    sample_rate: u32,
+    channels: u8,
+    planar: &[f32],
+) -> Result<Vec<u8>> {
+    match format {
+        AudioResponseFormat::Wav => tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate,
+            channels,
+            planar,
+        })
+        .map_err(|e| Error::from(format!("WAV encode failed: {e}"))),
+        AudioResponseFormat::Pcm => tinymp4::encode_pcm_s16le(sample_rate, channels, planar)
+            .map_err(|e| Error::from(format!("PCM encode failed: {e}"))),
+        AudioResponseFormat::Flac => {
+            if planar.is_empty() {
+                tinymp4::FlacStreamEncoder::new(sample_rate, channels)
+                    .and_then(|e| e.header())
+                    .map_err(|e| Error::from(format!("FLAC init failed: {e}")))
+            } else {
+                Ok(tinymp4::encode_verbatim_flac(tinymp4::AudioPcmF32 {
+                    sample_rate,
+                    channels,
+                    planar,
+                })
+                .map_err(|e| Error::from(format!("FLAC encode failed: {e}")))?
+                .to_standalone_flac())
+            }
+        }
     }
 }
 
@@ -859,7 +922,13 @@ pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
     }
-    let speech = state.capabilities.speech.as_ref();
+    let ar_speech = state
+        .capabilities
+        .default_streaming_audio_output()
+        .is_some();
+    let speech = ar_speech
+        .then(|| state.capabilities.speech.as_ref())
+        .flatten();
     let uploaded = match state.voice_store.clone() {
         Some(store) => match tokio::task::spawn_blocking(move || store.list()).await {
             Ok(list) => list,
@@ -899,8 +968,8 @@ async fn create_voice_with_timeout(
     }
     let Some(speech) = state
         .capabilities
-        .speech
-        .as_ref()
+        .default_streaming_audio_output()
+        .and_then(|_| state.capabilities.speech.as_ref())
         .filter(|s| s.voice_cloning)
         .cloned()
     else {
@@ -1161,7 +1230,7 @@ async fn handle_speech(
     req: SpeechRequest,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
 ) -> Result<Response> {
-    let runtime = require_audio_speech(&state)?.clone();
+    require_audio_speech(&state)?;
     if let Some(model) = req.model.as_deref()
         && !model_catalog.accepts(model)
     {
@@ -1181,17 +1250,424 @@ async fn handle_speech(
     let stream_format = StreamFormat::parse(req.stream_format.as_deref())?;
     let streaming = req.stream.unwrap_or(false) || stream_format == StreamFormat::Sse;
 
-    let speech = state.capabilities.speech.as_ref();
-    let audio_variant = state
+    // When an omni core declares both AR streaming audio and standalone diffusion audio,
+    // AR streaming speech takes precedence on `/v1/audio/speech`.
+    if let (Some(audio_variant), ServingRuntime::Text { model: runtime, .. }) = (
+        state.capabilities.default_streaming_audio_output().cloned(),
+        &state.runtime,
+    ) {
+        return handle_ar_speech(
+            state.clone(),
+            runtime.clone(),
+            audio_variant,
+            ingress,
+            req,
+            format,
+            stream_format,
+            streaming,
+            cache_write_policy,
+        )
+        .await;
+    }
+
+    if let Some(audio_variant) = state
         .capabilities
-        .default_streaming_audio_output()
-        .ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Feature,
-                "no streaming audio output variant declared by this model core",
-            )
-        })?
-        .clone();
+        .default_diffusion_audio_output()
+        .cloned()
+    {
+        return handle_diffusion_speech(
+            state,
+            audio_variant,
+            ingress,
+            req,
+            format,
+            stream_format,
+            streaming,
+        )
+        .await;
+    }
+
+    Err(Error::admission(
+        AdmissionError::Feature,
+        "no audio output variant declared by this model core",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_diffusion_speech(
+    state: Arc<HttpState>,
+    audio_variant: crate::model::AudioOutputVariant,
+    ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
+    req: SpeechRequest,
+    format: AudioResponseFormat,
+    stream_format: StreamFormat,
+    streaming: bool,
+) -> Result<Response> {
+    state.supports_audio_diffusion()?;
+
+    if req.instructions.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "instructions are not supported for diffusion audio cores",
+        ));
+    }
+    let has_voice = match &req.voice {
+        Some(VoiceSelector::Object { .. }) => true,
+        Some(VoiceSelector::Name(name)) => !name.trim().is_empty(),
+        None => false,
+    };
+    if req.ref_audio.is_some() || has_voice {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "voice cloning is not supported by this model core",
+        ));
+    }
+    if req
+        .ref_text
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "ref_text is not supported for diffusion audio cores",
+        ));
+    }
+    if req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|l| !l.is_empty())
+    {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "language selection is not supported by this model core",
+        ));
+    }
+    if req.temperature.is_some()
+        || req.top_p.is_some()
+        || req.top_k.is_some()
+        || req.repetition_penalty.is_some()
+        || req.max_tokens.is_some()
+    {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "autoregressive token sampling parameters are not supported for diffusion audio cores",
+        ));
+    }
+
+    let config = state.runtime.config();
+    let core_parameters =
+        resolve_speech_core_parameters(&config.contract, req.speed, req.core_parameters)?;
+    let seed = req.seed.unwrap_or_else(super::images::os_random_seed);
+
+    let catalog = state.runtime.diffusion_catalog().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "diffusion audio generation is not supported by this model core",
+        )
+    })?;
+    let resolution_index = catalog.default_audio_resolution.ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "no diffusion audio output variant declared by this model core",
+        )
+    })?;
+    let total_steps = catalog.default_steps;
+    let max_prompt_tokens = catalog
+        .max_prompt_tokens()
+        .min(config.limits.max_sequence_tokens);
+
+    let frontend_permit = state.frontend_slots.clone().acquire_owned().await.map_err(|_| {
+        Error::admission(
+            AdmissionError::Unavailable,
+            "server is shutting down",
+        )
+    })?;
+    let frontend = state.frontend.clone();
+    let prompt_text = req.input;
+    let tokens = tokio::task::spawn_blocking(move || -> Result<Vec<u32>> {
+        let _permit = frontend_permit;
+        frontend.render_prompt(&prompt_text)
+    })
+    .await
+    .map_err(|_| {
+        Error::execution(
+            ExecutionError::Worker,
+            "frontend tokenization worker failed",
+        )
+    })?
+    .map_err(|e| Error::admission(AdmissionError::Invalid, e.to_string()))?;
+    if tokens.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "input produced zero tokens",
+        ));
+    }
+    let input_vocab = config.contract.input_vocabulary;
+    if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "prompt token exceeds model input vocabulary",
+        ));
+    }
+    let rejected_tokens = &config.contract.frontend.rejected_tokens;
+    if tokens.iter().any(|t| rejected_tokens.contains(t)) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "prompt contains an input token outside the prepared frontend contract",
+        ));
+    }
+    if tokens.len() > max_prompt_tokens {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            format!(
+                "input length ({} tokens) exceeds diffusion prompt capacity ({max_prompt_tokens})",
+                tokens.len()
+            ),
+        ));
+    }
+    let prompt_token_count = tokens.len();
+
+    let mut generation = state.generate_audio_diffusion(DiffusionRequest {
+        prompt_tokens: tokens,
+        prompt_positions: Vec::new(),
+        vision_token_indices: Vec::new(),
+        vision_images: Vec::new(),
+        resolution_index,
+        total_steps,
+        seed,
+        core_parameters,
+    })?;
+
+    let expected_sr = audio_variant.sample_rate;
+    let expected_ch = audio_variant.channels;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-audio-sample-rate",
+        expected_sr.to_string().parse().unwrap(),
+    );
+    headers.insert(
+        "x-audio-channels",
+        expected_ch.to_string().parse().unwrap(),
+    );
+
+    if !streaming {
+        let _ingress = ingress;
+        let mut decoded = None;
+        while let Some(event) = generation.events.recv().await {
+            match event {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::CompletedAudio(audio) => {
+                    decoded = Some(audio);
+                    break;
+                }
+                DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "diffusion audio generation received unexpected non-audio output",
+                    ));
+                }
+                DiffusionEvent::Error(err) => return Err(err),
+            }
+        }
+        let Some(audio) = decoded else {
+            return Err(generation.failure());
+        };
+        if audio.sample_rate != expected_sr
+            || audio.channels != expected_ch
+            || expected_ch == 0
+            || !audio.planar.len().is_multiple_of(usize::from(expected_ch))
+        {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "diffusion audio geometry does not match declared variant",
+            ));
+        }
+        let encoded = tokio::task::spawn_blocking(move || {
+            encode_buffered_audio(format, expected_sr, expected_ch, &audio.planar)
+        })
+        .await
+        .map_err(|_| Error::execution(ExecutionError::Worker, "audio encoding worker failed"))??;
+        headers.insert(header::CONTENT_TYPE, format.content_type().parse().unwrap());
+        headers.insert(
+            header::CONTENT_LENGTH,
+            encoded.len().to_string().parse().unwrap(),
+        );
+        state.touch_activity();
+        return Ok((StatusCode::OK, headers, encoded).into_response());
+    }
+
+    if stream_format == StreamFormat::Sse {
+        headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+        headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+        let stream_state = state.clone();
+        let stream = async_stream::stream! {
+            let _ingress = ingress;
+            let mut terminal = false;
+            while let Some(event) = generation.events.recv().await {
+                match event {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::CompletedAudio(audio) => {
+                        terminal = true;
+                        if audio.sample_rate != expected_sr
+                            || audio.channels != expected_ch
+                            || expected_ch == 0
+                            || !audio.planar.len().is_multiple_of(usize::from(expected_ch))
+                        {
+                            let payload = json!({
+                                "type": "error",
+                                "error": { "message": "diffusion audio geometry does not match declared variant" }
+                            });
+                            yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                            break;
+                        }
+                        let encoded = tokio::task::spawn_blocking(move || {
+                            encode_buffered_audio(format, expected_sr, expected_ch, &audio.planar)
+                        })
+                        .await;
+                        match encoded {
+                            Ok(Ok(bytes)) => {
+                                if !bytes.is_empty() {
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                    let delta = json!({
+                                        "type": "speech.audio.delta",
+                                        "audio": b64,
+                                    });
+                                    yield Ok::<_, std::io::Error>(format!("event: speech.audio.delta\ndata: {delta}\n\n"));
+                                }
+                                let done = json!({
+                                    "type": "speech.audio.done",
+                                    "usage": {
+                                        "input_tokens": prompt_token_count,
+                                        "output_tokens": 0,
+                                        "total_tokens": prompt_token_count,
+                                    }
+                                });
+                                yield Ok::<_, std::io::Error>(format!("event: speech.audio.done\ndata: {done}\n\n"));
+                            }
+                            Ok(Err(err)) => {
+                                let payload = json!({
+                                    "type": "error",
+                                    "error": { "message": err.to_string() }
+                                });
+                                yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                            }
+                            Err(_) => {
+                                let payload = json!({
+                                    "type": "error",
+                                    "error": { "message": "audio encoding worker failed" }
+                                });
+                                yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                            }
+                        }
+                        break;
+                    }
+                    DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                        terminal = true;
+                        let payload = json!({
+                            "type": "error",
+                            "error": { "message": "diffusion audio generation received unexpected non-audio output" }
+                        });
+                        yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                        break;
+                    }
+                    DiffusionEvent::Error(e) => {
+                        terminal = true;
+                        let payload = json!({
+                            "type": "error",
+                            "error": { "message": e.to_string() }
+                        });
+                        yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                        break;
+                    }
+                }
+            }
+            if !terminal {
+                let err = generation.failure();
+                let payload = json!({
+                    "type": "error",
+                    "error": { "message": err.to_string() }
+                });
+                yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+            }
+            stream_state.touch_activity();
+        };
+        return Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response());
+    }
+
+    headers.insert(header::CONTENT_TYPE, format.content_type().parse().unwrap());
+    let stream_state = state.clone();
+    let stream = async_stream::stream! {
+        let _ingress = ingress;
+        let mut finished = false;
+        while let Some(event) = generation.events.recv().await {
+            match event {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::CompletedAudio(audio) => {
+                    finished = true;
+                    if audio.sample_rate != expected_sr
+                        || audio.channels != expected_ch
+                        || expected_ch == 0
+                        || !audio.planar.len().is_multiple_of(usize::from(expected_ch))
+                    {
+                        yield Err(std::io::Error::other("diffusion audio geometry does not match declared variant"));
+                        break;
+                    }
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        encode_buffered_audio(format, expected_sr, expected_ch, &audio.planar)
+                    })
+                    .await;
+                    match encoded {
+                        Ok(Ok(bytes)) => {
+                            if !bytes.is_empty() {
+                                yield Ok::<_, std::io::Error>(bytes);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            yield Err(std::io::Error::other(err.to_string()));
+                        }
+                        Err(_) => {
+                            yield Err(std::io::Error::other("audio encoding worker failed"));
+                        }
+                    }
+                    break;
+                }
+                DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                    finished = true;
+                    yield Err(std::io::Error::other(
+                        "diffusion audio generation received unexpected non-audio output",
+                    ));
+                    break;
+                }
+                DiffusionEvent::Error(e) => {
+                    finished = true;
+                    yield Err(std::io::Error::other(e.to_string()));
+                    break;
+                }
+            }
+        }
+        if !finished {
+            yield Err(std::io::Error::other(generation.failure().to_string()));
+        }
+        stream_state.touch_activity();
+    };
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ar_speech(
+    state: Arc<HttpState>,
+    runtime: Arc<ModelRuntime>,
+    audio_variant: crate::model::AudioOutputVariant,
+    ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
+    req: SpeechRequest,
+    format: AudioResponseFormat,
+    stream_format: StreamFormat,
+    streaming: bool,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+) -> Result<Response> {
+    let speech = state.capabilities.speech.as_ref();
 
     if req.instructions.as_deref().is_some_and(|s| !s.is_empty())
         && !speech.is_some_and(|s| s.supports_instructions)
@@ -1289,27 +1765,11 @@ async fn handle_speech(
         ));
     }
 
-    let mut requested_core_params = req.core_parameters.unwrap_or_default();
-    if let Some(speed) = req.speed {
-        if !speed.is_finite() || speed <= 0.0 {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "speed must be a positive finite number",
-            ));
-        }
-        if runtime.config().contract.core_parameter("speed").is_some() {
-            requested_core_params.insert("speed".to_owned(), speed);
-        } else if (speed - 1.0).abs() > 1e-4 {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "speed adjustment is not supported by this model core",
-            ));
-        }
-    }
-    let core_parameters = runtime
-        .config()
-        .contract
-        .resolve_core_parameters(&requested_core_params)?;
+    let core_parameters = resolve_speech_core_parameters(
+        &runtime.config().contract,
+        req.speed,
+        req.core_parameters,
+    )?;
 
     let defaults = &runtime.config().sampling_defaults;
     let ranges = &runtime.config().sampling_ranges;
@@ -1490,31 +1950,7 @@ async fn handle_speech(
         for ch in &channels_planar {
             combined.extend_from_slice(ch);
         }
-        let encoded = match format {
-            AudioResponseFormat::Wav => tinymp4::encode_wav(tinymp4::AudioPcmF32 {
-                sample_rate: expected_sr,
-                channels: expected_ch,
-                planar: &combined,
-            })
-            .map_err(|e| Error::from(format!("WAV encode failed: {e}")))?,
-            AudioResponseFormat::Pcm => tinymp4::encode_pcm_s16le(expected_sr, expected_ch, &combined)
-                .map_err(|e| Error::from(format!("PCM encode failed: {e}")))?,
-            AudioResponseFormat::Flac => {
-                if combined.is_empty() {
-                    tinymp4::FlacStreamEncoder::new(expected_sr, expected_ch)
-                        .and_then(|e| e.header())
-                        .map_err(|e| Error::from(format!("FLAC init failed: {e}")))?
-                } else {
-                    tinymp4::encode_verbatim_flac(tinymp4::AudioPcmF32 {
-                        sample_rate: expected_sr,
-                        channels: expected_ch,
-                        planar: &combined,
-                    })
-                    .map_err(|e| Error::from(format!("FLAC encode failed: {e}")))?
-                    .to_standalone_flac()
-                }
-            }
-        };
+        let encoded = encode_buffered_audio(format, expected_sr, expected_ch, &combined)?;
         headers.insert(header::CONTENT_TYPE, format.content_type().parse().unwrap());
         headers.insert(
             header::CONTENT_LENGTH,
@@ -4182,5 +4618,375 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn diffusion_audio_speech_http_discovery_formats_streaming_rejections_and_cancel() {
+        use crate::model::contract::{CoreParameter, CoreParameterRange};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        let (manifest, mut config) = super::super::diffusion_runtime::tests::test_standalone_diffusion_audio_manifest_and_config(
+            vec![CoreParameter {
+                name: "speed".into(),
+                default_value: 1.0,
+                range: Some(CoreParameterRange { min: 0.5, max: 2.0 }),
+            }],
+        );
+        // Restrict input_vocabulary (`~` == 126 is OOV) and add rejected token (`!` == 33),
+        // and declare speech metadata to verify `/v1/audio/voices` gates AR-only flags off.
+        config.contract.input_vocabulary = 123;
+        config.contract.frontend.rejected_tokens.push(b'!' as u32);
+        config.contract.frontend.speech = Some(crate::model::contract::SpeechFrontendContract {
+            languages: vec!["english".into()],
+            default_language: "english".into(),
+            supports_instructions: true,
+            default_max_tokens_per_input_token: 0,
+            default_max_tokens_offset: 0,
+        });
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(true));
+        let gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            super::super::diffusion_runtime::DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                64,
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        super::super::diffusion_runtime::tests::MockDiffusionExecutor::new(
+                            exec_manifest,
+                            Arc::new(|_, _, _| Vec::new()),
+                        );
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(crate::execution::GraphKind::DiffusionDenoise, gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let frontend = Arc::new(test_audio_frontend());
+        let served_names = vec!["diff-audio".to_owned()];
+        let response_model =
+            super::super::models::response_name(runtime.config(), &served_names).to_owned();
+        let ingress_slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let max_body_bytes = 4 * 1024 * 1024;
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: ingress_slots.clone(),
+            websockets: Arc::default(),
+            max_body_bytes,
+            frontend_capacity: 2,
+            ingress_capacity: 2,
+            run: super::super::run_id(),
+            ids: AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        });
+        let app = super::super::router(state.clone(), &served_names, max_body_bytes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Discovery endpoints advertise audio_speech mode, endpoints, and capabilities.
+        let (st, _, info_body) = http_call(addr, "GET", "/v1/model/info", &[], &[]).await;
+        assert_eq!(st, 200);
+        let info: serde_json::Value = serde_json::from_slice(&info_body).unwrap();
+        assert_eq!(info["data"][0]["model_info"]["mode"], "audio_speech");
+        let endpoints = info["data"][0]["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap();
+        assert!(endpoints.iter().any(|v| v == "/v1/audio/speech"));
+        assert!(endpoints.iter().any(|v| v == "/v1/audio/voices"));
+
+        let (st, _, show_body) = http_call(
+            addr,
+            "POST",
+            "/api/show",
+            &[("Content-Type", "application/json")],
+            br#"{"model":"diff-audio"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let show: serde_json::Value = serde_json::from_slice(&show_body).unwrap();
+        assert!(
+            show["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "audio_speech")
+        );
+
+        // GET /v1/audio/voices gates AR-only metadata off on standalone diffusion audio cores; POST rejects cloning with 400.
+        let (st, _, voices_body) = http_call(addr, "GET", "/v1/audio/voices", &[], &[]).await;
+        assert_eq!(st, 200);
+        let voices_json: serde_json::Value = serde_json::from_slice(&voices_body).unwrap();
+        assert_eq!(voices_json["voice_cloning"], false);
+        assert_eq!(voices_json["supports_instructions"], false);
+        assert_eq!(voices_json["supports_ref_text"], false);
+        assert_eq!(voices_json["languages"], json!([]));
+        assert_eq!(voices_json["default_language"], json!(""));
+        assert_eq!(voices_json["voices"], json!([]));
+
+        let boundary = "----flare-diff-audio-boundary";
+        let wav_ref = make_wav(24_000, 1, 32, 0.25);
+        let mp = build_multipart(
+            boundary,
+            &[("name", None, b"alice"), ("audio", Some("a.wav"), &wav_ref)],
+        );
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let (st, _, _) = http_call(addr, "POST", "/v1/audio/voices", &[("Content-Type", &ct)], &mp).await;
+        assert_eq!(st, 400);
+
+        // 2. Buffered WAV, PCM, and FLAC synthesis with verified speed & seed GPU upload bytes.
+        recorded.lock().unwrap().clear();
+        let wav_req = json!({
+            "model": "diff-audio",
+            "input": "hello world",
+            "response_format": "wav",
+            "speed": 1.25,
+            "seed": 42
+        })
+        .to_string();
+        let (st, hdrs, wav_bytes) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            wav_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-audio-sample-rate").map(String::as_str), Some("24000"));
+        assert_eq!(hdrs.get("x-audio-channels").map(String::as_str), Some("2"));
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/wav"));
+        assert!(wav_bytes.starts_with(b"RIFF"));
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert_eq!(wav_bytes.len(), 44 + 2 * 64 * 2);
+        {
+            let steps = recorded.lock().unwrap();
+            let denoise = steps
+                .iter()
+                .find(|s| s.kind == crate::execution::GraphKind::DiffusionDenoise)
+                .expect("expected DiffusionDenoise step");
+            let uploaded_speed =
+                f32::from_le_bytes(denoise.uploads["speed"][0..4].try_into().unwrap());
+            let uploaded_seed =
+                i64::from_le_bytes(denoise.uploads["sampling_seed"][0..8].try_into().unwrap());
+            assert!((uploaded_speed - 1.25).abs() < 1e-6, "speed={uploaded_speed}");
+            assert_eq!(uploaded_seed, 42);
+        }
+
+        let pcm_req = json!({
+            "model": "diff-audio",
+            "input": "hello world",
+            "response_format": "pcm"
+        })
+        .to_string();
+        let (st, hdrs, pcm_bytes) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            pcm_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/pcm"));
+        assert_eq!(pcm_bytes.len(), 2 * 64 * 2);
+
+        let flac_req = json!({
+            "model": "diff-audio",
+            "input": "hello world",
+            "response_format": "flac"
+        })
+        .to_string();
+        let (st, hdrs, flac_bytes) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            flac_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/flac"));
+        assert!(flac_bytes.starts_with(b"fLaC"));
+
+        // 3. Streamed raw audio and SSE (speech.audio.delta + speech.audio.done).
+        let stream_req = json!({
+            "model": "diff-audio",
+            "input": "hello world",
+            "response_format": "pcm",
+            "stream": true,
+            "stream_format": "audio"
+        })
+        .to_string();
+        let (st, hdrs, raw_stream) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            stream_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let streamed_pcm = if hdrs
+            .get("transfer-encoding")
+            .is_some_and(|v| v.contains("chunked"))
+        {
+            decode_chunked_body(&raw_stream).unwrap()
+        } else {
+            raw_stream
+        };
+        assert_eq!(streamed_pcm, pcm_bytes);
+        assert_eq!(ingress_slots.available_permits(), 2);
+
+        let sse_req = json!({
+            "model": "diff-audio",
+            "input": "hello world",
+            "response_format": "pcm",
+            "stream": true,
+            "stream_format": "sse"
+        })
+        .to_string();
+        let (st, hdrs, raw_sse) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            sse_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/event-stream"));
+        let sse_bytes = if hdrs
+            .get("transfer-encoding")
+            .is_some_and(|v| v.contains("chunked"))
+        {
+            decode_chunked_body(&raw_sse).unwrap()
+        } else {
+            raw_sse
+        };
+        let sse_text = String::from_utf8(sse_bytes).unwrap();
+        assert!(sse_text.contains("event: speech.audio.delta"));
+        assert!(sse_text.contains("event: speech.audio.done"));
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+        assert!(sse_text.contains(&expected_b64));
+        assert_eq!(ingress_slots.available_permits(), 2);
+
+        // 4. Rejections: empty input, over-capacity prompt, OOV/rejected tokens, unknown/conflicting core_parameters, AR params, voice/ref_audio/ref_text, instructions, language, mp3, unknown model.
+        for bad in [
+            json!({"input": "   "}),
+            json!({"input": "hello world", "model": "wrong-model"}),
+            json!({"input": "hello world", "response_format": "mp3"}),
+            json!({"input": "hello world", "temperature": 0.7}),
+            json!({"input": "hello world", "max_tokens": 16}),
+            json!({"input": "hello world", "language": "english"}),
+            json!({"input": "hello world", "voice": "alice"}),
+            json!({"input": "hello world", "ref_audio": "AAAA"}),
+            json!({"input": "hello world", "ref_text": "transcript"}),
+            json!({"input": "hello world", "instructions": "speak fast"}),
+            json!({"input": "hello world", "core_parameters": {"unknown_param": 1.0}}),
+            json!({"input": "hello world", "speed": 1.25, "core_parameters": {"speed": 0.75}}),
+            json!({"input": "hello!"}),
+            json!({"input": "hello~"}),
+            json!({"input": "hello world ".repeat(40)}),
+        ] {
+            let body = bad.to_string();
+            let (st, _, _) = http_call(
+                addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                body.as_bytes(),
+            )
+            .await;
+            assert_eq!(st, 400, "expected 400 for payload {bad}");
+        }
+        assert!(matches!(
+            resolve_speech_core_parameters(
+                &runtime.config().contract,
+                None,
+                Some([("speed".to_owned(), f32::NAN)].into_iter().collect()),
+            ),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+
+        // 5. Client disconnect while DiffusionDenoise is held cancels generation and releases ingress permit.
+        denoise_gate.store(false, Ordering::Release);
+        {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                stream_req.len(),
+                stream_req
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while ingress_slots.available_permits() == 2 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(ingress_slots.available_permits(), 1);
+            drop(stream);
+        }
+        denoise_gate.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ingress_slots.available_permits() < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ingress_slots.available_permits(), 2);
+
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            pcm_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(ingress_slots.available_permits(), 2);
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
     }
 }

@@ -769,6 +769,39 @@ impl HttpState {
         })
     }
 
+    fn supports_audio_diffusion(&self) -> std::result::Result<(), Error> {
+        if self.capabilities.default_diffusion_audio_output().is_some()
+            && self
+                .runtime
+                .diffusion_catalog()
+                .is_some_and(|catalog| catalog.has_audio_variants())
+        {
+            Ok(())
+        } else {
+            Err(Error::admission(
+                AdmissionError::Feature,
+                "diffusion audio generation is not supported by this model core",
+            ))
+        }
+    }
+
+    fn generate_audio_diffusion(
+        &self,
+        request: DiffusionRequest,
+    ) -> std::result::Result<DiffusionGeneration, Error> {
+        self.supports_audio_diffusion()?;
+        let mut gens = match &self.runtime {
+            ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
+            ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+        };
+        gens.pop().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Worker,
+                "diffusion runtime returned no generation handle for audio request",
+            )
+        })
+    }
+
     /// Records the generated-token counter, retaining one sample at or before the window start.
     fn sample_generated(&self) {
         let now = Instant::now();
