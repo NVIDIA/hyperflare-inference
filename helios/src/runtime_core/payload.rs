@@ -878,9 +878,12 @@ fn chunk_uses_whole_bounce(
 /// Returns `(required_bounce_bytes, whole_bounce)` for one strided chunk.
 ///
 /// Returns `(0, false)` when the chunk is ineligible for device bounce staging. On unified-memory
-/// GPUs, only dense chunks (`device_bytes * 2 >= chunk_nbytes`) with slow narrow widths
-/// (`nbytes != 64 && nbytes % 128 != 0`) use whole-chunk bounce; sparse chunks and 64/128-byte
-/// widths stay on direct H2D copies to avoid redundant DRAM traffic and staging-slot loss.
+/// GPUs, eligibility is decided per chunk: only dense chunks (`device_bytes * 2 >= chunk_nbytes`)
+/// containing at least one eligible narrow `< 256 B` 2D/3D `Memory::Device` field (`nbytes != 64
+/// && nbytes % 128 != 0`) use whole-chunk bounce, uploading the chunk once and scattering every
+/// `Memory::Device` field in that chunk (including wide or 64/128-byte sibling fields) from device
+/// memory. Sparse chunks and chunks without an eligible narrow field stay on direct H2D copies to
+/// avoid redundant DRAM traffic and staging-slot loss.
 fn chunk_device_bounce_bytes(
     chunk_nbytes: usize,
     record_stride: usize,
@@ -7101,6 +7104,19 @@ mod tests {
             (0, false)
         );
 
+        // Dense chunks mixing an eligible narrow width (96 B) with a 128 B sibling qualify for
+        // whole-chunk bounce at chunk scope, whereas chunks with only 64/128 B fields do not.
+        let mixed_96_128 = vec![make_field(96, 5120, 96), make_field(128, 5120, 128)];
+        assert_eq!(
+            chunk_device_bounce_bytes(224 * 5120, 224 * 5120, 1, &mixed_96_128, true),
+            (224 * 5120, true)
+        );
+        let fast_64_128 = vec![make_field(64, 5120, 64), make_field(128, 5120, 128)];
+        assert_eq!(
+            chunk_device_bounce_bytes(192 * 5120, 192 * 5120, 1, &fast_64_128, true),
+            (0, false)
+        );
+
         // Sparse 96 B chunks (single-field and multi-field) stay on direct H2D on unified memory,
         // even when per-field spans would exceed chunk_nbytes.
         let sparse_single = vec![make_field(96, 1, 0)];
@@ -7579,5 +7595,443 @@ mod tests {
                     .all(|&b| b == 0xaa)
             );
         }
+    }
+
+    #[test]
+    fn live_cuda_unified_memory_narrow_bounce_gate_preserves_bytes() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = Driver::load().expect("load CUDA driver");
+        unsafe { driver.check("cuInit", (driver.init)(0)) }.expect("cuInit");
+        let mut device = 0i32;
+        unsafe { driver.check("cuDeviceGet", (driver.device)(&mut device, 0)) }
+            .expect("cuDeviceGet");
+        let mut ctx = null_mut();
+        unsafe {
+            driver.check(
+                "cuDevicePrimaryCtxRetain",
+                (driver.primary_ctx_retain)(&mut ctx, device),
+            )
+        }
+        .expect("retain primary ctx");
+        unsafe { driver.check("cuCtxSetCurrent", (driver.context_set)(ctx)) }
+            .expect("set current ctx");
+
+        // Exercise unified_memory = true end-to-end across:
+        // 1. Mixed dense chunk (512 B wide + 128 B narrow 2D + 96x16 narrow 3D) -> whole-chunk
+        //    bounce scatters every Device field (including 128 B and 512 B) from device memory.
+        // 2. Dense 128 B-only chunk -> direct H2D.
+        // 3. Dense 64 B-only chunk -> direct H2D.
+        // 4. Sparse 96 B 2D chunk -> direct H2D (no sparse per-field bounce).
+        // 5. Sparse 96 B 3D chunk at unaligned file offset (skip = 64) -> direct H2D.
+        let mixed_rec_stride = 512 + 128 + 96 * 16; // 2176 bytes
+        let mixed_records = 3usize;
+        let mixed_bytes = mixed_rec_stride * mixed_records; // 6528 bytes
+
+        let dense_128_offset = mixed_bytes.next_multiple_of(BLOCK);
+        let dense_128_records = 16usize;
+        let dense_128_bytes = 128 * dense_128_records; // 2048 bytes
+
+        let dense_64_offset = (dense_128_offset + dense_128_bytes).next_multiple_of(BLOCK);
+        let dense_64_records = 16usize;
+        let dense_64_bytes = 64 * dense_64_records; // 1024 bytes
+
+        let sparse_2d_offset = (dense_64_offset + dense_64_bytes).next_multiple_of(BLOCK);
+        let sparse_2d_rec_stride = 4096usize;
+        let sparse_2d_records = 2usize;
+        let sparse_2d_bytes = sparse_2d_rec_stride * sparse_2d_records; // 8192 bytes
+
+        let sparse_3d_offset = (sparse_2d_offset + sparse_2d_bytes).next_multiple_of(BLOCK) + 64;
+        let sparse_3d_rec_stride = 8192usize;
+        let sparse_3d_records = 2usize;
+        let sparse_3d_bytes = sparse_3d_rec_stride * sparse_3d_records; // 16384 bytes
+
+        let total_file_bytes = (sparse_3d_offset + sparse_3d_bytes).next_multiple_of(BLOCK);
+        let payload: Vec<u8> = (0..total_file_bytes)
+            .map(|i| ((i.wrapping_mul(149) ^ (i >> 4)) & 0xff) as u8)
+            .collect();
+
+        let path = std::env::temp_dir().join(format!(
+            "flare-cuda-unified-bounce-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &payload).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+
+        let mixed_wide_dst_stride = 768usize;
+        let mixed_wide_dst_len = mixed_records * mixed_wide_dst_stride;
+        let mixed_128_dst_stride = 256usize;
+        let mixed_128_dst_len = mixed_records * mixed_128_dst_stride;
+        let mixed_96_inner_dst_stride = 288usize;
+        let mixed_96_rec_dst_stride = 16 * mixed_96_inner_dst_stride;
+        let mixed_96_dst_len = mixed_records * mixed_96_rec_dst_stride;
+        let dense_128_dst_stride = 256usize;
+        let dense_128_dst_len = dense_128_records * dense_128_dst_stride;
+        let dense_64_dst_stride = 192usize;
+        let dense_64_dst_len = dense_64_records * dense_64_dst_stride;
+        let sparse_2d_dst_stride = 288usize;
+        let sparse_2d_dst_len = sparse_2d_records * sparse_2d_dst_stride;
+        let sparse_3d_inner_dst_stride = 256usize;
+        let sparse_3d_rec_dst_stride = 4 * sparse_3d_inner_dst_stride;
+        let sparse_3d_dst_len = sparse_3d_records * sparse_3d_rec_dst_stride;
+
+        let total_dst = mixed_wide_dst_len
+            + mixed_128_dst_len
+            + mixed_96_dst_len
+            + dense_128_dst_len
+            + dense_64_dst_len
+            + sparse_2d_dst_len
+            + sparse_3d_dst_len;
+
+        let mut dev_dst = 0u64;
+        unsafe {
+            driver
+                .check("cuMemAlloc_v2", (driver.allocate)(&mut dev_dst, total_dst))
+                .expect("alloc dst");
+        }
+
+        let mixed_wide_base = dev_dst;
+        let mixed_128_base = mixed_wide_base + mixed_wide_dst_len as u64;
+        let mixed_96_base = mixed_128_base + mixed_128_dst_len as u64;
+        let dense_128_base = mixed_96_base + mixed_96_dst_len as u64;
+        let dense_64_base = dense_128_base + dense_128_dst_len as u64;
+        let sparse_2d_base = dense_64_base + dense_64_dst_len as u64;
+        let sparse_3d_base = sparse_2d_base + sparse_2d_dst_len as u64;
+
+        let mixed_fields = vec![
+            StridedChunkField {
+                destination_base: mixed_wide_base,
+                destination_stride: mixed_wide_dst_stride,
+                source_offset: 0,
+                nbytes: 512,
+                inner_count: 1,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+                memory: Memory::Device,
+                scan_span: None,
+                alloc_offset_base: 0,
+            },
+            StridedChunkField {
+                destination_base: mixed_128_base,
+                destination_stride: mixed_128_dst_stride,
+                source_offset: 512,
+                nbytes: 128,
+                inner_count: 1,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+                memory: Memory::Device,
+                scan_span: None,
+                alloc_offset_base: 0,
+            },
+            StridedChunkField {
+                destination_base: mixed_96_base,
+                destination_stride: mixed_96_rec_dst_stride,
+                source_offset: 640,
+                nbytes: 96,
+                inner_count: 16,
+                inner_source_stride: 96,
+                inner_destination_stride: mixed_96_inner_dst_stride,
+                memory: Memory::Device,
+                scan_span: None,
+                alloc_offset_base: 0,
+            },
+        ];
+        let dense_128_fields = vec![StridedChunkField {
+            destination_base: dense_128_base,
+            destination_stride: dense_128_dst_stride,
+            source_offset: 0,
+            nbytes: 128,
+            inner_count: 1,
+            inner_source_stride: 0,
+            inner_destination_stride: 0,
+            memory: Memory::Device,
+            scan_span: None,
+            alloc_offset_base: 0,
+        }];
+        let dense_64_fields = vec![StridedChunkField {
+            destination_base: dense_64_base,
+            destination_stride: dense_64_dst_stride,
+            source_offset: 0,
+            nbytes: 64,
+            inner_count: 1,
+            inner_source_stride: 0,
+            inner_destination_stride: 0,
+            memory: Memory::Device,
+            scan_span: None,
+            alloc_offset_base: 0,
+        }];
+        let sparse_2d_fields = vec![StridedChunkField {
+            destination_base: sparse_2d_base,
+            destination_stride: sparse_2d_dst_stride,
+            source_offset: 64,
+            nbytes: 96,
+            inner_count: 1,
+            inner_source_stride: 0,
+            inner_destination_stride: 0,
+            memory: Memory::Device,
+            scan_span: None,
+            alloc_offset_base: 0,
+        }];
+        let sparse_3d_fields = vec![StridedChunkField {
+            destination_base: sparse_3d_base,
+            destination_stride: sparse_3d_rec_dst_stride,
+            source_offset: 128,
+            nbytes: 96,
+            inner_count: 4,
+            inner_source_stride: 128,
+            inner_destination_stride: sparse_3d_inner_dst_stride,
+            memory: Memory::Device,
+            scan_span: None,
+            alloc_offset_base: 0,
+        }];
+
+        assert_eq!(
+            chunk_device_bounce_bytes(
+                mixed_bytes,
+                mixed_rec_stride,
+                mixed_records,
+                &mixed_fields,
+                true,
+            ),
+            (mixed_bytes, true)
+        );
+        assert_eq!(
+            chunk_device_bounce_bytes(
+                dense_128_bytes,
+                128,
+                dense_128_records,
+                &dense_128_fields,
+                true,
+            ),
+            (0, false)
+        );
+        assert_eq!(
+            chunk_device_bounce_bytes(dense_64_bytes, 64, dense_64_records, &dense_64_fields, true),
+            (0, false)
+        );
+        assert_eq!(
+            chunk_device_bounce_bytes(
+                sparse_2d_bytes,
+                sparse_2d_rec_stride,
+                sparse_2d_records,
+                &sparse_2d_fields,
+                true,
+            ),
+            (0, false)
+        );
+        assert_eq!(
+            chunk_device_bounce_bytes(
+                sparse_3d_bytes,
+                sparse_3d_rec_stride,
+                sparse_3d_records,
+                &sparse_3d_fields,
+                true,
+            ),
+            (0, false)
+        );
+
+        let make_direct_chunks = || {
+            vec![
+                Chunk {
+                    file: Arc::clone(&file),
+                    file_offset: dense_128_offset as u64,
+                    nbytes: dense_128_bytes,
+                    target: ChunkTarget::Strided {
+                        record_stride: 128,
+                        record_count: dense_128_records,
+                        fields: dense_128_fields.clone(),
+                    },
+                },
+                Chunk {
+                    file: Arc::clone(&file),
+                    file_offset: dense_64_offset as u64,
+                    nbytes: dense_64_bytes,
+                    target: ChunkTarget::Strided {
+                        record_stride: 64,
+                        record_count: dense_64_records,
+                        fields: dense_64_fields.clone(),
+                    },
+                },
+                Chunk {
+                    file: Arc::clone(&file),
+                    file_offset: sparse_2d_offset as u64,
+                    nbytes: sparse_2d_bytes,
+                    target: ChunkTarget::Strided {
+                        record_stride: sparse_2d_rec_stride,
+                        record_count: sparse_2d_records,
+                        fields: sparse_2d_fields.clone(),
+                    },
+                },
+                Chunk {
+                    file: Arc::clone(&file),
+                    file_offset: sparse_3d_offset as u64,
+                    nbytes: sparse_3d_bytes,
+                    target: ChunkTarget::Strided {
+                        record_stride: sparse_3d_rec_stride,
+                        record_count: sparse_3d_records,
+                        fields: sparse_3d_fields.clone(),
+                    },
+                },
+            ]
+        };
+        let direct_chunks = make_direct_chunks();
+        assert_eq!(required_device_bounce_bytes(&direct_chunks, true), 0);
+
+        let mut all_chunks = vec![Chunk {
+            file: Arc::clone(&file),
+            file_offset: 0,
+            nbytes: mixed_bytes,
+            target: ChunkTarget::Strided {
+                record_stride: mixed_rec_stride,
+                record_count: mixed_records,
+                fields: mixed_fields,
+            },
+        }];
+        all_chunks.extend(make_direct_chunks());
+        assert_eq!(required_device_bounce_bytes(&all_chunks, true), mixed_bytes);
+
+        let io_plan = IoPlan {
+            chunk_bytes: 32768,
+            scratch_chunk_bytes: 32768,
+            readers: 2,
+            slots: 2,
+            per_rank_budget: 131072,
+        };
+
+        let verify_direct_regions = |host_out: &[u8]| {
+            let dense_128_out = mixed_wide_dst_len + mixed_128_dst_len + mixed_96_dst_len;
+            for rec in 0..dense_128_records {
+                let src = dense_128_offset + rec * 128;
+                let dst = dense_128_out + rec * dense_128_dst_stride;
+                assert_eq!(&host_out[dst..dst + 128], &payload[src..src + 128]);
+                assert!(
+                    host_out[dst + 128..dst + dense_128_dst_stride]
+                        .iter()
+                        .all(|&b| b == 0xaa)
+                );
+            }
+            let dense_64_out = dense_128_out + dense_128_dst_len;
+            for rec in 0..dense_64_records {
+                let src = dense_64_offset + rec * 64;
+                let dst = dense_64_out + rec * dense_64_dst_stride;
+                assert_eq!(&host_out[dst..dst + 64], &payload[src..src + 64]);
+                assert!(
+                    host_out[dst + 64..dst + dense_64_dst_stride]
+                        .iter()
+                        .all(|&b| b == 0xaa)
+                );
+            }
+            let sparse_2d_out = dense_64_out + dense_64_dst_len;
+            for rec in 0..sparse_2d_records {
+                let src = sparse_2d_offset + rec * sparse_2d_rec_stride + 64;
+                let dst = sparse_2d_out + rec * sparse_2d_dst_stride;
+                assert_eq!(&host_out[dst..dst + 96], &payload[src..src + 96]);
+                assert!(
+                    host_out[dst + 96..dst + sparse_2d_dst_stride]
+                        .iter()
+                        .all(|&b| b == 0xaa)
+                );
+            }
+            let sparse_3d_out = sparse_2d_out + sparse_2d_dst_len;
+            for rec in 0..sparse_3d_records {
+                for inner in 0..4 {
+                    let src = sparse_3d_offset + rec * sparse_3d_rec_stride + 128 + inner * 128;
+                    let dst = sparse_3d_out
+                        + rec * sparse_3d_rec_dst_stride
+                        + inner * sparse_3d_inner_dst_stride;
+                    assert_eq!(&host_out[dst..dst + 96], &payload[src..src + 96]);
+                    assert!(
+                        host_out[dst + 96..dst + sparse_3d_inner_dst_stride]
+                            .iter()
+                            .all(|&b| b == 0xaa)
+                    );
+                }
+            }
+        };
+
+        // Pass 1: zero-bounce unified-memory plan (no eligible chunks -> bounce buffer omitted).
+        let zero_bounce_plan = DeviceLoadPlan {
+            chunks: direct_chunks,
+            plan: io_plan,
+            scan_spans: Vec::new(),
+            unified_memory: true,
+        };
+        let mut host_out = vec![0u8; total_dst];
+        unsafe {
+            driver
+                .check("cuMemsetD8_v2", (driver.zero)(dev_dst, 0xaa, total_dst))
+                .expect("zero dst");
+            load_device_plan_direct(&driver, &path, &zero_bounce_plan)
+                .expect("zero-bounce unified load");
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(host_out.as_mut_ptr().cast(), dev_dst, total_dst),
+                )
+                .expect("download dst");
+        }
+        verify_direct_regions(&host_out);
+
+        // Pass 2: mixed unified-memory plan (whole-chunk bounce for mixed dense 96+128+512 B
+        // chunk, direct H2D for 128 B, 64 B, sparse 2D, and sparse 3D chunks).
+        let mixed_plan = DeviceLoadPlan {
+            chunks: all_chunks,
+            plan: io_plan,
+            scan_spans: Vec::new(),
+            unified_memory: true,
+        };
+        unsafe {
+            driver
+                .check("cuMemsetD8_v2", (driver.zero)(dev_dst, 0xaa, total_dst))
+                .expect("zero dst");
+            load_device_plan_direct(&driver, &path, &mixed_plan).expect("mixed unified load");
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(host_out.as_mut_ptr().cast(), dev_dst, total_dst),
+                )
+                .expect("download dst");
+            (driver.free)(dev_dst);
+            (driver.primary_ctx_release)(device);
+        }
+        let _ = std::fs::remove_file(&path);
+
+        for rec in 0..mixed_records {
+            let src = rec * mixed_rec_stride;
+            let dst = rec * mixed_wide_dst_stride;
+            assert_eq!(&host_out[dst..dst + 512], &payload[src..src + 512]);
+            assert!(
+                host_out[dst + 512..dst + mixed_wide_dst_stride]
+                    .iter()
+                    .all(|&b| b == 0xaa)
+            );
+        }
+        for rec in 0..mixed_records {
+            let src = rec * mixed_rec_stride + 512;
+            let dst = mixed_wide_dst_len + rec * mixed_128_dst_stride;
+            assert_eq!(&host_out[dst..dst + 128], &payload[src..src + 128]);
+            assert!(
+                host_out[dst + 128..dst + mixed_128_dst_stride]
+                    .iter()
+                    .all(|&b| b == 0xaa)
+            );
+        }
+        let mixed_96_out = mixed_wide_dst_len + mixed_128_dst_len;
+        for rec in 0..mixed_records {
+            for inner in 0..16 {
+                let src = rec * mixed_rec_stride + 640 + inner * 96;
+                let dst = mixed_96_out
+                    + rec * mixed_96_rec_dst_stride
+                    + inner * mixed_96_inner_dst_stride;
+                assert_eq!(&host_out[dst..dst + 96], &payload[src..src + 96]);
+                assert!(
+                    host_out[dst + 96..dst + mixed_96_inner_dst_stride]
+                        .iter()
+                        .all(|&b| b == 0xaa)
+                );
+            }
+        }
+        verify_direct_regions(&host_out);
     }
 }
