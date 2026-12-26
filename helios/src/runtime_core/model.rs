@@ -2568,8 +2568,9 @@ impl NativeModel {
                         }
                         model.copy_gate = if enable_copy_gate {
                             Some(std::sync::Arc::new(
-                                crate::offload::CopyEngineGate::with_background_batch_bytes(
+                                crate::offload::CopyEngineGate::with_background_batch_bytes_and_ranks(
                                     options.prefix_cache_background_batch_bytes,
+                                    model.ranks.len(),
                                 )?,
                             ))
                         } else {

@@ -1449,6 +1449,9 @@ impl Metrics {
             ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
             ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
             ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
+            ("host_cache_peer_gate_wait_nanoseconds_total", "counter", gate_stats.peer_wait_ns),
+            ("host_cache_peer_gate_waits_total", "counter", gate_stats.peer_waits),
+            ("host_cache_peer_gate_drains_total", "counter", gate_stats.offload_drains),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
         }
@@ -2844,6 +2847,9 @@ mod tests {
             "flare_host_cache_background_gate_wait_nanoseconds_total 0\n",
             "flare_host_cache_background_gate_quanta_total 0\n",
             "flare_host_cache_background_batch_bytes 0\n",
+            "flare_host_cache_peer_gate_wait_nanoseconds_total 0\n",
+            "flare_host_cache_peer_gate_waits_total 0\n",
+            "flare_host_cache_peer_gate_drains_total 0\n",
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
@@ -3553,6 +3559,9 @@ fn copy_gate_metrics_render_live_stats_when_attached() {
     assert!(initial.contains("flare_host_cache_background_batch_bytes 8388608\n"));
     assert!(initial.contains("flare_host_cache_background_gate_quanta_total 0\n"));
     assert!(initial.contains("flare_host_cache_background_gate_wait_nanoseconds_total 0\n"));
+    assert!(initial.contains("flare_host_cache_peer_gate_wait_nanoseconds_total 0\n"));
+    assert!(initial.contains("flare_host_cache_peer_gate_waits_total 0\n"));
+    assert!(initial.contains("flare_host_cache_peer_gate_drains_total 0\n"));
 
     let peer = gate.enter_peer_graph().unwrap();
     let bg = gate.clone();
@@ -3566,15 +3575,53 @@ fn copy_gate_metrics_render_live_stats_when_attached() {
     drop(peer);
     waiter.join().unwrap();
 
+    // Contended peer graph wait behind an active background offload lease.
+    let bg_hold = gate
+        .enter_offload_batch(crate::offload::OffloadPriority::Background)
+        .unwrap();
+    let peer_gate = gate.clone();
+    let peer_waiter = std::thread::spawn(move || peer_gate.enter_peer_graph().unwrap());
+    gate.wait_peer_waiting(1, std::time::Duration::from_secs(2));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    drop(bg_hold);
+    drop(peer_waiter.join().unwrap());
+
+    // Trigger one offload drain through PeerGraphLeases.
+    let mut leases = crate::offload::PeerGraphLeases::new(Some(gate.clone()), vec![true]);
+    let g1 = leases.enter(0).unwrap();
+    leases.track(Some(crate::cache::Fence(1)), g1);
+    let urg_gate = gate.clone();
+    let urg_waiter = std::thread::spawn(move || {
+        let _lease = urg_gate
+            .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+            .unwrap();
+    });
+    gate.wait_offload_waiting(1, std::time::Duration::from_secs(2));
+    for step in 2u64..=5 {
+        let next = leases.enter(0).unwrap();
+        leases.track(Some(crate::cache::Fence(step)), next);
+        leases.release_through(crate::cache::Fence(step - 1));
+    }
+    assert!(leases.should_drain_for_offload());
+    leases.release_through(crate::cache::Fence(5));
+    urg_waiter.join().unwrap();
+
     let after = metrics.render();
     assert!(after.contains("flare_host_cache_background_batch_bytes 8388608\n"));
-    assert!(after.contains("flare_host_cache_background_gate_quanta_total 1\n"));
-    let wait_line = after
-        .lines()
-        .find(|line| line.starts_with("flare_host_cache_background_gate_wait_nanoseconds_total "))
-        .expect("missing wait metric");
-    let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
-    assert!(wait_ns > 0);
+    assert!(after.contains("flare_host_cache_background_gate_quanta_total 2\n"));
+    assert!(after.contains("flare_host_cache_peer_gate_waits_total 1\n"));
+    assert!(after.contains("flare_host_cache_peer_gate_drains_total 1\n"));
+    for metric_name in [
+        "flare_host_cache_background_gate_wait_nanoseconds_total ",
+        "flare_host_cache_peer_gate_wait_nanoseconds_total ",
+    ] {
+        let line = after
+            .lines()
+            .find(|line| line.starts_with(metric_name))
+            .unwrap_or_else(|| panic!("missing {metric_name}"));
+        let value: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert!(value > 0, "expected non-zero {metric_name}");
+    }
 }
 
 #[cfg(test)]

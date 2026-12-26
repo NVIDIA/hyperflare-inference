@@ -31,7 +31,7 @@
 //! offload Copy Engine batches while peer-copy CUDA graphs may remain live on GPU.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,17 +119,24 @@ pub fn validate_background_batch_bytes(bytes: u64) -> Result<usize> {
     Ok(bytes as usize)
 }
 
-/// Lock-free snapshot of background D2H gating counters and configured quantum size.
+/// Lock-free snapshot of Copy Engine gate counters and configured background quantum size.
 ///
 /// `background_wait_ns` accumulates condvar wait time for contended background D2H
 /// lease acquisitions (excluding uncontended mutex lock time and still-blocked waits).
 /// `background_quanta` counts executed gated background D2H batch quanta (initial
-/// lease acquisitions plus continued urgent-wave quanta).
+/// lease acquisitions plus continued multi-quantum batches). `peer_wait_ns` and
+/// `peer_waits` accumulate contended wait duration and count for peer-copy graph
+/// acquisitions blocked behind active offload batches or armed offload waves.
+/// `offload_drains` counts pipeline drain episodes triggered by
+/// [`PeerGraphLeases::should_drain_for_offload`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyGateStats {
     pub background_wait_ns: u64,
     pub background_quanta: u64,
     pub background_batch_bytes: u64,
+    pub peer_wait_ns: u64,
+    pub peer_waits: u64,
+    pub offload_drains: u64,
 }
 
 /// Scheduling priority of an offload Copy Engine batch at [`CopyEngineGate`].
@@ -164,6 +171,7 @@ struct State {
     bg_deferrals: usize,
     turn: Turn,
     offload_wave_remaining: usize,
+    bg_cohort_remaining: usize,
     poisoned: bool,
     /// Ghost variable mirroring `CopyEngineGate.tla`'s `unconfirmedPeerLive` for
     /// observed-edge conformance checking; production paths gate on `poisoned`.
@@ -210,6 +218,7 @@ impl State {
     fn arm_urgent_wave(&mut self, bg_ready: bool, max_bg_deferrals: usize) {
         self.turn = Turn::UrgentOffload;
         self.offload_wave_remaining = self.urgent_waiting;
+        self.bg_cohort_remaining = 0;
         self.urgent_peer_streak = 0;
         if bg_ready {
             self.bg_deferrals = (self.bg_deferrals + 1).min(max_bg_deferrals);
@@ -219,6 +228,7 @@ impl State {
     fn arm_background_wave(&mut self) {
         self.turn = Turn::BackgroundOffload;
         self.offload_wave_remaining = self.background_waiting;
+        self.bg_cohort_remaining = 0;
         self.urgent_peer_streak = 0;
         self.background_peer_streak = 0;
         self.bg_deferrals = 0;
@@ -343,6 +353,12 @@ impl State {
                 }
                 if self.turn == Turn::BackgroundOffload && self.offload_wave_remaining > 0 {
                     false
+                } else if self.turn == Turn::Peer
+                    && self.background_active > 0
+                    && self.bg_cohort_remaining > 0
+                    && self.urgent_waiting == 0
+                {
+                    false
                 } else {
                     self.turn == Turn::UrgentOffload
                         || self.peer_graphs_waiting > 0
@@ -354,7 +370,10 @@ impl State {
 
     fn inc_waiting(&mut self, priority: OffloadPriority) {
         match priority {
-            OffloadPriority::Urgent => self.urgent_waiting += 1,
+            OffloadPriority::Urgent => {
+                self.urgent_waiting += 1;
+                self.bg_cohort_remaining = 0;
+            }
             OffloadPriority::Background => self.background_waiting += 1,
         }
     }
@@ -377,7 +396,12 @@ impl State {
         }
     }
 
-    fn take_offload_lease(&mut self, priority: OffloadPriority, max_bg_deferrals: usize) {
+    fn take_offload_lease(
+        &mut self,
+        priority: OffloadPriority,
+        max_bg_deferrals: usize,
+        max_bg_cohort: usize,
+    ) {
         let consumes_wave = match priority {
             OffloadPriority::Urgent => {
                 self.turn == Turn::UrgentOffload && self.offload_wave_remaining > 0
@@ -395,6 +419,7 @@ impl State {
             match priority {
                 OffloadPriority::Urgent => {
                     self.urgent_peer_streak = 0;
+                    self.bg_cohort_remaining = 0;
                     if self.background_waiting > 0 {
                         self.bg_deferrals = (self.bg_deferrals + 1).min(max_bg_deferrals);
                     }
@@ -402,6 +427,11 @@ impl State {
                 OffloadPriority::Background => {
                     self.background_peer_streak = 0;
                     self.bg_deferrals = 0;
+                    if self.background_active == 0 {
+                        self.bg_cohort_remaining = max_bg_cohort;
+                    } else {
+                        self.bg_cohort_remaining = self.bg_cohort_remaining.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -431,6 +461,9 @@ impl State {
             }
             OffloadPriority::Background => {
                 self.background_active = self.background_active.saturating_sub(1);
+                if self.background_active == 0 {
+                    self.bg_cohort_remaining = 0;
+                }
                 self.offload_active() == 0
             }
         }
@@ -459,6 +492,7 @@ impl State {
         }
         self.turn = Turn::Peer;
         self.offload_wave_remaining = 0;
+        self.bg_cohort_remaining = 0;
         newly_poisoned
     }
 }
@@ -544,12 +578,19 @@ pub struct CopyEngineGate {
     urgent_streak_limit: usize,
     background_streak_limit: usize,
     max_bg_deferrals: usize,
+    max_bg_cohort: usize,
     background_batch_bytes: usize,
     /// Monotonic nanoseconds since `epoch` until which an urgent background
     /// wave may continue across consecutive quanta (`0` disables continuation).
     bg_wave_deadline_ns: AtomicU64,
+    /// True whenever a foreground peer-copy graph or urgent restore is waiting
+    /// or active, or the gate has been terminally poisoned.
+    foreground_waiters_or_poisoned: AtomicBool,
     background_wait_ns: AtomicU64,
     background_quanta: AtomicU64,
+    peer_wait_ns: AtomicU64,
+    peer_waits: AtomicU64,
+    offload_drains: AtomicU64,
 }
 
 impl Default for CopyEngineGate {
@@ -565,12 +606,27 @@ impl CopyEngineGate {
             MAX_PEER_STREAK_BACKGROUND,
             MAX_URGENT_WAVES_BEFORE_BACKGROUND,
             GATED_BACKGROUND_BATCH_BYTES,
+            1,
         )
     }
 
     /// Construct a gate with an optional validated background D2H batch quantum (`1M..=16M`).
     /// When `None`, defaults to [`GATED_BACKGROUND_BATCH_BYTES`] (4 MiB).
     pub fn with_background_batch_bytes(background_batch_bytes: Option<usize>) -> Result<Self> {
+        Self::with_background_batch_bytes_and_ranks(background_batch_bytes, 1)
+    }
+
+    /// Construct a gate with an optional validated background D2H batch quantum (`1M..=16M`)
+    /// and the number of local ranks sharing the gate.
+    ///
+    /// When `local_ranks > 1`, an active uncontended background offload window allows up to
+    /// `local_ranks - 1` sibling ranks to join the window even after a foreground peer-copy
+    /// graph begins waiting, avoiding per-rank straggler stalls while bounding peer wait to
+    /// one cohort per window.
+    pub fn with_background_batch_bytes_and_ranks(
+        background_batch_bytes: Option<usize>,
+        local_ranks: usize,
+    ) -> Result<Self> {
         let batch_bytes = match background_batch_bytes {
             Some(bytes) => validate_background_batch_bytes(bytes as u64)?,
             None => GATED_BACKGROUND_BATCH_BYTES,
@@ -580,6 +636,7 @@ impl CopyEngineGate {
             MAX_PEER_STREAK_BACKGROUND,
             MAX_URGENT_WAVES_BEFORE_BACKGROUND,
             batch_bytes,
+            local_ranks,
         ))
     }
 
@@ -589,11 +646,27 @@ impl CopyEngineGate {
         background_streak_limit: usize,
         max_bg_deferrals: usize,
     ) -> Self {
+        Self::with_limits_and_ranks(
+            urgent_streak_limit,
+            background_streak_limit,
+            max_bg_deferrals,
+            1,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_limits_and_ranks(
+        urgent_streak_limit: usize,
+        background_streak_limit: usize,
+        max_bg_deferrals: usize,
+        local_ranks: usize,
+    ) -> Self {
         Self::with_limits_and_batch(
             urgent_streak_limit,
             background_streak_limit,
             max_bg_deferrals,
             GATED_BACKGROUND_BATCH_BYTES,
+            local_ranks,
         )
     }
 
@@ -602,6 +675,7 @@ impl CopyEngineGate {
         background_streak_limit: usize,
         max_bg_deferrals: usize,
         background_batch_bytes: usize,
+        local_ranks: usize,
     ) -> Self {
         debug_assert!(urgent_streak_limit > 0);
         debug_assert!(background_streak_limit >= urgent_streak_limit);
@@ -617,14 +691,29 @@ impl CopyEngineGate {
             urgent_streak_limit,
             background_streak_limit,
             max_bg_deferrals,
+            max_bg_cohort: local_ranks.saturating_sub(1),
             background_batch_bytes,
             bg_wave_deadline_ns: AtomicU64::new(0),
+            foreground_waiters_or_poisoned: AtomicBool::new(false),
             background_wait_ns: AtomicU64::new(0),
             background_quanta: AtomicU64::new(0),
+            peer_wait_ns: AtomicU64::new(0),
+            peer_waits: AtomicU64::new(0),
+            offload_drains: AtomicU64::new(0),
         }
     }
 
+    fn publish_foreground_waiters(&self, inner: &GateInner) {
+        let contended = inner.state.poisoned
+            || inner.state.peer_graphs_waiting > 0
+            || inner.state.urgent_waiting > 0
+            || inner.state.urgent_active > 0;
+        self.foreground_waiters_or_poisoned
+            .store(contended, Ordering::Release);
+    }
+
     fn publish_bg_wave_deadline(&self, inner: &GateInner) {
+        self.publish_foreground_waiters(inner);
         let deadline_ns = if !inner.state.poisoned
             && inner.state.background_urgent
             && inner.state.urgent_waiting == 0
@@ -652,12 +741,15 @@ impl CopyEngineGate {
         self.background_batch_bytes
     }
 
-    /// Lock-free snapshot of background gate condvar wait time, executed quanta, and batch limit.
+    /// Lock-free snapshot of gate wait/drain counters and configured background quantum size.
     pub fn stats(&self) -> CopyGateStats {
         CopyGateStats {
             background_wait_ns: self.background_wait_ns.load(Ordering::Relaxed),
             background_quanta: self.background_quanta.load(Ordering::Relaxed),
             background_batch_bytes: self.background_batch_bytes as u64,
+            peer_wait_ns: self.peer_wait_ns.load(Ordering::Relaxed),
+            peer_waits: self.peer_waits.load(Ordering::Relaxed),
+            offload_drains: self.offload_drains.load(Ordering::Relaxed),
         }
     }
 
@@ -760,13 +852,21 @@ impl CopyEngineGate {
         // Only wait for an offload turn when no peer graph is currently active so
         // a single-threaded pipelined caller can never self-deadlock on its own frame.
         if inner.state.peer_needs_wait() {
+            let wait_started = Instant::now();
             inner.state.peer_graphs_waiting += 1;
-            let deadline = Instant::now() + timeout;
+            self.publish_foreground_waiters(&inner);
+            #[cfg(test)]
+            self.changed.notify_all();
+            let deadline = wait_started + timeout;
             while !inner.state.poisoned && inner.state.peer_needs_wait() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     inner.state.peer_graphs_waiting =
                         inner.state.peer_graphs_waiting.saturating_sub(1);
+                    self.publish_foreground_waiters(&inner);
+                    let waited = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    self.peer_wait_ns.fetch_add(waited, Ordering::Relaxed);
+                    self.peer_waits.fetch_add(1, Ordering::Relaxed);
                     if inner.state.peer_graphs_waiting == 0 {
                         self.changed.notify_all();
                     }
@@ -793,6 +893,10 @@ impl CopyEngineGate {
                 }
             }
             inner.state.peer_graphs_waiting = inner.state.peer_graphs_waiting.saturating_sub(1);
+            self.publish_foreground_waiters(&inner);
+            let waited = wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.peer_wait_ns.fetch_add(waited, Ordering::Relaxed);
+            self.peer_waits.fetch_add(1, Ordering::Relaxed);
             if inner.state.poisoned {
                 return Err(Self::poisoned_error(&inner));
             }
@@ -813,7 +917,9 @@ impl CopyEngineGate {
     }
 
     fn take_offload_lease(&self, inner: &mut GateInner, priority: OffloadPriority) -> OffloadBatchGuard<'_> {
-        inner.state.take_offload_lease(priority, self.max_bg_deferrals);
+        inner
+            .state
+            .take_offload_lease(priority, self.max_bg_deferrals, self.max_bg_cohort);
         if priority == OffloadPriority::Urgent {
             self.publish_bg_wave_deadline(inner);
         } else {
@@ -908,6 +1014,28 @@ impl CopyEngineGate {
                  (saw urgent={}, background={})",
                 inner.state.urgent_waiting,
                 inner.state.background_waiting,
+            );
+            let (guard, _) = self
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+        }
+    }
+
+    /// Wait until at least `count` peer-copy graphs are blocked inside
+    /// [`Self::enter_peer_graph`], panicking if `timeout` elapses first.
+    #[cfg(test)]
+    pub(crate) fn wait_peer_waiting(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.state.peer_graphs_waiting < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out after {timeout:?} waiting for {count} peer graph(s) at CopyEngineGate \
+                 (saw peer_waiting={})",
+                inner.state.peer_graphs_waiting,
             );
             let (guard, _) = self
                 .changed
@@ -1020,8 +1148,44 @@ impl OffloadBatchGuard<'_> {
         }
     }
 
+    /// Lock-free check of whether this background offload lease may execute
+    /// another bounded transfer quantum without releasing the gate: either no
+    /// peer-copy graph or urgent restore is waiting or active (and the gate is
+    /// unpoisoned), or an active urgent background wave deadline permits
+    /// continuation.
+    ///
+    /// Returns `false` for urgent leases, whenever the gate is poisoned, or
+    /// when a foreground peer-copy graph or urgent restore is waiting/active
+    /// outside an unexpired urgent background wave.
+    pub fn should_continue_idle_or_urgent_wave(&self) -> bool {
+        if self.priority != OffloadPriority::Background {
+            return false;
+        }
+        !self
+            .gate
+            .foreground_waiters_or_poisoned
+            .load(Ordering::Acquire)
+            || self.should_continue_wave()
+    }
+
+    /// Release `lease` unless `has_more` is true and
+    /// [`Self::should_continue_idle_or_urgent_wave`] permits continuing across
+    /// consecutive quanta during an uncontended idle gap or urgent wave.
+    pub(super) fn release_unless_continuing_idle_or_urgent(
+        lease: &mut Option<Self>,
+        has_more: bool,
+    ) {
+        if !has_more
+            || lease
+                .as_ref()
+                .is_some_and(|l| !l.should_continue_idle_or_urgent_wave())
+        {
+            *lease = None;
+        }
+    }
+
     /// Account for an additional background D2H quantum executed while holding
-    /// this lease across an urgent multi-quantum wave.
+    /// this lease across an uncontended idle gap or an urgent multi-quantum wave.
     pub fn record_continued_quantum(&self) {
         if self.priority == OffloadPriority::Background {
             self.gate.background_quanta.fetch_add(1, Ordering::Relaxed);
@@ -1078,6 +1242,7 @@ pub struct PeerGraphLeases {
     copy_gate: Option<Arc<CopyEngineGate>>,
     peer_copy_graphs: Vec<bool>,
     guards: VecDeque<(Fence, PeerGraphGuard)>,
+    draining_for_offload: AtomicBool,
 }
 
 impl PeerGraphLeases {
@@ -1086,6 +1251,7 @@ impl PeerGraphLeases {
             copy_gate,
             peer_copy_graphs,
             guards: VecDeque::new(),
+            draining_for_offload: AtomicBool::new(false),
         }
     }
 
@@ -1107,12 +1273,26 @@ impl PeerGraphLeases {
     /// True when the executor holds at least one active peer-copy lease and waiting
     /// offload batches have earned a bounded turn, signaling the worker to drain
     /// in-flight frames before submitting another pipelined frame.
+    ///
+    /// Increments the gate's `offload_drains` counter once per drain episode
+    /// (on the `false -> true` transition) rather than on repeated polls while
+    /// waiting for in-flight frames to finish.
     pub fn should_drain_for_offload(&self) -> bool {
-        !self.guards.is_empty()
+        let drain = !self.guards.is_empty()
             && self
                 .copy_gate
                 .as_deref()
-                .is_some_and(CopyEngineGate::should_yield_to_offload)
+                .is_some_and(CopyEngineGate::should_yield_to_offload);
+        if drain {
+            if !self.draining_for_offload.swap(true, Ordering::Relaxed)
+                && let Some(gate) = self.copy_gate.as_deref()
+            {
+                gate.offload_drains.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.draining_for_offload.store(false, Ordering::Relaxed);
+        }
+        drain
     }
 
     /// Acquire a peer-copy lease when `graph` contains peer-copy nodes and a gate is attached.
@@ -1187,6 +1367,9 @@ impl PeerGraphLeases {
         {
             self.guards.pop_front();
         }
+        if self.guards.is_empty() {
+            self.draining_for_offload.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Terminally poison the attached gate and drop tracked leases without unblocking
@@ -1196,6 +1379,7 @@ impl PeerGraphLeases {
             gate.poison(reason);
         }
         self.guards.clear();
+        self.draining_for_offload.store(false, Ordering::Relaxed);
     }
 
     /// Finalize tracked leases after executor shutdown: release cleanly when GPU drain
@@ -1218,16 +1402,14 @@ impl PeerGraphLeases {
     /// close cannot block waiting on paused offload threads.
     pub fn clear(&mut self) {
         self.guards.clear();
+        self.draining_for_offload.store(false, Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Barrier,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::{Barrier, atomic::AtomicUsize};
     use std::thread;
 
     #[test]
@@ -1797,13 +1979,21 @@ mod tests {
                 "cycle {cycle}: arming UrgentOffload must not reset background_peer_streak"
             );
             state.dec_waiting(OffloadPriority::Urgent);
-            state.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+            state.take_offload_lease(
+                OffloadPriority::Urgent,
+                gate.max_bg_deferrals,
+                gate.max_bg_cohort,
+            );
             assert!(state.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals));
             assert_eq!(state.turn, Turn::Peer);
 
             // An unqueued Urgent lease in a peer-free gap must also preserve background_peer_streak.
             if cycle == 0 {
-                state.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                state.take_offload_lease(
+                    OffloadPriority::Urgent,
+                    gate.max_bg_deferrals,
+                    gate.max_bg_cohort,
+                );
                 assert!(state.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals));
                 assert_eq!(
                     state.background_peer_streak, 2,
@@ -1849,14 +2039,22 @@ mod tests {
                 Turn::UrgentOffload => {
                     waves.push(Turn::UrgentOffload);
                     state.dec_waiting(OffloadPriority::Urgent);
-                    state.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    state.take_offload_lease(
+                        OffloadPriority::Urgent,
+                        gate.max_bg_deferrals,
+                        gate.max_bg_cohort,
+                    );
                     state.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
                     state.inc_waiting(OffloadPriority::Urgent);
                 }
                 Turn::BackgroundOffload => {
                     waves.push(Turn::BackgroundOffload);
                     state.dec_waiting(OffloadPriority::Background);
-                    state.take_offload_lease(OffloadPriority::Background, gate.max_bg_deferrals);
+                    state.take_offload_lease(
+                        OffloadPriority::Background,
+                        gate.max_bg_deferrals,
+                        gate.max_bg_cohort,
+                    );
                     state.exit_offload(OffloadPriority::Background, gate.max_bg_deferrals);
                     state.inc_waiting(OffloadPriority::Background);
                     break;
@@ -1900,14 +2098,22 @@ mod tests {
                 Turn::UrgentOffload => {
                     promoted_waves.push(Turn::UrgentOffload);
                     promoted.dec_waiting(OffloadPriority::Urgent);
-                    promoted.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    promoted.take_offload_lease(
+                        OffloadPriority::Urgent,
+                        gate.max_bg_deferrals,
+                        gate.max_bg_cohort,
+                    );
                     promoted.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
                     promoted.inc_waiting(OffloadPriority::Urgent);
                 }
                 Turn::BackgroundOffload => {
                     promoted_waves.push(Turn::BackgroundOffload);
                     promoted.dec_waiting(OffloadPriority::Background);
-                    promoted.take_offload_lease(OffloadPriority::Background, gate.max_bg_deferrals);
+                    promoted.take_offload_lease(
+                        OffloadPriority::Background,
+                        gate.max_bg_deferrals,
+                        gate.max_bg_cohort,
+                    );
                     promoted.exit_offload(OffloadPriority::Background, gate.max_bg_deferrals);
                     promoted.inc_waiting(OffloadPriority::Background);
                 }
@@ -1930,10 +2136,18 @@ mod tests {
         let mut idle = State::default();
         idle.background_waiting = 1;
         idle.urgent_waiting = 1;
-        idle.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+        idle.take_offload_lease(
+            OffloadPriority::Urgent,
+            gate.max_bg_deferrals,
+            gate.max_bg_cohort,
+        );
         idle.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
         assert_eq!(idle.turn, Turn::Peer);
-        idle.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+        idle.take_offload_lease(
+            OffloadPriority::Urgent,
+            gate.max_bg_deferrals,
+            gate.max_bg_cohort,
+        );
         idle.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
         assert_eq!(
             idle.turn,
@@ -1988,6 +2202,9 @@ mod tests {
                 background_wait_ns: 0,
                 background_quanta: 0,
                 background_batch_bytes: 8 << 20,
+                peer_wait_ns: 0,
+                peer_waits: 0,
+                offload_drains: 0,
             }
         );
 
@@ -2179,8 +2396,10 @@ mod tests {
         const MODEL_URGENT_STREAK: usize = 2;
         const MODEL_BG_STREAK: usize = 4;
         const MODEL_MAX_BG_DEFERRALS: usize = 2;
+        const MODEL_LOCAL_RANKS: usize = MAX_OFFLOAD;
+        const MODEL_MAX_BG_COHORT: usize = MODEL_LOCAL_RANKS - 1;
 
-        type GateProjection = [u64; 14];
+        type GateProjection = [u64; 15];
         type GateAction = [u64; 3];
 
         fn project(s: &State) -> GateProjection {
@@ -2203,6 +2422,7 @@ mod tests {
                 s.offload_wave_remaining as u64,
                 u64::from(s.poisoned),
                 u64::from(s.unconfirmed_peer_live),
+                s.bg_cohort_remaining as u64,
             ]
         }
 
@@ -2213,16 +2433,18 @@ mod tests {
             s
         }
 
-        let gate = CopyEngineGate::with_limits(
+        let gate = CopyEngineGate::with_limits_and_ranks(
             MODEL_URGENT_STREAK,
             MODEL_BG_STREAK,
             MODEL_MAX_BG_DEFERRALS,
+            MODEL_LOCAL_RANKS,
         );
         let initial = State::default();
         let mut visited: HashSet<GateProjection> = HashSet::new();
         let mut queue: VecDeque<State> = VecDeque::from([initial]);
         let mut edges: BTreeSet<(GateProjection, GateAction, GateProjection)> = BTreeSet::new();
         let mut seen_actions: [bool; 16] = [false; 16];
+        let mut saw_cohort_join = false;
 
         while let Some(current) = queue.pop_front() {
             let before = project(&current);
@@ -2236,6 +2458,16 @@ mod tests {
             assert!(
                 !(current.unconfirmed_peer_live && current.offload_active() > 0),
                 "unconfirmed peer live excluded offload violated in state {current:?}"
+            );
+            assert!(
+                current.bg_cohort_remaining <= MODEL_MAX_BG_COHORT
+                    && !(current.background_active == 0 && current.bg_cohort_remaining > 0)
+                    && !((current.poisoned
+                        || current.urgent_active > 0
+                        || current.urgent_waiting > 0
+                        || current.turn != Turn::Peer)
+                        && current.bg_cohort_remaining > 0),
+                "bg_cohort_remaining bound violated in state {current:?}"
             );
             {
                 let mut inner = gate.inner.lock().unwrap();
@@ -2310,6 +2542,13 @@ mod tests {
                                 .expect("try_enter_offload_batch must succeed when !offload_must_wait");
                             let after_state = gate.inner.lock().unwrap().state.clone();
                             std::mem::forget(guard);
+                            if priority == OffloadPriority::Background
+                                && current.background_active > 0
+                                && current.peer_graphs_waiting > 0
+                                && current.turn == Turn::Peer
+                            {
+                                saw_cohort_join = true;
+                            }
                             record(6, prio_code, after_state);
                         } else {
                             let mut s = current.clone();
@@ -2439,6 +2678,10 @@ mod tests {
                 "CopyEngineGate conformance test missed action {code}"
             );
         }
+        assert!(
+            saw_cohort_join,
+            "CopyEngineGate conformance test must exercise sibling-rank background cohort join under waiting peers"
+        );
         for (before, action, after) in &edges {
             println!("COPY_ENGINE_GATE_EDGE [{before:?}, {action:?}, {after:?}]");
         }
@@ -2447,5 +2690,420 @@ mod tests {
             visited.len(),
             edges.len()
         );
+    }
+
+    #[test]
+    fn sibling_rank_cohort_joins_active_background_window_under_waiting_peer_and_bounds_starvation() {
+        // Default single-rank gate (`local_ranks == 1`) grants zero cohort slots.
+        let single_rank = Arc::new(CopyEngineGate::new());
+        let bg0 = single_rank
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        let sr_peer_gate = Arc::clone(&single_rank);
+        let sr_peer = thread::spawn(move || sr_peer_gate.enter_peer_graph().unwrap());
+        single_rank.wait_peer_waiting(1, Duration::from_secs(2));
+        assert!(
+            single_rank
+                .try_enter_offload_batch(OffloadPriority::Background)
+                .unwrap()
+                .is_none(),
+            "single-rank gate must reject additional background batches while a peer waits"
+        );
+        drop(bg0);
+        drop(sr_peer.join().unwrap());
+
+        // Four-rank gate (`local_ranks == 4`) grants 3 sibling cohort join slots per
+        // uncontended background window.
+        let gate = Arc::new(
+            CopyEngineGate::with_background_batch_bytes_and_ranks(None, 4).unwrap(),
+        );
+        let rank0 = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 3);
+
+        let peer_entered = Arc::new(AtomicBool::new(false));
+        let peer_gate = Arc::clone(&gate);
+        let peer_flag = Arc::clone(&peer_entered);
+        let peer_thread = thread::spawn(move || {
+            let guard = peer_gate.enter_peer_graph().unwrap();
+            peer_flag.store(true, Ordering::Release);
+            guard
+        });
+        gate.wait_peer_waiting(1, Duration::from_secs(2));
+        assert!(!peer_entered.load(Ordering::Acquire));
+
+        // Ranks 1, 2, and 3 join rank 0's active window while the peer is waiting.
+        assert!(!gate.would_wait_offload(OffloadPriority::Background).unwrap());
+        let rank1 = gate
+            .try_enter_offload_batch(OffloadPriority::Background)
+            .unwrap()
+            .expect("sibling rank 1 must join active background cohort");
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 2);
+        let rank2 = gate
+            .try_enter_offload_batch(OffloadPriority::Background)
+            .unwrap()
+            .expect("sibling rank 2 must join active background cohort");
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 1);
+        let rank3 = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 0);
+
+        // Cohort budget is exhausted: further admissions are blocked even if rank 0
+        // exits while ranks 1..3 remain active, preventing foreground peer starvation.
+        assert!(gate.would_wait_offload(OffloadPriority::Background).unwrap());
+        assert!(
+            gate.try_enter_offload_batch(OffloadPriority::Background)
+                .unwrap()
+                .is_none(),
+            "exhausted cohort must block further background admissions while peer waits"
+        );
+        drop(rank0);
+        assert!(
+            gate.try_enter_offload_batch(OffloadPriority::Background)
+                .unwrap()
+                .is_none(),
+            "dropping one rank must not refill cohort slots while peer waits"
+        );
+        assert!(!peer_entered.load(Ordering::Acquire));
+
+        drop(rank1);
+        drop(rank2);
+        drop(rank3);
+        let peer_guard = peer_thread.join().unwrap();
+        assert!(peer_entered.load(Ordering::Acquire));
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 0);
+        drop(peer_guard);
+
+        // An arriving urgent restore clears remaining cohort slots immediately so
+        // sibling background ranks never delay urgent inbound H2D restores.
+        let bg_a = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 3);
+        let urgent = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 0);
+        assert!(
+            gate.try_enter_offload_batch(OffloadPriority::Background)
+                .unwrap()
+                .is_none()
+        );
+        drop(urgent);
+        drop(bg_a);
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 0);
+
+        // When all 4 ranks enter while uncontended (`peer_graphs_waiting == 0`), each
+        // sibling entry still consumes a cohort slot so the window stays strictly bounded
+        // to `local_ranks` acquisitions: once a peer begins waiting, exiting ranks cannot
+        // re-enter before the peer proceeds.
+        let r0 = gate.enter_offload_batch(OffloadPriority::Background).unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 3);
+        let r1 = gate.enter_offload_batch(OffloadPriority::Background).unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 2);
+        let r2 = gate.enter_offload_batch(OffloadPriority::Background).unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 1);
+        let r3 = gate.enter_offload_batch(OffloadPriority::Background).unwrap();
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 0);
+
+        let peer2_gate = Arc::clone(&gate);
+        let peer2 = thread::spawn(move || peer2_gate.enter_peer_graph().unwrap());
+        gate.wait_peer_waiting(1, Duration::from_secs(2));
+
+        drop(r0);
+        drop(r1);
+        drop(r2);
+        assert!(
+            gate.try_enter_offload_batch(OffloadPriority::Background)
+                .unwrap()
+                .is_none(),
+            "already-joined 4-rank window must admit zero post-arrival re-entries while peer waits"
+        );
+        drop(r3);
+        drop(peer2.join().unwrap());
+        assert_eq!(gate.inner.lock().unwrap().state.bg_cohort_remaining, 0);
+    }
+
+    #[test]
+    fn idle_gap_continuation_sustains_uncontended_background_and_yields_on_foreground_or_poison() {
+        let gate = Arc::new(CopyEngineGate::new());
+
+        // Urgent leases never report background idle continuation.
+        let urgent = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        assert!(!urgent.should_continue_idle_or_urgent_wave());
+        drop(urgent);
+
+        // Uncontended non-urgent background lease keeps `should_continue_wave() == false`
+        // (urgent-only contract) while permitting idle-gap multi-quantum continuation.
+        let mut opt_lease = Some(
+            gate.enter_offload_batch(OffloadPriority::Background)
+                .unwrap(),
+        );
+        assert!(!opt_lease.as_ref().unwrap().should_continue_wave());
+        assert!(
+            opt_lease
+                .as_ref()
+                .unwrap()
+                .should_continue_idle_or_urgent_wave()
+        );
+        OffloadBatchGuard::release_unless_continuing_idle_or_urgent(&mut opt_lease, true);
+        assert!(
+            opt_lease.is_some(),
+            "uncontended idle gap must retain background lease when has_more is true"
+        );
+        OffloadBatchGuard::release_unless_continuing_idle_or_urgent(&mut opt_lease, false);
+        assert!(
+            opt_lease.is_none(),
+            "has_more == false must always release background lease"
+        );
+
+        // A waiting foreground peer graph flips idle continuation off immediately.
+        let mut lease = Some(
+            gate.enter_offload_batch(OffloadPriority::Background)
+                .unwrap(),
+        );
+        assert!(
+            lease
+                .as_ref()
+                .unwrap()
+                .should_continue_idle_or_urgent_wave()
+        );
+        let peer_gate = Arc::clone(&gate);
+        let peer_thread = thread::spawn(move || peer_gate.enter_peer_graph().unwrap());
+        gate.wait_peer_waiting(1, Duration::from_secs(2));
+        assert!(
+            !lease
+                .as_ref()
+                .unwrap()
+                .should_continue_idle_or_urgent_wave(),
+            "waiting peer graph must halt idle-gap background continuation immediately"
+        );
+        OffloadBatchGuard::release_unless_continuing_idle_or_urgent(&mut lease, true);
+        assert!(lease.is_none());
+        drop(peer_thread.join().unwrap());
+
+        // Active urgent restore also halts idle-gap continuation and restores it on exit.
+        let bg = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        assert!(bg.should_continue_idle_or_urgent_wave());
+        let urg = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        assert!(
+            !bg.should_continue_idle_or_urgent_wave(),
+            "active urgent restore must halt idle-gap background continuation"
+        );
+        drop(urg);
+        assert!(bg.should_continue_idle_or_urgent_wave());
+
+        // Terminal poison halts idle-gap continuation immediately.
+        gate.poison("test poison");
+        assert!(
+            !bg.should_continue_idle_or_urgent_wave(),
+            "poisoned gate must halt idle-gap background continuation"
+        );
+        drop(bg);
+    }
+
+    #[test]
+    fn foreground_gate_telemetry_tracks_peer_waits_duration_and_offload_drains() {
+        let gate = Arc::new(CopyEngineGate::with_limits(2, 4, 2));
+
+        // Uncontended peer graph acquisition leaves peer wait counters at zero.
+        let uncontended = gate.enter_peer_graph().unwrap();
+        drop(uncontended);
+        let stats = gate.stats();
+        assert_eq!(stats.peer_waits, 0);
+        assert_eq!(stats.peer_wait_ns, 0);
+        assert_eq!(stats.offload_drains, 0);
+
+        // Contended peer graph acquisition blocked behind active background offload
+        // increments peer_waits and records non-zero wait duration.
+        let bg = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        let peer_gate = Arc::clone(&gate);
+        let peer_thread = thread::spawn(move || peer_gate.enter_peer_graph().unwrap());
+        gate.wait_peer_waiting(1, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(2));
+        drop(bg);
+        let peer = peer_thread.join().unwrap();
+        let stats = gate.stats();
+        assert_eq!(stats.peer_waits, 1);
+        assert!(stats.peer_wait_ns > 0);
+        drop(peer);
+
+        // Timed-out contended peer graph wait also increments peer_waits and peer_wait_ns.
+        let bg2 = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        let before_ns = gate.stats().peer_wait_ns;
+        assert!(gate.enter_peer_graph_timeout(Duration::from_millis(10)).is_err());
+        let after_timeout = gate.stats();
+        assert_eq!(after_timeout.peer_waits, 2);
+        assert!(after_timeout.peer_wait_ns > before_ns);
+        drop(bg2);
+
+        // PeerGraphLeases::should_drain_for_offload counts once per drain episode even
+        // when polled repeatedly while waiting for in-flight frames to finish.
+        let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true]);
+        let g1 = leases.enter(0).unwrap();
+        leases.track(Some(Fence(1)), g1);
+        let wait_gate = Arc::clone(&gate);
+        let urgent_waiter = thread::spawn(move || {
+            let _lease = wait_gate
+                .enter_offload_batch(OffloadPriority::Urgent)
+                .unwrap();
+        });
+        gate.wait_offload_waiting(1, Duration::from_secs(2));
+        assert!(!leases.should_drain_for_offload());
+        // Reach urgent_streak_limit (2) while keeping a peer lease active.
+        let g2 = leases.enter(0).unwrap();
+        leases.track(Some(Fence(2)), g2);
+        leases.release_through(Fence(1));
+        let g3 = leases.enter(0).unwrap();
+        leases.track(Some(Fence(3)), g3);
+        leases.release_through(Fence(2));
+
+        assert!(leases.should_drain_for_offload());
+        assert!(leases.should_drain_for_offload());
+        assert_eq!(
+            gate.stats().offload_drains,
+            1,
+            "repeated polls during one drain episode must increment offload_drains once"
+        );
+        leases.release_through(Fence(3));
+        urgent_waiter.join().unwrap();
+
+        // A second distinct drain episode increments offload_drains again.
+        let g4 = leases.enter(0).unwrap();
+        leases.track(Some(Fence(4)), g4);
+        let wait_gate2 = Arc::clone(&gate);
+        let urgent_waiter2 = thread::spawn(move || {
+            let _lease = wait_gate2
+                .enter_offload_batch(OffloadPriority::Urgent)
+                .unwrap();
+        });
+        gate.wait_offload_waiting(1, Duration::from_secs(2));
+        let g5 = leases.enter(0).unwrap();
+        leases.track(Some(Fence(5)), g5);
+        leases.release_through(Fence(4));
+        let g6 = leases.enter(0).unwrap();
+        leases.track(Some(Fence(6)), g6);
+        leases.release_through(Fence(5));
+
+        assert!(leases.should_drain_for_offload());
+        assert_eq!(gate.stats().offload_drains, 2);
+        leases.release_through(Fence(6));
+        urgent_waiter2.join().unwrap();
+    }
+
+    #[test]
+    fn urgent_wakeup_transition_never_clears_foreground_waiters_flag() {
+        let gate = Arc::new(CopyEngineGate::new());
+
+        // Part 1: Peer -> Urgent wakeup via public API. While Urgent transitions from waiting
+        // (`dec_waiting`) to active (`take_offload_lease`), `foreground_waiters_or_poisoned`
+        // must remain true without any transient false dip.
+        for _ in 0..200 {
+            let peer = gate.enter_peer_graph().unwrap();
+            let acquired = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(Barrier::new(2));
+            let u_gate = Arc::clone(&gate);
+            let u_acq = Arc::clone(&acquired);
+            let u_rel = Arc::clone(&release);
+            let urgent_thread = thread::spawn(move || {
+                let lease = u_gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+                u_acq.store(true, Ordering::Release);
+                u_rel.wait();
+                drop(lease);
+            });
+            gate.wait_offload_waiting(1, Duration::from_secs(2));
+            assert!(gate.foreground_waiters_or_poisoned.load(Ordering::Acquire));
+
+            let saw_false = AtomicBool::new(false);
+            let obs_start = Barrier::new(2);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    obs_start.wait();
+                    while !acquired.load(Ordering::Acquire) {
+                        if !gate.foreground_waiters_or_poisoned.load(Ordering::Acquire) {
+                            saw_false.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                obs_start.wait();
+                drop(peer);
+                while !acquired.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+            });
+            assert!(
+                !saw_false.load(Ordering::Relaxed),
+                "foreground_waiters_or_poisoned transiently cleared during Urgent wakeup"
+            );
+            assert!(gate.foreground_waiters_or_poisoned.load(Ordering::Acquire));
+            release.wait();
+            urgent_thread.join().unwrap();
+            assert!(!gate.foreground_waiters_or_poisoned.load(Ordering::Acquire));
+        }
+
+        // Part 2: Active background lease polling `should_continue_idle_or_urgent_wave()`
+        // across an Urgent waiter wakeup into an active Urgent lease must never observe true
+        // until the Urgent lease drops.
+        let bg = gate
+            .enter_offload_batch(OffloadPriority::Background)
+            .unwrap();
+        assert!(bg.should_continue_idle_or_urgent_wave());
+        for _ in 0..100 {
+            {
+                let mut inner = gate.inner.lock().unwrap();
+                inner.state.turn = Turn::BackgroundOffload;
+                inner.state.offload_wave_remaining = 1;
+            }
+            let acquired = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(Barrier::new(2));
+            let u_gate = Arc::clone(&gate);
+            let u_acq = Arc::clone(&acquired);
+            let u_rel = Arc::clone(&release);
+            let urgent_thread = thread::spawn(move || {
+                let lease = u_gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+                u_acq.store(true, Ordering::Release);
+                u_rel.wait();
+                drop(lease);
+            });
+            gate.wait_offload_waiting(1, Duration::from_secs(2));
+            assert!(!bg.should_continue_idle_or_urgent_wave());
+
+            let saw_continue = AtomicBool::new(false);
+            let obs_start = Barrier::new(2);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    obs_start.wait();
+                    while !acquired.load(Ordering::Acquire) {
+                        if bg.should_continue_idle_or_urgent_wave() {
+                            saw_continue.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                obs_start.wait();
+                let bg2 = gate
+                    .enter_offload_batch(OffloadPriority::Background)
+                    .unwrap();
+                drop(bg2);
+                gate.changed.notify_all();
+                while !acquired.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+            });
+            assert!(
+                !saw_continue.load(Ordering::Relaxed),
+                "should_continue_idle_or_urgent_wave() transiently returned true during Urgent wakeup"
+            );
+            assert!(!bg.should_continue_idle_or_urgent_wave());
+            release.wait();
+            urgent_thread.join().unwrap();
+            assert!(bg.should_continue_idle_or_urgent_wave());
+        }
+        drop(bg);
     }
 }

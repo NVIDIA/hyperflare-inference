@@ -429,14 +429,16 @@ impl<'a> TimedGate<'a> {
 /// coordination and automatic stream drain on error.
 ///
 /// When `copy_gate` is `Some`, each [`Self::batch`] call synchronizes the batch
-/// (draining the stream before releasing the lease on error). Non-urgent batches
-/// acquire and release an offload lease per call; urgent background waves may
-/// retain and carry a single lease across consecutive batches and immediately
-/// queued outbound windows via [`Self::with_lease`] and
-/// [`Self::finish_returning_lease`] while `should_continue_wave()` holds. When
-/// `None`, batches enqueue without intermediate syncs and [`Self::finish`]
-/// performs one sync at window end; dropping before `finish` drains any
-/// already-enqueued ungated batches.
+/// (draining the stream before releasing the lease on error). Background D2H
+/// batches may retain and carry a single lease across consecutive batches and
+/// immediately queued outbound windows via [`Self::with_lease`] and
+/// [`Self::finish_returning_lease`] while
+/// [`super::copy_gate::OffloadBatchGuard::should_continue_idle_or_urgent_wave`]
+/// holds (either uncontended idle gap or unexpired urgent wave), yielding at
+/// the next quantum boundary when a peer graph or urgent restore arrives or the
+/// gate is poisoned. When `None`, batches enqueue without intermediate syncs
+/// and [`Self::finish`] performs one sync at window end; dropping before
+/// `finish` drains any already-enqueued ungated batches.
 pub(super) struct GatedCopies<'a, 'g> {
     stream: &'a Stream,
     event: &'a Event,
@@ -483,7 +485,10 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            super::copy_gate::OffloadBatchGuard::release_unless_continuing(&mut self.lease, true);
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing_idle_or_urgent(
+                &mut self.lease,
+                true,
+            );
             if let Some(lease) = &self.lease {
                 lease.record_continued_quantum();
             } else {
@@ -500,7 +505,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             if result.is_err() {
                 drain_stream(self.stream, self.event);
             }
-            super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing_idle_or_urgent(
                 &mut self.lease,
                 result.is_ok(),
             );
@@ -717,10 +722,10 @@ impl RankWorker {
 ///
 /// Measures active per-rank execution time starting after `job` is dequeued
 /// from `jobs` and ending before sending [`RankReply`], subtracting any time
-/// spent blocked in [`TimedGate::enter_offload_batch`]. Carries an active
-/// urgent background wave lease only into an immediately queued outbound job;
-/// drops the lease before blocking on `jobs.recv()`, on inbound jobs, or on
-/// errors.
+/// spent blocked in [`TimedGate::enter_offload_batch`]. Carries a continuing
+/// background lease (during an uncontended idle gap or an urgent background
+/// wave) only into an immediately queued outbound job; drops the lease before
+/// blocking on `jobs.recv()`, on inbound jobs, or on errors.
 fn serve_jobs_with_lease<F>(
     rank: usize,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
@@ -746,7 +751,7 @@ fn serve_jobs_with_lease<F>(
         let (result, bytes) = execute(&job, timed_gate.as_ref(), &mut carried);
         let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
         let active_elapsed = started.elapsed().saturating_sub(gate_wait);
-        super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+        super::copy_gate::OffloadBatchGuard::release_unless_continuing_idle_or_urgent(
             &mut carried,
             result.is_ok(),
         );
@@ -761,8 +766,9 @@ fn serve_jobs_with_lease<F>(
         if replies.send(reply).is_err() {
             break;
         }
-        // Only carry an urgent background wave lease into an immediately queued
-        // outbound job; always drop before blocking on `jobs.recv()`.
+        // Only carry a continuing background lease (uncontended idle gap or
+        // urgent wave) into an immediately queued outbound job; always drop
+        // before blocking on `jobs.recv()`.
         next_job = if carried.is_some() {
             match jobs.try_recv() {
                 Ok(queued) if queued.direction == Direction::Out => Some(queued),
