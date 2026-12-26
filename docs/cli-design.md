@@ -980,6 +980,20 @@ and any present component indexes/shards pre-download, and verify all declared
 component directories and weight-bearing shards on local or post-download
 completeness checks (overlays and MXFP4-CSF containers never fall back to
 `model_index.json`).
+For local directories and declared Hub snapshots, when none of MXFP4-CSF
+`manifest.json`, Diffusers `model_index.json`, an indexed safetensors manifest,
+or a single-file safetensors payload matches, resolution consults
+`Recipe.shard_names(snapshot)` if declared (falling back to the declared
+`stored_bytes` when absent or returning `None`). Returned shard lists must be
+non-empty sequences of at most `4096` unique canonical relative `.safetensors`
+filenames; pre-download verification (`complete=False`) skips the hook when a
+declared Hub snapshot directory is absent, treats a hook `FileNotFoundError` as
+not applicable, rejects present empty shards while permitting absent shards,
+and local or post-download checks (`complete=True`) require every declared
+shard to be present and non-empty.
+Unregistered Hub `org/name[@rev]` lookups still require
+`model.safetensors.index.json` (matching single-file and consolidated
+safetensors handling).
 Core Ignition passes the checkpoint root to preparation for sidecars, provides
 `read_overlay_manifest` for speculative probing, and exposes fail-closed
 carrier/frontend asset lookup through `ResolvedModel.assets(hub_cache)`,

@@ -14,7 +14,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -163,11 +163,71 @@ def _read_header(path: Path, shard: str) -> tuple[ShardMetadata, dict[str, Tenso
     return metadata, tensors
 
 
-def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
+def validate_unindexed_shard_names(
+    shard_names: Sequence[str],
+    *,
+    source: str = "unindexed checkpoint",
+) -> tuple[str, ...]:
+    """Validate recipe-declared unindexed safetensors shard filenames."""
+    from ignition.declaration import validate_relative_path
+
+    if isinstance(shard_names, (str, bytes)) or not isinstance(shard_names, Sequence):
+        raise CheckpointError(f"{source}: shard_names must be a sequence of relative .safetensors paths")
+    if not shard_names:
+        raise CheckpointError(f"{source}: shard_names must not be empty")
+    if len(shard_names) > _MAX_UNINDEXED_SHARDS:
+        raise CheckpointError(
+            f"{source}: shard_names count ({len(shard_names)}) exceeds limit ({_MAX_UNINDEXED_SHARDS})"
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for shard in shard_names:
+        if not isinstance(shard, str):
+            raise CheckpointError(f"{source} has an invalid unindexed safetensors shard path: {shard!r}")
+        try:
+            validate_relative_path(shard, "unindexed safetensors shard")
+        except ValueError as error:
+            raise CheckpointError(f"{source} has an invalid unindexed safetensors shard path: {shard!r}") from error
+        if not shard.endswith(".safetensors"):
+            raise CheckpointError(f"{source} has an invalid unindexed safetensors shard path: {shard!r}")
+        if shard in seen:
+            raise CheckpointError(f"{source} lists duplicate unindexed safetensors shard: {shard!r}")
+        seen.add(shard)
+        validated.append(shard)
+    return tuple(validated)
+
+
+def _read_shard_headers(
+    snapshot: Path,
+    shard_names: Sequence[str],
+    *,
+    weight_map: Mapping[str, str] | None = None,
+) -> tuple[dict[str, TensorMetadata], list[ShardMetadata]]:
+    tensors: dict[str, TensorMetadata] = {}
+    shards: list[ShardMetadata] = []
+    for shard in shard_names:
+        record, entries = _read_header(snapshot / shard, shard)
+        for name in entries:
+            if name in tensors:
+                raise CheckpointError(f"duplicate tensor across shards: {name}")
+            if weight_map is not None and weight_map.get(name) != shard:
+                raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
+        tensors.update(entries)
+        shards.append(record)
+    return tensors, shards
+
+
+def inspect_indexed_checkpoint(
+    snapshot: str | Path,
+    *,
+    shard_names: Sequence[str] | None = None,
+) -> IndexedCheckpoint:
     """Read indexed safetensors geometry and validate byte ranges without CUDA.
 
     Model recipes validate configuration, tensor names and expected precision.
     The direct loader revalidates source file identity before moving payloads.
+    When `shard_names` is supplied and CSF, index-file, and single-file probes
+    do not match, those validated relative `.safetensors` filenames are read.
     """
     snapshot = Path(snapshot).expanduser().absolute()
     from .checkpoint_source import source_for
@@ -186,6 +246,13 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
         if single is not None:
             shard, tensors = _read_header(single, single.name)
             return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
+        if shard_names is not None:
+            validated_shards = validate_unindexed_shard_names(shard_names, source=str(snapshot))
+            for shard in validated_shards:
+                if _file_size_or_none(snapshot / shard, remote) is None:
+                    raise CheckpointError(f"unindexed checkpoint missing required shard: {shard}")
+            tensors, shards = _read_shard_headers(snapshot, validated_shards)
+            return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
         index_path = snapshot / "model.safetensors.index.json"
     index = _parse_json(index_path.read_bytes(), index_path.name)
     return _inspect_indexed_checkpoint(snapshot, index, source=index_path.name)
@@ -260,16 +327,7 @@ def _inspect_indexed_checkpoint(
         shard_label="indexed shard",
     )
     weight_map = index["weight_map"]
-    tensors, shards = {}, []
-    for shard in shard_names:
-        record, entries = _read_header(snapshot / shard, shard)
-        for name in entries:
-            if name in tensors:
-                raise CheckpointError(f"duplicate tensor across shards: {name}")
-            if weight_map.get(name) != shard:
-                raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
-        tensors.update(entries)
-        shards.append(record)
+    tensors, shards = _read_shard_headers(snapshot, shard_names, weight_map=weight_map)
     missing = weight_map.keys() - tensors.keys()
     if missing:
         raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
@@ -280,6 +338,7 @@ def _inspect_indexed_checkpoint(
 
 
 _UNSET = object()
+_MAX_UNINDEXED_SHARDS = 4096
 
 _SAFETENSORS_INDEX_NAMES = ("model.safetensors.index.json", "consolidated.safetensors.index.json")
 _SAFETENSORS_SINGLE_NAMES = ("model.safetensors", "consolidated.safetensors")

@@ -24,6 +24,12 @@
     resolution, export, and `flare run` serving; remove when two distinct
     recipes have qualified overlay checkpoints.
 
+[ ] Qualify a recipe-declared unindexed multi-shard safetensors checkpoint
+    through resolution, export, and `flare run` serving in
+    local-inference-lab/hyperflare-recipes; remove when a recipe using
+    Recipe.shard_names has qualified an unindexed multi-shard checkpoint end to
+    end through resolution, export, and serving.
+
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
     uncompiled graphs; preserve the successful request drain and GPU release.
