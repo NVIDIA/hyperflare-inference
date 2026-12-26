@@ -794,8 +794,12 @@ bypass generation admission slots.
 validation unconditionally and API key authentication when configured, bounded
 by `max_body_bytes` per frame/message). Concurrent WebSocket connections are
 capped at `(max_connections / 2).clamp(16, 256)` (`429` `rate_limit_error` when
-full), and idle sockets receive a WebSocket `Ping` after `60 s` and close if no
-`Pong` or client frame arrives within `30 s` (`helios/src/server/websocket.rs`).
+full), idle sockets receive a WebSocket `Ping` after `60 s` and close if no
+`Pong` or client frame arrives within `30 s`, and outbound application messages
+and explicit `Pong` replies enforce a fixed `30 s` per-frame write timeout
+(`WEBSOCKET_WRITE_TIMEOUT`) that closes a stalled socket, cancels any active
+generation, and releases permits (`Close` frame writes and flushes use a `1 s`
+bound; `helios/src/server/websocket.rs`).
 Clients send `{"type": "response.create",
 ...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
 JSON event stream (`response.created` through `response.completed`,
