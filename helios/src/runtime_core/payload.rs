@@ -176,6 +176,7 @@ const BLOCK: usize = 4096;
 const NARROW_H2D_2D_WIDTH: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 struct IoPlan {
     chunk_bytes: usize,
     scratch_chunk_bytes: usize,
@@ -184,6 +185,7 @@ struct IoPlan {
     per_rank_budget: usize,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct DeviceLoadPlan {
     chunks: Vec<Chunk>,
     plan: IoPlan,
