@@ -592,6 +592,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   is not valid JSON as a string, while rejecting unknown `type` attributes,
   valid JSON values mismatching their declared `type`, duplicate keys, and
   invalid JSON in a whole argument document (including XTML `<|open|>json`).
+  In `DELIMITED_ARGS_JSON`, registered control-token markers emitted inside a
+  JSON string in tool arguments decode as literal marker text rather than
+  terminating or failing the call; registered markers outside a JSON string
+  still fail the call.
 - **Delimiters & termination.** Single-token reasoning delimiters (`<think>`,
   `</think>`, `</mm:think>`, `<channel|>`, contract tokens) toggle only on that
   token ID (never ordinary text pieces, including under grammars); multi-token

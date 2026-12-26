@@ -9,7 +9,8 @@
 //! delimiter; each call ends at the balanced closing `}` of its JSON object and streams argument
 //! deltas incrementally. Optional reasoning delimiters (`<reasoning_open>` / `<reasoning_close>`)
 //! and all tool markers take effect only when generated as registered control tokens, so literal
-//! occurrences in ordinary text remain visible text.
+//! occurrences in ordinary text remain visible text. Registered control markers inside tool-argument
+//! JSON string values also decode as literal marker text.
 
 use super::{
     Event, Input, Termination,
@@ -80,14 +81,6 @@ fn push_escaped_into(buffer: &mut String, raw_buffered: &mut usize, text: &str) 
         buffer.push_str(&text[start..]);
     }
     *raw_buffered += text.len();
-}
-
-fn unescape(text: &str) -> String {
-    if !text.as_bytes().contains(&0) {
-        text.to_owned()
-    } else {
-        text.replace("\0\0", "\0")
-    }
 }
 
 /// Determines whether a prompt ends inside an unclosed reasoning control-token span after the
@@ -681,53 +674,87 @@ impl DelimitedArgsOutput {
                         escaped = false;
                     }
 
-                    let bytes = self.buffer.as_bytes();
                     let mut pos = 0usize;
                     let mut completed = None;
-                    while pos < bytes.len() {
-                        match bytes[pos] {
-                            0 => {
-                                let kind = bytes.get(pos + 1).copied().unwrap_or(0);
-                                if kind != 0 {
-                                    return Err(
-                                        "unexpected control token inside tool arguments".into(),
-                                    );
+                    'scan: loop {
+                        let bytes = self.buffer.as_bytes();
+                        while pos < bytes.len() {
+                            match bytes[pos] {
+                                0 => {
+                                    let kind = bytes.get(pos + 1).copied().unwrap_or(0);
+                                    if kind != 0 && !in_string {
+                                        return Err(
+                                            "unexpected control token inside tool arguments".into()
+                                        );
+                                    }
+                                    if !in_string {
+                                        pos += 2;
+                                        continue;
+                                    }
+                                    if kind == 0 {
+                                        escaped = false;
+                                        pos += 2;
+                                        continue;
+                                    }
+                                    let mut next_escaped = escaped;
+                                    let mut closed_string = false;
+                                    for byte in self.marker_text(kind).bytes() {
+                                        if next_escaped {
+                                            next_escaped = false;
+                                        } else if byte == b'\\' {
+                                            next_escaped = true;
+                                        } else if byte == b'"' {
+                                            closed_string = true;
+                                            break;
+                                        }
+                                    }
+                                    if closed_string {
+                                        let mut expanded = String::new();
+                                        let mut raw = 0usize;
+                                        push_escaped_into(
+                                            &mut expanded,
+                                            &mut raw,
+                                            self.marker_text(kind),
+                                        );
+                                        debug_assert_eq!(raw, self.marker_text(kind).len());
+                                        self.buffer.replace_range(pos..pos + 2, &expanded);
+                                        continue 'scan;
+                                    }
+                                    escaped = next_escaped;
+                                    pos += 2;
                                 }
-                                pos += 2;
-                                if in_string {
-                                    escaped = false;
+                                b if in_string => {
+                                    if escaped {
+                                        escaped = false;
+                                    } else if b == b'\\' {
+                                        escaped = true;
+                                    } else if b == b'"' {
+                                        in_string = false;
+                                    }
+                                    pos += 1;
                                 }
-                            }
-                            b if in_string => {
-                                if escaped {
-                                    escaped = false;
-                                } else if b == b'\\' {
-                                    escaped = true;
-                                } else if b == b'"' {
-                                    in_string = false;
+                                b'"' => {
+                                    in_string = true;
+                                    pos += 1;
                                 }
-                                pos += 1;
-                            }
-                            b'"' => {
-                                in_string = true;
-                                pos += 1;
-                            }
-                            b'{' => {
-                                depth += 1;
-                                pos += 1;
-                            }
-                            b'}' => {
-                                depth -= 1;
-                                pos += 1;
-                                if depth == 0 {
-                                    completed = Some(pos);
-                                    break;
+                                b'{' => {
+                                    depth += 1;
+                                    pos += 1;
                                 }
-                            }
-                            _ => {
-                                pos += 1;
+                                b'}' => {
+                                    depth -= 1;
+                                    pos += 1;
+                                    if depth == 0 {
+                                        completed = Some(pos);
+                                        break 'scan;
+                                    }
+                                }
+                                _ => {
+                                    pos += 1;
+                                }
                             }
                         }
+                        break;
                     }
 
                     if let Some(end) = completed {
@@ -738,7 +765,7 @@ impl DelimitedArgsOutput {
                             self.raw_buffered = 0;
                             std::mem::take(&mut self.buffer)
                         } else {
-                            let chunk = unescape(&self.buffer[..end]);
+                            let chunk = self.decode_text(&self.buffer[..end]);
                             if total_bytes + chunk.len() > MAX_TOOL_BUFFER_BYTES {
                                 return Err("tool call arguments exceed 1 MiB limit".into());
                             }
@@ -764,7 +791,7 @@ impl DelimitedArgsOutput {
                             self.raw_buffered = 0;
                             std::mem::take(&mut self.buffer)
                         } else {
-                            let chunk = unescape(&self.buffer);
+                            let chunk = self.decode_text(&self.buffer);
                             total_bytes += chunk.len();
                             if total_bytes > MAX_TOOL_BUFFER_BYTES {
                                 return Err("tool call arguments exceed 1 MiB limit".into());
@@ -898,6 +925,70 @@ mod tests {
         }
         events.extend(parser.finish(Termination::Eos)?);
         Ok(events)
+    }
+
+    fn custom_control_marker_parser(marker: &str) -> DelimitedArgsOutput {
+        let custom_tool = ToolParser {
+            kind: ToolParserKind::DelimitedArgsJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "<|call|>".into(),
+            close: String::new(),
+            args_marker: "<|args|>".into(),
+            call_id_marker: String::new(),
+        };
+        let custom_reasoning = ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: marker.into(),
+            close: "<|/think|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        };
+        let custom_controls = vec![
+            (101, "<|call|>".into()),
+            (102, "<|args|>".into()),
+            (103, marker.into()),
+            (104, "<|/think|>".into()),
+        ];
+        DelimitedArgsOutput::new(
+            OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type": "function", "function": {"name": "echo"}})],
+            },
+            &custom_tool,
+            Some(&custom_reasoning),
+            custom_controls,
+        )
+    }
+
+    fn parse_custom_marker_args(
+        marker: &str,
+        before: &str,
+        after: &str,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let mut p = custom_control_marker_parser(marker);
+        let mut events = Vec::new();
+        for &(id, text) in &[
+            (101, "<|call|>"),
+            (TOK_ORDINARY, "echo"),
+            (102, "<|args|>"),
+            (TOK_ORDINARY, before),
+            (103, marker),
+            (TOK_ORDINARY, after),
+        ] {
+            events.extend(p.push(Input::Token(id)).map_err(|e| e.to_string())?);
+            events.extend(p.push(Input::Text(text)).map_err(|e| e.to_string())?);
+        }
+        events.extend(p.finish(Termination::Eos).map_err(|e| e.to_string())?);
+        let mut acc = Accumulator::new("req-custom-marker".into());
+        acc.apply(events).unwrap();
+        acc.finish().unwrap();
+        let arguments = acc.message()["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        Ok(serde_json::from_str(&arguments).unwrap())
     }
 
     #[test]
@@ -1081,6 +1172,184 @@ mod tests {
             )
             .unwrap(),
             json!({"msg": "[TOOL_CALLS] [ARGS] \"}\" & [1,2]"})
+        );
+    }
+
+    #[test]
+    fn registered_control_tokens_inside_tool_arguments_stay_literal() {
+        let mut p = parser(OutputStart::Content, true);
+        let events = feed_tokens(
+            &mut p,
+            &[
+                (TOK_CALL_OPEN, "[TOOL_CALLS]"),
+                (TOK_ORDINARY, "echo"),
+                (TOK_ARGS, "[ARGS]"),
+                (TOK_ORDINARY, "{\"msg\":\""),
+                (TOK_THINK, "[THINK]"),
+                (TOK_THINK_END, "[/THINK]"),
+                (TOK_CALL_ID, "[CALL_ID]"),
+                (TOK_CALL_OPEN, "[TOOL_CALLS]"),
+                (TOK_ARGS, "[ARGS]"),
+                (TOK_ORDINARY, "\"}"),
+            ],
+        )
+        .unwrap();
+        let mut acc = Accumulator::new("req-controls-in-args".into());
+        acc.apply(events).unwrap();
+        acc.finish().unwrap();
+        let msg = acc.message();
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "echo");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                calls[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap(),
+            json!({"msg": "[THINK][/THINK][CALL_ID][TOOL_CALLS][ARGS]"})
+        );
+    }
+
+    #[test]
+    fn registered_control_tokens_inside_completed_tool_arguments_decode_literal() {
+        let mut p = parser(OutputStart::Content, true);
+        let mut events = Vec::new();
+        for &(id, text) in &[
+            (TOK_CALL_OPEN, "[TOOL_CALLS]"),
+            (TOK_ORDINARY, "echo"),
+            (TOK_ARGS, "[ARGS]"),
+            (TOK_ORDINARY, "{\"msg\":\""),
+        ] {
+            events.extend(p.push(Input::Token(id)).unwrap());
+            events.extend(p.push(Input::Text(text)).unwrap());
+        }
+        events.extend(p.push(Input::Token(TOK_THINK)).unwrap());
+        events.extend(p.push(Input::Text("[THINK]\"}")).unwrap());
+        events.extend(p.finish(Termination::Eos).unwrap());
+        let mut acc = Accumulator::new("req-controls-completed-args".into());
+        acc.apply(events).unwrap();
+        acc.finish().unwrap();
+        let msg = acc.message();
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                calls[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap(),
+            json!({"msg": "[THINK]"})
+        );
+    }
+
+    #[test]
+    fn registered_control_tokens_outside_tool_argument_strings_fail() {
+        let mut p = parser(OutputStart::Content, true);
+        for &(id, text) in &[
+            (TOK_CALL_OPEN, "[TOOL_CALLS]"),
+            (TOK_ORDINARY, "echo"),
+            (TOK_ARGS, "[ARGS]"),
+            (TOK_ORDINARY, "{\"msg\":"),
+        ] {
+            p.push(Input::Token(id)).unwrap();
+            p.push(Input::Text(text)).unwrap();
+        }
+        p.push(Input::Token(TOK_THINK)).unwrap();
+        let error = p.push(Input::Text("[THINK]")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unexpected control token inside tool arguments"
+        );
+    }
+
+    #[test]
+    fn custom_control_marker_after_raw_escape_preserves_json_parity() {
+        assert_eq!(
+            parse_custom_marker_args("\\", "{\"msg\":\"a\\", "\"}").unwrap(),
+            json!({"msg": "a\\"})
+        );
+        assert_eq!(
+            parse_custom_marker_args("\"x", "{\"msg\":\"a\\", "\"}").unwrap(),
+            json!({"msg": "a\"x"})
+        );
+    }
+
+    #[test]
+    fn custom_control_marker_after_raw_escape_does_not_falsely_complete() {
+        assert_eq!(
+            parse_custom_marker_args("\\", "{\"msg\":\"a\\", "\"y\"}").unwrap_err(),
+            "incomplete tool call at end of generation"
+        );
+    }
+
+    #[test]
+    fn custom_control_marker_quote_keeps_trailing_syntax() {
+        assert_eq!(
+            parse_custom_marker_args("\":\"", "{\"k", "v\"}").unwrap(),
+            json!({"k": "v"})
+        );
+        assert_eq!(
+            parse_custom_marker_args("\"}", "{\"k\":\"v", "").unwrap(),
+            json!({"k": "v"})
+        );
+    }
+
+    #[test]
+    fn custom_control_marker_backslash_escapes_following_json_string_quote() {
+        let custom_tool = ToolParser {
+            kind: ToolParserKind::DelimitedArgsJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "<|call|>".into(),
+            close: String::new(),
+            args_marker: "<|args|>".into(),
+            call_id_marker: String::new(),
+        };
+        let custom_reasoning = ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "\\".into(),
+            close: "<|/think|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        };
+        let custom_controls = vec![
+            (101, "<|call|>".into()),
+            (102, "<|args|>".into()),
+            (103, "\\".into()),
+            (104, "<|/think|>".into()),
+        ];
+        let mut p = DelimitedArgsOutput::new(
+            OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type": "function", "function": {"name": "echo"}})],
+            },
+            &custom_tool,
+            Some(&custom_reasoning),
+            custom_controls,
+        );
+        let events = feed_tokens(
+            &mut p,
+            &[
+                (101, "<|call|>"),
+                (TOK_ORDINARY, "echo"),
+                (102, "<|args|>"),
+                (TOK_ORDINARY, "{\"msg\":\"a"),
+                (103, "\\"),
+                (TOK_ORDINARY, "\"\"}"),
+            ],
+        )
+        .unwrap();
+        let mut acc = Accumulator::new("req-custom-backslash".into());
+        acc.apply(events).unwrap();
+        acc.finish().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                acc.message()["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            json!({"msg": "a\""})
         );
     }
 
