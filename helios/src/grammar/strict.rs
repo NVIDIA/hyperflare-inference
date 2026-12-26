@@ -47,6 +47,10 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
     }
 }
 
+pub(crate) fn compiles_auto_tool_grammar(kind: ToolParserKind) -> bool {
+    matches!(kind, ToolParserKind::DelimitedArgsJson)
+}
+
 pub(crate) fn compiles_forced_tool_choice(
     kind: ToolParserKind,
     has_lark_answer: bool,
@@ -2944,6 +2948,48 @@ impl GrammarCompiler {
                 serde_json::to_string(&tool.name).unwrap()
             ));
             tool_rules.push(format!("tool_{index}"));
+        }
+        let allow_undeclared_free = plan.allow_undeclared
+            && !plan.tools.is_empty()
+            && plan
+                .tools
+                .iter()
+                .all(|tool| matches!(tool.constraint, ToolConstraint::Free));
+        if allow_undeclared_free {
+            debug_assert!(has_free_payload);
+            let excluded: Vec<String> = plan
+                .tools
+                .iter()
+                .map(|tool| serde_json::to_string(&tool.name).unwrap())
+                .chain(
+                    [
+                        Some(delimited.call_open.as_str()),
+                        Some(delimited.args_marker.as_str()),
+                        delimited.call_id_marker.as_deref(),
+                        delimited.reasoning_open.as_deref(),
+                        delimited.reasoning_close.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|marker| !marker.is_empty())
+                    .map(|marker| serde_json::to_string(marker).unwrap()),
+                )
+                .collect();
+            let other = if excluded.is_empty() {
+                "OTHER: /[^\\s]+/\n".to_owned()
+            } else {
+                format!(
+                    "OTHER: (/[^\\s]+/ & ~({}))\n",
+                    excluded.join(" | ")
+                )
+            };
+            let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
+            og.name = Some("delimited_other_name".into());
+            subgrammars.push(og);
+            rules.push_str(&format!(
+                "tool_undeclared: {call_open} @delimited_other_name {call_id_part}{args_tok} ws @free_payload\n"
+            ));
+            tool_rules.push("tool_undeclared".into());
         }
         if tool_rules.is_empty() {
             return Err(grammar_err(
