@@ -507,17 +507,24 @@ expansion is not implemented (currently accepting `ImagePreparationKind::Qwen`
 paired with `ImageLayoutKind::Qwen` and `ImagePreparationKind::Glm` paired with
 `ImageLayoutKind::Glm`, each at `temporal_patch_size == 2` and
 `chunk_frames == 2`). Cores declaring
-`image_tokens.video_feature_token` reserve 256 MiB of
-transient device VRAM headroom for per-clip NVDEC sessions (matching the
-4096×2160 NVDEC decode cap) in both `memory::headroom` and
-`DeploymentCapabilities::serving_headroom_bytes`. Admission demuxes MP4
-container metadata without GPU decode, computes content-addressed per-chunk
-identities, and splits each clip into per-chunk conditioned vision inputs whose
-frames are decoded lazily on demand through a bounded sliding window during
-`ImagePreparation` (so prefix-cache hits and over-budget rejections invoke zero
-NVDEC work). `Server::start` fails closed by dropping `Modality::Video` when
-hardware NVDEC probing on the live rank-0 CUDA context fails or no CUDA context
-is available.
+`image_tokens.video_feature_token` reserve 384 MiB of
+device VRAM headroom for a server-lifetime persistent H.264 NVDEC decoder
+(`4096×2160` primary tier at `4096×2176` coded height, 21 pre-allocated DPB
+surfaces, with `1920×1088` `CUDA_ERROR_OUT_OF_MEMORY` fallback) in both `memory::headroom` and
+`DeploymentCapabilities::serving_headroom_bytes`. `Server::start` opens and
+warms the persistent decoder on the live rank-0 CUDA context before launching
+persistent GPU worker graphs so per-clip decodes reuse it strictly downward via
+`cuvidReconfigureDecoder` without invoking `cuModuleLoadData` or `cuMemFree_v2`
+against resident workers (streams exceeding the active tier or 21 DPB surfaces
+fail explicitly at decode). Admission demuxes MP4 container metadata without
+GPU decode, computes content-addressed per-chunk identities, and splits each
+clip into per-chunk conditioned vision inputs whose frames are decoded lazily
+on demand through a bounded sliding window during `ImagePreparation` (so
+prefix-cache hits and over-budget rejections invoke zero NVDEC work).
+`Server::start` fails closed by dropping `Modality::Video` when hardware NVDEC
+probing fails cleanly or no CUDA context is available, and fails startup with
+`StartFailure { drained: false }` if NVDEC warmup leaves a CUDA stream
+undrained.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool
