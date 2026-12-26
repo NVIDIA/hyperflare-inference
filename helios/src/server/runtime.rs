@@ -1720,6 +1720,28 @@ fn validate_rank_process_offload(
     Ok(())
 }
 
+/// Atomically acquires `1..=max` permits from `semaphore` without waiting,
+/// shrinking the request under contention instead of failing while slots remain.
+pub(super) fn try_acquire_up_to(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    max: usize,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let mut want = u32::try_from(max)
+        .unwrap_or(u32::MAX)
+        .min(u32::try_from(semaphore.available_permits()).unwrap_or(u32::MAX));
+    while want > 0 {
+        match semaphore.clone().try_acquire_many_owned(want) {
+            Ok(permit) => return Some(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => return None,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let avail = u32::try_from(semaphore.available_permits()).unwrap_or(u32::MAX);
+                want = avail.min(want - 1);
+            }
+        }
+    }
+    None
+}
+
 impl ModelRuntime {
     /// # Safety
     /// The caller retains every prepared graph/context/allocation until close
@@ -2632,24 +2654,110 @@ impl ModelRuntime {
         self.enqueue_many(prompts, observation, true)
     }
 
+    /// Waits for one generation capacity permit for a continuation wave, pinning
+    /// a single semaphore waiter across availability rechecks to preserve FIFO order
+    /// while ensuring shutdown, worker faults, or sleep never hang.
+    pub(super) async fn wait_for_generation_slot(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.check_enqueue_available()?;
+        let acquire = self.capacity.clone().acquire_owned();
+        tokio::pin!(acquire);
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(5), &mut acquire).await {
+                Ok(Ok(permit)) => {
+                    self.check_enqueue_available()?;
+                    return Ok(permit);
+                }
+                Ok(Err(_)) => {
+                    self.check_enqueue_available()?;
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "model worker is not available",
+                    ));
+                }
+                Err(_) => {
+                    self.check_enqueue_available()?;
+                }
+            }
+        }
+    }
+
+    /// Reserves `1..=prompts.len()` generation slots atomically without waiting
+    /// (optionally topping up an already-held single-slot continuation `seed` permit),
+    /// returning the submitted generations and any unsubmitted tail prompts.
+    pub(super) fn generate_for_output_up_to(
+        &self,
+        mut prompts: Vec<Prompt>,
+        seed: Option<tokio::sync::OwnedSemaphorePermit>,
+        observation: Option<bool>,
+    ) -> Result<(Vec<Generation>, Vec<Prompt>)> {
+        self.check_enqueue_available()?;
+        if prompts.is_empty() {
+            return Err("generation group must be nonempty and bounded".into());
+        }
+        let permit = match seed {
+            None => try_acquire_up_to(&self.capacity, prompts.len()).ok_or_else(|| {
+                if !self.capacity.is_closed() {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::GenerationCapacity);
+                }
+                Error::admission(
+                    AdmissionError::Capacity,
+                    "native generation capacity is full",
+                )
+            })?,
+            Some(mut permit) => {
+                debug_assert_eq!(permit.num_permits(), 1);
+                if prompts.len() > 1
+                    && let Some(more) = try_acquire_up_to(&self.capacity, prompts.len() - 1)
+                {
+                    permit.merge(more);
+                }
+                permit
+            }
+        };
+        let capacity = Arc::new(permit);
+        let remainder = prompts.split_off(capacity.num_permits());
+        let generations = self.enqueue_with_capacity(prompts, capacity, observation, true)?;
+        Ok((generations, remainder))
+    }
+
+    fn check_enqueue_available(&self) -> Result<()> {
+        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        if self.sleep_or_transitioning() {
+            if check_async_transfers_fatal_only(&self.metrics).is_err() {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared model runtime is unavailable",
+                ));
+            }
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "server is sleeping",
+            ));
+        }
+        if check_async_transfers_health(&self.metrics).is_err() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        Ok(())
+    }
+
     fn enqueue_many(
         &self,
         prompts: Vec<Prompt>,
         observation: Option<bool>,
         defer_completion: bool,
     ) -> Result<Vec<Generation>> {
-        if !self.healthy() {
-            return Err(Error::admission(
-                AdmissionError::Unavailable,
-                "prepared model runtime is unavailable",
-            ));
-        }
-        if self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire) {
-            return Err(Error::admission(
-                AdmissionError::Unavailable,
-                "server is sleeping",
-            ));
-        }
+        self.check_enqueue_available()?;
         let count = u32::try_from(prompts.len())
             .ok()
             .filter(|n| *n > 0)
@@ -2667,6 +2775,16 @@ impl ModelRuntime {
                     )
                 })?,
         );
+        self.enqueue_with_capacity(prompts, capacity, observation, defer_completion)
+    }
+
+    fn enqueue_with_capacity(
+        &self,
+        prompts: Vec<Prompt>,
+        capacity: Arc<tokio::sync::OwnedSemaphorePermit>,
+        observation: Option<bool>,
+        defer_completion: bool,
+    ) -> Result<Vec<Generation>> {
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
         let has_audio_output = self
