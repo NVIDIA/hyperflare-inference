@@ -164,7 +164,8 @@ class CoreStorage:
         self._weight_arenas = []
         self._hibernated_persistent = []
         self._hibernation_poisoned = False
-        self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
+        self._active_scopes = []
+        self._nested_pool_depth = 0
         self.peer_storage = None
         # RoCEnante runtimes whose regions this storage holds; export records them for native ranks.
         self.transports = []
@@ -423,8 +424,12 @@ class CoreStorage:
             self._preparation_pools.add(pool.id)
         failed = False
         try:
-            with torch.cuda.use_mem_pool(pool, device=self.device):
-                yield
+            self._nested_pool_depth = getattr(self, "_nested_pool_depth", 0) + 1
+            try:
+                with torch.cuda.use_mem_pool(pool, device=self.device):
+                    yield
+            finally:
+                self._nested_pool_depth = max(0, getattr(self, "_nested_pool_depth", 0) - 1)
         except BaseException:
             failed = True
             raise
@@ -835,12 +840,132 @@ class CoreStorage:
                 size = (units * region.unit_bytes + self.granularity - 1) // self.granularity * self.granularity
                 region.grow(size)
 
+    def _create_pool(self):
+        import torch
+
+        previous_device = torch.cuda.current_device()
+        try:
+            if previous_device != self.device:
+                torch.cuda.set_device(self.device)
+            return torch.cuda.MemPool(self._allocator.allocator())
+        finally:
+            if previous_device != self.device:
+                torch.cuda.set_device(previous_device)
+
+    def _enter_pool_scope(self):
+        import torch
+
+        scopes = getattr(self, "_active_scopes", None)
+        if scopes is None:
+            scopes = []
+            self._active_scopes = scopes
+        scope = torch.cuda.use_mem_pool(self.pool, device=self.device)
+        scope.__enter__()
+        scopes.append(scope)
+
+    def _exit_pool_scope(self):
+        if not self._active_scopes:
+            return
+        scope = self._active_scopes.pop()
+        scope.__exit__(None, None, None)
+
+    def _has_inactive_pool_segments(self, pool, *, snapshot=None):
+        for segment in _pool_memory_snapshot(self.device, pool.id, snapshot=snapshot):
+            blocks = segment.get("blocks", ())
+            if blocks and all(block.get("state") == "inactive" for block in blocks):
+                return True
+        return False
+
+    def _pointer_in_pool(self, address, pool, *, snapshot=None):
+        snapshots = (snapshot,) if snapshot is not None else ()
+        for snap in snapshots + (None,):
+            for segment in _pool_memory_snapshot(self.device, pool.id, snapshot=snap):
+                start = segment.get("address", 0)
+                size = segment.get("total_size", 0)
+                if start <= address < start + size:
+                    return True
+        return False
+
+    def trim_unused(self):
+        """Rotate the active preparation pool to unmap wholly-inactive cached CUDA segments.
+
+        PyTorch's ``CUDACachingAllocator`` retains cached segments inside a live
+        ``torch.cuda.MemPool`` (``use_count > 0``) across ``torch.cuda.empty_cache()``.
+        Rotating ``self.pool`` outside capture and nested pool scopes drops the
+        retired pool's Python reference so ``empty_cache()`` calls
+        ``flare_core_free`` / ``cuMemUnmap`` on every wholly-inactive segment,
+        while segments still holding live allocations remain mapped and tracked in
+        ``self._preparation_pools``. Returns the number of unmapped device bytes.
+        """
+        import gc
+        import torch
+
+        if (getattr(self, "_retention_scope", False)
+                or getattr(self, "_retained_storage_depth", 0) > 0
+                or getattr(self, "_nested_pool_depth", 0) > 0):
+            raise RuntimeError("cannot trim preparation storage inside a transient or retained scope")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("cannot trim preparation storage during CUDA graph capture")
+        if self.pool is None:
+            return 0
+        torch.cuda.synchronize(self.device)
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+        if not _pool_memory_snapshot(self.device, self.pool.id, snapshot=snapshot):
+            return 0
+        if not self._has_inactive_pool_segments(self.pool, snapshot=snapshot):
+            gc.collect()
+            snapshot = torch.cuda.memory_snapshot(include_traces=False)
+            if not self._has_inactive_pool_segments(self.pool, snapshot=snapshot):
+                return 0
+        before_bytes = sum(mapping.nbytes for mapping in self.mappings.values())
+        depth = len(self._active_scopes)
+        if depth > 0:
+            # Verify self.pool is at the top of this thread's active use_mem_pool stack
+            # so unwinding self._active_scopes cannot violate LIFO order against an inner pool.
+            probe = torch.empty((1,), dtype=torch.uint8, device=torch.device("cuda", self.device))
+            try:
+                in_pool = self._pointer_in_pool(probe.data_ptr(), self.pool, snapshot=snapshot)
+            finally:
+                del probe
+            if not in_pool:
+                raise RuntimeError(
+                    "cannot trim preparation storage while another CUDA memory pool scope is active"
+                )
+        try:
+            while self._active_scopes:
+                self._exit_pool_scope()
+            self.pool = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            native_error = self.error
+            if native_error is not None:
+                raise native_error
+            self.pool = self._create_pool()
+            self._preparation_pools.add(self.pool.id)
+            for _ in range(depth):
+                self._enter_pool_scope()
+        except BaseException as error:
+            try:
+                if self.pool is None:
+                    self.pool = self._create_pool()
+                    self._preparation_pools.add(self.pool.id)
+                while len(self._active_scopes) < depth:
+                    self._enter_pool_scope()
+            except BaseException as recovery:
+                error.add_note(f"Preparation pool recovery failed: {recovery}")
+            raise
+        # Returned segments may reopen low addresses that later library allocations would take.
+        self.seal_low_window()
+        after_bytes = sum(mapping.nbytes for mapping in self.mappings.values())
+        return max(0, before_bytes - after_bytes)
+
     def __enter__(self):
         from .persistent import _ACTIVE_STORAGE
 
         stack = ExitStack()
         try:
-            stack.enter_context(self._scope)
+            self._enter_pool_scope()
+            stack.callback(self._exit_pool_scope)
             stack.enter_context(self.numeric_storage)
             token = _ACTIVE_STORAGE.set(self)
             stack.callback(_ACTIVE_STORAGE.reset, token)
@@ -1029,6 +1154,7 @@ class ScratchPool:
         scope.__enter__()
         self.scope = scope
         self._depth = 1
+        self.storage._nested_pool_depth = getattr(self.storage, "_nested_pool_depth", 0) + 1
         return self
 
     def __exit__(self, *exc):
@@ -1040,7 +1166,10 @@ class ScratchPool:
         scope = self.scope
         self.scope = None
         if scope is not None:
-            return scope.__exit__(*exc)
+            try:
+                return scope.__exit__(*exc)
+            finally:
+                self.storage._nested_pool_depth = max(0, getattr(self.storage, "_nested_pool_depth", 0) - 1)
         return False
 
     def retire(self, *, discard_unbacked=False):
