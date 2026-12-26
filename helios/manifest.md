@@ -631,7 +631,11 @@ table. Single-plane `BF16` tables store raw `embedding_width * 2`-byte rows with
 no scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
 `global_scale == 0`). Single-plane `FP8_E4M3_GLOBAL` tables store raw
 `embedding_width`-byte FP8 E4M3 rows with no scale plane and a finite positive
-`global_scale`. `EngramHash.Method.IDENTITY` tables use `heads = 1`, empty
+`global_scale`. Single-plane `EXL3_NGRAM_4BIT` tables store raw ExLlamaV3 K=4
+MUL1 trellis rows of `2 + embedding_width / 2` bytes (`embedding_width % 4 == 0`,
+for example 82-byte rows at `embedding_width == 160`) with no scale plane
+(`scales` absent, `scale_buffer` empty, `scale_block == 0`, `global_scale == 0`).
+`EngramHash.Method.IDENTITY` tables use `heads = 1`, empty
 `token_map` and hash arrays, `compressed_vocabulary == rows`, and GPU request
 delivery (`request_buffer`) publishing one `int64` row ID per token in
 `[0, stored_rows)` (partition-local when sharded) or `-1` for inactive slots;
