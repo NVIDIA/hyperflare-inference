@@ -38,17 +38,49 @@ from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, tr
 from ignition import runtime_patches
 
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
-                          _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
+                          _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion,
+                          canonical_equivalent_gpu_name)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
                              bind_device, relocate_inductor, restore_device, restore_prepared_device)
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
+_EQUIVALENT_GPU_COMPAT_INSTALLED = False
 _GUARD_TENSOR_MODE = ContextVar("flare_guard_tensor_mode", default=None)
 _DEFERRED_BINDINGS = ContextVar("flare_deferred_bindings", default=False)
 _CHECK_BINDINGS = ContextVar("flare_check_bindings", default=False)
 _CHECK_ONLY = ContextVar("flare_check_only_load", default=False)
 _RETAIN_SERIALIZED = ContextVar("flare_retain_serialized_inductor", default=True)
+
+
+def _install_equivalent_gpu_compat() -> None:
+    """Allow identical-silicon Workstation and Max-Q Workstation GPUs to share AOT packages."""
+    global _EQUIVALENT_GPU_COMPAT_INSTALLED
+    if _EQUIVALENT_GPU_COMPAT_INSTALLED:
+        return
+    with _GUARD_LOCK:
+        if _EQUIVALENT_GPU_COMPAT_INSTALLED:
+            return
+        from torch._dynamo.package import SystemInfo
+
+        original = SystemInfo.check_compatibility
+        if getattr(original, "_flare_maxq_compat", False):
+            _EQUIVALENT_GPU_COMPAT_INSTALLED = True
+            return
+
+        def _compat(self, other, device_type="cpu"):
+            if (
+                self.gpu_name is not None
+                and other.gpu_name is not None
+                and self.gpu_name != other.gpu_name
+                and canonical_equivalent_gpu_name(self.gpu_name) == canonical_equivalent_gpu_name(other.gpu_name)
+            ):
+                other = replace(other, gpu_name=self.gpu_name)
+            return original(self, other, device_type)
+
+        _compat._flare_maxq_compat = True
+        SystemInfo.check_compatibility = _compat
+        _EQUIVALENT_GPU_COMPAT_INSTALLED = True
 
 _NON_EXECUTION_B12X_ENV = frozenset({
     "B12X_COLLECTIVE_BARRIER_TIMEOUT",
@@ -2646,6 +2678,7 @@ class ForwardCache:
         return sizes
 
     def _load(self, forward, path, *, required=False, before_run=None):
+        _install_equivalent_gpu_compat()
         path = Path(path)
         try:
             file = path.open('rb')
@@ -2696,6 +2729,7 @@ class ForwardCache:
         raise RuntimeError("compiled forward did not validate its storage bindings")
 
     def _load_stage(self, stages, path, *, required=False, before_run=None, deferred_specs=False):
+        _install_equivalent_gpu_compat()
         path = Path(path)
         try:
             file = path.open('rb')
