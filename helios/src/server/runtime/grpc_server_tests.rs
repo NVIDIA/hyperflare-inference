@@ -3835,3 +3835,263 @@ async fn grpc_ephemeral_abort_evicts_generated_tokens_and_diverged_first_append(
     let _ = server_task.await;
     worker_thread.join().unwrap();
 }
+
+#[tokio::test]
+async fn grpc_empty_allowed_tools_plain_text_preserves_prefix_and_enforces_no_tool_grammar() {
+    let (addr, frontend, receiver, server_task) =
+        spawn_grpc_http_server(None, vec!["no-tool-test".into()], true, None).await;
+
+    let worker_frontend = frontend.clone();
+    let captured_prompts: Arc<std::sync::Mutex<Vec<Vec<u32>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker_prompts = captured_prompts.clone();
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop_flag = worker_stop.clone();
+
+    let worker_thread = std::thread::spawn(move || {
+        let mut generation_idx = 0usize;
+        while !worker_stop_flag.load(Ordering::Acquire) {
+            let msg = match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let WorkerMessage::Text(mut group) = msg else {
+                continue;
+            };
+            let incoming = group.remove(0);
+            let prompt_tokens = incoming.prompt.tokens.clone();
+            let prompt_len = prompt_tokens.len();
+            worker_prompts.lock().unwrap().push(prompt_tokens);
+            if incoming.prompt.prefill_only {
+                if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                    let _ = adm.send(Ok(()));
+                }
+                let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                    prompt_tokens: prompt_len,
+                    generated_tokens: 0,
+                    reused_prompt_tokens: 0,
+                    reason: "stop",
+                    termination: crate::output::Termination::Eos,
+                    stop_sequence: None,
+                });
+                continue;
+            }
+            generation_idx += 1;
+            let reply_text = if generation_idx == 1 {
+                "<tool_call><function=read><parameter=path>a</parameter></function></tool_call>"
+            } else {
+                let grammar = incoming
+                    .prompt
+                    .grammar
+                    .as_ref()
+                    .expect("empty TOOL_CHOICE_ALLOWED without answer_constraint must compile a no-tool grammar");
+                let eos_id = worker_frontend.encode("<|im_end|>", false).unwrap()[0];
+                let grammar_accepts = |text: &str| -> bool {
+                    let mut g = grammar.clone();
+                    for tok in worker_frontend.encode(text, false).unwrap() {
+                        if g.advance(tok).is_err() {
+                            return false;
+                        }
+                    }
+                    g.advance(eos_id).is_ok()
+                };
+                let ok_prose = "Here is the final synthesis without calling any tools.";
+                assert!(
+                    grammar_accepts(ok_prose),
+                    "no-tool grammar must accept plain prose"
+                );
+                let bad_call = "<tool_call><function=read><parameter=path>a</parameter></function></tool_call>";
+                assert!(
+                    !grammar_accepts(bad_call),
+                    "no-tool grammar must reject tool calls"
+                );
+                ok_prose
+            };
+            let tokens = worker_frontend.encode(reply_text, false).unwrap();
+            let generated = tokens.len() as u32;
+            if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                let _ = adm.send(Ok(()));
+            }
+            if let Some(ft) = incoming.first_token.take() {
+                let _ = ft.send(Ok(prompt_len as u64));
+            }
+            for tok in tokens {
+                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+            }
+            let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                prompt_tokens: prompt_len,
+                generated_tokens: generated,
+                reused_prompt_tokens: prompt_len as u64,
+                reason: "stop",
+                termination: crate::output::Termination::Eos,
+                stop_sequence: None,
+            });
+        }
+    });
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+    let read_schema = json!({
+        "type": "object",
+        "properties": { "path": { "type": "string" } },
+        "required": ["path"],
+        "additionalProperties": false
+    });
+    let created = client
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![ConversationMessage {
+                role: Role::System as i32,
+                parts: vec![MessagePart {
+                    part: Some(message_part::Part::Text("You are helpful.".into())),
+                }],
+                phase: String::new(),
+            }],
+            tools: vec![ToolDefinition {
+                name: "read".into(),
+                description: "Read a file.".into(),
+                parameters_json: read_schema.to_string(),
+                strict: false,
+            }],
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            prefill: true,
+            reasoning_effort: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let root_id = created.continuation_id;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionClientEvent>(8);
+    let outbound = async_stream::stream! {
+        while let Some(ev) = rx.recv().await {
+            yield ev;
+        }
+    };
+    let mut stream = client.session(outbound).await.unwrap().into_inner();
+
+    // Turn 1: tool-calling turn with TOOL_CHOICE_AUTO.
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: root_id,
+            delta_messages: vec![user_msg("Inspect file a.")],
+            tools: Vec::new(),
+            tool_choice: Some(ToolChoice {
+                mode: ToolChoiceMode::ToolChoiceAuto as i32,
+                named_tool: String::new(),
+                allowed_tools: Vec::new(),
+                require_tool_call: false,
+            }),
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: true,
+            reasoning_effort: None,
+            ephemeral_prefix_cache: false,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut turn1_id = String::new();
+    let mut call_id = String::new();
+    while let Some(msg) = stream.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::ToolCallDelta(tc) if tc.completed => {
+                call_id = tc.id;
+            }
+            session_server_event::Event::Completed(c) => {
+                turn1_id = c.continuation.unwrap().continuation_id;
+                break;
+            }
+            session_server_event::Event::Error(e) => panic!("turn 1 failed: {e:?}"),
+            _ => {}
+        }
+    }
+
+    // Turn 2: final plain-text synthesis with empty TOOL_CHOICE_ALLOWED and no answer_constraint.
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: turn1_id,
+            delta_messages: vec![ConversationMessage {
+                role: Role::Tool as i32,
+                parts: vec![MessagePart {
+                    part: Some(message_part::Part::ToolResult(ToolResultPart {
+                        id: call_id,
+                        name: "read".into(),
+                        content: "L1: ok".into(),
+                        is_error: false,
+                        image_urls: Vec::new(),
+                    })),
+                }],
+                phase: String::new(),
+            }],
+            tools: Vec::new(),
+            tool_choice: Some(ToolChoice {
+                mode: ToolChoiceMode::ToolChoiceAllowed as i32,
+                named_tool: String::new(),
+                allowed_tools: Vec::new(),
+                require_tool_call: false,
+            }),
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: true,
+            reasoning_effort: None,
+            ephemeral_prefix_cache: false,
+        })),
+    })
+    .await
+    .unwrap();
+
+    let mut completed_text = String::new();
+    let mut turn2_parent_prefix = 0u64;
+    while let Some(msg) = stream.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::Started(s) => {
+                turn2_parent_prefix = s.parent_prefix_tokens;
+            }
+            session_server_event::Event::TextDelta(t) => {
+                completed_text.push_str(&t.text);
+            }
+            session_server_event::Event::Completed(_) => break,
+            session_server_event::Event::Error(e) => panic!("plain no-tool turn failed: {e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        completed_text,
+        "Here is the final synthesis without calling any tools."
+    );
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert!(turn2_parent_prefix >= prompts[1].len() as u64);
+        assert!(
+            prompts[2].starts_with(&prompts[1]),
+            "empty allowed_tools plain-text turn must preserve 100% of parent prompt prefix"
+        );
+    }
+
+    drop(tx);
+    drop(stream);
+    drop(client);
+    worker_stop.store(true, Ordering::Release);
+    server_task.abort();
+    let _ = server_task.await;
+    worker_thread.join().unwrap();
+}

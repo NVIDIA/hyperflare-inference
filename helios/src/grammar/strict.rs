@@ -64,6 +64,34 @@ pub(crate) fn compiles_forced_tool_choice(
     }
 }
 
+pub(crate) fn compiles_no_tool_choice(
+    kind: ToolParserKind,
+    envelope: Option<&OutputEnvelope>,
+    dsml_token: Option<&(u32, String)>,
+) -> bool {
+    use crate::output::tagged::OutputStart;
+    let Some(envelope) = envelope else {
+        return false;
+    };
+    if envelope.tool_body_start {
+        return false;
+    }
+    match kind {
+        ToolParserKind::DelimitedArgsJson => envelope.delimited_args.as_ref().is_some_and(|d| {
+            match d.start {
+                OutputStart::Content => true,
+                OutputStart::Reasoning => {
+                    d.reasoning_open.is_some() && d.reasoning_close.is_some()
+                }
+                _ => false,
+            }
+        }),
+        ToolParserKind::Dsml => dsml_token.is_some(),
+        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => true,
+        _ => false,
+    }
+}
+
 pub(crate) struct StrictToolSpec<'a> {
     pub name: String,
     pub constraint: ToolConstraint<'a>,
@@ -2849,35 +2877,7 @@ impl GrammarCompiler {
             if has_structured_answer {
                 rules.push_str("answer: ws @answer ws\n");
             } else {
-                let mut excluded = Vec::new();
-                for marker in [
-                    Some(delimited.call_open.as_str()),
-                    Some(delimited.args_marker.as_str()),
-                    delimited.call_id_marker.as_deref(),
-                    delimited.reasoning_open.as_deref(),
-                    delimited.reasoning_close.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if let Some(id) = self.token_id(marker) {
-                        excluded.push(id);
-                    }
-                }
-                let specials: Vec<String> = self
-                    .special_tokens
-                    .iter()
-                    .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
-                    .map(|(id, _)| id.to_string())
-                    .collect();
-                if specials.is_empty() {
-                    rules.push_str("answer: /(?s:.*)/\n");
-                } else {
-                    rules.push_str(&format!(
-                        "answer: (/(?s:.+)/ | <[{}]>)*\n",
-                        specials.join(",")
-                    ));
-                }
+                rules.push_str(&self.delimited_plain_answer_rule(delimited));
             }
         }
         let call_open = self.marker(&delimited.call_open);
@@ -3299,51 +3299,8 @@ impl GrammarCompiler {
         budget: &mut ExpansionBudget,
     ) -> Result<RequestGrammar> {
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
-        let q_pre = Self::proper_lt_prefixes(&["<tool_call>", "<function=", "</tool_call>"]);
-        let q_non_marker_lt =
-            Self::non_marker_lt_regex(&["tool_call>", "function=", "/tool_call>"], r"\s");
-        let q_fn_direct_lt = Self::non_marker_lt_regex(
-            &["tool_call>", "function=", "/tool_call>", "/function>"],
-            r"p\s",
-        );
-        let q_tc_pre = q_pre.clone();
-        let q_fn_pre = Self::proper_lt_prefixes(&[
-            "<parameter=",
-            "</function>",
-            "<tool_call>",
-            "<function=",
-            "</tool_call>",
-        ]);
-        rules.push_str(&format!(
-            "QWEN_MENTION_HEADER: /[^<>]*>/\n\
-             QWEN_MENTION_SPACE: /[^<>]*>[ \\t\\r\\n]+/\n\
-             QWEN_MENTION_TEXT: /[^<>]*>[ \\t\\r\\n]*[^<\\s]/\n\
-             QWEN_NONCALL_FUNCTION_LT: /(?:{q_fn_direct_lt}|{q_fn_pre}{q_pre}*{q_non_marker_lt})/\n\
-             QWEN_FN_TO_TC: /(?:<tool_call>|{q_fn_pre}{q_pre}*<tool_call>)/\n\
-             QWEN_FN_TO_FN: /(?:<function=|{q_fn_pre}{q_pre}*<function=)/\n\
-             QWEN_FN_TO_CLOSE: /(?:<\\/tool_call>|{q_fn_pre}{q_pre}*<\\/tool_call>)/\n\
-             QWEN_NONCALL_TOOL_LT: /(?:{q_non_marker_lt}|{q_tc_pre}{q_pre}*{q_non_marker_lt})/\n\
-             QWEN_TC_TO_TC: /(?:<tool_call>|{q_tc_pre}{q_pre}*<tool_call>)/\n\
-             QWEN_TC_TO_FN: /{q_tc_pre}{q_pre}*<function=/\n\
-             QWEN_TC_TO_CLOSE: /(?:<\\/tool_call>|{q_tc_pre}{q_pre}*<\\/tool_call>)/\n\
-             QWEN_CLOSE_TO_FN: /(?:<function=|{q_pre}*<function=)/\n\
-             QWEN_PARAMETER_OPEN: /<[ \\t\\r\\n]*parameter[ \\t\\r\\n]*=[ \\t\\r\\n]*/\n\
-             QWEN_MARKUP: (/<[^<>]*>/ & ~(/<\\s*parameter\\s*=\\s*[^<>]*>/) & ~(/<\\/function>/) & ~(/<\\/tool_call>/) & ~(/<function=[^<>]*>/) & ~(/<tool_call>/))\n"
-        ));
-        // A text lexeme cannot end in a special token, so a transition into a special-token
-        // delimiter is a rule that ends at that token.
-        let mut transition = |terminal: &str, prefix: &str, marker: &str| {
-            let Some(id) = self.token_id(marker) else {
-                return terminal.to_owned();
-            };
-            let rule = terminal.to_ascii_lowercase();
-            rules.push_str(&format!("{rule}: <[{id}]> | /{prefix}{q_pre}*/ <[{id}]>\n"));
-            rule
-        };
-        let fn_to_tc = transition("QWEN_FN_TO_TC", &q_fn_pre, "<tool_call>");
-        let fn_to_close = transition("QWEN_FN_TO_CLOSE", &q_fn_pre, "</tool_call>");
-        let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
-        let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
+        let (fn_to_tc, fn_to_close, tc_to_tc, tc_to_close) =
+            self.push_qwen_mention_lexemes(&mut rules, true);
         let mut subgrammars = Vec::new();
         let has_structured_answer = self.prepare_answer_subgrammar(
             answer_constraint,
@@ -3532,26 +3489,7 @@ impl GrammarCompiler {
         let tools_entry = if has_structured_answer {
             "tools".to_owned()
         } else {
-            // Prose up to and including one marker. Prose cannot contain a special
-            // token, so a special-token marker follows the prose as that token.
-            for (name, marker) in [
-                ("qwen_pre_tc", "<tool_call>"),
-                ("qwen_pre_fn", "<function="),
-                ("qwen_pre_close", "</tool_call>"),
-            ] {
-                let end = match self.token_id(marker) {
-                    Some(id) => format!("start: PRE <[{id}]>\n"),
-                    None => format!(
-                        "start[suffix={}]: PRE\n",
-                        serde_json::to_string(marker).unwrap()
-                    ),
-                };
-                let mut g = GrammarWithLexer::from_lark(format!(
-                    "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n{end}"
-                ));
-                g.name = Some(name.into());
-                subgrammars.push(g);
-            }
+            self.push_qwen_pre_subgrammars(&mut subgrammars);
             rules.push_str(&format!(
                 "tools_from_prose: @qwen_pre_tc tool_after_open{tail_tools} | @qwen_pre_fn qwen_fn_tail{tail_tools} | qwen_invocation{tail_tools}\n"
             ));
@@ -3819,63 +3757,13 @@ impl GrammarCompiler {
         } else {
             let mut name_alts = all_declared;
             name_alts.push("GLM_UNDECLARED_NAME".into());
-            let immed_pre = Self::proper_lt_prefixes(&["<tool_call>"]);
-            let bad_pre = Self::proper_lt_prefixes(&["<arg_key>", "</tool_call>", "<tool_call>"]);
-            let non_tc_lt = Self::non_marker_lt_regex(&["tool_call>"], "");
-            let non_call_lt =
-                Self::non_marker_lt_regex(&["arg_key>", "/tool_call>", "tool_call>"], "");
-            rules.push_str(&format!(
-                "glm_any_name: {names}\n\
-                 GLM_PROSE_CHAR: /[^<>\\s]/\n\
-                 GLM_IMMED_LT: /{immed_pre}*{non_tc_lt}/\n\
-                 GLM_IMMED_PRE_TC: /{immed_pre}+<tool_call>/\n\
-                 GLM_BAD_LT: /(?:{non_call_lt}|{bad_pre}{immed_pre}*{non_tc_lt})/\n\
-                 GLM_BAD_PRE_TC: /{bad_pre}{immed_pre}*<tool_call>/\n",
-                names = name_alts.join(" | "),
-            ));
-            let (immed_pre_tc, bad_pre_tc) = match tc_open_id {
-                Some(id) => {
-                    rules.push_str(&format!(
-                        "glm_immed_pre_tc: /{immed_pre}+/ <[{id}]>\n\
-                         glm_bad_pre_tc: /{bad_pre}{immed_pre}*/ <[{id}]>\n"
-                    ));
-                    ("glm_immed_pre_tc", "glm_bad_pre_tc")
-                }
-                None => ("GLM_IMMED_PRE_TC", "GLM_BAD_PRE_TC"),
-            };
-
-            let glm_pre_tc_end = match tc_open_id {
-                Some(id) => format!("start: PRE <[{id}]>\n"),
-                None => "start[suffix=\"<tool_call>\"]: PRE\n".to_owned(),
-            };
-            let mut pg = GrammarWithLexer::from_lark(format!(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ \"<tool_call>\" /(?s:.*)/))\n{glm_pre_tc_end}"
-            ));
-            pg.name = Some("glm_pre_tc".into());
-            subgrammars.push(pg);
-
-            let mention_step = |same_tc: &str, rest: &str| {
-                format!(
-                    "ws \">\" {rest} \
-                     | ws GLM_IMMED_LT {rest} \
-                     | ws {immed_pre_tc} {same_tc} \
-                     | ws {tc_open_rule} {same_tc} \
-                     | ws glm_any_name \">\" {rest} \
-                     | ws glm_any_name GLM_BAD_LT {rest} \
-                     | ws glm_any_name {bad_pre_tc} {same_tc} \
-                     | ws glm_any_name {tc_open_rule} {same_tc} \
-                     | ws glm_any_name GLM_WS1 \">\" {rest} \
-                     | ws glm_any_name GLM_WS1 GLM_PROSE_CHAR {rest} \
-                     | ws glm_any_name GLM_WS1 GLM_BAD_LT {rest} \
-                     | ws glm_any_name GLM_WS1 {bad_pre_tc} {same_tc} \
-                     | ws glm_any_name GLM_WS1 {tc_open_rule} {same_tc}"
-                )
-            };
-            rules.push_str(&format!(
-                "glm_after: @plain_answer | @glm_pre_tc glm_after_mention\n\
-                 glm_after_mention: {}\n",
-                mention_step("glm_after_mention", "glm_after"),
-            ));
+            let (immed_pre_tc, bad_pre_tc) = self.push_glm_mention_prelude(
+                &mut rules,
+                &mut subgrammars,
+                &name_alts.join(" | "),
+                tc_open_id,
+                &tc_open_rule,
+            );
             let post_call = if plan.single_call {
                 format!(
                     "(ws GLM_PROSE_CHAR glm_after | ws \">\" glm_after | ws GLM_IMMED_LT glm_after | ws {immed_pre_tc} glm_after_mention | ws {tc_open_rule} glm_after_mention)?"
@@ -3885,18 +3773,30 @@ impl GrammarCompiler {
                     "(ws GLM_PROSE_CHAR glm_body | ws \">\" glm_body | ws GLM_IMMED_LT glm_body | ws {immed_pre_tc} glm_after_tc | ws {tc_open_rule} glm_after_tc)?"
                 )
             };
+            let body_mention = Self::glm_mention_step(
+                &immed_pre_tc,
+                &bad_pre_tc,
+                &tc_open_rule,
+                "glm_after_tc",
+                "glm_body",
+            );
             rules.push_str(&format!(
                 "glm_call_seq: tool_after_open {post_call}\n\
                  glm_body: @plain_answer | @glm_pre_tc glm_after_tc\n\
-                 glm_after_tc: glm_call_seq | {}\n",
-                mention_step("glm_after_tc", "glm_body"),
+                 glm_after_tc: glm_call_seq | {body_mention}\n"
             ));
 
             if plan.require_call {
+                let req_mention = Self::glm_mention_step(
+                    &immed_pre_tc,
+                    &bad_pre_tc,
+                    &tc_open_rule,
+                    "glm_req_after_tc",
+                    "glm_req_body",
+                );
                 rules.push_str(&format!(
                     "glm_req_body: @glm_pre_tc glm_req_after_tc\n\
-                     glm_req_after_tc: glm_call_seq | {}\n",
-                    mention_step("glm_req_after_tc", "glm_req_body"),
+                     glm_req_after_tc: glm_call_seq | {req_mention}\n"
                 ));
                 "glm_req_body".to_owned()
             } else {
@@ -3916,6 +3816,362 @@ impl GrammarCompiler {
             rules.push_str(&format!("start: @glm_reasoning ws {body_branches} ws\n"));
         } else {
             rules.push_str(&format!("start: ws {body_branches} ws\n"));
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn delimited_plain_answer_rule(&self, delimited: &super::DelimitedArgsEnvelope) -> String {
+        let mut excluded = Vec::new();
+        for marker in [
+            Some(delimited.call_open.as_str()),
+            Some(delimited.args_marker.as_str()),
+            delimited.call_id_marker.as_deref(),
+            delimited.reasoning_open.as_deref(),
+            delimited.reasoning_close.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(id) = self.token_id(marker) {
+                excluded.push(id);
+            }
+        }
+        let specials: Vec<String> = self
+            .special_tokens
+            .iter()
+            .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if specials.is_empty() {
+            "answer: /(?s:.*)/\n".to_owned()
+        } else {
+            format!("answer: (/(?s:.+)/ | <[{}]>)*\n", specials.join(","))
+        }
+    }
+
+    pub(crate) fn compile_no_tools(
+        &self,
+        envelope: Option<&OutputEnvelope>,
+        syntax: Option<(ToolParserKind, usize, String)>,
+        dsml_token: Option<(u32, String)>,
+    ) -> Result<RequestGrammar> {
+        let Some((kind, _, _)) = syntax else {
+            return Err(grammar_err(
+                "no-tool wire grammar requires a prepared model tool parser",
+            ));
+        };
+        let Some(envelope) = envelope else {
+            return Err(grammar_err(
+                "no-tool wire grammar requires a parsed output envelope",
+            ));
+        };
+        if envelope.tool_body_start {
+            return Err(grammar_err(
+                "no-tool wire grammar cannot continue an already-opened tool body",
+            ));
+        }
+        match kind {
+            ToolParserKind::DelimitedArgsJson => self.compile_no_tools_delimited_args(envelope),
+            ToolParserKind::Dsml => self.compile_no_tools_dsml(envelope, dsml_token.as_ref()),
+            ToolParserKind::QwenCoder => self.compile_no_tools_qwen(envelope),
+            ToolParserKind::GlmArgumentTags => self.compile_no_tools_glm(envelope),
+            other => Err(grammar_err(format!(
+                "no-tool wire grammar is not supported for {other:?} tool syntax"
+            ))),
+        }
+    }
+
+    fn compile_no_tools_delimited_args(
+        &self,
+        envelope: &OutputEnvelope,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        let delimited = envelope
+            .delimited_args
+            .as_ref()
+            .ok_or_else(|| grammar_err("missing delimited-args output envelope"))?;
+        let reasoning = delimited
+            .reasoning_open
+            .as_deref()
+            .zip(delimited.reasoning_close.as_deref());
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        if let Some((open, close)) = reasoning {
+            rules.push_str(&self.delimited_region(
+                "thinking_body",
+                close,
+                &[close, delimited.call_open.as_str()],
+            ));
+            rules.push_str(&format!(
+                "thinking: {} thinking_body\n",
+                self.marker(open)
+            ));
+        }
+        rules.push_str(&self.delimited_plain_answer_rule(delimited));
+        match delimited.start {
+            OutputStart::Reasoning => {
+                if reasoning.is_none() {
+                    return Err(grammar_err(
+                        "reasoning output start requires reasoning syntax",
+                    ));
+                }
+                rules.push_str("start: thinking_body answer\n");
+            }
+            OutputStart::Content => {
+                if reasoning.is_some() {
+                    rules.push_str("start: (ws thinking)? answer\n");
+                } else {
+                    rules.push_str("start: answer\n");
+                }
+            }
+            _ => {
+                return Err(grammar_err(
+                    "no-tool wire grammar cannot continue this delimited-args output state",
+                ));
+            }
+        }
+        self.finish_composed(rules, Vec::new())
+    }
+
+    fn compile_no_tools_dsml(
+        &self,
+        envelope: &OutputEnvelope,
+        dsml_token: Option<&(u32, String)>,
+    ) -> Result<RequestGrammar> {
+        let (dsml_id, dsml_str) = dsml_token.ok_or_else(|| {
+            grammar_err("DeepSeek DSML no-tool grammar requires the DSML token")
+        })?;
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let mut subgrammars = Vec::new();
+        push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
+        if let Some(end) = envelope.reasoning_end.as_deref() {
+            let mut r_lark = self.region("reasoning", end);
+            r_lark.push_str("start: reasoning\n");
+            let mut rg = GrammarWithLexer::from_lark(r_lark);
+            rg.name = Some("dsml_reasoning".into());
+            subgrammars.push(rg);
+            rules.push_str("start: @dsml_reasoning ws @plain_answer ws\n");
+        } else {
+            rules.push_str("start: ws @plain_answer ws\n");
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn push_qwen_mention_lexemes(
+        &self,
+        rules: &mut String,
+        include_param_open: bool,
+    ) -> (String, String, String, String) {
+        let q_pre = Self::proper_lt_prefixes(&["<tool_call>", "<function=", "</tool_call>"]);
+        let q_non_marker_lt =
+            Self::non_marker_lt_regex(&["tool_call>", "function=", "/tool_call>"], r"\s");
+        let q_fn_direct_lt = Self::non_marker_lt_regex(
+            &["tool_call>", "function=", "/tool_call>", "/function>"],
+            r"p\s",
+        );
+        let q_tc_pre = q_pre.clone();
+        let q_fn_pre = Self::proper_lt_prefixes(&[
+            "<parameter=",
+            "</function>",
+            "<tool_call>",
+            "<function=",
+            "</tool_call>",
+        ]);
+        rules.push_str(&format!(
+            "QWEN_MENTION_HEADER: /[^<>]*>/\n\
+             QWEN_MENTION_SPACE: /[^<>]*>[ \\t\\r\\n]+/\n\
+             QWEN_MENTION_TEXT: /[^<>]*>[ \\t\\r\\n]*[^<\\s]/\n\
+             QWEN_NONCALL_FUNCTION_LT: /(?:{q_fn_direct_lt}|{q_fn_pre}{q_pre}*{q_non_marker_lt})/\n\
+             QWEN_FN_TO_TC: /(?:<tool_call>|{q_fn_pre}{q_pre}*<tool_call>)/\n\
+             QWEN_FN_TO_FN: /(?:<function=|{q_fn_pre}{q_pre}*<function=)/\n\
+             QWEN_FN_TO_CLOSE: /(?:<\\/tool_call>|{q_fn_pre}{q_pre}*<\\/tool_call>)/\n\
+             QWEN_NONCALL_TOOL_LT: /(?:{q_non_marker_lt}|{q_tc_pre}{q_pre}*{q_non_marker_lt})/\n\
+             QWEN_TC_TO_TC: /(?:<tool_call>|{q_tc_pre}{q_pre}*<tool_call>)/\n\
+             QWEN_TC_TO_FN: /{q_tc_pre}{q_pre}*<function=/\n\
+             QWEN_TC_TO_CLOSE: /(?:<\\/tool_call>|{q_tc_pre}{q_pre}*<\\/tool_call>)/\n\
+             QWEN_CLOSE_TO_FN: /(?:<function=|{q_pre}*<function=)/\n"
+        ));
+        if include_param_open {
+            rules.push_str("QWEN_PARAMETER_OPEN: /<[ \\t\\r\\n]*parameter[ \\t\\r\\n]*=[ \\t\\r\\n]*/\n");
+        }
+        rules.push_str(
+            "QWEN_MARKUP: (/<[^<>]*>/ & ~(/<\\s*parameter\\s*=\\s*[^<>]*>/) & ~(/<\\/function>/) & ~(/<\\/tool_call>/) & ~(/<function=[^<>]*>/) & ~(/<tool_call>/))\n",
+        );
+        // A text lexeme cannot end in a special token, so a transition into a special-token
+        // delimiter is a rule that ends at that token.
+        let mut transition = |terminal: &str, prefix: &str, marker: &str| {
+            let Some(id) = self.token_id(marker) else {
+                return terminal.to_owned();
+            };
+            let rule = terminal.to_ascii_lowercase();
+            rules.push_str(&format!("{rule}: <[{id}]> | /{prefix}{q_pre}*/ <[{id}]>\n"));
+            rule
+        };
+        let fn_to_tc = transition("QWEN_FN_TO_TC", &q_fn_pre, "<tool_call>");
+        let fn_to_close = transition("QWEN_FN_TO_CLOSE", &q_fn_pre, "</tool_call>");
+        let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
+        let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
+        (fn_to_tc, fn_to_close, tc_to_tc, tc_to_close)
+    }
+
+    fn push_qwen_pre_subgrammars(&self, subgrammars: &mut Vec<GrammarWithLexer>) {
+        // Prose up to and including one marker. Prose cannot contain a special
+        // token, so a special-token marker follows the prose as that token.
+        for (name, marker) in [
+            ("qwen_pre_tc", "<tool_call>"),
+            ("qwen_pre_fn", "<function="),
+            ("qwen_pre_close", "</tool_call>"),
+        ] {
+            let end = match self.token_id(marker) {
+                Some(id) => format!("start: PRE <[{id}]>\n"),
+                None => format!(
+                    "start[suffix={}]: PRE\n",
+                    serde_json::to_string(marker).unwrap()
+                ),
+            };
+            let mut g = GrammarWithLexer::from_lark(format!(
+                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n{end}"
+            ));
+            g.name = Some(name.into());
+            subgrammars.push(g);
+        }
+    }
+
+    fn glm_mention_step(
+        immed_pre_tc: &str,
+        bad_pre_tc: &str,
+        tc_open_rule: &str,
+        same_tc: &str,
+        rest: &str,
+    ) -> String {
+        format!(
+            "ws \">\" {rest} \
+             | ws GLM_IMMED_LT {rest} \
+             | ws {immed_pre_tc} {same_tc} \
+             | ws {tc_open_rule} {same_tc} \
+             | ws glm_any_name \">\" {rest} \
+             | ws glm_any_name GLM_BAD_LT {rest} \
+             | ws glm_any_name {bad_pre_tc} {same_tc} \
+             | ws glm_any_name {tc_open_rule} {same_tc} \
+             | ws glm_any_name GLM_WS1 \">\" {rest} \
+             | ws glm_any_name GLM_WS1 GLM_PROSE_CHAR {rest} \
+             | ws glm_any_name GLM_WS1 GLM_BAD_LT {rest} \
+             | ws glm_any_name GLM_WS1 {bad_pre_tc} {same_tc} \
+             | ws glm_any_name GLM_WS1 {tc_open_rule} {same_tc}"
+        )
+    }
+
+    fn push_glm_mention_prelude(
+        &self,
+        rules: &mut String,
+        subgrammars: &mut Vec<GrammarWithLexer>,
+        any_name_rhs: &str,
+        tc_open_id: Option<u32>,
+        tc_open_rule: &str,
+    ) -> (String, String) {
+        let immed_pre = Self::proper_lt_prefixes(&["<tool_call>"]);
+        let bad_pre = Self::proper_lt_prefixes(&["<arg_key>", "</tool_call>", "<tool_call>"]);
+        let non_tc_lt = Self::non_marker_lt_regex(&["tool_call>"], "");
+        let non_call_lt =
+            Self::non_marker_lt_regex(&["arg_key>", "/tool_call>", "tool_call>"], "");
+        rules.push_str(&format!(
+            "glm_any_name: {any_name_rhs}\n\
+             GLM_PROSE_CHAR: /[^<>\\s]/\n\
+             GLM_IMMED_LT: /{immed_pre}*{non_tc_lt}/\n\
+             GLM_IMMED_PRE_TC: /{immed_pre}+<tool_call>/\n\
+             GLM_BAD_LT: /(?:{non_call_lt}|{bad_pre}{immed_pre}*{non_tc_lt})/\n\
+             GLM_BAD_PRE_TC: /{bad_pre}{immed_pre}*<tool_call>/\n"
+        ));
+        let (immed_pre_tc, bad_pre_tc) = match tc_open_id {
+            Some(id) => {
+                rules.push_str(&format!(
+                    "glm_immed_pre_tc: /{immed_pre}+/ <[{id}]>\n\
+                     glm_bad_pre_tc: /{bad_pre}{immed_pre}*/ <[{id}]>\n"
+                ));
+                ("glm_immed_pre_tc".to_owned(), "glm_bad_pre_tc".to_owned())
+            }
+            None => ("GLM_IMMED_PRE_TC".to_owned(), "GLM_BAD_PRE_TC".to_owned()),
+        };
+        let glm_pre_tc_end = match tc_open_id {
+            Some(id) => format!("start: PRE <[{id}]>\n"),
+            None => "start[suffix=\"<tool_call>\"]: PRE\n".to_owned(),
+        };
+        let mut pg = GrammarWithLexer::from_lark(format!(
+            "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ \"<tool_call>\" /(?s:.*)/))\n{glm_pre_tc_end}"
+        ));
+        pg.name = Some("glm_pre_tc".into());
+        subgrammars.push(pg);
+        let after_mention = Self::glm_mention_step(
+            &immed_pre_tc,
+            &bad_pre_tc,
+            tc_open_rule,
+            "glm_after_mention",
+            "glm_after",
+        );
+        rules.push_str(&format!(
+            "glm_after: @plain_answer | @glm_pre_tc glm_after_mention\n\
+             glm_after_mention: {after_mention}\n"
+        ));
+        (immed_pre_tc, bad_pre_tc)
+    }
+
+    fn compile_no_tools_qwen(&self, envelope: &OutputEnvelope) -> Result<RequestGrammar> {
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let (fn_to_tc, fn_to_close, tc_to_tc, tc_to_close) =
+            self.push_qwen_mention_lexemes(&mut rules, false);
+        let mut subgrammars = Vec::new();
+        push_tagged_answer(
+            &mut subgrammars,
+            r"(?:<tool_call>|<\/tool_call>|<function=)",
+        );
+        self.push_qwen_pre_subgrammars(&mut subgrammars);
+        rules.push_str(&format!(
+            "qwen_after: @plain_answer | @qwen_pre_tc qwen_after_tc | @qwen_pre_fn qwen_after_fn | @qwen_pre_close qwen_after_close\n\
+             qwen_after_tc: ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws {tc_to_tc} qwen_after_tc | ws QWEN_TC_TO_FN qwen_after_fn | ws {tc_to_close} qwen_after_close\n\
+             qwen_after_fn: QWEN_MENTION_TEXT qwen_after | QWEN_MENTION_HEADER QWEN_MARKUP qwen_after | QWEN_MENTION_SPACE QWEN_MARKUP qwen_after | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT qwen_after | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT qwen_after | QWEN_MENTION_HEADER {fn_to_tc} qwen_after_tc | QWEN_MENTION_SPACE {fn_to_tc} qwen_after_tc | QWEN_MENTION_HEADER QWEN_FN_TO_FN qwen_after_fn | QWEN_MENTION_SPACE QWEN_FN_TO_FN qwen_after_fn | QWEN_MENTION_HEADER {fn_to_close} qwen_after_close | QWEN_MENTION_SPACE {fn_to_close} qwen_after_close | \">\"\n\
+             qwen_after_close: ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws {tc_to_tc} qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws {tc_to_close} qwen_after_close | /[ \\t\\r\\n]*/\n"
+        ));
+        if let Some(end) = envelope.reasoning_end.as_deref() {
+            let body = if envelope.tool_ends_reasoning {
+                self.delimited_region("reasoning", end, &[end, "<tool_call>"])
+            } else {
+                self.region("reasoning", end)
+            };
+            let mut rg = GrammarWithLexer::from_lark(format!("{body}start: reasoning\n"));
+            rg.name = Some("qwen_reasoning".into());
+            subgrammars.push(rg);
+            rules.push_str("start: @qwen_reasoning ws qwen_after ws\n");
+        } else {
+            rules.push_str("start: ws qwen_after ws\n");
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_no_tools_glm(&self, envelope: &OutputEnvelope) -> Result<RequestGrammar> {
+        let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
+        let mut subgrammars = Vec::new();
+        push_tagged_answer(&mut subgrammars, r"<tool_call>");
+        let tc_open_id = self.token_id("<tool_call>");
+        let tc_open_rule = self.marker("<tool_call>");
+        rules.push_str("GLM_UNDECLARED_NAME: /[^<>\\s]+/\n");
+        let _ = self.push_glm_mention_prelude(
+            &mut rules,
+            &mut subgrammars,
+            "GLM_UNDECLARED_NAME",
+            tc_open_id,
+            &tc_open_rule,
+        );
+        if let Some(end) = envelope.reasoning_end.as_deref() {
+            let body = if envelope.tool_ends_reasoning {
+                self.delimited_region("reasoning", end, &[end, "<tool_call>"])
+            } else {
+                self.region("reasoning", end)
+            };
+            let mut rg = GrammarWithLexer::from_lark(format!("{body}start: reasoning\n"));
+            rg.name = Some("glm_reasoning".into());
+            subgrammars.push(rg);
+            rules.push_str("start: @glm_reasoning ws glm_after ws\n");
+        } else {
+            rules.push_str("start: ws glm_after ws\n");
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -9373,5 +9629,279 @@ SOURCE: /[\s\S]+/
             !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", "bbb")),
             "hyphenated identifier grammar must reject non-matching input"
         );
+    }
+
+    #[test]
+    fn no_tools_wire_grammar_blocks_calls_for_all_supported_syntaxes() {
+        use crate::output::tagged::OutputStart;
+
+        // 1. DelimitedArgsJson (Content and Reasoning starts).
+        {
+            let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+            tokenizer
+                .add_special_tokens(
+                    ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"]
+                        .map(|t| tokenizers::AddedToken::from(t, true)),
+                )
+                .unwrap();
+            tokenizer
+                .add_tokens(
+                    ["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)),
+                )
+                .unwrap();
+            let tok = |s: &str| tokenizer.token_to_id(s).unwrap();
+            let think_open = tok("[THINK]");
+            let think_close = tok("[/THINK]");
+            let tool_calls = tok("[TOOL_CALLS]");
+            let args = tok("[ARGS]");
+            let delimiters = vec![
+                (think_open, "[THINK]".to_owned()),
+                (think_close, "[/THINK]".to_owned()),
+            ];
+            let vocab = tokenizer.get_vocab_size(true);
+            let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &delimiters).unwrap();
+            let make_env = |start: OutputStart| OutputEnvelope {
+                recipient: None,
+                delimited_args: Some(crate::grammar::DelimitedArgsEnvelope {
+                    start,
+                    call_open: "[TOOL_CALLS]".into(),
+                    args_marker: "[ARGS]".into(),
+                    call_id_marker: Some("[CALL_ID]".into()),
+                    reasoning_open: Some("[THINK]".into()),
+                    reasoning_close: Some("[/THINK]".into()),
+                    tools: Vec::new(),
+                }),
+                reasoning_end: Some("[/THINK]".into()),
+                tool: None,
+                function: None,
+                tool_ends_reasoning: false,
+                tool_body_start: false,
+                response: None,
+                message_close: None,
+            };
+            let syntax = Some((ToolParserKind::DelimitedArgsJson, 0, String::new()));
+            let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+            let accepts = |g: &RequestGrammar, tokens: &[u32]| {
+                let mut g = g.clone();
+                tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+            };
+
+            let content_env = make_env(OutputStart::Content);
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::DelimitedArgsJson,
+                Some(&content_env),
+                None,
+            ));
+            let content_g = compiler
+                .compile_no_tools(Some(&content_env), syntax.clone(), None)
+                .unwrap();
+            assert!(accepts(&content_g, &bytes("Final synthesis.")));
+            assert!(accepts(&content_g, &[]));
+            let mut thought_answer = vec![think_open];
+            thought_answer.extend(bytes("plan"));
+            thought_answer.push(think_close);
+            thought_answer.extend(bytes("Final synthesis."));
+            assert!(accepts(&content_g, &thought_answer));
+
+            let mut call = vec![tool_calls];
+            call.extend(bytes("read"));
+            call.push(args);
+            call.extend(bytes("{}"));
+            assert!(!accepts(&content_g, &call));
+            let mut prose_then_call = bytes("Let me check ");
+            prose_then_call.extend_from_slice(&call);
+            assert!(!accepts(&content_g, &prose_then_call));
+            let mut thought_with_call = vec![think_open];
+            thought_with_call.extend(bytes("plan"));
+            thought_with_call.extend_from_slice(&call);
+            assert!(!accepts(&content_g, &thought_with_call));
+            let mut thought_then_call = vec![think_open];
+            thought_then_call.extend(bytes("plan"));
+            thought_then_call.push(think_close);
+            thought_then_call.extend_from_slice(&call);
+            assert!(!accepts(&content_g, &thought_then_call));
+
+            let reasoning_env = make_env(OutputStart::Reasoning);
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::DelimitedArgsJson,
+                Some(&reasoning_env),
+                None,
+            ));
+            let reasoning_g = compiler
+                .compile_no_tools(Some(&reasoning_env), syntax, None)
+                .unwrap();
+            let mut r_ok = bytes("plan");
+            r_ok.push(think_close);
+            r_ok.extend(bytes("Answer."));
+            assert!(accepts(&reasoning_g, &r_ok));
+            let mut r_bad = bytes("plan");
+            r_bad.push(think_close);
+            r_bad.extend_from_slice(&call);
+            assert!(!accepts(&reasoning_g, &r_bad));
+        }
+
+        // 2. DSML (DeepSeek).
+        {
+            let dsml_str = "｜DSML｜";
+            let tokenizer = byte_tokenizer_with_special(&[dsml_str]);
+            let dsml_id = tokenizer.token_to_id(dsml_str).unwrap();
+            let vocab = tokenizer.get_vocab_size(true);
+            let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &[]).unwrap();
+            let dsml_tok = (dsml_id, dsml_str.to_owned());
+            let env = OutputEnvelope {
+                recipient: None,
+                delimited_args: None,
+                reasoning_end: Some("</think>".into()),
+                tool: None,
+                function: None,
+                tool_ends_reasoning: false,
+                tool_body_start: false,
+                response: None,
+                message_close: None,
+            };
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::Dsml,
+                Some(&env),
+                Some(&dsml_tok),
+            ));
+            assert!(!compiles_no_tool_choice(
+                ToolParserKind::Dsml,
+                Some(&env),
+                None,
+            ));
+            let g = compiler
+                .compile_no_tools(
+                    Some(&env),
+                    Some((ToolParserKind::Dsml, 0, " ".into())),
+                    Some(dsml_tok),
+                )
+                .unwrap();
+            let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+            let accepts = |tokens: &[u32]| {
+                let mut g = g.clone();
+                tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+            };
+            assert!(accepts(&bytes("reasoning</think>Final answer with <b>tags</b>.")));
+            let mut call_tok = bytes("reasoning</think><");
+            call_tok.push(dsml_id);
+            call_tok.extend(bytes(" calls></"));
+            call_tok.push(dsml_id);
+            call_tok.extend(bytes(" calls>"));
+            assert!(!accepts(&call_tok));
+            assert!(!accepts(&bytes("reasoning</think><｜DSML｜ calls>")));
+        }
+
+        // 3. QwenCoder (including tool_ends_reasoning guard and literal mentions).
+        {
+            let compiler =
+                GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+            let env = OutputEnvelope {
+                recipient: None,
+                delimited_args: None,
+                reasoning_end: Some("</think>".into()),
+                tool: None,
+                function: None,
+                tool_ends_reasoning: true,
+                tool_body_start: false,
+                response: None,
+                message_close: None,
+            };
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::QwenCoder,
+                Some(&env),
+                None,
+            ));
+            let g = compiler
+                .compile_no_tools(
+                    Some(&env),
+                    Some((ToolParserKind::QwenCoder, 0, String::new())),
+                    None,
+                )
+                .unwrap();
+            let accepts = |s: &str| {
+                let mut g = g.clone();
+                s.bytes().all(|b| g.advance(u32::from(b)).is_ok()) && g.advance(256).is_ok()
+            };
+            assert!(accepts("plan</think>Final answer."));
+            assert!(accepts("plan</think>Use <tool_call> tags for tools."));
+            assert!(!accepts(
+                "plan</think><tool_call><function=read><parameter=p>a</parameter></function></tool_call>"
+            ));
+            assert!(!accepts("plan</think><function=read></function>"));
+            assert!(!accepts(
+                "plan<tool_call><function=read></function></tool_call>"
+            ));
+        }
+
+        // 4. GlmArgumentTags (including tool_ends_reasoning guard and literal mentions).
+        {
+            let compiler =
+                GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+            let env = OutputEnvelope {
+                recipient: None,
+                delimited_args: None,
+                reasoning_end: Some("</think>".into()),
+                tool: None,
+                function: None,
+                tool_ends_reasoning: true,
+                tool_body_start: false,
+                response: None,
+                message_close: None,
+            };
+            assert!(compiles_no_tool_choice(
+                ToolParserKind::GlmArgumentTags,
+                Some(&env),
+                None,
+            ));
+            let g = compiler
+                .compile_no_tools(
+                    Some(&env),
+                    Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+                    None,
+                )
+                .unwrap();
+            let accepts = |s: &str| {
+                let mut g = g.clone();
+                s.bytes().all(|b| g.advance(u32::from(b)).is_ok()) && g.advance(256).is_ok()
+            };
+            assert!(accepts("plan</think>Final answer."));
+            assert!(accepts("plan</think>Mentioning <tool_call> in prose works."));
+            assert!(!accepts(
+                "plan</think><tool_call>read<arg_key>p</arg_key><arg_value>a</arg_value></tool_call>"
+            ));
+            assert!(!accepts("plan</think><tool_call>read</tool_call>"));
+            assert!(!accepts("plan<tool_call>read</tool_call>"));
+        }
+
+        // 5. Predicate rejects ToolBody, TmlJson (handled by TmlFrameGuard), and missing envelope.
+        let tool_body_env = OutputEnvelope {
+            recipient: None,
+            delimited_args: None,
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: true,
+            response: None,
+            message_close: None,
+        };
+        assert!(!compiles_no_tool_choice(
+            ToolParserKind::QwenCoder,
+            Some(&tool_body_env),
+            None,
+        ));
+        assert!(!compiles_no_tool_choice(
+            ToolParserKind::TmlJson,
+            Some(&OutputEnvelope {
+                tool_body_start: false,
+                ..tool_body_env
+            }),
+            None,
+        ));
+        assert!(!compiles_no_tool_choice(
+            ToolParserKind::DelimitedArgsJson,
+            None,
+            None,
+        ));
     }
 }

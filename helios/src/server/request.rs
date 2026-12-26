@@ -491,19 +491,40 @@ fn prepare_inference_inner(
     let envelope = output
         .as_ref()
         .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
+    // Empty `ToolChoice::Allowed` keeps declared tools at token 0 for prefix reuse while
+    // forbidding calls. Without a structured answer constraint, attach a no-tool wire grammar so
+    // the model cannot emit raw tool markup that output parsing would pass through as text.
+    let forbid_calls = matches!(
+        &request.tool_choice,
+        ToolChoice::Allowed { tools, required: false } if tools.is_empty()
+    ) && !request.tools.is_empty();
+    let constrain_no_tools = forbid_calls
+        && opts.constraint.is_none()
+        && !count_only
+        && raw.is_none()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax.as_ref().is_some_and(|syntax| {
+            crate::grammar::strict::compiles_no_tool_choice(
+                syntax.0,
+                envelope.as_ref(),
+                dsml_token.as_ref(),
+            )
+        });
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
             Constraint::JsonObject => AnswerConstraint::JsonObject,
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
-        });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
         });
         let plan = ToolGrammarPlan {
             tools: active_tools,
@@ -514,6 +535,8 @@ fn prepare_inference_inner(
             single_call: !request.parallel_tool_calls,
         };
         Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
+    } else if constrain_no_tools {
+        Some(compiler.compile_no_tools(envelope.as_ref(), tool_syntax, dsml_token)?)
     } else {
         match &opts.constraint {
             Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
