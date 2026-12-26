@@ -1127,6 +1127,13 @@ pub(in crate::server) fn insert_default_reasoning_effort(
         .map(|declared| declared.default_value.as_str())
         .filter(|default| !default.is_empty())
     {
+        if default == "none"
+            && template
+                .get("enable_thinking")
+                .is_some_and(|value| !value.is_null())
+        {
+            return;
+        }
         insert_effort_level(template, default);
     }
 }

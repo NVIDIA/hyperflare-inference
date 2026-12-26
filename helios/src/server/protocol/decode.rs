@@ -38,6 +38,16 @@ fn flag(v: &Value, key: &str, default: bool) -> Result<bool> {
 fn present(v: &Value, key: &str) -> bool {
     v.get(key).is_some_and(|v| !v.is_null())
 }
+fn present_key(map: &serde_json::Map<String, Value>, key: &str) -> bool {
+    map.get(key).is_some_and(|v| !v.is_null())
+}
+fn thinking_mode(v: &Value) -> Result<bool> {
+    match field(v, "type")? {
+        "disabled" => Ok(false),
+        "enabled" | "adaptive" => Ok(true),
+        _ => Err("unsupported thinking mode".into()),
+    }
+}
 fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     for key in keys {
         if present(v, key) && v[key] != false {
@@ -714,12 +724,11 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     } else {
         None
     };
+    let mut effort_none = false;
     if let Some(effort) = effort.filter(|v| !v.is_null()) {
         let native = match effort.as_str() {
             Some("none") => {
-                options
-                    .template
-                    .insert("enable_thinking".into(), false.into());
+                effort_none = true;
                 None
             }
             Some("minimal") => Some(Effort::Minimal),
@@ -742,11 +751,8 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
     }
     if protocol == Protocol::Messages && present(body, "thinking") {
-        let enabled = match field(&body["thinking"], "type")? {
-            "disabled" => false,
-            "enabled" | "adaptive" => true,
-            _ => return Err("unsupported thinking mode".into()),
-        };
+        effort_none = false;
+        let enabled = thinking_mode(&body["thinking"])?;
         options
             .template
             .insert("enable_thinking".into(), enabled.into());
@@ -779,6 +785,37 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             });
         }
     }
+    let chat_thinking = if protocol == Protocol::Chat {
+        let thinking = match body.get("thinking") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            Some(v @ Value::Object(_)) => {
+                if present(v, "budget_tokens") {
+                    return Err(unsupported("thinking.budget_tokens is not supported"));
+                }
+                Some(thinking_mode(v)?)
+            }
+            Some(_) => return Err("unsupported thinking mode".into()),
+        };
+        let reasoning_enabled = match body.get("reasoning") {
+            None | Some(Value::Null) => None,
+            Some(v @ Value::Object(_)) => match v.get("enabled") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(enabled)) => Some(*enabled),
+                Some(_) => return Err("reasoning.enabled must be boolean".into()),
+            },
+            Some(_) => return Err("reasoning must be an object".into()),
+        };
+        if thinking
+            .zip(reasoning_enabled)
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err("conflicting thinking and reasoning.enabled settings".into());
+        }
+        thinking.or(reasoning_enabled)
+    } else {
+        None
+    };
     let withheld_chat_effort = protocol == Protocol::Chat
         && (chat_nested_effort
             || matches!(
@@ -809,6 +846,36 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 .ok_or("chat_template_kwargs must be an object")?
                 .clone(),
         );
+    }
+    if protocol == Protocol::Chat {
+        match options.template.get("thinking") {
+            Some(Value::Bool(enabled)) => {
+                let enabled = *enabled;
+                options.template.remove("thinking");
+                if !present_key(&options.template, "enable_thinking") {
+                    options
+                        .template
+                        .insert("enable_thinking".into(), enabled.into());
+                }
+            }
+            Some(Value::Null) => {
+                options.template.remove("thinking");
+            }
+            _ => {}
+        }
+    }
+    if effort_none && !present_key(&options.template, "enable_thinking") {
+        options
+            .template
+            .insert("enable_thinking".into(), false.into());
+    } else if let Some(enabled) = chat_thinking
+        && options.effort.is_none()
+        && !present_key(&options.template, "enable_thinking")
+        && !present_key(&options.template, "reasoning_effort")
+    {
+        options
+            .template
+            .insert("enable_thinking".into(), enabled.into());
     }
     Ok((options, text_format))
 }
@@ -3078,6 +3145,54 @@ mod native_prompt_tests {
         assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "xhigh"})).starts_with("effort=xhigh;"));
         assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "max"})).starts_with("effort=xhigh;"));
         assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "none"})).starts_with("effort=xhigh;think=false;"));
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "thinking": false,
+                "chat_template_kwargs": {"reasoning_effort": "low"}
+            }))
+            .starts_with("effort=low;think=true;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "thinking": false,
+                "enable_thinking": null
+            }))
+            .starts_with("effort=xhigh;think=false;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "thinking": true
+            }))
+            .starts_with("effort=xhigh;think=true;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "reasoning_effort": "none",
+                "thinking": true,
+                "enable_thinking": null
+            }))
+            .starts_with("effort=xhigh;think=false;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "reasoning": {"effort": "none"},
+                "thinking": true,
+                "chat_template_kwargs": {"enable_thinking": null}
+            }))
+            .starts_with("effort=xhigh;think=false;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "chat_template_kwargs": {"thinking": false}
+            }))
+            .starts_with("effort=xhigh;think=false;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "chat_template_kwargs": {"thinking": true}
+            }))
+            .starts_with("effort=xhigh;think=true;")
+        );
 
         // 3. TMLv0 (`Inkling 2`): Chat `medium` preserves native `0.7` while Responses `medium` stays `0.9`.
         let tml_frontend = tml_frontend(false);
@@ -3126,6 +3241,31 @@ mod native_prompt_tests {
         assert_eq!(chat_tml(json!({"reasoning_effort": "high"})), chat_tml(json!({"reasoning_effort": 0.9})));
         assert_eq!(chat_tml(json!({"reasoning_effort": "xhigh"})), chat_tml(json!({"reasoning_effort": 0.99})));
         assert_eq!(chat_tml(json!({"reasoning_effort": "max"})), chat_tml(json!({"reasoning_effort": 0.99})));
+        assert_eq!(chat_tml(json!({"thinking": false})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"thinking": false, "enable_thinking": null})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"thinking": false, "chat_template_kwargs": {"enable_thinking": null}})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"chat_template_kwargs": {"thinking": false}})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"chat_template_kwargs": {"thinking": true}})), chat_tml(json!({})));
+        assert_eq!(chat_tml(json!({"thinking": true})), chat_tml(json!({})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "none", "enable_thinking": null})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "none", "thinking": true, "enable_thinking": null})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"reasoning": {"effort": "none"}, "thinking": true, "chat_template_kwargs": {"enable_thinking": null}})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"thinking": false, "reasoning_effort": 0.5})), chat_tml(json!({"reasoning_effort": 0.5})));
+        assert_eq!(chat_tml(json!({"thinking": false, "reasoning_effort": " low "})), chat_tml(json!({"reasoning_effort": 0.2})));
+        for invalid in [json!("bogus"), json!(2.0)] {
+            let decoded = decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": "Hello"}], "thinking": false, "reasoning_effort": invalid}),
+                false,
+            )
+            .unwrap();
+            assert!(
+                crate::server::request::prepare_inference(
+                    &tml_frontend, None, &tml_compiler, &tml_config, &decoded.request, 0, false,
+                )
+                .is_err()
+            );
+        }
         assert_eq!(
             prepare_tml(
                 Protocol::Responses,
@@ -3165,6 +3305,34 @@ mod native_prompt_tests {
         assert!(ds_max.contains("Reasoning Effort: 100"));
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
+        assert_eq!(prepare_ds(json!({"thinking": false})), ds_none);
+        assert_eq!(prepare_ds(json!({"thinking": false, "enable_thinking": null})), ds_none);
+        assert_eq!(prepare_ds(json!({"thinking": false, "chat_template_kwargs": {"enable_thinking": null}})), ds_none);
+        assert_eq!(prepare_ds(json!({"thinking": false, "reasoning_effort": 75})), ds_xhigh);
+        assert_eq!(prepare_ds(json!({"thinking": false, "chat_template_kwargs": {"reasoning_effort": 50}})), ds_low);
+        assert!(prepare_ds(json!({"thinking": true})).ends_with("<think>"));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "none", "enable_thinking": null})), ds_none);
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "none", "thinking": true, "enable_thinking": null})), ds_none);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "none"}, "thinking": true, "chat_template_kwargs": {"enable_thinking": null}})), ds_none);
+        assert_eq!(prepare_ds(json!({"chat_template_kwargs": {"thinking": false}})), ds_none);
+        assert!(prepare_ds(json!({"chat_template_kwargs": {"thinking": true}})).ends_with("<think>"));
+        assert!(prepare_ds(json!({"chat_template_kwargs": {"thinking": false, "enable_thinking": true}})).ends_with("<think>"));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": null}})), ds_none);
+        assert!(prepare_ds(json!({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": true}})).ends_with("<think>"));
+        {
+            let decoded = decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": "Hello"}], "chat_template_kwargs": {"thinking": "invalid"}}),
+                false,
+            )
+            .unwrap();
+            assert!(
+                crate::server::request::prepare_inference(
+                    &ds_frontend, None, &ds_compiler, &ds_config, &decoded.request, 0, false,
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -3321,6 +3489,52 @@ mod native_prompt_tests {
             .rendered_prompt
             .starts_with("effort=high;")
         );
+    }
+
+    #[test]
+    fn default_none_core_preserves_truthy_chat_thinking_shorthands() {
+        let tmpl = concat!(
+            "think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (frontend, compiler, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(tmpl),
+            TemplateEncoding::Text,
+        );
+        config.contract.frontend.rejected_tokens.clear();
+        let none_default = frontend.with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["none".into(), "high".into()],
+            default_value: "none".into(),
+        }));
+        let render = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &none_default,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+        // Omitted and null thinking still receive default_value="none" (enable_thinking=false).
+        assert!(render(json!({})).starts_with("think=false;"));
+        assert!(render(json!({"thinking": null})).starts_with("think=false;"));
+        assert!(render(json!({"enable_thinking": null})).starts_with("think=false;"));
+        // Every truthy Chat shorthand overrides default_value="none".
+        assert!(render(json!({"thinking": true})).starts_with("think=true;"));
+        assert!(render(json!({"thinking": {"type": "enabled"}})).starts_with("think=true;"));
+        assert!(render(json!({"thinking": {"type": "adaptive"}})).starts_with("think=true;"));
+        assert!(render(json!({"reasoning": {"enabled": true}})).starts_with("think=true;"));
+        assert!(render(json!({"chat_template_kwargs": {"thinking": true}})).starts_with("think=true;"));
     }
 
     #[test]

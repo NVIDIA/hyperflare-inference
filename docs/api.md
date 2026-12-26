@@ -44,13 +44,13 @@ tokens and Chat Completions never runs the tokenizer post-processor, so a
 second pass could only diverge from what generation would submit. Chat
 defaults to `add_special_tokens: false` and uses the loaded core's prompt
 encoder. Pass the same prompt options as Chat Completions, including `tools`,
-`tool_choice`, `reasoning_effort`, `response_format`, `max_tokens` or
-`max_completion_tokens`, template-context keys (`documents`,
-`enable_thinking`), and continuation options, to include their effect on the
-input; fields the pipeline parses but only echoes in the response, such
-as `metadata`, are accepted and never change the count. Chat uses the loaded
-template and image processor. Fields outside the honoured set are rejected by
-name on both input shapes, including prompt truncation (`truncation` values
+`tool_choice`, `reasoning_effort`, `thinking`, `reasoning`, `response_format`,
+`max_tokens` or `max_completion_tokens`, template-context keys (`documents`,
+`enable_thinking`, `chat_template_kwargs`), and continuation options, to include
+their effect on the input; fields the pipeline parses but only echoes in the
+response, such as `metadata`, are accepted and never change the count. Chat uses
+the loaded template and image processor. Fields outside the honoured set are
+rejected by name on both input shapes, including prompt truncation (`truncation` values
 other than `false`, non-null `max_length`, `truncate_prompt_tokens`, or
 `truncation_side`), vLLM tokenization options the route cannot honour
 (`tokenization_kwargs`, `return_offsets_mapping`,
@@ -58,7 +58,7 @@ other than `false`, non-null `max_length`, `truncate_prompt_tokens`, or
 templates, non-empty overrides for multimodal processing or media loading
 (an empty map counts as omitted), response- and sampling-side fields that
 cannot affect the input (`logprobs`, `top_logprobs`, `logprob_token_ids`),
-and fields belonging to the other API protocols (`thinking`, `include`,
+and fields belonging to the other API protocols (`include`,
 `max_output_tokens`); explicit `null` values for omitted fields are accepted
 as absent. The route follows the generation routes' authentication, wake, and
 admission rules, counts every request that reaches it toward
@@ -971,7 +971,29 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `default_reasoning_effort`; a core that declares none reports the levels its
   prompt encoder or prepared chat template implements, and both fields are empty
   when it implements no level. A turn names its own level through
-  `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary.
+  `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary. Chat
+  deliberately tightens validation on
+  `thinking` (`bool` or `{"type": "disabled"|"enabled"|"adaptive"}`, rejecting
+  Anthropic `budget_tokens` and malformed shapes with HTTP 400) and
+  `reasoning.enabled` (`bool`), rejecting conflicting values with HTTP 400. When
+  no explicit non-null `reasoning_effort` (top-level named/numeric, nested
+  `reasoning.effort`, or `chat_template_kwargs.reasoning_effort`) or
+  `enable_thinking` override is set, Chat normalizes both falsey forms
+  (`thinking: false`, `thinking: {"type": "disabled"}`, `reasoning: {"enabled":
+  false}`) to `enable_thinking: false` and truthy forms (`thinking: true`,
+  `thinking: {"type": "enabled"|"adaptive"}`, `reasoning: {"enabled": true}`) to
+  `enable_thinking: true`. Explicit `reasoning_effort` (including nested
+  `reasoning.effort`) and explicit `enable_thinking` always take precedence over
+  `thinking` and `reasoning.enabled`. Chat also maps boolean
+  `chat_template_kwargs.thinking` to `enable_thinking` (removing `thinking`,
+  with explicit non-null `enable_thinking` taking precedence; `null` is dropped
+  and non-boolean values pass through unchanged) so SGLang/vLLM DeepSeek gateway
+  payloads work natively. **Template scope limitation:** because
+  there is no universal chat-template variable for thinking control, normalized
+  `enable_thinking` is effective only on templates or frontends that read
+  `enable_thinking` (e.g. Qwen, Nemotron, Gemma, MiMo, DeepSeek/Inkling bridges)
+  and is a no-op on templates that use a different or no thinking knob (e.g.
+  MiniMax M3 `thinking_mode`, Kimi K3, Step-5, Muse Spark, or stock GLM 5.3).
 - **Multiple chat choices (`n`).** `POST /v1/chat/completions` accepts positive
   integer `n` (`best_of`, when present, must equal `n`), returning `choices[0..n]`
   with advancing seed (`seed + choice_index`, wrapping on `u64` overflow),
