@@ -961,6 +961,9 @@ pub struct RequestScheduler {
     text_enabled: bool,
     diffusion: Option<diffusion::DiffusionState>,
     free_pages: BTreeSet<PageId>,
+    /// Pages in `backed_pages..limits.pages` are unavailable to both KV and snapshot owners.
+    backed_pages: u32,
+    reclaim_through: u32,
     /// Physical page boundary separating device VRAM pages (`0..device_pages`) from
     /// host VMM pages (`device_pages..limits.pages`).
     device_pages: u32,
@@ -1093,6 +1096,8 @@ impl RequestScheduler {
             text_enabled: true,
             diffusion: None,
             free_pages: (0..limits.pages).map(PageId).collect(),
+            backed_pages: limits.pages,
+            reclaim_through: 0,
             device_pages: limits.pages,
             free_device_pages: limits.pages as usize,
             shared_host_kv: false,
@@ -2099,6 +2104,7 @@ impl RequestScheduler {
         }
     }
     pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
+        assert!(page.0 < self.backed_pages);
         let inserted = self.free_pages.insert(page);
         if inserted && page.0 < self.device_pages {
             self.free_device_pages += 1;
@@ -3239,6 +3245,12 @@ impl RequestScheduler {
             if !reclaimable_checked {
                 reclaimable_checked = true;
                 if !self.reclaim_fits(None, pages, snapshots) {
+                    if self.request_backing(pages, snapshots) {
+                        return Err(crate::Error::admission(
+                            crate::AdmissionError::Capacity,
+                            "waiting for device KV backing at the next step boundary",
+                        ));
+                    }
                     if self.cache.has_pins() {
                         self.pinned_eviction_pressure = true;
                     }
@@ -3357,6 +3369,9 @@ impl RequestScheduler {
                 }
                 self.apply_completion(update);
                 if evicted.retired.is_empty() {
+                    if self.request_backing(want, 0) {
+                        return Ok(());
+                    }
                     if self.cache.has_pins() {
                         self.pinned_eviction_pressure = true;
                     }
@@ -3757,6 +3772,7 @@ impl RequestScheduler {
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
+                    && self.reclaim_through == 0
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
                     && !self.resources_in_flight()
                 {

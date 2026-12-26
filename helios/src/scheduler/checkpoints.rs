@@ -1881,7 +1881,7 @@ impl RequestScheduler {
                 };
                 if let Some(quote) = quote {
                     let rows = if fresh_anchor {
-                        Some(self.apply_fresh_snapshot_quote(&quote)?)
+                        self.apply_fresh_snapshot_quote(&quote)?
                     } else {
                         self.apply_snapshot_quote(&quote)?
                     };
@@ -1903,8 +1903,9 @@ impl RequestScheduler {
                     role: RetentionRole::Anchor,
                     consumed_tokens: plan.anchor as u64,
                 };
-                if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    let rows = self.apply_fresh_snapshot_quote(&quote)?;
+                if let Some(quote) = self.quote_snapshots(1, 0, rank)
+                    && let Some(rows) = self.apply_fresh_snapshot_quote(&quote)?
+                {
                     self.request_mut(handle)?.anchor_guard = rows.first().copied();
                 }
             }
@@ -2110,7 +2111,7 @@ impl RequestScheduler {
         let gain_ns = self.checkpoint_span_prefill_ns(request.prefix_tokens, request.consumed_tokens);
         let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_ns));
         let rows = match quote {
-            Some(quote) => Some(self.apply_fresh_snapshot_quote(&quote)?),
+            Some(quote) => self.apply_fresh_snapshot_quote(&quote)?,
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());

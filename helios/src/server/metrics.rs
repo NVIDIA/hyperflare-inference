@@ -648,6 +648,11 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    #[cfg(feature = "runtime-core")]
+    pub(super) fn lending(&self) -> Option<&crate::runtime_core::lending::Binding> {
+        self.async_transfer_health.iter().find_map(|health| health.lending.as_ref())
+    }
+
     pub fn new(total_pages: u32, page_tokens: usize, decode_weight_bytes: u64, token_capacity: usize) -> Self {
         Self {
             total_pages: total_pages as u64,
@@ -1565,6 +1570,37 @@ impl Metrics {
                 render_async_transfer_metrics(&mut text, channels);
             }
         }
+        #[cfg(feature = "runtime-core")]
+        {
+            let (lent, lends, reclaims) = self
+                .lending()
+                .map_or((0, 0, 0), |binding| binding.plan.metrics());
+            for (name, kind, help, value) in [
+                (
+                    "lent_bytes",
+                    "gauge",
+                    "Physical KV bytes mapped into the device pool.",
+                    lent,
+                ),
+                (
+                    "lends_total",
+                    "counter",
+                    "KV blocks transferred to the device pool.",
+                    lends,
+                ),
+                (
+                    "reclaims_total",
+                    "counter",
+                    "Device pool blocks returned to KV.",
+                    reclaims,
+                ),
+            ] {
+                let _ = writeln!(
+                    text,
+                    "# HELP flare_kv_vram_{name} {help}\n# TYPE flare_kv_vram_{name} {kind}\nflare_kv_vram_{name} {value}"
+                );
+            }
+        }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
             .into_iter()
@@ -2395,6 +2431,20 @@ fn render_async_transfer_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn lending_metrics_expose_zero_before_a_pool_is_attached() {
+        let text = Metrics::new(0, 0, 0, 16).render();
+        for (name, kind) in [
+            ("lent_bytes", "gauge"),
+            ("lends_total", "counter"),
+            ("reclaims_total", "counter"),
+        ] {
+            let key = format!("flare_kv_vram_{name}");
+            assert!(text.contains(&format!("# TYPE {key} {kind}\n{key} 0\n")));
+        }
+    }
 
     #[cfg(feature = "runtime-core")]
     #[test]

@@ -112,6 +112,15 @@ def scenarios():
                  {"cv": .05, "context_coefficient": .5}))
     add(Scenario("occupancy-mismatch", "stress", competing, graphs,
                  {"cv": .05, "occupancy_coefficient": .5}))
+    offload = tuple(Graph(f"decode-b{batch}-w{width}", ms, decode_capacity=batch, width=width)
+                    for batch, width, ms in ((1, 8, 28.), (6, 1, 44.), (6, 8, 96.),
+                                             (8, 1, 58.), (16, 1, 100.)))
+    add(Scenario("cold-offload-decode", "stress",
+                 tuple(_decode(f"d{i}", acceptance=.53, output=512) for i in range(16)),
+                 offload, {"cv": .12, "rho": .5, "drift_at_busy_ms": 0., "drift_end_busy_ms": 100.,
+                           "drift_multipliers": tuple((g.name, 1.4) for g in offload)},
+                 warmup_ms=0, measurement_ms=30_000,
+                 utility_config=UtilityConfig(16, 0, 100, 0, "service")))
     expensive = (Graph("decode-one", 10., decode_capacity=1),
                  Graph("decode-four", 12., decode_capacity=4),
                  Graph("decode-sixteen-expensive", 5000., decode_capacity=16))
@@ -160,4 +169,4 @@ SMOKE_SCENARIOS = "prefill-8192-cv0,idle-31s,recovery-2-slow-fast"
 SCREEN_SCENARIOS = ("prefill-8192-cv0,prefill-4-decoders-cv0.2,tail-64-cv0.2,"
                     "packed-4-prefills-cv0.2,"
                     "catalog-prefill-efficiency-knee,recovery-2-slow-fast,poisoned-first-10x,"
-                    "mature-1000-recovery-2-slow-fast")
+                    "mature-1000-recovery-2-slow-fast,cold-offload-decode")

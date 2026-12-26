@@ -593,6 +593,16 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
 
+## Device KV backing
+
+`KvBacking.tla` checks the partition of three pages between owners, free pages and
+an inaccessible suffix. `scheduler::tests::kv_backing_matches_model` varies the
+backed limit, snapshot owners, queued init, admission pressure and remap failure.
+The observable state is the backed prefix, owner mask, free mask, outstanding
+fence, requested prefix and terminal failure bit. Mutations drop owner and
+fence guards. The model abstracts a drained device remap as a single callback;
+it does not verify CUDA or the captured pool initializer.
+
 ## Two-tier KV page migration
 
 `KvMigration.tla` checks bounded two-tier KV checkpoint page migration across eight physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4, 5, 6, 7}`, with page `4` shared-snapshot-aliased across three checkpoints, page `5` uniquely aliased by a role-preserving host-snapshot ancestor, and `{6, 7}` owned by that ancestor-child host chain) and four published checkpoints—a warmer checkpoint initially owning device page `0`, a strictly colder host-tier leaf owning host page `2`, and a warmer host-tier chain (`anc_cp -> anc_child`) owning `{6, 7}`—under concurrent reader pinning, GPU last-use fencing, completion advancement, lossless host-snapshot ancestor compaction ahead of destructive host-full leaf eviction during demotion, lenient demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`). Migrations copy asynchronously while frames run, so a reader may pin or use any live checkpoint after a copy begins. A commit remaps the checkpoint only when the migration holds its sole pin and every recorded use has completed; otherwise it keeps the source pages and returns the destination pages to `free_pages`. When no unaliased free host page exists, demotion first compacts the role-preserving host-snapshot ancestor only when it is unpinned (`ancPinned = 0`, covering child-propagated pins) and GPU-quiescent (`ancLastUse <= done`), preserving its KV tail pages in its heir while releasing host alias page `5` into the migration destination; only when compaction is unavailable does demotion fall back to evicting the strictly colder host-tier leaf when unpinned and GPU-quiescent (`coldLastUse <= done`).

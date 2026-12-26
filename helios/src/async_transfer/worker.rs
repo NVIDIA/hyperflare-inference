@@ -54,6 +54,7 @@ const DEFAULT_MAX_BG_IO: usize = 4;
 const DEFAULT_MAX_TOTAL_DMA: usize = 16;
 const DEFAULT_MAX_BG_DMA: usize = 4;
 const DEFAULT_MAX_D2H: usize = 2;
+const DEMAND_PAIR_BYTES: u64 = 40 << 20;
 const DEFAULT_BOUNCE_SLOTS: usize = 16;
 const MAX_BOUNCE_SLOTS: usize = 32;
 pub(crate) const MAX_BOUNCE_SLOT_BYTES: u64 = 32 << 20;
@@ -406,10 +407,11 @@ impl ControlRegionGuard {
         control_bytes: usize,
         ring_capacity: u32,
         completion_slots: u32,
+        pool_bytes: u64,
     ) -> Result<()> {
         let guard = self
             .access
-            .read()
+            .write()
             .unwrap_or_else(|poison| poison.into_inner());
         if !matches!(*guard, ControlAccess::Live) {
             return Err(Error::execution(
@@ -443,18 +445,16 @@ impl ControlRegionGuard {
                     "async transfer command ring byte size overflow",
                 )
             })?;
-        // SAFETY: Holding the shared read guard guarantees `self.address..+control_bytes` stays
-        // mapped, and the caller holds `AsyncTransferRuntime.inner` while in `ChannelState::Idle`
-        // with no live worker thread or active GPU graphs accessing the ring. Cache line 0
-        // (startup geometry) and cumulative cache-line-3 lifetime counters stay untouched while
-        // resetting the `active_inflight` gauge.
+        // SAFETY: The exclusive guard excludes telemetry and invalidation. The caller holds
+        // the idle worker lock with all producer graphs drained. Preserve lifetime counters.
         unsafe {
             std::ptr::write_bytes((self.address + HEADER_BYTES) as *mut u8, 0, ring_bytes);
             let host_comp_base = (self.address + host_comp_offset as usize) as *const AtomicU64;
             for slot in 0..completion_slots as usize {
                 (&*host_comp_base.add(slot)).store(0, Ordering::Release);
             }
-            let header = &*(self.address as *const ControlHeader);
+            let header = &mut *(self.address as *mut ControlHeader);
+            header.device_pool_bytes = pool_bytes;
             header.cmd_tail.store(0, Ordering::Release);
             header.active_epoch.store(0, Ordering::Release);
             header.cmd_head.store(0, Ordering::Release);
@@ -586,6 +586,7 @@ unsafe impl Send for WorkerStateInner {}
 /// Thread-safe runtime owner for one stateless `AsyncTransfer` channel.
 pub struct AsyncTransferRuntime {
     config: ChannelConfig,
+    pool_bytes: AtomicU64,
     cuda: WorkerCudaOps,
     driver: Option<Arc<Driver>>,
     context: Handle,
@@ -785,6 +786,7 @@ impl AsyncTransferRuntime {
 
         let control = ControlRegionGuard::new(config.control_address);
         Ok(Arc::new(Self {
+            pool_bytes: AtomicU64::new(config.device_pool_bytes),
             config,
             cuda,
             driver: Some(driver),
@@ -833,7 +835,11 @@ impl AsyncTransferRuntime {
     }
 
     pub fn device_pool_bytes(&self) -> u64 {
-        self.config.device_pool_bytes
+        self.pool_bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_borrowed_backing(&self) -> bool {
+        self.device_pool_bytes() != self.config.device_pool_bytes
     }
 
     /// Device virtual address and byte length of VRAM completion slots, if configured.
@@ -850,6 +856,20 @@ impl AsyncTransferRuntime {
     /// paused in `ChannelState::Idle` so a woken channel starts from clean zeroed state while
     /// preserving startup geometry and lifetime telemetry counters.
     pub fn reset_control_for_wake(&self) -> Result<()> {
+        self.reset_control(self.config.device_pool_bytes)
+    }
+
+    /// Publish the backed byte prefix to both the producer and the worker before restart.
+    pub(crate) fn reset_control(&self, pool_bytes: u64) -> Result<()> {
+        if pool_bytes < self.config.device_pool_bytes
+            || !(pool_bytes - self.config.device_pool_bytes)
+                .is_multiple_of(crate::runtime_core::lending::BLOCK)
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "device pool extension must consist of complete KV blocks",
+            ));
+        }
         let inner = self
             .inner
             .lock()
@@ -876,7 +896,10 @@ impl AsyncTransferRuntime {
             self.config.control_bytes,
             self.config.ring_capacity,
             self.config.completion_slots,
-        )
+            pool_bytes,
+        )?;
+        self.pool_bytes.store(pool_bytes, Ordering::Release);
+        Ok(())
     }
 
     /// Drain active control-header readers, capture final telemetry counters, and prevent
@@ -946,8 +969,11 @@ impl AsyncTransferRuntime {
         inner.drain_mode.store(DRAIN_NONE, Ordering::Release);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
 
+        let mut config = self.config.clone();
+        config.device_pool_bytes = self.device_pool_bytes();
         let args = WorkerThreadArgs {
-            config: self.config.clone(),
+            fixed_pool_bytes: self.config.device_pool_bytes,
+            config,
             cuda: self.cuda,
             driver: self.driver.clone(),
             context: self.context as usize,
@@ -1199,7 +1225,7 @@ impl AsyncTransferRuntime {
             name: self.config.name.clone(),
             rank: self.config.rank,
             state: self.state(),
-            device_pool_bytes: self.config.device_pool_bytes,
+            device_pool_bytes: self.device_pool_bytes(),
             host_pool_bytes: self.config.host_pool_bytes,
             extent_count: self.config.extents.len() as u32,
             submitted_cmds: counters.submitted_cmds,
@@ -1274,6 +1300,41 @@ impl WorkerCudaOps {
     }
 }
 
+fn device_span(fixed: u64, offset: u64, bytes: usize) -> usize {
+    use crate::runtime_core::lending::BLOCK;
+    let remaining = if offset < fixed {
+        fixed - offset
+    } else {
+        BLOCK - (offset - fixed) % BLOCK
+    };
+    bytes.min(remaining as usize)
+}
+
+fn copy_device_spans(
+    bytes: usize,
+    fixed_pool_bytes: u64,
+    device_offset: u64,
+    mut copy: impl FnMut(usize, usize) -> i32,
+    drain: impl FnOnce(),
+) -> i32 {
+    let mut offset = 0;
+    loop {
+        let span = device_span(fixed_pool_bytes, device_offset + offset as u64, bytes - offset);
+        let status = copy(offset, span);
+        if status != 0 {
+            if offset != 0 {
+                // A fragment is already in flight. Drain it before recycling the range.
+                drain();
+            }
+            return status;
+        }
+        offset += span;
+        if offset == bytes {
+            return 0;
+        }
+    }
+}
+
 /// Disable batched `AsyncTransfer` H2D copies on Windows and require a confirmed non-green stream
 /// elsewhere.
 fn select_h2d_memcpy_batch(
@@ -1288,6 +1349,7 @@ fn select_h2d_memcpy_batch(
 }
 
 struct WorkerThreadArgs {
+    fixed_pool_bytes: u64,
     config: ChannelConfig,
     cuda: WorkerCudaOps,
     driver: Option<Arc<Driver>>,
@@ -1431,6 +1493,11 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             gpu_ptr
         } else {
             0
+        }
+    };
+    let drain_partial = |stream| {
+        if let Some(driver) = args.driver.as_ref() {
+            unsafe { (driver.stream_sync)(stream) };
         }
     };
     let host_pool_gpu_base = pool_alias(args.host_pool_ptr, args.host_pool_len);
@@ -1974,7 +2041,13 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             BatchH2dOp {
                 dma,
                 src_host: (host + offset as usize) as *const std::ffi::c_void,
-                src_gpu: if gpu == 0 { 0 } else { gpu + offset },
+                src_gpu: if gpu == 0
+                    || device_span(args.fixed_pool_bytes, dma.device_offset, dma.nbytes as usize) != dma.nbytes as usize
+                {
+                    0
+                } else {
+                    gpu + offset
+                },
                 dst_addr: args.config.device_pool_base + dma.device_offset,
             }
         };
@@ -2047,14 +2120,24 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             };
             did_work = true;
             let first = resolve_h2d(first_dma);
-            let mut batch_bytes = first_dma.nbytes as usize;
+            let mut batch_bytes = first_dma.nbytes;
             let mut aliased = first.src_gpu != 0;
             h2d_batch_ops.push(first);
             if let Some(memcpy_batch) = cuda.memcpy_batch {
-                while aliased && h2d_batch_ops.len() < BATCH_ENTRIES && batch_bytes < BATCH_BYTES {
+                while aliased && h2d_batch_ops.len() < BATCH_ENTRIES {
                     let Some(next) = scheduler.pop_next_dma_if(|next| {
+                        // All signals follow the entire batch. Only a pair of demand copies
+                        // in one epoch may exceed the normal limit.
+                        let limit = if h2d_batch_ops.len() == 1
+                            && first_dma.priority == Priority::Demand
+                            && next.epoch == first_dma.epoch
+                        {
+                            DEMAND_PAIR_BYTES
+                        } else {
+                            BATCH_BYTES as u64
+                        };
                         next.priority == first_dma.priority
-                            && next.nbytes <= (BATCH_BYTES - batch_bytes) as u64
+                            && next.nbytes <= limit.saturating_sub(batch_bytes)
                             && h2d_batch_ops.iter().all(|op| {
                                 next.device_offset >= op.dma.device_offset + op.dma.nbytes
                                     || op.dma.device_offset >= next.device_offset + next.nbytes
@@ -2062,7 +2145,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     }) else {
                         break;
                     };
-                    batch_bytes += next.nbytes as usize;
+                    batch_bytes += next.nbytes;
                     let op = resolve_h2d(next);
                     aliased = op.src_gpu != 0;
                     h2d_batch_ops.push(op);
@@ -2117,9 +2200,17 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     continue;
                 }
                 let ev = free_events.pop().expect("event reserved for each in-flight DMA");
-                let copy_status = unsafe {
-                    (cuda.upload_async)(entry.dst_addr, entry.src_host, dma.nbytes as usize, copy_stream)
-                };
+                let copy_status = copy_device_spans(
+                    dma.nbytes as usize,
+                    args.fixed_pool_bytes,
+                    dma.device_offset,
+                    |offset, len| unsafe {
+                        (cuda.upload_async)(
+                            entry.dst_addr + offset as u64, entry.src_host.byte_add(offset), len, copy_stream,
+                        )
+                    },
+                    || drain_partial(copy_stream),
+                );
                 if copy_status != 0 {
                     free_events.push(ev);
                     if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
@@ -2164,9 +2255,15 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let ev = free_events.pop().unwrap();
             let dst_ptr = (args.host_pool_ptr + d2h.host_offset as usize) as *mut std::ffi::c_void;
             let src_addr = args.config.device_pool_base + d2h.device_offset;
-            let copy_status = unsafe {
-                (cuda.download_async)(dst_ptr, src_addr, d2h.nbytes as usize, d2h_stream)
-            };
+            let copy_status = copy_device_spans(
+                d2h.nbytes as usize,
+                args.fixed_pool_bytes,
+                d2h.device_offset,
+                |offset, len| unsafe {
+                    (cuda.download_async)(dst_ptr.byte_add(offset), src_addr + offset as u64, len, d2h_stream)
+                },
+                || drain_partial(d2h_stream),
+            );
             if copy_status != 0 {
                 free_events.push(ev);
                 if let Some(notice) = scheduler.complete_d2h(d2h.op_id, false) {
@@ -3671,6 +3768,41 @@ mod unit_tests {
     use super::*;
 
     #[test]
+    fn lending_copies_stop_at_handle_boundaries_and_drain_partial_failures() {
+        use crate::runtime_core::lending::BLOCK;
+        let start = 4 * BLOCK - 4096;
+        let bytes = BLOCK as usize + 8192;
+        let source = (0..bytes)
+            .map(|i| (i ^ (i >> 15)) as u8)
+            .collect::<Vec<_>>();
+        for fail_at in [None, Some(0), Some(4096), Some(4096 + BLOCK as usize)] {
+            let mut result = vec![0; bytes];
+            let mut drained = false;
+            let status = copy_device_spans(
+                bytes,
+                4 * BLOCK,
+                start,
+                |offset, len| {
+                    let first = start + offset as u64;
+                    assert_eq!(first / BLOCK, (first + len as u64 - 1) / BLOCK);
+                    if Some(offset) == fail_at {
+                        return 1;
+                    }
+                    let span = offset..offset + len;
+                    result[span.clone()].copy_from_slice(&source[span]);
+                    0
+                },
+                || drained = true,
+            );
+            assert_eq!(status != 0, fail_at.is_some());
+            assert_eq!(drained, fail_at.is_some_and(|n| n > 0));
+            let copied = fail_at.unwrap_or(bytes);
+            assert_eq!(result[..copied], source[..copied]);
+            assert!(result[copied..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
     fn windows_pool_oom_retains_capacity_near_the_pinning_limit() {
         let initial = (16 << 30) + (896 << 20);
         let maximum = 13 << 30;
@@ -3878,9 +4010,27 @@ mod unit_tests {
         assert_eq!(live_counters.bytes_disk_to_dev, 16384);
         assert_eq!(live_counters.last_error, ErrorCode::IoFailure as u32);
 
-        guard.invalidate();
-        assert!(!guard.is_live());
-        assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..1024 {
+                    assert_eq!(guard.read_counters(), live_counters);
+                }
+            });
+            barrier.wait();
+            guard
+                .reset_ring_and_completions(len, 8, 8, 2 << 20)
+                .unwrap();
+            assert_eq!(
+                unsafe { (*(ptr as *const ControlHeader)).device_pool_bytes },
+                2 << 20
+            );
+            guard.invalidate();
+            assert!(!guard.is_live());
+            assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
+        });
+        assert!(guard.reset_ring_and_completions(len, 8, 8, 0).is_err());
 
         // Post-munmap reads and worker_state stores must not touch unmapped memory.
         assert_eq!(guard.read_counters(), live_counters);
@@ -4297,6 +4447,7 @@ mod unit_tests {
                     extents,
                 };
                 let args = WorkerThreadArgs {
+                    fixed_pool_bytes: cfg.device_pool_bytes,
                     config: cfg,
                     cuda: fake_cuda_ops(),
                     driver: None,
@@ -4353,6 +4504,7 @@ mod unit_tests {
                 };
                 let control = ControlRegionGuard::new(config.control_address);
                 Arc::new(AsyncTransferRuntime {
+                    pool_bytes: AtomicU64::new(config.device_pool_bytes),
                     config,
                     cuda: fake_cuda_ops(),
                     driver: None,
@@ -4919,6 +5071,192 @@ mod unit_tests {
             assert!(runtime.reset_control_for_wake().is_err());
         }
 
+        fn demand_copy(slot: u32, offset: u64, nbytes: u64) -> TransferCommand {
+            TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                completion_slot: slot,
+                host_offset: offset,
+                device_offset: offset,
+                nbytes,
+                epoch: 1,
+                signal_value: 100 + u64::from(slot),
+                ..Default::default()
+            }
+        }
+
+        fn run_h2d_copies(
+            cmds: &[TransferCommand],
+            configure: impl FnOnce(&mut WorkerCudaOps, &FakeCudaState),
+        ) -> TestRig {
+            let mut rig = TestRig::new(8, 1);
+            for cmd in cmds {
+                if cmd.opcode == Opcode::HostToDev as u32 {
+                    let end = (cmd.host_offset + cmd.nbytes) as usize;
+                    rig.host_pool.resize(rig.host_pool.len().max(end), 0);
+                    rig.host_pool[cmd.host_offset as usize..end]
+                        .fill(cmd.completion_slot as u8 + 1);
+                    rig.dev_pool.resize(rig.dev_pool.len().max(end), 0);
+                }
+                rig.push_cmd(*cmd);
+            }
+            let mut rt = rig.runtime(Box::new(ScriptedIoBackend::new()), 1, true);
+            let cuda = &mut Arc::get_mut(&mut rt).unwrap().cuda;
+            cuda.memcpy_batch = Some(fake_memcpy_batch);
+            configure(cuda, &rig.cuda_state);
+            rt.start().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rt.state() == ChannelState::Running {
+                let snap = rt.snapshot();
+                if snap.completed_cmds + snap.canceled_cmds == cmds.len() as u64 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "queued H2D copies did not complete"
+                );
+                thread::yield_now();
+            }
+            rt.stop().unwrap();
+            assert_eq!(rig.header().active_inflight.load(Ordering::Acquire), 0);
+            assert_eq!(rt.snapshot().rejected_cmds, 0);
+            rig
+        }
+
+        #[test]
+        fn large_demand_batches_stop_at_two_copies_or_forty_mib() {
+            let cases: &[(&[u64], usize)] = &[
+                (&[13_271_040], 0),
+                (&[8_847_360, 8_847_360], 2),
+                (&[8_847_360, 13_271_040], 2),
+                (&[13_271_040, 13_271_040], 2),
+                (&[20 << 20, 20 << 20], 2),
+                (&[20 << 20, (20 << 20) + 1], 0),
+                (&[8_847_360; 3], 2),
+                (&[8 << 20, 8 << 20, 4096], 2),
+                (&[4 << 20, 4 << 20, 9 << 20], 2),
+            ];
+            for &(sizes, batched) in cases {
+                let mut offset = 0;
+                let mut cmds = Vec::new();
+                for &size in sizes {
+                    cmds.push(demand_copy(cmds.len() as u32, offset, size));
+                    offset += size;
+                }
+                let rig = run_h2d_copies(&cmds, |_, _| {});
+                let state = &rig.cuda_state;
+                let singles = sizes.len() - batched;
+                let batches = usize::from(batched != 0);
+                assert_eq!(state.batch_calls.load(Ordering::Acquire), batches);
+                assert_eq!(
+                    state.batch_entries.load(Ordering::Acquire),
+                    batched,
+                    "{sizes:?}"
+                );
+                assert_eq!(state.single_upload_calls.load(Ordering::Acquire), singles);
+                assert_eq!(
+                    state.event_record_calls.load(Ordering::Acquire),
+                    singles + batches
+                );
+                assert_eq!(
+                    state.write_value64_calls.load(Ordering::Acquire),
+                    sizes.len()
+                );
+                assert_eq!(
+                    rig.header().bytes_host_to_dev.load(Ordering::Acquire),
+                    offset
+                );
+                assert!(rig.dev_pool == rig.host_pool);
+                for cmd in cmds {
+                    assert_eq!(rig.dev_comp(cmd.completion_slot), cmd.signal_value);
+                    assert_eq!(rig.host_comp(cmd.completion_slot), cmd.signal_value);
+                }
+            }
+        }
+
+        #[test]
+        fn large_h2d_pairs_require_one_demand_epoch_disjoint_ranges_and_aliases() {
+            let first = demand_copy(0, 0, 9 << 20);
+            let second = demand_copy(1, first.nbytes, first.nbytes);
+            let priority = Priority::Prefetch as u32;
+            let prefetch = TransferCommand { priority, ..second };
+            let overlap = TransferCommand {
+                device_offset: 1,
+                ..second
+            };
+            for cmds in [
+                [first, TransferCommand { epoch: 2, ..second }],
+                [first, prefetch],
+                [TransferCommand { priority, ..first }, prefetch],
+                [first, overlap],
+            ] {
+                let rig = run_h2d_copies(&cmds, |_, _| {});
+                assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+                assert_eq!(
+                    rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                    2
+                );
+                assert_eq!(rig.host_comp(0), first.signal_value);
+                assert_eq!(rig.host_comp(1), second.signal_value);
+                let start = cmds[1].device_offset as usize;
+                assert!(
+                    rig.dev_pool[start..start + second.nbytes as usize]
+                        .iter()
+                        .all(|&b| b == 2)
+                );
+            }
+
+            unsafe extern "C" fn alias_error(_: *mut u64, _: Handle, _: c_uint) -> c_int {
+                crate::runtime_core::driver::CUDA_ERROR_INVALID_VALUE
+            }
+            let rig = run_h2d_copies(&[first, second], |cuda, _| cuda.host_device = alias_error);
+            assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+            assert_eq!(
+                rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                2
+            );
+            assert!(rig.dev_pool == rig.host_pool);
+        }
+
+        #[test]
+        fn large_demand_pair_survives_epoch_cancel_and_retires_on_event_failure() {
+            let first = demand_copy(0, 0, 8_847_360);
+            let second = demand_copy(1, first.nbytes, 13_271_040);
+            let canceled = TransferCommand {
+                priority: Priority::Warm as u32,
+                ..demand_copy(2, first.nbytes + second.nbytes, 4096)
+            };
+            let cancel = TransferCommand {
+                opcode: Opcode::CancelEpoch as u32,
+                completion_slot: 3,
+                signal_value: 103,
+                epoch: 2,
+                ..Default::default()
+            };
+            let rig = run_h2d_copies(&[first, canceled, second, cancel], |_, _| {});
+            assert_eq!(rig.header().canceled_cmds.load(Ordering::Acquire), 1);
+            assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 2);
+            assert_eq!(rig.host_comp(0), first.signal_value);
+            assert_eq!(rig.host_comp(1), second.signal_value);
+            assert_eq!(rig.host_comp(2), 0);
+            assert_eq!(rig.host_comp(3), cancel.signal_value);
+
+            let rig = run_h2d_copies(&[first, second], |_, state| {
+                state.fail_event_record_on_call.store(1, Ordering::Release);
+            });
+            assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 2);
+            assert_eq!(
+                rig.header().last_error.load(Ordering::Acquire),
+                ErrorCode::CudaFailure as u32
+            );
+            assert_eq!(rig.header().bytes_host_to_dev.load(Ordering::Acquire), 0);
+            for slot in 0..2 {
+                let sentinel = completion_error_sentinel(ErrorCode::CudaFailure);
+                assert_eq!(rig.host_comp(slot), sentinel);
+                assert_eq!(rig.dev_comp(slot), sentinel);
+            }
+        }
+
         #[test]
         fn batched_h2d_uses_memcpy_batch_single_event_and_falls_back_on_error() {
             for fail_batch in [false, true] {
@@ -4970,6 +5308,7 @@ mod unit_tests {
                     }],
                 };
                 let args = WorkerThreadArgs {
+                    fixed_pool_bytes: cfg.device_pool_bytes,
                     config: cfg,
                     cuda: ops,
                     driver: None,
@@ -5078,6 +5417,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,
@@ -5166,6 +5506,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,
@@ -5260,6 +5601,7 @@ mod unit_tests {
                     }],
                 };
                 let args = WorkerThreadArgs {
+                    fixed_pool_bytes: cfg.device_pool_bytes,
                     config: cfg,
                     cuda: ops,
                     driver: None,
@@ -5341,6 +5683,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,
@@ -5458,6 +5801,7 @@ mod unit_tests {
                 }],
             };
             let args = WorkerThreadArgs {
+                fixed_pool_bytes: cfg.device_pool_bytes,
                 config: cfg,
                 cuda: ops,
                 driver: None,

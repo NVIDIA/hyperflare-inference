@@ -54,6 +54,8 @@ struct Plan {
     pool_ram: Option<String>,
     kv_cache_limit: String,
     kv_cache_extend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_vram_lending_reserve_pages: Option<u32>,
     scheduler_policy: String,
     bind: std::net::SocketAddr,
     sleep_on_idle_seconds: Option<u64>,
@@ -337,6 +339,7 @@ fn resolve(
         pool_ram: options.pool_ram_limit.map(|m| m.to_string()),
         kv_cache_limit: options.kv_cache_limit.to_string(),
         kv_cache_extend: options.kv_cache_extend.to_string(),
+        kv_vram_lending_reserve_pages: options.kv_vram_lending,
         bind: args.bind_address(),
         served_model_name: args.server.served_model_name,
         scheduler_policy: args.server.scheduler_policy,

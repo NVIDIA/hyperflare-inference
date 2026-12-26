@@ -38,6 +38,8 @@ use crate::{
     execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome},
 };
 
+pub(crate) mod lending;
+
 /// Aggregate maximum time wake-time startup tuning graphs on one rank may run (covers large NVMe
 /// pool pre-warm while staying below the 600 s multi-rank peer wake timeout).
 const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
@@ -1628,6 +1630,13 @@ impl SleepController for ModelSleepController {
         // any mapping.
         for state in &states {
             state.validate_sleepable(level)?;
+            if state
+                .async_transfers
+                .iter()
+                .any(|channel| channel.has_borrowed_backing())
+            {
+                return Err(invalid("return borrowed KV backing before GPU sleep"));
+            }
         }
         validate_host_headroom_for_ranks(&states, level)?;
         if states.iter().all(|s| s.sleeping_level == Some(level)) {

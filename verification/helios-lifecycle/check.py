@@ -39,6 +39,8 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
            "KV_MIGRATION_EDGE ", 17),
+          ("KvBacking", "scheduler::tests::kv_backing_matches_model",
+           "KV_BACKING_EDGE ", 6),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
@@ -469,6 +471,7 @@ def main():
                 future.result()
         if args.mutations:
             model_mutations = [
+                ("KvBacking", "s[2] >= 2^n", "FALSE", "PagePartition"),
                 ("SharedResident", "before.endpoints = {}", "TRUE", "SingleGeneration"),
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
@@ -1320,6 +1323,17 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::lending_excludes_snapshot_aliases_and_waits_for_cancelled_submissions",
+                [
+                    ("lend outstanding pages", "if self.submitted != self.completed\n            || self.device_pages != self.limits.pages",
+                     "if self.device_pages != self.limits.pages", "in-flight fence"),
+                    ("lend active snapshot alias", "|| (limit < self.backed_pages && limit < self.free_suffix())",
+                     "", "live alias"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/server/runtime.rs",
                 "server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load",
                 [
@@ -1393,7 +1407,7 @@ def main():
                  "            return false;\n"
                  "        }\n"
                  "        if request.deferred_prefill {\n"
-                 "            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {\n"
+                 "            let Some(&max_terminal) = self.prefill_catalog(GraphKind::TerminalPrefill).last() else {\n"
                  "                return false;\n"
                  "            };\n"
                  "            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;\n"
@@ -1445,8 +1459,7 @@ def main():
                      "        };\n"
                      "        Ok(self\n"
                      "            .apply_fresh_snapshot_quote(&quote)?\n"
-                     "            .first()\n"
-                     "            .copied())",
+                     "            .and_then(|rows| rows.first().copied()))",
                      "        loop {\n"
                      "            if let Some(id) = self.reserve_snapshot(0) {\n"
                      "                return Ok(Some(id));\n"

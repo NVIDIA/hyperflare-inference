@@ -281,6 +281,27 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   verification token budget and alpha curves are calibrated in code and
   `scripts/scheduling_sim/`. Execution ABI labels do not gate loading, and
   `COPY_DRAFT` graphs are ignored.
+- **KV lending.** `--kv-vram-lending` permits a
+  [replayable device pool](../helios/manifest.md#asynchronous-extent-transfers)
+  to borrow unused KV backing. Each resize pauses execution and may reload
+  the whole pool. The default is off. Requires local GPUs with one
+  async transfer channel per rank, no persistent worker, device-only KV and space
+  under the pool's reserved extent and `--pool-vram` ceiling. All ranks lend
+  equal bytes using the smallest available suffix. The scheduler publishes
+  returned pages only after every GPU has restored its local mappings.
+  `--kv-vram-lending-reserve-pages N` raises the minimum resident prefix
+  above the automatic KV floor. The worker lends before readiness,
+  using only a contiguous suffix of free pages. Optional snapshots can
+  reuse cold checkpoints or skip capture without resizing the pool.
+  Admission and decode use reclaimable cache space first. When mandatory
+  demand still needs backing, the worker returns enough whole blocks to
+  cover the deficit, with a minimum batch of 64 blocks (128 MiB) or the
+  remaining loan. After two uninterrupted idle seconds the worker checks
+  once for free backing to lend again, including after cache reset or wake.
+  It keeps the configured floor and at least 512 pages above the highest
+  occupied page. It lends at least 64 blocks at a time unless a smaller
+  batch fills the pool. A request arriving during replay waits for it to
+  finish. Size the floor for prefixes worth retaining.
 - **Dynamic pools & online KV extension.** `--pool-vram` caps
   `Capacity::DEVICE_POOL` per GPU; `--pool-ram` caps pinned
   `Execution.async_transfers` per host (split evenly across local discrete

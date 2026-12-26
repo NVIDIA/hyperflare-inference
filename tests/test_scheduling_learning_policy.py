@@ -1407,6 +1407,28 @@ def test_retained_refresh_idle_preserves_costs_and_credit_unless_discard_configu
     assert s._means(now + 100)["small"] == 1000
 
 
+@pytest.mark.parametrize("second, winner", [(75, "a"), (140, "b")])
+def test_decode_confirmation_uses_earned_credit_and_replaces_the_isolated_sample(second, winner):
+    graphs = (GraphSpec("a", decode_capacity=2), GraphSpec("b", decode_capacity=1))
+    s = LearningScheduler(Value(64), UtilityConfig(0, 0, 100), graphs,
+                          PolicyConfig(policy="retained-refresh", alpha=.002, confirm_decode=True))
+    views = [view(name, 0) for name in ("x", "y")]
+    now = finish(s, s.choose(views, 0), 140)
+    now = finish(s, s.choose(views, now), 50, 2)
+    assert s.credit_ms == 0
+    for operation in range(3, 53):
+        decision = s.choose(views, now)
+        assert decision.category == "ordinary" and decision.action.graph.name == "b"
+        now = finish(s, decision, 50, operation)
+    assert now < s.config.ttl_ms
+    probe = s.choose(views, now)
+    assert probe.category == "probe" and probe.action.graph.name == "a"
+    assert probe.estimate_ms == 140
+    now = finish(s, probe, second, 53)
+    assert s.credit_ms == s.config.credit_cap_ms - second
+    assert s.choose(views, now).action.graph.name == winner
+
+
 def test_retained_refresh_checks_only_measured_stale_alternatives_at_the_strict_boundary():
     s = scheduler("retained-refresh")
     seed(s, "large", 10)

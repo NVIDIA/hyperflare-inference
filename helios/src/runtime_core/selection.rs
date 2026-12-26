@@ -31,6 +31,9 @@ pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
     /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
     pub kv_cache_extend: super::KvCacheExtend,
+    /// Permission to lend idle device KV backing, with a minimum resident page count.
+    /// Zero selects the load-time KV floor. Absent keeps the full KV allocation resident.
+    pub kv_vram_lending: Option<u32>,
     pub memory_limit: Option<super::MemoryLimit>,
     /// Optional per-device budget for runtime-sized `Capacity::DEVICE_POOL` allocations.
     pub pool_vram_limit: Option<super::PoolMemoryLimit>,
@@ -167,6 +170,9 @@ impl LoadOptions {
         }
         if let Some(limit) = self.pool_vram_limit {
             limit.validate()?;
+        }
+        if self.kv_vram_lending.is_some() && self.cluster_rank.is_some() {
+            return Err(invalid("KV lending requires a local device pool"));
         }
         if let Some(limit) = self.pool_ram_limit {
             limit.validate()?;

@@ -23,6 +23,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from ignition import runtime_patches
 
 _INVOCATIONS = ContextVar('flare_storage_invocations')
+_CAPTURE_COPY = ContextVar('flare_capture_copy', default=None)
 _OPTIONS = {'max_autotune': True, 'emulate_precision_casts': True,
             'memory_planning': True, 'memory_pool': 'combined',
             'triton.cudagraphs': False, 'triton.autotune_at_compile_time': False,
@@ -60,6 +61,17 @@ def _compiler_recursion(module):
         sys.setrecursionlimit(previous)
 
 
+@contextmanager
+def capture_workspace(workspace, forward):
+    """Limit a model's copy policy to this compiled capture and its current thread."""
+    with workspace.capture(forward):
+        token = _CAPTURE_COPY.set(workspace.copy)
+        try:
+            yield
+        finally:
+            _CAPTURE_COPY.reset(token)
+
+
 @dataclass
 class _Invocation:
     target: object
@@ -80,7 +92,8 @@ class _Invocation:
                 tensor = tensor.as_strided(shape, stride, tensor.storage_offset() + offset)
             leaves[position] = tensor
         args, kwargs = tree_unflatten(leaves, self.tree)
-        self.target(*args, **kwargs)
+        copy = _CAPTURE_COPY.get() if self.target is torch.ops.aten.copy_.default else None
+        (copy or self.target)(*args, **kwargs)
 
 
 @torch.library.custom_op('flare::storage_call', mutates_args=('writes',))

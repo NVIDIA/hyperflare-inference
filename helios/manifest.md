@@ -227,8 +227,10 @@ from a mapped host alias into a `cuMemMap` VMM range on a Green Context stream.
 When batching is available, the worker coalesces consecutive eligible H2D
 transfers of the same priority with pairwise disjoint `DEVICE_POOL` destinations
 into one stream-ordered `cuMemcpyBatchAsync_v2` call behind one CUDA event.
-The CUDA wrapper limits batches to 16 MiB and 4096 entries. The channel's
-in-flight limit further restricts each batch to at most 16 commands. Every
+The worker batches up to 16 MiB within the channel's in-flight limit of 16
+commands. Two ready `DEMAND` copies from the same epoch may total up to
+40 MiB. Both signals follow the entire batch, so a batch above 16 MiB
+cannot take a third copy. The worker never waits for a partner. Every
 coalesced command keeps its own completion slot, signal cookie, byte telemetry,
 and fault reporting. Coalescing stops at the first DMA with a different
 priority, an overlapping destination, or a size that would exceed the batch
@@ -257,6 +259,25 @@ Helios implements no model-specific routing, eviction, prefetch policy, or cache
 directory layout inside `AsyncTransfer`; captured graphs own all slot mapping
 and policy state. In-process Python execution rejects `async_transfers`
 manifests; channels run only through exported cores served by `flare run`.
+
+With `--kv-vram-lending`, a local rank can restart its single channel at a
+drained step boundary. The pool base and reserved extent stay fixed. Between
+restarts, the worker and producer use the same backed byte prefix. On shrink,
+the worker first drains outstanding copies. Helios then resets completions,
+publishes the smaller `device_pool_bytes`, and restarts the worker. The
+retained startup producer runs before Helios unmaps any old pool backing.
+On growth, Helios maps the extension before publishing the larger prefix.
+
+Only opt in for cores whose sole referenced producer directly binds the
+channel control header and rebuilds all pool state from that header. It must
+invalidate previous owners, pending references and scratch offsets, issue
+transfers only within the new bounds, and publish status zero after rebuilding.
+Serving graphs must consume the rebuilt bindings without relying on the old
+capacity. The initializer must not touch KV state. Serving graphs may
+access KV pages and snapshot rows only through live scheduler assignments.
+Helios checks direct bindings and storage geometry. It cannot infer the
+semantics of a kernel from a pointer argument. A failed drain, rebuild or
+remap stops serving before the scheduler can issue a conflicting page.
 
 ## Asynchronous mid-graph grammar delivery
 

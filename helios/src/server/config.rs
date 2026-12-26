@@ -555,6 +555,12 @@ impl Bootstrap {
             scheduling_policy.prefill_merge_min_rows = value.as_u64().and_then(|v| usize::try_from(v).ok())
                 .ok_or("scheduler_prefill_merge_min_rows must be a nonnegative integer")?;
         }
+        if let Some(value) = object.get("mtp_row_budget") {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "mtp_row_budget")?;
+            scheduling_policy.mtp_row_budget = crate::scheduler::PolicyConfig::parse_mtp_row_budget(
+                value.as_str().ok_or("mtp_row_budget must be a MAX_READY:ROWS schedule")?,
+            )?;
+        }
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
             reject_for_diffusion(
                 model.contract.is_diffusion_only(),

@@ -584,7 +584,7 @@ fn shared_system_prompt_root_demotes_after_unshared_cold_leaf() {
     s.commit_device_demotion(fourth).unwrap();
 }
 
-pub(super) fn scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler {
+pub(crate) fn scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler {
     scheduler_with_geometry(active, pages, snapshots, 64, 4)
 }
 
@@ -714,7 +714,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
     graphs
 }
 
-pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
+pub(crate) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
     RequestSpec {
         message_boundaries: vec![],
         prompt: (0..tokens as u32).collect(),
@@ -4441,6 +4441,181 @@ fn growable(tokens: usize, max_new: u32) -> RequestSpec {
         growable_output: true,
         ..spec(tokens, max_new)
     }
+}
+
+#[test]
+fn kv_backing_matches_model() {
+    let mut edges = 0;
+    for initial in 1..=3 {
+        for owners in 0..(1u32 << initial) {
+            for queued in [false, true] {
+                if queued && owners & 1 == 0 {
+                    continue;
+                }
+                for need in std::iter::once(0).chain(initial + 1..=3) {
+                    for target in 1..=3 {
+                        for fault in [false, true] {
+                            let mut s = scheduler(1, 3, 3);
+                            s.share_snapshot_pages(&[0..1, 1..2, 2..3]).unwrap();
+                            s.resize_backing(initial, || Ok(())).unwrap();
+                            if queued {
+                                s.admit(spec(1, 1)).unwrap();
+                                let plan = s.plan().unwrap();
+                                s.commit(&plan, Fence(1)).unwrap();
+                            }
+                            for page in u32::from(queued)..initial {
+                                if owners & (1 << page) != 0 {
+                                    s.reserve_snapshot_id(SnapshotId(page));
+                                }
+                            }
+                            if need > 0 {
+                                let pages = s.free_page_count() + (need - initial) as usize;
+                                assert!(s.request_backing(pages, 0));
+                            }
+                            let view = |s: &RequestScheduler, failed| {
+                                let free = s.free_pages.iter().fold(0, |m, p| m | (1 << p.0));
+                                assert_eq!(s.free_device_page_count(), s.free_pages.len());
+                                [
+                                    s.backed_pages,
+                                    owners,
+                                    free,
+                                    u32::from(s.submitted != s.completed),
+                                    s.pending_backing(),
+                                    failed,
+                                ]
+                            };
+                            let before = view(&s, 0);
+                            let mut called = false;
+                            let result = s.resize_backing(target, || {
+                                called = true;
+                                if fault {
+                                    Err("remap failed".into())
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                            let outcome = match (called, result.is_ok()) {
+                                (false, false) => 0,
+                                (false, true) => 1,
+                                (true, true) => 2,
+                                (true, false) => 3,
+                            };
+                            let after = view(&s, u32::from(outcome == 3));
+                            let action = [target, u32::from(fault), outcome];
+                            println!("KV_BACKING_EDGE [{before:?},{action:?},{after:?}]");
+                            edges += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("KV_BACKING_COVERAGE edges={edges}");
+}
+
+#[cfg(feature = "runtime-core")]
+pub(crate) fn long_context_scheduler(snapshots: u32) -> RequestScheduler {
+    let mut s = scheduler_with_geometry(16, 32768, snapshots, 128, 4);
+    s.limits.max_sequence_tokens = 131072;
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
+    s
+}
+
+#[test]
+fn lending_returns_only_the_prefix_needed_for_a_mandatory_alias() {
+    let mut s = scheduler(1, 16, 2);
+    s.share_snapshot_pages(&[14..16, 5..7]).unwrap();
+    s.resize_backing(4, || Ok(())).unwrap();
+    assert!(s.ensure_resources(6, 1).is_err());
+    assert_eq!(s.pending_backing(), 8);
+    s.resize_backing(8, || Ok(())).unwrap();
+    s.ensure_resources(6, 1).unwrap();
+    assert_eq!(s.reserve_snapshot(6), Some(SnapshotId(1)));
+    assert_eq!(s.free_page_count(), 6);
+}
+
+#[test]
+fn lending_evicts_idle_pages_before_requesting_backing() {
+    let mut s = scheduler(1, 8, 1);
+    s.resize_backing(4, || Ok(())).unwrap();
+    let checkpoint = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    assert!(s.resize_backing(0, || panic!("checkpoint page")).is_err());
+    s.ensure_resources(4, 0).unwrap();
+    assert_eq!(s.pending_backing(), 0);
+    assert_eq!(s.stats().snapshot_evictions, 1);
+    assert!(s.cache().checkpoint(checkpoint).is_err());
+}
+
+#[test]
+fn lending_skips_optional_captures_when_the_only_alias_is_lent() {
+    let mut s = scheduler(1, 8, 1);
+    s.share_snapshot_pages(std::slice::from_ref(&(6..8))).unwrap();
+    s.resize_backing(4, || Ok(())).unwrap();
+    let handle = s
+        .admit(RequestSpec {
+            prefill_only: true,
+            ..spec(64, 0)
+        })
+        .unwrap();
+    init(&mut s, 1);
+    let step = s.plan().unwrap();
+    s.commit(&step, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(handle, 2, 64, 0, -1, 2),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.pending_backing(), 0);
+    assert!(s.finish(handle).unwrap().is_none());
+}
+
+#[test]
+fn lending_excludes_snapshot_aliases_and_waits_for_cancelled_submissions() {
+    let mut s = scheduler(1, 8, 2);
+    s.share_snapshot_pages(&[6..8, 4..6]).unwrap();
+    let row = s.reserve_snapshot(0).unwrap();
+    let end = s.snapshot_pages[row.0 as usize].end;
+    assert_eq!(s.free_suffix(), end);
+    assert!(s.resize_backing(end - 1, || panic!("live alias")).is_err());
+    s.release_snapshot(row);
+    s.resize_backing(4, || Ok(())).unwrap();
+    assert!(s.reserve_snapshot(0).is_none());
+    let request = s.admit(spec(127, 1)).unwrap();
+    assert!(s.resize_backing(1, || panic!("reserved page")).is_err());
+    let step = s.plan().unwrap();
+    s.commit(&step, Fence(1)).unwrap();
+    s.cancel(request).unwrap();
+    assert!(s.resize_backing(3, || panic!("in-flight fence")).is_err());
+    s.complete(
+        Fence(1),
+        &records(request, 1, 0, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.free_suffix(), 0);
+    s.resize_backing(8, || Ok(())).unwrap();
+    assert!(s.reserve_snapshot(0).is_some());
+}
+
+#[test]
+fn lending_recalls_pages_for_live_decode_before_preemption() {
+    let mut s = scheduler(1, 8, 0);
+    s.resize_backing(2, || Ok(())).unwrap();
+    let handle = s.admit(growable(60, 400)).unwrap();
+    init(&mut s, 1);
+    let mut recalls = 0;
+    for fence in 2..150 {
+        sample_round(&mut s, fence);
+        let need = s.pending_backing();
+        if need > 0 {
+            s.resize_backing(need, || Ok(())).unwrap();
+            recalls += 1;
+        }
+    }
+    assert!(recalls >= 2);
+    assert!(s.request(handle).unwrap().consumed_tokens > 128);
+    assert_eq!(s.stats().preemptions, 0);
 }
 
 #[test]

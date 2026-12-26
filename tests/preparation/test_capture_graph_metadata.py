@@ -978,3 +978,29 @@ def test_live_cuda_capture_frontier_node_attribution_and_heliopause_export(tmp_p
         )
 
     cuda.cuModuleUnload(mod)
+
+
+def test_export_retains_model_workspace_until_graph_reset(monkeypatch, recorder):
+    import flare_heliopause
+
+    class Workspace:
+        def __init__(self):
+            self.pool = SimpleNamespace(id=(0, 3))
+
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    storage = SimpleNamespace(pool=SimpleNamespace(id=(0, 1)), graph_pool=SimpleNamespace(id=(0, 2)))
+    graph = Graph(keep_graph=True)
+    graph.pools = lambda: [(0, 3)]
+    graph.capture_end()
+    with pytest.raises(ValueError, match="without an external owner"):
+        record_export_graph(graph, storage)
+    storage.capture_workspace = Workspace()
+    owner = weakref.ref(storage.capture_workspace)
+    record_export_graph(graph, storage)
+    del storage.capture_workspace
+    gc.collect()
+    assert owner() is not None
+    graph.reset()
+    gc.collect()
+    assert owner() is None

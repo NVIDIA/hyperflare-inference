@@ -565,6 +565,12 @@ class CoreStorage:
         hibernated.clear()
         return discarded
 
+    def register_capture_workspace(self, workspace):
+        """Retain a model-owned capture pool alongside the ordinary graph pool."""
+        if getattr(self, "capture_workspace", None) is not None:
+            raise ValueError("a core can only have one capture workspace")
+        self.capture_workspace = workspace
+
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)

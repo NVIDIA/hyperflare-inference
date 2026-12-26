@@ -19,7 +19,7 @@ from ignition.progress import graph_catalog, phase
 
 from .aot import _CACHING_ALLOCATOR_SMALL_SIZE, BindingMismatch, ForwardCache, allocation_order
 from .collectives import warmup_wait
-from .compilation import _defer_full_collection
+from .compilation import _defer_full_collection, capture_workspace
 from .host_memory import release_unused
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
@@ -1267,7 +1267,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             scratch_pool=scratch_pool,
                         )
             ordered_names = _capture_order(names, compiled, coordinator)
-            prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
+            workspace = getattr(warmup_storage, "capture_workspace", None) if retain_graphs else None
+            shared = workspace.select(signatures, compiled, names) if workspace is not None else ()
+            ordinary = {key: value for key, value in compiled.items() if key not in shared} if shared else compiled
+            prime_sizes = _staged_pool_prime_sizes(ordinary, trim_cublas=trim_cublas)
             pool_primed = not prime_sizes
             with phase(progress, label, total=len(names)) as stage:
                 for name in ordered_names:
@@ -1311,8 +1314,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             _track_capture_kernel_sm_bindings() as kernel_sm_bindings,
                             _track_capture_grammar_delivery() as grammar_trace,
                         ):
-                            with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
-                                if not pool_primed:
+                            target = workspace.pool.id if name in shared else pool
+                            lease = capture_workspace(workspace, function) if name in shared else nullcontext()
+                            with communication, session.capture(), torch.cuda.graph(graph, pool=target, stream=stream), lease:
+                                if not pool_primed and name not in shared:
                                     # Hold all priming allocations live together so each reserves its
                                     # own segment before returning to the shared graph pool.
                                     _primed = tuple(
@@ -1340,6 +1345,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                 if req_sms > min_compute_sms:
                                     min_compute_sms = req_sms
                         if exporting:
+                            if name in shared:
+                                workspace.verify_graph(graph)
                             graph = record_export_graph(graph, warmup_storage, owners=(function,))
                             if seal_low:
                                 warmup_storage.seal_low_window()
@@ -1377,6 +1384,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     del function
         if graphs:
             _record_captured_pool(device, pool)
+            if shared:
+                _record_captured_pool(device, workspace.pool)
             if trim_cublas:
                 ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
                 if ws_pool is not None:

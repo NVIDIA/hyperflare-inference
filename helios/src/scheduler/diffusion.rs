@@ -894,6 +894,8 @@ impl RequestScheduler {
             text_enabled: false,
             diffusion: Some(state),
             free_pages: BTreeSet::new(),
+            backed_pages: 0,
+            reclaim_through: 0,
             device_pages: 0,
             free_device_pages: 0,
             shared_host_kv: false,

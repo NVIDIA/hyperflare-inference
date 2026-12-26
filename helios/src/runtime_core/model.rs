@@ -3619,6 +3619,11 @@ impl NativeModel {
                 tuning_output_spans,
                 cold_wake,
             };
+            if rank.lending.is_some() && wake_tuning_graphs.len() != 1 {
+                return Err(invalid(
+                    "KV lending requires one retained pool initializer for wake replay",
+                ));
+            }
             let vmm = super::sleep::RankVmmState::from_rank(
                 rank,
                 self.cluster.is_some(),

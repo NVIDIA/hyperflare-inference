@@ -1527,6 +1527,19 @@ pub struct CoreOptions {
     #[arg(long, value_name = "MODE", help_heading = "Serving options")]
     pub kv_cache_extend: Option<KvCacheExtend>,
 
+    /// Let the device pool borrow unused KV memory. Reclaim can pause serving to reload the pool.
+    #[arg(long, help_heading = "Serving options")]
+    pub kv_vram_lending: bool,
+
+    /// Minimum KV pages to keep on device while lending [default: required KV floor].
+    #[arg(
+        long,
+        requires = "kv_vram_lending",
+        value_name = "PAGES",
+        help_heading = "Serving options"
+    )]
+    pub kv_vram_lending_reserve_pages: Option<u32>,
+
     /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
     /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
     /// on Windows uses at most 50% of unified memory. Greedy removes that ceiling and keeps
@@ -1642,6 +1655,13 @@ pub struct CoreOptions {
     /// Maximum drafts per round; 0 disables speculation [default: core setting].
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
+
+    /// Cap packed rows in adaptive verification by ready decoder count. The first
+    /// matching limit applies; the final cap extends to larger counts. Width one is exempt.
+    #[arg(long, value_name = "MAX_READY:ROWS,...", help_heading = "Speculation options",
+        value_parser = |spec: &str| flare_helios::scheduler::PolicyConfig::parse_mtp_row_budget(spec)
+            .map(|_| spec.to_owned()))]
+    pub mtp_row_budget: Option<String>,
 
     /// Adapt verification width to acceptance estimates and execution cost [default: core setting].
     #[arg(
@@ -1881,6 +1901,12 @@ impl ServingOptions {
         if let Some(limit) = self.pool_vram {
             options.push(format!("--pool-vram={limit}"));
         }
+        if self.kv_vram_lending {
+            options.push("--kv-vram-lending".into());
+            if let Some(pages) = self.kv_vram_lending_reserve_pages {
+                options.push(format!("--kv-vram-lending-reserve-pages={pages}"));
+            }
+        }
         if let Some(limit) = self.pool_ram {
             options.push(format!("--pool-ram={limit}"));
         }
@@ -1913,6 +1939,9 @@ impl ServingOptions {
         }
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
+        }
+        if let Some(spec) = &self.mtp_row_budget {
+            options.extend(["--mtp-row-budget".into(), spec.clone()]);
         }
         if self.mtp_adaptive_verification {
             options.push("--mtp-adaptive-verification".into());
@@ -2020,6 +2049,9 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
+            kv_vram_lending: self
+                .kv_vram_lending
+                .then_some(self.kv_vram_lending_reserve_pages.unwrap_or_default()),
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
@@ -3082,6 +3114,24 @@ mod tests {
     }
 
     #[test]
+    fn packed_row_budget_forwarding_and_validation() {
+        let base = ["flare", "run", "model.safetensors"];
+        assert!(run(&base).serving.mtp_row_budget.is_none());
+        for value in ["16:16", "8:64,16:16"] {
+            let mut args = base.to_vec();
+            args.extend(["--mtp-row-budget", value]);
+            let parsed = run(&args);
+            assert_eq!(parsed.serving.mtp_row_budget.as_deref(), Some(value));
+            assert_eq!(parsed.rank_options(), vec!["--mtp-row-budget", value]);
+        }
+        for bad in ["", "0:16", "8:0", "8:64,8:16", "8:64,4:16", "16", "a:8", "16:8,"] {
+            let mut args = base.to_vec();
+            args.extend(["--mtp-row-budget", bad]);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
     fn last_verification_flag_wins() {
         let enable = "--mtp-adaptive-verification";
         let disable = "--no-mtp-adaptive-verification";
@@ -3694,6 +3744,32 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["flare", "run", "core", "--kv-cache-limit", bad]).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn kv_lending_requires_explicit_permission_and_preserves_the_page_floor() {
+        let args = ["flare", "run", "core"];
+        assert_eq!(run(&args).load_options().kv_vram_lending, None);
+        assert!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--kv-vram-lending-reserve-pages=64"])
+            )
+            .is_err()
+        );
+        let local = run(&[
+            "flare",
+            "run",
+            "core",
+            "--kv-vram-lending",
+            "--kv-vram-lending-reserve-pages=64",
+        ]);
+        let forwarded = local.rank_options();
+        let mut peer = args.to_vec();
+        peer.extend(forwarded.iter().map(String::as_str));
+        for options in [local.load_options(), run(&peer).load_options()] {
+            assert_eq!(options.kv_vram_lending, Some(64));
         }
     }
 

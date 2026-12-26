@@ -241,7 +241,7 @@ impl NativeResources {
             .collect::<Result<Vec<_>>>()?;
         let async_transfer_channels = self.async_transfer_handles();
         let async_transfers = (!async_transfer_channels.is_empty()).then(|| {
-            crate::execution::AsyncTransferHealth::with_pause_mode(std::sync::Arc::new(
+            let mut health = crate::execution::AsyncTransferHealth::with_pause_mode(std::sync::Arc::new(
                 move |allow_paused| {
                     for channel in &async_transfer_channels {
                         if allow_paused {
@@ -262,7 +262,11 @@ impl NativeResources {
                     }
                     Ok(())
                 },
-            ))
+            ));
+            if let (Some(plan), Some(rank)) = (&self.lending, &self.vmm_sleep) {
+                health.lending = Some(super::lending::Binding::new(plan.clone(), rank));
+            }
+            health
         });
         let manifest = ExecutionManifest {
             tuning_graphs,

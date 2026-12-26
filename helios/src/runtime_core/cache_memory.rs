@@ -134,6 +134,67 @@ pub(super) fn union_aliases(layouts: &[Layout], snapshots: usize) -> Vec<Range<u
 }
 
 impl Layout {
+    /// Give each lendable granule its own handle. A snapshot touching a full KV
+    /// granule must own a page in its conflict interval. Plane padding does not
+    /// have that guarantee, so never lend an alias extending into padding.
+    pub(super) fn split_for_lending(
+        &mut self,
+        geometry: &CacheGeometry,
+        reserve: u64,
+        max_blocks: usize,
+    ) -> Result<Vec<(u32, usize)>> {
+        use super::lending::BLOCK;
+        if self.alignment != BLOCK || reserve >= geometry.page_capacity || max_blocks == 0 {
+            return Err(invalid(
+                "KV lending requires 2 MiB cache granules and space above the reserve",
+            ));
+        }
+        let (_, granule, tail) = self.fixed_segments();
+        let fixed = usize::from(granule > 0) + usize::from(tail > 0);
+        let mut chunks = Vec::new();
+        let mut blocks = Vec::new();
+        for chunk in &self.chunks {
+            let unit = geometry.planes[chunk.plane].unit_bytes;
+            let start = (reserve * unit).div_ceil(BLOCK) * BLOCK;
+            let end = chunk.offset + chunk.bytes;
+            if chunk.tier != ChunkTier::Device || start >= end {
+                chunks.push(chunk.clone());
+                continue;
+            }
+            if start > chunk.offset {
+                let bytes = start - chunk.offset;
+                chunks.push(Chunk {
+                    bytes,
+                    row_bytes: chunk.row_bytes.min(bytes),
+                    ..*chunk
+                });
+            }
+            for offset in (chunk.offset.max(start)..end).step_by(BLOCK as usize) {
+                let delta = offset - chunk.offset;
+                let row_bytes = chunk.row_bytes.saturating_sub(delta).min(BLOCK);
+                if row_bytes == 0 || offset + BLOCK <= geometry.page_capacity * unit {
+                    blocks.push(((offset / unit) as u32, fixed + chunks.len()));
+                }
+                chunks.push(Chunk {
+                    offset,
+                    bytes: BLOCK,
+                    row_offset: chunk.row_offset + delta.min(chunk.row_bytes),
+                    row_bytes,
+                    ..*chunk
+                });
+            }
+        }
+        blocks.sort_unstable_by_key(|&(page, _)| std::cmp::Reverse(page));
+        blocks.truncate(max_blocks);
+        if blocks.is_empty() {
+            return Err(invalid(
+                "no complete device KV granule is available to lend",
+            ));
+        }
+        self.chunks = chunks;
+        Ok(blocks)
+    }
+
     /// Fixed continuation-row physical segments: `(mapping_count, chunk_bytes, tail_bytes)`.
     /// When `sentinel_granules > 1`, null row zero's leading granules alias one `alignment`-sized
     /// physical chunk across `mapping_count` offsets and `tail_bytes` backs the remainder;
