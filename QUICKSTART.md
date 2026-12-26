@@ -136,6 +136,9 @@ Point an OpenAI-compatible client at `http://127.0.0.1:8000/v1` with model name
 `model`. Stop Flare with Ctrl-C in its serving terminal, or send SIGTERM, so
 native GPU work drains before resources are released.
 
+To have the model work on a code repository, see
+[coding with `flare code`](docs/flare-code.md).
+
 To accept requests from other machines, use `--host 0.0.0.0` and connect clients
 to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
 authentication; clients then send `Authorization: Bearer KEY`. The file contains
