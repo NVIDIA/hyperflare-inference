@@ -234,6 +234,81 @@ Linux `TCP_USER_TIMEOUT` detects an unresponsive peer
 unfinished generation, and releases its HTTP admission, model capacity, and
 connection slots.
 
+## OTLP LLM trace export
+
+Setting `[server] otlp_traces_endpoint` or `--otlp-traces-endpoint` enables
+native OpenTelemetry trace export; unset disables tracing and spawns no
+exporter task. One server span is emitted for each successful, failed, or
+cancelled text generation request on `POST /v1/chat/completions`,
+`POST /v1/completions`, `POST /v1/messages`, `POST /v1/responses` (HTTP JSON
+and SSE), and `GET /v1/responses` WebSocket `response.create` turns.
+`POST /v1/messages/count_tokens` emits no span. Span names are
+`<operation> <response_model>` where operation is `chat` for Chat, Messages,
+and Responses, or `text_completion` for Completions.
+
+The span records `gen_ai.provider.name` and `gen_ai.system` as `flare`,
+`gen_ai.operation.name`, requested and response models, response ID and finish
+reasons, token usage (`gen_ai.usage.input_tokens`, `output_tokens`,
+`cache_read.input_tokens`, and `reasoning_tokens`), request sampling parameters
+(`max_tokens`, `temperature`, `top_p`, integer `top_k`, `frequency_penalty`,
+`presence_penalty`, saturated `seed`, `stop_sequences`, and choice count), and
+`gen_ai.server.time_to_first_token`. `flare.*` attributes record protocol
+(`chat`, `completions`, `messages`, `responses`, or `responses_websocket`),
+streaming mode (omitted if a request fails before JSON decoding), image tokens,
+reused prompt tokens, queue/prompt/decode/total timing and throughput,
+speculative draft and accepted token counts, content
+truncation, and cancellation. Per-generation timing and speculation attributes
+(`gen_ai.server.time_to_first_token`, `flare.timing.queue_ms`, `prompt_ms`,
+`decode_ms`, `prompt_tokens_per_second`, `decode_tokens_per_second`, and
+`flare.speculation.*`) are emitted on single-prompt, single-choice (`n = 1`)
+requests; `flare.timing.total_ms` is emitted for every traced request. Failure
+spans set OTLP status `ERROR` with the
+error message plus `error.type` and `http.response.status_code`; cancelled
+spans (explicit `response.cancel`, WebSocket disconnect, or HTTP stream drop)
+set `flare.cancelled = true` and finish reason `cancelled` with partial usage
+(and partial output when content capture is enabled).
+
+Message and tool content attributes (`gen_ai.input.messages`,
+`gen_ai.output.messages`, and `gen_ai.tool.definitions`) are omitted by default
+and exported only when `[server] otlp_traces_capture_content = true` is set in
+`config.toml`. When enabled, these attributes serialize protocol-neutral
+conversations, outputs, and tools as JSON message and part arrays. Tool calls
+keep parsed JSON arguments (or the raw string when parsing fails), tool results
+keep the tool response and error flag, data-URI images and videos export as `blob`
+descriptors with MIME type and estimated decoded byte size rather than raw
+base64 payloads, and other media references export as URIs. Each content
+attribute is truncated at `1 MiB` of UTF-8 while preserving valid JSON and
+intact structural keys (shrinking payload strings and dropping trailing array
+elements if needed); `flare.trace.content_truncated` is `true` when truncation
+occurs. A single valid W3C `traceparent` header
+supplies the trace ID, parent span ID, trace flags, and optional `tracestate`,
+propagating W3C trace flags and remote-parent context flags into OTLP
+`Span.flags`: duplicate
+header lines, version `ff`, and all-zero trace or parent IDs are rejected,
+while versions `01` through `fe` may carry non-empty `-`-separated extensions; multiple
+`tracestate` header lines join with `,`. Malformed headers do not fail the
+request and start a fresh trace. WebSocket handshake headers supply context to
+every `response.create` turn on that socket.
+
+Export uses OTLP/HTTP `http/protobuf` (default path `/v1/traces`) or OTLP/gRPC
+(path `/opentelemetry.proto.collector.trace.v1.TraceService/Export`, binary
+gRPC frame with `te: trailers` and `grpc-status: 0` required). Endpoint URIs
+must use `http`, `https`, `grpc`, or `grpcs` with a host and reject whitespace,
+userinfo, and `#` fragments. Spans enter a
+bounded 2048-entry queue capped at 32 MiB of estimated span bytes that drops
+excess spans rather than blocking request handling; the background batcher
+serializes captured output content off the HTTP worker threads and flushes at
+64 spans, an estimated 2 MiB payload (a batch-flush trigger, not a
+single-span payload cap), 500 ms after the first buffered span, an explicit
+flush, or channel close. HTTP export succeeds on HTTP 2xx; gRPC export requires
+HTTP 200 and `grpc-status: 0`. Connect timeout is 5 s, request timeout is 10 s,
+and `Server::close` flushes buffered spans for up to 3 s. Dropped-span and
+failed-export diagnostics are rate-limited to one stderr message per 30 s and
+omit header values and endpoint query strings. `flare orbit run` forwards
+`--otlp-traces-endpoint` and `--otlp-traces-headers-file` to rank zero; the
+headers file path and `[server] otlp_*` defaults resolve on rank zero's node,
+matching `--api-key-file` and `sleep_on_idle`.
+
 ## Health and metrics
 
 `/health`, `/metrics`, and `/v1/worker` are unauthenticated and expose aggregate

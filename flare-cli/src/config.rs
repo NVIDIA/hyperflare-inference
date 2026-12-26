@@ -63,6 +63,9 @@ impl Configuration {
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
+                if run.otlp_traces_endpoint.is_none() {
+                    run.otlp_traces_endpoint = self.otlp_traces_endpoint().map(str::to_owned);
+                }
                 run.video_dir = Some(match run.video_dir.take() {
                     Some(dir) => expand(home, &dir),
                     None => self
@@ -1707,5 +1710,92 @@ embedding_table_storage = "ram"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn otlp_trace_configuration_applies_to_run_and_headers_are_preserved() {
+        let text = r#"
+[server]
+otlp_traces_endpoint = "http://collector:4318"
+otlp_traces_protocol = "grpc"
+otlp_service_name = "flare-config"
+otlp_traces_capture_content = true
+
+[server.otlp_traces_headers]
+Authorization = "Bearer token"
+X-Trace = "one"
+"#;
+        let args = ["flare", "run", "model.safetensors"];
+        let (config, run) = configured(text, &args, &[]);
+        assert_eq!(run.otlp_traces_endpoint.as_deref(), Some("http://collector:4318"));
+        assert_eq!(
+            config.otlp_traces_headers().unwrap(),
+            vec![
+                ("Authorization".into(), "Bearer token".into()),
+                ("X-Trace".into(), "one".into()),
+            ]
+        );
+        let otlp = config.otlp_traces().unwrap().unwrap();
+        assert_eq!(otlp.endpoint, "http://collector:4318");
+        assert_eq!(otlp.protocol, Some(flare_helios::server::OtlpProtocol::Grpc));
+        assert_eq!(otlp.service_name, "flare-config");
+        assert!(otlp.capture_content);
+        assert!(config.otlp_traces_capture_content());
+
+        let override_args = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-endpoint",
+            "http://override:4318",
+        ];
+        let (overridden_config, overridden) = configured(text, &override_args, &[]);
+        assert_eq!(
+            overridden.otlp_traces_endpoint.as_deref(),
+            Some("http://override:4318")
+        );
+        assert_eq!(
+            overridden_config.otlp_traces_headers().unwrap(),
+            vec![
+                ("Authorization".into(), "Bearer token".into()),
+                ("X-Trace".into(), "one".into()),
+            ]
+        );
+
+        let disabled = Configuration::parse(
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_capture_content = false\n",
+        )
+        .unwrap();
+        assert!(!disabled.otlp_traces_capture_content());
+        assert!(!disabled.otlp_traces().unwrap().unwrap().capture_content);
+        assert!(
+            Configuration::parse("[server]\notlp_traces_capture_content = 'true'\n").is_err()
+        );
+
+        let independent = Configuration::parse(
+            "[server]\notlp_traces_protocol = 'http'\notlp_service_name = 'flare-named'\n",
+        )
+        .unwrap();
+        assert!(independent.otlp_traces().unwrap().is_none());
+        assert_eq!(
+            independent.otlp_traces_protocol().unwrap(),
+            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(
+            independent.otlp_service_name().unwrap().as_deref(),
+            Some("flare-named")
+        );
+
+        for invalid in [
+            "[server]\notlp_traces_protocol = 'bogus'\n",
+            "[server]\notlp_service_name = '   '\n",
+            "[server]\notlp_traces_headers = { 'Content-Type' = 'x' }\n",
+            "[server]\notlp_traces_headers = { Authorization = \"bad\\nvalue\" }\n",
+            "[server]\notlp_traces_endpoint = 'grpc://collector:4317'\notlp_traces_protocol = 'http/protobuf'\n",
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_headers = { 'Bad Name' = 'x' }\n",
+            "[server]\notlp_traces_capture_content = 'true'\n",
+        ] {
+            assert!(Configuration::parse(invalid).is_err(), "{invalid}");
+        }
     }
 }
