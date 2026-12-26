@@ -765,6 +765,50 @@ fn collect_unready_referencing_allocations(
     }
 }
 
+fn copy_range(span: BufferSpan, offset: usize, len: usize) -> Result<BufferSpan> {
+    if offset > span.nbytes || len > span.nbytes - offset {
+        return Err(invalid("copy range exceeds allocation"));
+    }
+    let start = span
+        .address
+        .checked_add(offset)
+        .ok_or_else(|| invalid("copy address overflow"))?;
+    start
+        .checked_add(len)
+        .ok_or_else(|| invalid("copy extent overflow"))?;
+    Ok(BufferSpan {
+        address: start,
+        nbytes: len,
+    })
+}
+
+#[test]
+fn allocation_copy_checks_offsets_and_address_overflow() {
+    let at = |address, offset, len| copy_range(BufferSpan { address, nbytes: 8 }, offset, len);
+    assert_eq!(at(4096, 5, 3).unwrap().address, 4101);
+    assert_eq!(at(4096, 8, 0).unwrap().address, 4104);
+    assert!(at(4096, 9, 0).is_err());
+    assert!(at(4096, 5, 4).is_err());
+    assert!(at(4096, 1, usize::MAX).is_err());
+    assert!(at(usize::MAX - 4, 5, 0).is_err());
+    assert!(at(usize::MAX - 4, 3, 2).is_err());
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn copy_range_matches_wide_extent_arithmetic() {
+    let (address, nbytes, offset, len): (usize, usize, usize, usize) = kani::any();
+    let relative_end = offset as u128 + len as u128;
+    let absolute_end = address as u128 + relative_end;
+    let valid = relative_end <= nbytes as u128 && absolute_end <= usize::MAX as u128;
+    let copied = copy_range(BufferSpan { address, nbytes }, offset, len);
+    assert_eq!(copied.is_ok(), valid);
+    if let Ok(range) = copied {
+        assert_eq!(range.address as u128, address as u128 + offset as u128);
+        assert_eq!(range.nbytes, len);
+    }
+}
+
 fn memset_byte_span(pitch: usize, element_size: u32, width: usize, height: usize) -> Option<u64> {
     let row_bytes = (width as u64).checked_mul(u64::from(element_size))?;
     if height <= 1 {
@@ -3913,6 +3957,22 @@ impl NativeResources {
                 })
                 .collect(),
         }
+    }
+
+    /// Read a byte range into caller-owned storage. Drain and exclude replay as
+    /// for [`Self::download`]. An empty range may start at the allocation end.
+    pub fn download_into(&self, name: &str, offset: usize, dst: &mut [u8]) -> Result<()> {
+        self.with_copy_allocation(name, |span| {
+            self.read_span(copy_range(span, offset, dst.len())?, dst)
+        })
+    }
+
+    /// Replace a byte range with the same ordering as [`Self::upload`]. Bytes
+    /// outside the range retain their values. An empty range may start at the end.
+    pub fn upload_at(&self, name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.with_copy_allocation(name, |span| {
+            self.write_span(copy_range(span, offset, bytes.len())?, bytes)
+        })
     }
 
     pub fn allocation(&self, name: &str) -> Result<BufferSpan> {
