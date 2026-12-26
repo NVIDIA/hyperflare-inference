@@ -344,6 +344,26 @@ impl Header {
         Ok(self)
     }
 
+    pub(crate) fn with_packed_units(
+        self,
+        units: Vec<crate::shared::wire::PackedUnit>,
+    ) -> Result<Self> {
+        let first_page = self
+            .parent
+            .map_or(0, |p| p.consumed_tokens / self.page_tokens);
+        self.with_packed(PackedOffer { first_page, units })
+    }
+
+    pub(crate) fn into_raw(mut self) -> Result<Self> {
+        if self.packed.is_some() {
+            self.packed = None;
+            self.version = Self::version_for_sizes(&self.ranks);
+            self.row_checksum = 0;
+        }
+        self.set_replication(Default::default())?;
+        Ok(self)
+    }
+
     pub fn packed_metadata(&self) -> Result<Vec<u8>> {
         let layout = self
             .packed
