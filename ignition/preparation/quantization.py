@@ -10,7 +10,7 @@ _MODELOPT_OR_MXFP8_ERROR = "expected modelopt MIXED_PRECISION or mxfp8 with unqu
 
 
 def _compile_exclusions(patterns):
-    if isinstance(patterns, (str, bytes)):
+    if not isinstance(patterns, (list, tuple)):
         raise ValueError("mxfp8 excluded modules must be a list or tuple of module names")
     exact = set()
     normalized = []
@@ -109,11 +109,7 @@ def _mxfp8_quantized_layers(quant: Mapping) -> MXFP8QuantizedLayers:
     if modules is not None and ignored is not None:
         raise ValueError("mxfp8 config must not declare both modules_to_not_convert and ignored_layers")
     raw_excluded = modules if modules is not None else ignored
-    if raw_excluded is None:
-        raw_excluded = ()
-    elif not isinstance(raw_excluded, (list, tuple)):
-        raise ValueError("mxfp8 excluded modules must be a list or tuple of module names")
-    return MXFP8QuantizedLayers(raw_excluded)
+    return MXFP8QuantizedLayers(() if raw_excluded is None else raw_excluded)
 
 
 def quantized_layers(config):

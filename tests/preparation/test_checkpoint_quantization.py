@@ -322,7 +322,7 @@ def test_projection_group_format_allows_uniform_tensor_fp8_and_rejects_mixed():
 
 
 def _glm54_mxfp8_config(**overrides):
-    """Verbatim quantization_config structure from zai-org/GLM-5.4@e123c583."""
+    """Representative excerpt of quantization_config from zai-org/GLM-5.4@e123c583."""
     quant = {
         "activation_scheme": "dynamic",
         "fmt": "e4m3",
@@ -349,7 +349,7 @@ def _glm54_mxfp8_config(**overrides):
 
 
 def _minimax_m3_mxfp8_config(**overrides):
-    """Verbatim quantization_config structure from MiniMaxAI/MiniMax-M3-MXFP8."""
+    """Representative excerpt of quantization_config from MiniMaxAI/MiniMax-M3-MXFP8."""
     quant = {
         "quant_method": "mxfp8",
         "activation_scheme": "dynamic",
@@ -500,11 +500,10 @@ def test_mxfp8_quantized_layers_immutability_equality_and_direct_construction():
     with pytest.raises(AttributeError):
         a.extra = 1  # type: ignore[attr-defined]
 
-    # Bare strings/bytes are rejected directly instead of iterating characters.
-    with pytest.raises(ValueError, match="must be a list"):
-        MXFP8QuantizedLayers("lm_head")
-    with pytest.raises(ValueError, match="must be a list"):
-        MXFP8QuantizedLayers(b"lm_head")
+    # Non-list/tuple containers (strings, bytes, sets, non-iterables) are rejected directly.
+    for bad_container in ("lm_head", b"lm_head", 123, {"lm_head"}):
+        with pytest.raises(ValueError, match="must be a list or tuple"):
+            MXFP8QuantizedLayers(bad_container)
 
 
 @pytest.mark.parametrize(
