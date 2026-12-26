@@ -1154,6 +1154,74 @@ fn default_speech_max_tokens(
         .clamp(1, remaining) as u32
 }
 
+fn encode_speech_prompt_tokens(
+    tokenizer: &tokenizers::Tokenizer,
+    speech: Option<&SpeechCapabilities>,
+    instructions: Option<&str>,
+    ref_text: Option<&str>,
+    input: &str,
+    compute_spoken_count: bool,
+) -> Result<(Vec<u32>, usize)> {
+    let encode = |text: &str, add_special_tokens: bool| -> Result<Vec<u32>> {
+        tokenizer
+            .encode(text, add_special_tokens)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|e| Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}")))
+    };
+
+    if let Some(fmt) = speech.and_then(|s| s.prompt_format.as_ref()) {
+        let mut tokens = Vec::new();
+        if let Some(inst) = instructions {
+            tokens.extend_from_slice(&fmt.instructions_prefix_tokens);
+            tokens.extend(encode(inst, fmt.add_special_tokens)?);
+            tokens.extend_from_slice(&fmt.instructions_suffix_tokens);
+        }
+        if let Some(text) = ref_text {
+            tokens.extend_from_slice(&fmt.ref_text_prefix_tokens);
+            tokens.extend(encode(text, fmt.add_special_tokens)?);
+            tokens.extend_from_slice(&fmt.ref_text_suffix_tokens);
+        }
+        let spoken_text = if fmt.input_text_prefix.is_empty() {
+            std::borrow::Cow::Borrowed(input)
+        } else {
+            std::borrow::Cow::Owned(format!("{}{input}", fmt.input_text_prefix))
+        };
+        let input_ids = encode(&spoken_text, fmt.add_special_tokens)?;
+        if input_ids.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "input produced zero tokens",
+            ));
+        }
+        let spoken_input_tokens = input_ids.len();
+        tokens.extend_from_slice(&fmt.input_prefix_tokens);
+        tokens.extend(input_ids);
+        tokens.extend_from_slice(&fmt.input_suffix_tokens);
+        return Ok((tokens, spoken_input_tokens));
+    }
+
+    let conditioned = match (instructions, ref_text) {
+        (Some(inst), Some(text)) => Some(format!("{inst}\n{text}\n{input}")),
+        (Some(prefix), None) | (None, Some(prefix)) => Some(format!("{prefix}\n{input}")),
+        (None, None) => None,
+    };
+    let tokens = encode(conditioned.as_deref().unwrap_or(input), true)?;
+    if tokens.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "input produced zero tokens",
+        ));
+    }
+    let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
+    // Conditioning consumes context but is not spoken.
+    let spoken_input_tokens = if compute_spoken_count && per_input != 0 && conditioned.is_some() {
+        encode(input, true)?.len()
+    } else {
+        tokens.len()
+    };
+    Ok((tokens, spoken_input_tokens))
+}
+
 async fn handle_speech(
     state: Arc<HttpState>,
     model_catalog: &super::models::ModelCatalog,
@@ -1351,25 +1419,14 @@ async fn handle_speech(
 
     let instructions = req.instructions.as_deref().filter(|s| !s.is_empty());
     let ref_text = resolved_ref_text.as_deref().filter(|s| !s.is_empty());
-    let conditioned = match (instructions, ref_text) {
-        (Some(inst), Some(text)) => Some(format!("{inst}\n{text}\n{}", req.input)),
-        (Some(prefix), None) | (None, Some(prefix)) => Some(format!("{prefix}\n{}", req.input)),
-        (None, None) => None,
-    };
-    let encode = |text: &str| {
-        state.frontend.tokenizer().encode(text, true).map_err(|e| {
-            Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}"))
-        })
-    };
-    let tokens = encode(conditioned.as_deref().unwrap_or(&req.input))?
-        .get_ids()
-        .to_vec();
-    if tokens.is_empty() {
-        return Err(Error::admission(
-            AdmissionError::Invalid,
-            "input produced zero tokens",
-        ));
-    }
+    let (tokens, input_tokens) = encode_speech_prompt_tokens(
+        state.frontend.tokenizer(),
+        speech,
+        instructions,
+        ref_text,
+        &req.input,
+        req.max_tokens.is_none(),
+    )?;
 
     let max_new_tokens = match req.max_tokens {
         Some(0) => {
@@ -1381,12 +1438,6 @@ async fn handle_speech(
         Some(limit) => limit,
         None => {
             let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
-            // Conditioning consumes context but is not spoken.
-            let input_tokens = if per_input != 0 && conditioned.is_some() {
-                encode(&req.input)?.len()
-            } else {
-                tokens.len()
-            };
             default_speech_max_tokens(
                 runtime.config().limits.max_sequence_tokens,
                 tokens.len(),
@@ -1397,7 +1448,6 @@ async fn handle_speech(
         }
     };
 
-    drop(conditioned);
     drop(req.input);
     let prompt = Prompt {
         tokens,
@@ -1808,6 +1858,7 @@ mod tests {
             supports_instructions: false,
             default_max_tokens_per_input_token: 0,
             default_max_tokens_offset: 0,
+            prompt_format: None,
             supports_ref_text: false,
             voice_cloning: true,
             audio_input_sample_rate: 24_000,
@@ -3106,6 +3157,170 @@ mod tests {
         assert_eq!(default_speech_max_tokens(256, 20, 0, 10, 0), 1);
         assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX / 2 + 1, 2, 0), 4096);
         assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX, 1, 1), 4096);
+    }
+
+    #[test]
+    fn encode_speech_prompt_tokens_frames_segments_independently_and_preserves_legacy() {
+        use crate::model::contract::SpeechPromptFormatContract;
+
+        let vocab = [
+            ("<unk>".to_owned(), 0u32),
+            ("<pad>".to_owned(), 1),
+            (" ".to_owned(), 2),
+            ("\n".to_owned(), 3),
+            ("w".to_owned(), 4),
+            ("a".to_owned(), 5),
+            ("r".to_owned(), 6),
+            ("m".to_owned(), 7),
+            ("h".to_owned(), 8),
+            ("i".to_owned(), 9),
+            ("s".to_owned(), 10),
+            ("p".to_owned(), 11),
+            ("wh".to_owned(), 12),
+            ("a\n".to_owned(), 13),
+        ];
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![("a".into(), "\n".into())])
+            .unk_token("<unk>".into())
+            .build()
+            .unwrap();
+        let tokenizer = tokenizers::Tokenizer::new(bpe);
+
+        let structured = SpeechCapabilities {
+            languages: vec![],
+            default_language: String::new(),
+            supports_instructions: true,
+            default_max_tokens_per_input_token: 10,
+            default_max_tokens_offset: 32,
+            prompt_format: Some(SpeechPromptFormatContract {
+                add_special_tokens: false,
+                input_text_prefix: " ".into(),
+                instructions_prefix_tokens: vec![10],
+                instructions_suffix_tokens: vec![1],
+                ref_text_prefix_tokens: vec![11],
+                ref_text_suffix_tokens: vec![1],
+                input_prefix_tokens: vec![12],
+                input_suffix_tokens: vec![13],
+            }),
+            voice_cloning: false,
+            audio_input_sample_rate: 0,
+            audio_input_channels: 0,
+            audio_input_max_samples: 0,
+            supports_ref_text: true,
+        };
+        let inst_ids = tokenizer.encode("wa", false).unwrap().get_ids().to_vec();
+        let ref_ids = tokenizer.encode("sp", false).unwrap().get_ids().to_vec();
+        let inp_ids = tokenizer.encode(" hi", false).unwrap().get_ids().to_vec();
+        let (tokens, spoken_count) = encode_speech_prompt_tokens(
+            &tokenizer,
+            Some(&structured),
+            Some("wa"),
+            Some("sp"),
+            "hi",
+            true,
+        )
+        .unwrap();
+        let mut expected = vec![10];
+        expected.extend_from_slice(&inst_ids);
+        expected.push(1);
+        expected.push(11);
+        expected.extend_from_slice(&ref_ids);
+        expected.push(1);
+        expected.push(12);
+        expected.extend_from_slice(&inp_ids);
+        expected.push(13);
+        assert_eq!(tokens, expected);
+        assert_eq!(spoken_count, inp_ids.len());
+
+        let (bare_tokens, bare_count) = encode_speech_prompt_tokens(
+            &tokenizer,
+            Some(&structured),
+            None,
+            None,
+            "hi",
+            true,
+        )
+        .unwrap();
+        let mut expected_bare = vec![12];
+        expected_bare.extend_from_slice(&inp_ids);
+        expected_bare.push(13);
+        assert_eq!(bare_tokens, expected_bare);
+        assert_eq!(bare_count, inp_ids.len());
+
+        let legacy = SpeechCapabilities {
+            prompt_format: None,
+            ..structured
+        };
+        let (legacy_tokens, legacy_spoken) = encode_speech_prompt_tokens(
+            &tokenizer,
+            Some(&legacy),
+            Some("wa"),
+            None,
+            "hi",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_tokens,
+            tokenizer.encode("wa\nhi", true).unwrap().get_ids().to_vec()
+        );
+        assert_eq!(
+            legacy_spoken,
+            tokenizer.encode("hi", true).unwrap().get_ids().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_prompt_format_frames_http_tokens_and_bounds_spoken_output() {
+        use crate::model::contract::SpeechPromptFormatContract;
+
+        let wav = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
+        let (manifest, mut config) = audio_speech_manifest_and_config(true, vec![], true, true);
+        config.limits.max_sequence_tokens = 512;
+        let speech = config.contract.frontend.speech.as_mut().unwrap();
+        speech.default_max_tokens_per_input_token = 10;
+        speech.default_max_tokens_offset = 100;
+        speech.prompt_format = Some(SpeechPromptFormatContract {
+            add_special_tokens: false,
+            input_text_prefix: " ".into(),
+            instructions_prefix_tokens: vec![],
+            instructions_suffix_tokens: vec![1],
+            ref_text_prefix_tokens: vec![],
+            ref_text_suffix_tokens: vec![],
+            input_prefix_tokens: vec![],
+            input_suffix_tokens: vec![],
+        });
+        let srv = AudioTestServer::start_with_config(manifest, config, 64, 16 * 1024, 2).await;
+        srv.mock_cfg.lock().unwrap().decode_steps = 400;
+        let req = json!({
+            "input": "hi",
+            "instructions": "warm",
+            "ref_audio": wav,
+            "stream_format": "sse",
+            "response_format": "pcm",
+        });
+        let (status, _, body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &serde_json::to_vec(&req).unwrap(),
+        )
+        .await;
+        srv.shutdown();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let sse = String::from_utf8(decode_chunked_body(&body).unwrap()).unwrap();
+        let last = sse
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let done: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(done["type"], "speech.audio.done", "{done}");
+        // " hi" produces 3 ASCII tokens -> 3 * 10 + 100 = 130 output tokens;
+        // "warm" (4) + suffix [1] (1) + " hi" (3) = 8 prompt tokens (no newline injected).
+        assert_eq!(done["usage"]["input_tokens"], 8, "{done}");
+        assert_eq!(done["usage"]["output_tokens"], 130, "{done}");
     }
 
     #[tokio::test]

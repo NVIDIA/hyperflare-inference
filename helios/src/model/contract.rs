@@ -809,6 +809,35 @@ impl EnumValues {
     }
 }
 
+/// Structured per-segment tokenization and token framing for `/v1/audio/speech`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct SpeechPromptFormatContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub add_special_tokens: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub input_text_prefix: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub instructions_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub instructions_suffix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub ref_text_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub ref_text_suffix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub input_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub input_suffix_tokens: Vec<u32>,
+}
+
 /// Speech conditioning and default output limits for the spoken input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -830,6 +859,8 @@ pub struct SpeechFrontendContract {
     pub default_max_tokens_per_input_token: u32,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub default_max_tokens_offset: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub prompt_format: Option<SpeechPromptFormatContract>,
 }
 
 impl SpeechFrontendContract {
@@ -844,6 +875,51 @@ impl SpeechFrontendContract {
             && !seen_languages.contains(self.default_language.as_str())
         {
             return Err("speech frontend default_language must appear in languages".into());
+        }
+        if let Some(fmt) = &self.prompt_format {
+            if !self.supports_instructions
+                && (!fmt.instructions_prefix_tokens.is_empty()
+                    || !fmt.instructions_suffix_tokens.is_empty())
+            {
+                return Err(
+                    "speech prompt_format instructions tokens require supports_instructions=true"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_prompt_format(
+        &self,
+        input_vocabulary: usize,
+        supports_ref_text: bool,
+    ) -> Result<()> {
+        let Some(fmt) = &self.prompt_format else {
+            return Ok(());
+        };
+        if !supports_ref_text
+            && (!fmt.ref_text_prefix_tokens.is_empty() || !fmt.ref_text_suffix_tokens.is_empty())
+        {
+            return Err(
+                "speech prompt_format ref_text tokens require audio_input.supports_ref_text=true"
+                    .into(),
+            );
+        }
+        for (field, ids) in [
+            ("instructions_prefix_tokens", &fmt.instructions_prefix_tokens),
+            ("instructions_suffix_tokens", &fmt.instructions_suffix_tokens),
+            ("ref_text_prefix_tokens", &fmt.ref_text_prefix_tokens),
+            ("ref_text_suffix_tokens", &fmt.ref_text_suffix_tokens),
+            ("input_prefix_tokens", &fmt.input_prefix_tokens),
+            ("input_suffix_tokens", &fmt.input_suffix_tokens),
+        ] {
+            if let Some(&bad) = ids.iter().find(|&&id| (id as usize) >= input_vocabulary) {
+                return Err(format!(
+                    "speech prompt_format {field} token id {bad} is outside input_vocabulary {input_vocabulary}"
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -1138,6 +1214,12 @@ impl PreparedContract {
         let mut saw_audio_encode = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
         self.frontend.validate_for(!self.has_text_output())?;
+        if let Some(speech) = &self.frontend.speech {
+            speech.validate_prompt_format(
+                self.input_vocabulary,
+                self.audio_input.supports_ref_text,
+            )?;
+        }
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
         {

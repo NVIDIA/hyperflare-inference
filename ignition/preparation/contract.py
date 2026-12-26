@@ -460,20 +460,75 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
+def speech_prompt_format(
+    *,
+    add_special_tokens=False,
+    input_text_prefix="",
+    instructions_prefix_tokens=(),
+    instructions_suffix_tokens=(),
+    ref_text_prefix_tokens=(),
+    ref_text_suffix_tokens=(),
+    input_prefix_tokens=(),
+    input_suffix_tokens=(),
+):
+    """Declare structured per-segment tokenization and token framing for `/v1/audio/speech`."""
+    if not isinstance(add_special_tokens, bool):
+        raise ValueError("add_special_tokens must be a bool")
+    if not isinstance(input_text_prefix, str):
+        raise ValueError("input_text_prefix must be a str")
+    fields = {}
+    for label, values in (
+        ("instructions_prefix_tokens", instructions_prefix_tokens),
+        ("instructions_suffix_tokens", instructions_suffix_tokens),
+        ("ref_text_prefix_tokens", ref_text_prefix_tokens),
+        ("ref_text_suffix_tokens", ref_text_suffix_tokens),
+        ("input_prefix_tokens", input_prefix_tokens),
+        ("input_suffix_tokens", input_suffix_tokens),
+    ):
+        parsed = []
+        for tok in values:
+            if not _is_int(tok) or not 0 <= int(tok) < 1 << 32:
+                raise ValueError(f"{label} entries must be uint32 token IDs")
+            parsed.append(int(tok))
+        fields[label] = parsed
+    return dict(
+        add_special_tokens=add_special_tokens,
+        input_text_prefix=input_text_prefix,
+        **fields,
+    )
+
+
 def speech_frontend(*, languages=(), default_language="", supports_instructions=False,
-                    default_max_tokens_per_input_token=0, default_max_tokens_offset=0):
+                    default_max_tokens_per_input_token=0, default_max_tokens_offset=0,
+                    prompt_format=None):
     """Declare speech conditioning and an optional output limit based on spoken input length."""
     for label, value in (("default_max_tokens_per_input_token", default_max_tokens_per_input_token),
                          ("default_max_tokens_offset", default_max_tokens_offset)):
         if not _is_int(value) or not 0 <= int(value) < 1 << 32:
             raise ValueError(f"{label} must be a uint32")
-    return dict(
+    result = dict(
         languages=list(languages),
         default_language=default_language,
         supports_instructions=bool(supports_instructions),
         default_max_tokens_per_input_token=int(default_max_tokens_per_input_token),
         default_max_tokens_offset=int(default_max_tokens_offset),
     )
+    if prompt_format is not None:
+        if not isinstance(prompt_format, dict):
+            raise ValueError("prompt_format must be a dict built by speech_prompt_format")
+        try:
+            validated_format = speech_prompt_format(**prompt_format)
+        except TypeError as exc:
+            raise ValueError(f"invalid prompt_format keys: {exc}") from exc
+        if not result["supports_instructions"] and (
+            validated_format["instructions_prefix_tokens"]
+            or validated_format["instructions_suffix_tokens"]
+        ):
+            raise ValueError(
+                "speech prompt_format instructions tokens require supports_instructions=True"
+            )
+        result["prompt_format"] = validated_format
+    return result
 
 
 def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=0, supports_ref_text=False):
