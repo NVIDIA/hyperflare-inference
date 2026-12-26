@@ -17,12 +17,14 @@ def _compile_exclusions(patterns):
     for pattern in patterns:
         if not isinstance(pattern, str) or not pattern:
             raise ValueError(f"mxfp8 excluded module entry must be a nonempty string, got {pattern!r}")
+        if any(not part for part in pattern.split(".")):
+            raise ValueError(f"mxfp8 excluded module entry must not contain empty dot segments, got {pattern!r}")
         normalized.append(pattern)
         exact.add(pattern)
     return tuple(normalized), frozenset(exact)
 
 
-class MXFP8QuantizedLayers(Mapping):
+class MXFP8QuantizedLayers:
     """Immutable per-prefix quantization view for native Hugging Face MXFP8 checkpoints.
 
     Every non-excluded module prefix resolves to E4M3 weights with per-32 UE8M0
@@ -32,6 +34,7 @@ class MXFP8QuantizedLayers(Mapping):
     """
 
     __slots__ = ("_modules_to_not_convert", "_exact")
+    __iter__ = None
     weight_scale_name = "weight_scale_inv"
 
     def __init__(self, modules_to_not_convert=()):
@@ -63,14 +66,13 @@ class MXFP8QuantizedLayers(Mapping):
             raise KeyError(key)
         return {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
 
+    def get(self, key: object, default=None):
+        if not isinstance(key, str) or not key or self.is_excluded(key):
+            return default
+        return {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
+
     def __bool__(self) -> bool:
         return True
-
-    def __iter__(self):
-        raise TypeError("mxfp8 quantization resolves module prefixes dynamically and cannot be enumerated")
-
-    def __len__(self) -> int:
-        raise TypeError("mxfp8 quantization resolves module prefixes dynamically and has no fixed length")
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, MXFP8QuantizedLayers):
@@ -132,7 +134,7 @@ def quantized_layers(config):
     return layers
 
 
-def weight_scale_name(layers, prefix=None):
+def weight_scale_name(layers):
     """Return the checkpoint scale tensor suffix declared for ``layers``."""
     if isinstance(layers, MXFP8QuantizedLayers):
         return MXFP8QuantizedLayers.weight_scale_name

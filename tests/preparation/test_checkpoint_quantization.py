@@ -373,8 +373,7 @@ def test_quantized_layers_accepts_official_hf_mxfp8_checkpoints():
     assert isinstance(glm, MXFP8QuantizedLayers)
     assert bool(glm) is True
     assert weight_scale_name(glm) == "weight_scale_inv"
-    assert weight_scale_name(glm, "model.language_model.layers.0.self_attn.q_a_proj") == "weight_scale_inv"
-    assert weight_scale_name({"q": {"quant_algo": "MXFP8", "group_size": 32}}, "q") == "weight_scale"
+    assert weight_scale_name({"q": {"quant_algo": "MXFP8", "group_size": 32}}) == "weight_scale"
     assert weight_scale_name({}) == "weight_scale"
 
     glm_quantized = (
@@ -443,15 +442,29 @@ def test_quantized_layers_accepts_official_hf_mxfp8_checkpoints():
         assert prefix not in minimax
         assert minimax.get(prefix) is None
 
-    # Empty and non-string keys are never quantized; is_excluded handles them safely; enumeration fails closed.
+    # Empty and non-string keys are never quantized; is_excluded handles them safely;
+    # MXFP8QuantizedLayers does not advertise Mapping (no fixed length or enumeration).
+    from collections import ChainMap, UserDict
+    from collections.abc import Mapping
+
+    assert not isinstance(glm, Mapping)
     assert "" not in glm
     assert None not in glm
+    assert glm.get("") is None
+    assert glm.get(None, "fallback") == "fallback"
+    assert glm.get("model.language_model.layers.0.self_attn.q_a_proj") == {
+        "quant_algo": "MXFP8",
+        "group_size": 32,
+        "weight_block_size": [1, 32],
+    }
     assert glm.is_excluded("") is False
     assert glm.is_excluded(None) is False
-    with pytest.raises(TypeError, match="cannot be enumerated"):
-        dict(glm)
-    with pytest.raises(TypeError, match="no fixed length"):
-        len(glm)
+    assert (UserDict() == glm) is False
+    assert (ChainMap() == glm) is False
+    with pytest.raises(TypeError):
+        len(glm)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        iter(glm)  # type: ignore[arg-type]
 
     # Omitted or None exclusion list accepts every nonempty prefix.
     for omitted in ({}, {"modules_to_not_convert": None}, {"ignored_layers": None}):
@@ -511,6 +524,9 @@ def test_mxfp8_quantized_layers_immutability_equality_and_direct_construction():
         ({"modules_to_not_convert": "lm_head"}, "must be a list"),
         ({"modules_to_not_convert": [""]}, "nonempty string"),
         ({"modules_to_not_convert": [123]}, "nonempty string"),
+        ({"modules_to_not_convert": [".lm_head"]}, "empty dot segments"),
+        ({"modules_to_not_convert": ["model.visual."]}, "empty dot segments"),
+        ({"modules_to_not_convert": ["a..b"]}, "empty dot segments"),
         ({"ignored_layers": ["lm_head"]}, "both modules_to_not_convert and ignored_layers"),
     ],
 )
