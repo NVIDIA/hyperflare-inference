@@ -71,6 +71,19 @@ helios/licenses/PyTorch.txt and heliopause/licenses/PyTorch.txt in the source
 tree, and licenses/PyTorch.txt in the installed Flare package documentation.
 The original copyright notices are also retained in the adapted source file.
 
+Oniguruma
+---------
+helios/src/frontend/fast_bpe_unicode.rs embeds Unicode character-class range
+tables (CR_N, CR_L, CR_M, CR_P, CR_S, CR_Space) extracted from Oniguruma
+(as bundled in onig_sys 69.9.3) so native byte-level BPE pre-tokenization
+matches Oniguruma's property classification across all Unicode scalar values.
+
+Oniguruma's copyright notice and BSD-2-Clause license terms are reproduced in
+helios/licenses/Oniguruma.txt and heliopause/licenses/Oniguruma.txt in the
+source tree, and licenses/Oniguruma.txt in binary distributions. The original
+copyright notice and BSD-2-Clause terms are also retained in
+helios/src/frontend/fast_bpe_unicode.rs.
+
 DeepSeek
 --------
 Copyright (c) 2023 DeepSeek

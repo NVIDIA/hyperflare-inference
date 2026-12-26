@@ -43,6 +43,7 @@ RUN apt-get update \
 
 COPY --from=build /out/flare /usr/local/bin/flare
 COPY LICENSE NOTICE /usr/share/doc/flare/
+COPY helios/licenses/Oniguruma.txt /usr/share/doc/flare/licenses/Oniguruma.txt
 COPY helios/licenses/PyTorch.txt /usr/share/doc/flare/licenses/PyTorch.txt
 
 USER flare

@@ -189,10 +189,20 @@ an added-vocabulary-free tokenizer so user text cannot forge control tokens
 inside `RenderedPrompt::ordinary`.
 
 `Frontend::encode`, `decode`, and `incremental_decoder` wrap Hugging Face's
-Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). Verify CPU
-parity and template throughput (passing `--chat-template` with the annotated
-template under `FLARE_TEST_TEMPLATE_DIR` when the checkpoint snapshot's upstream
-template is unannotated) with:
+Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). When the
+loaded `tokenizer.json` and live `Tokenizer` structurally match a no-op
+normalizer, the 3-stage `Split(Isolated)` + `ByteLevel(add_prefix_space=false,
+use_regex=false)` pre-tokenizer sequence, an absent or
+`ByteLevel(trim_offsets=false)` post-processor, a plain `BPE` model (both
+`ignore_merges=false` and `ignore_merges=true`), and exact-match added tokens,
+encoding uses the native Rust byte-level BPE encoder in
+`helios/src/frontend/fast_bpe.rs` with Oniguruma 69.9.3 Unicode property tables
+in `helios/src/frontend/fast_bpe_unicode.rs` (license:
+[licenses/Oniguruma.txt](licenses/Oniguruma.txt)), falling back to `tokenizers`
+for all other tokenizer structures. Verify CPU parity and template/tokenizer
+throughput (passing `--chat-template` with the annotated template under
+`FLARE_TEST_TEMPLATE_DIR` when the checkpoint snapshot's upstream template is
+unannotated) with:
 
 ```sh
 cargo run --manifest-path helios/Cargo.toml --features frontend,test-tools --bin test_frontend -- \
@@ -200,6 +210,7 @@ cargo run --manifest-path helios/Cargo.toml --features frontend,test-tools --bin
   --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 cargo bench --manifest-path helios/Cargo.toml --features frontend --bench template -- \
   NAME=/absolute/path/to/chat_template.jinja
+cargo bench --manifest-path helios/Cargo.toml --features frontend --bench fast_bpe
 ```
 
 ## Embedding row cache

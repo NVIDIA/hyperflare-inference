@@ -8,6 +8,8 @@
 
 mod deepseek;
 mod boundaries;
+mod fast_bpe;
+mod fast_bpe_unicode;
 mod prefix;
 pub use prefix::RenderedPrefix;
 pub(crate) mod tml;
@@ -361,6 +363,8 @@ fn json_names(value: &Json, token: &str) -> bool {
 
 const PARALLEL_ENCODE_MIN_BYTES: usize = 32 * 1024;
 const PARALLEL_ENCODE_TARGET_CHUNK_BYTES: usize = 16 * 1024;
+const FAST_BPE_PARALLEL_MIN_BYTES: usize = 256 * 1024;
+const FAST_BPE_PARALLEL_TARGET_CHUNK_BYTES: usize = 128 * 1024;
 const PARALLEL_ENCODE_MIN_CHUNK_BYTES: usize = 4 * 1024;
 const PARALLEL_ENCODE_SEARCH_WINDOW_BYTES: usize = 8 * 1024;
 const PARALLEL_ENCODE_MAX_THREADS: usize = 16;
@@ -1044,13 +1048,257 @@ fn map_tokenizer_error(error: tokenizers::Error) -> Error {
     )))
 }
 
+/// Straddle-window verifier for [`fast_bpe::FastByteLevelBpe`] used only when no provably safe
+/// `\n` or `[A-Za-z] ` boundary exists inside the chunk search window.
+fn verify_split_boundary_fast_bpe(
+    fast: &fast_bpe::FastByteLevelBpe,
+    text: &str,
+    cut: usize,
+    prev_cut: usize,
+    allow_added: bool,
+    straddle_half: usize,
+) -> bool {
+    if allow_added && fast.added_has_ascii_whitespace() {
+        return false;
+    }
+    if cut <= prev_cut
+        || cut >= text.len()
+        || !text.is_char_boundary(cut)
+        || !text.is_char_boundary(prev_cut)
+    {
+        return false;
+    }
+    let mut left_ws_start = cut;
+    for ch in text[prev_cut..cut].chars().rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        left_ws_start -= ch.len_utf8();
+        if cut - left_ws_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return false;
+        }
+    }
+    if left_ws_start.saturating_sub(straddle_half) < prev_cut {
+        return false;
+    }
+    let mut right_ws_end = cut;
+    for ch in text[cut..].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        right_ws_end += ch.len_utf8();
+        if right_ws_end - cut > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return false;
+        }
+    }
+    let raw_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
+    let raw_end = ceil_char_boundary(
+        text,
+        right_ws_end.saturating_add(straddle_half).min(text.len()),
+    );
+    let Some((win_start, win_end)) =
+        expand_verify_window_edges(text, raw_start, raw_end, prev_cut, text.len())
+    else {
+        return false;
+    };
+    debug_assert!(win_start <= cut && cut <= win_end);
+    let (f_ids, f_offs) = fast.encode(&text[win_start..win_end], allow_added, true);
+    let (l_ids, l_offs) = fast.encode(&text[win_start..cut], allow_added, true);
+    let (r_ids, r_offs) = fast.encode(&text[cut..win_end], allow_added, true);
+    if l_ids.len() < 2 || r_ids.len() < 2 || l_ids.len() + r_ids.len() != f_ids.len() {
+        return false;
+    }
+    if !l_ids.iter().chain(r_ids.iter()).eq(f_ids.iter()) {
+        return false;
+    }
+    let rel_cut = cut - win_start;
+    l_offs
+        .iter()
+        .copied()
+        .chain(r_offs.iter().map(|&(s, e)| (rel_cut + s, rel_cut + e)))
+        .eq(f_offs.iter().copied())
+}
+
+/// Selects provably zero-straddle split ranges for [`fast_bpe::FastByteLevelBpe`] without running
+/// the 3x `tokenizers.encode` boundary verification pass per cut.
+fn find_parallel_chunks_fast_bpe(
+    fast: &fast_bpe::FastByteLevelBpe,
+    text: &str,
+    allow_added: bool,
+    max_threads: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    if text.len() < FAST_BPE_PARALLEL_MIN_BYTES {
+        return None;
+    }
+    let threads = max_threads
+        .min(PARALLEL_ENCODE_MAX_THREADS)
+        .min(text.len() / FAST_BPE_PARALLEL_TARGET_CHUNK_BYTES);
+    if threads < 2 {
+        return None;
+    }
+    let straddle_half = if allow_added {
+        fast.max_added_len()
+            .saturating_add(16)
+            .max(PARALLEL_ENCODE_MIN_STRADDLE_BYTES)
+    } else {
+        PARALLEL_ENCODE_MIN_STRADDLE_BYTES
+    };
+    let bytes = text.as_bytes();
+    let mut cuts = Vec::with_capacity(threads - 1);
+    let mut prev_cut = 0usize;
+    for i in 1..threads {
+        let target = (text.len() * i) / threads;
+        let lo = target.max(prev_cut + PARALLEL_ENCODE_MIN_CHUNK_BYTES);
+        let hi = (target + PARALLEL_ENCODE_SEARCH_WINDOW_BYTES)
+            .min(text.len().saturating_sub(PARALLEL_ENCODE_MIN_CHUNK_BYTES));
+        if lo >= hi {
+            continue;
+        }
+        // 1. Prefer provably safe cut right after `\n` followed by non-whitespace.
+        let mut chosen = None;
+        for pos in lo..hi {
+            if bytes[pos - 1] == b'\n' && fast.is_provably_safe_cut(text, pos, allow_added) {
+                chosen = Some(pos);
+                break;
+            }
+        }
+        // 2. Single-line fallback: provably safe cut between `[A-Za-z]` and `' '`.
+        if chosen.is_none() {
+            for pos in lo..hi {
+                if bytes[pos] == b' ' && fast.is_provably_safe_cut(text, pos, allow_added) {
+                    chosen = Some(pos);
+                    break;
+                }
+            }
+        }
+        // 3. Rare fallback (e.g. long CJK or hex spans): verify straddle window with fast encoder.
+        //    Disabled whenever enabled added tokens contain ASCII whitespace because a finite
+        //    local window cannot establish global alignment of periodic space-containing matches.
+        if chosen.is_none() && (!allow_added || !fast.added_has_ascii_whitespace()) {
+            let mut probes = 0usize;
+            for pos in lo..hi {
+                // `b' '` is single-byte ASCII, so `pos` is always a UTF-8 char boundary.
+                if bytes[pos] == b' '
+                    && !text[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace)
+                {
+                    if verify_split_boundary_fast_bpe(
+                        fast,
+                        text,
+                        pos,
+                        prev_cut,
+                        allow_added,
+                        straddle_half,
+                    ) {
+                        chosen = Some(pos);
+                        break;
+                    }
+                    probes += 1;
+                    if probes >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(cut) = chosen {
+            cuts.push(cut);
+            prev_cut = cut;
+        }
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0usize;
+    for cut in cuts {
+        ranges.push(start..cut);
+        start = cut;
+    }
+    ranges.push(start..text.len());
+    Some(ranges)
+}
+
+#[cfg(test)]
 fn encode_with_budget(
     tokenizer: &Tokenizer,
     text: &str,
     add_special_tokens: bool,
     budget: &EncodeThreadBudget,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    encode_with_budget_fast(tokenizer, None, text, add_special_tokens, true, budget)
+}
+
+fn encode_with_budget_fast(
+    tokenizer: &Tokenizer,
+    fast_bpe: Option<(&fast_bpe::FastByteLevelBpe, bool)>,
+    text: &str,
+    add_special_tokens: bool,
+    need_offsets: bool,
+    budget: &EncodeThreadBudget,
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let desired = text.len() / PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
+    // `FastByteLevelBpe` activates only when the post-processor is absent or
+    // `ByteLevel(trim_offsets = false)`, which adds zero tokens regardless of `add_special_tokens`.
+    if let Some((fast, allow_added)) = fast_bpe {
+        let fast_desired = text.len() / FAST_BPE_PARALLEL_TARGET_CHUNK_BYTES;
+        if text.len() < FAST_BPE_PARALLEL_MIN_BYTES || fast_desired < 2 || budget.max_threads() < 2
+        {
+            return Ok(fast.encode(text, allow_added, need_offsets));
+        }
+        let mut permit = budget.acquire(fast_desired);
+        let Some(ranges) = find_parallel_chunks_fast_bpe(fast, text, allow_added, permit.threads())
+        else {
+            permit.shrink_to(1);
+            return Ok(fast.encode(text, allow_added, need_offsets));
+        };
+        permit.shrink_to(ranges.len());
+        let encode_chunk = |range: std::ops::Range<usize>| -> (Vec<u32>, Vec<(usize, usize)>) {
+            let start = range.start;
+            let mut ids = Vec::new();
+            let mut offsets = Vec::new();
+            fast.encode_into(
+                &text[range],
+                start,
+                allow_added,
+                need_offsets,
+                &mut ids,
+                &mut offsets,
+            );
+            (ids, offsets)
+        };
+        let parts = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(ranges.len() - 1);
+            for range in ranges[1..].iter().cloned() {
+                handles.push(scope.spawn(move || {
+                    #[cfg(test)]
+                    let _helper = budget.enter_helper();
+                    encode_chunk(range)
+                }));
+            }
+            let mut results = Vec::with_capacity(ranges.len());
+            results.push(encode_chunk(ranges[0].clone()));
+            for handle in handles {
+                results.push(handle.join().unwrap());
+            }
+            results
+        });
+        let total: usize = parts.iter().map(|(ids, _)| ids.len()).sum();
+        let mut ids = Vec::with_capacity(total);
+        let mut offsets = if need_offsets {
+            Vec::with_capacity(total)
+        } else {
+            Vec::new()
+        };
+        for (part_ids, part_offsets) in parts {
+            ids.extend_from_slice(&part_ids);
+            if need_offsets {
+                offsets.extend_from_slice(&part_offsets);
+            }
+        }
+        return Ok((ids, offsets));
+    }
     if text.len() < PARALLEL_ENCODE_MIN_BYTES
         || desired < 2
         || budget.max_threads() < 2
@@ -1059,7 +1307,12 @@ fn encode_with_budget(
         let encoding = tokenizer
             .encode(text, add_special_tokens)
             .map_err(map_tokenizer_error)?;
-        return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
+        let offsets = if need_offsets {
+            encoding.get_offsets().to_vec()
+        } else {
+            Vec::new()
+        };
+        return Ok((encoding.get_ids().to_vec(), offsets));
     }
     let mut permit = budget.acquire(desired);
     let Some(ranges) =
@@ -1069,7 +1322,12 @@ fn encode_with_budget(
         let encoding = tokenizer
             .encode(text, add_special_tokens)
             .map_err(map_tokenizer_error)?;
-        return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
+        let offsets = if need_offsets {
+            encoding.get_offsets().to_vec()
+        } else {
+            Vec::new()
+        };
+        return Ok((encoding.get_ids().to_vec(), offsets));
     };
     permit.shrink_to(ranges.len());
     let encode_chunk = |range: std::ops::Range<usize>| -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
@@ -1078,11 +1336,15 @@ fn encode_with_budget(
             .encode(&text[range], false)
             .map_err(map_tokenizer_error)?;
         let ids = encoding.get_ids().to_vec();
-        let offsets = encoding
-            .get_offsets()
-            .iter()
-            .map(|&(a, b)| (start + a, start + b))
-            .collect();
+        let offsets = if need_offsets {
+            encoding
+                .get_offsets()
+                .iter()
+                .map(|&(a, b)| (start + a, start + b))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok((ids, offsets))
     };
     let parts = std::thread::scope(|scope| {
@@ -1109,10 +1371,16 @@ fn encode_with_budget(
         decoded.push((ids, offsets));
     }
     let mut ids = Vec::with_capacity(total);
-    let mut offsets = Vec::with_capacity(total);
+    let mut offsets = if need_offsets {
+        Vec::with_capacity(total)
+    } else {
+        Vec::new()
+    };
     for (part_ids, part_offsets) in decoded {
         ids.extend_from_slice(&part_ids);
-        offsets.extend_from_slice(&part_offsets);
+        if need_offsets {
+            offsets.extend_from_slice(&part_offsets);
+        }
     }
     Ok((ids, offsets))
 }
@@ -1132,6 +1400,9 @@ pub struct Frontend {
     straddle_half: usize,
     /// The tokenizer without its added vocabulary, for text that must not spell controls.
     ordinary_tokenizer: Tokenizer,
+    /// Native byte-level BPE fast encoder when the loaded `tokenizer.json` matches the verified
+    /// pre-tokenizer and BPE structure; `None` falls back to `tokenizers`.
+    fast_bpe: Option<fast_bpe::FastByteLevelBpe>,
     /// The added tokens that request text may not spell: the special tokens, the ones the chat
     /// template or the image settings name, and the ones the prepared syntax names (see
     /// `with_controls`). Other added tokens, such as `/nothink`, are lexical: request text that
@@ -1808,7 +2079,8 @@ impl Frontend {
         image_placeholder_token_id: Option<u32>,
         require_boundary_marks: bool,
     ) -> Result<Self> {
-        let mut tokenizer = Tokenizer::from_bytes(assets.tokenizer.read()?).map_err(|error| {
+        let tokenizer_bytes = assets.tokenizer.read()?;
+        let mut tokenizer = Tokenizer::from_bytes(&tokenizer_bytes).map_err(|error| {
             Error::frontend(FrontendError::Tokenizer(Failure::boxed(
                 format!("invalid tokenizer: {error}"),
                 error,
@@ -1822,6 +2094,8 @@ impl Frontend {
         })?;
         tokenizer.with_padding(None);
         boundaries::preserve_offsets(&mut tokenizer);
+        let fast_bpe =
+            fast_bpe::FastByteLevelBpe::try_from_json_bytes(&tokenizer_bytes, &tokenizer);
         if prompt_encoder != PromptEncoder::Jinja
             && image_placeholder_token_id.is_some_and(|id| tokenizer.id_to_token(id).is_none())
         {
@@ -1919,6 +2193,7 @@ impl Frontend {
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
+            fast_bpe,
             controls,
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
@@ -1936,12 +2211,28 @@ impl Frontend {
     }
 
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-        Ok(encode_with_budget(&self.tokenizer, text, add_special_tokens, &self.encode_threads)?.0)
+        Ok(encode_with_budget_fast(
+            &self.tokenizer,
+            self.fast_bpe.as_ref().map(|f| (f, true)),
+            text,
+            add_special_tokens,
+            false,
+            &self.encode_threads,
+        )?
+        .0)
     }
 
     /// Encodes `text` without the added vocabulary, so a spelled control stays ordinary text.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(encode_with_budget(&self.ordinary_tokenizer, text, false, &self.encode_threads)?.0)
+        Ok(encode_with_budget_fast(
+            &self.ordinary_tokenizer,
+            self.fast_bpe.as_ref().map(|f| (f, false)),
+            text,
+            false,
+            false,
+            &self.encode_threads,
+        )?
+        .0)
     }
 
     /// Encodes raw prompt text with `add_special_tokens = false` and no chat template rendering.
@@ -2332,8 +2623,14 @@ impl Frontend {
                 } else {
                     &self.ordinary_tokenizer
                 };
-                let (seg_ids, seg_offsets) =
-                    encode_with_budget(tokenizer, seg_text, false, &self.encode_threads)?;
+                let (seg_ids, seg_offsets) = encode_with_budget_fast(
+                    tokenizer,
+                    self.fast_bpe.as_ref().map(|f| (f, allow_special)),
+                    seg_text,
+                    false,
+                    true,
+                    &self.encode_threads,
+                )?;
                 let first = token_ids.len();
                 token_ids.reserve(seg_ids.len().saturating_add(64));
                 offsets.reserve(seg_offsets.len().saturating_add(64));
@@ -2444,8 +2741,14 @@ impl Frontend {
             }
             let suffix = &text[cut.byte_end..];
             let suffix_ordinary = prefix::shift_ordinary_suffix(ordinary, cut.byte_end);
-            let (seg_ids, seg_offsets) =
-                encode_with_budget(&self.tokenizer, suffix, false, &self.encode_threads)?;
+            let (seg_ids, seg_offsets) = encode_with_budget_fast(
+                &self.tokenizer,
+                self.fast_bpe.as_ref().map(|f| (f, true)),
+                suffix,
+                false,
+                true,
+                &self.encode_threads,
+            )?;
             let mut suffix_ids = Vec::with_capacity(seg_ids.len().saturating_add(64));
             let mut suffix_offsets = Vec::with_capacity(seg_offsets.len().saturating_add(64));
             let mut suffix_cuts = Vec::new();
@@ -2969,7 +3272,16 @@ impl Frontend {
                 &self.ordinary_tokenizer
             };
             if parallel_single {
-                encode_with_budget(tok, text, false, &self.encode_threads)
+                encode_with_budget_fast(
+                    tok,
+                    self.fast_bpe.as_ref().map(|f| (f, allow_special)),
+                    text,
+                    false,
+                    true,
+                    &self.encode_threads,
+                )
+            } else if let Some(fast) = self.fast_bpe.as_ref() {
+                Ok(fast.encode(text, allow_special, true))
             } else {
                 let enc = tok.encode(text, false).map_err(map_tokenizer_error)?;
                 Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
@@ -2977,7 +3289,18 @@ impl Frontend {
         };
         let total_bytes: usize = to_encode.iter().map(|&(_, _, len)| len).sum();
         let max_threads = self.encode_threads.max_threads();
-        let large_cut = (total_bytes / max_threads.max(1)).max(PARALLEL_ENCODE_MIN_BYTES);
+        let (min_parallel_bytes, target_chunk_bytes) = if self.fast_bpe.is_some() {
+            (
+                FAST_BPE_PARALLEL_MIN_BYTES,
+                FAST_BPE_PARALLEL_TARGET_CHUNK_BYTES,
+            )
+        } else {
+            (
+                PARALLEL_ENCODE_MIN_BYTES,
+                PARALLEL_ENCODE_TARGET_CHUNK_BYTES,
+            )
+        };
+        let large_cut = (total_bytes / max_threads.max(1)).max(min_parallel_bytes);
         let mut small = Vec::new();
         let mut small_bytes = 0usize;
         for (slot, span_idx, len) in to_encode {
@@ -2986,15 +3309,18 @@ impl Frontend {
             } else {
                 &self.ordinary_tokenizer
             };
-            if max_threads >= 2 && len > large_cut && tokenizer_is_parallel_eligible(tok, false) {
+            if max_threads >= 2
+                && len > large_cut
+                && tokenizer_is_parallel_eligible(tok, false)
+            {
                 unique[slot] = encode_one(span_idx, true)?;
             } else {
                 small_bytes += len;
                 small.push((slot, span_idx, len));
             }
         }
-        if small.len() >= 2 && small_bytes >= PARALLEL_ENCODE_MIN_BYTES && max_threads >= 2 {
-            let desired = (small_bytes / PARALLEL_ENCODE_TARGET_CHUNK_BYTES).clamp(2, small.len());
+        if small.len() >= 2 && small_bytes >= min_parallel_bytes && max_threads >= 2 {
+            let desired = (small_bytes / target_chunk_bytes).clamp(2, small.len());
             let mut permit = self.encode_threads.acquire(desired);
             let threads = permit.threads().min(small.len());
             if threads >= 2 {
@@ -3059,10 +3385,15 @@ impl Frontend {
         ids: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
-        let (part_ids, part_offsets) = encode_with_budget(
+        if range.is_empty() {
+            return Ok(());
+        }
+        let (part_ids, part_offsets) = encode_with_budget_fast(
             &self.ordinary_tokenizer,
+            self.fast_bpe.as_ref().map(|f| (f, false)),
             &text[range.clone()],
             false,
+            true,
             &self.encode_threads,
         )?;
         ids.extend_from_slice(&part_ids);
@@ -3271,6 +3602,7 @@ mod tests {
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            fast_bpe: None,
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
@@ -3382,6 +3714,7 @@ mod tests {
                 prompt_encoder: PromptEncoder::Jinja,
                 image_placeholder_token_id: None,
                 ordinary_tokenizer: ord,
+                fast_bpe: None,
                 controls: Default::default(),
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
@@ -3544,6 +3877,7 @@ mod tests {
                 prompt_encoder: PromptEncoder::Jinja,
                 image_placeholder_token_id: None,
                 ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                fast_bpe: None,
                 controls: Default::default(),
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
@@ -3784,6 +4118,7 @@ mod tests {
             generation_prompt_prefix_invariant: Default::default(),
             generation_prompt_prefix_invariant_overrides: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            fast_bpe: None,
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
@@ -5131,5 +5466,241 @@ mod tests {
         #[cfg(feature = "server")]
         assert!(empty_tail.pending_text().is_err());
         assert!(empty_tail.finish().is_err());
+    }
+
+    #[test]
+    fn frontend_load_activates_fast_bpe_by_structure_and_matches_reference() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-fast-bpe-frontend-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tpl = concat!(
+            "{% for m in messages %}<|user|>{{ m.role }}\n{{ m.content }}<|eot|>\n",
+            "{% mark %}{% endfor %}<|assistant|>\n"
+        );
+        let tpl_path = dir.join("chat.jinja");
+        std::fs::write(&tpl_path, tpl).unwrap();
+
+        let load_from_json = |name: &str, tok_bytes: &[u8]| -> Frontend {
+            let tok_path = dir.join(name);
+            std::fs::write(&tok_path, tok_bytes).unwrap();
+            let settings = FrontendSettings {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                tokenizer: TokenizerSettings::default(),
+                eos_token_ids: vec![],
+                template_encoding: TemplateEncoding::Text,
+                #[cfg(feature = "images")]
+                image: None,
+                #[cfg(feature = "images")]
+                video: None,
+            };
+            Frontend::load_with_settings(
+                FrontendAssets {
+                    tokenizer: Asset {
+                        path: tok_path,
+                        range: None,
+                        sha256: format!("{:x}", Sha256::digest(tok_bytes)),
+                    },
+                    tokens: TokenizerSettings::default(),
+                    chat_template: Some(Asset {
+                        path: tpl_path.clone(),
+                        range: None,
+                        sha256: format!("{:x}", Sha256::digest(tpl.as_bytes())),
+                    }),
+                },
+                Map::new(),
+                &settings,
+            )
+            .unwrap()
+            .with_max_encode_threads(4)
+        };
+
+        let unmerged: &[&[u8]] = &[b".:.:", b" belirtilen", "中文".as_bytes()];
+        for (ignore_merges, file_name) in [
+            (false, "tok_im_false.json"),
+            (true, "tok_im_true.json"),
+        ] {
+            let tok_bytes = fast_bpe::synthetic_tokenizer_json(ignore_merges, unmerged);
+            let fast_frontend = load_from_json(file_name, &tok_bytes);
+            assert!(
+                fast_frontend.fast_bpe.is_some(),
+                "matching byte-level BPE structure (ignore_merges={ignore_merges}) must activate FastByteLevelBpe"
+            );
+            let mut ref_frontend = load_from_json(file_name, &tok_bytes);
+            ref_frontend.fast_bpe = None;
+
+            // Exercise encode, encode_ordinary, and long-prompt render_chat with spelled controls.
+            let raw_text = "<|bos|>Hello don't .:.: belirtilen 中文 café 😀 123456\n".repeat(900);
+            assert_eq!(
+                fast_frontend.encode(&raw_text, false).unwrap(),
+                ref_frontend.encode(&raw_text, false).unwrap()
+            );
+            assert_eq!(
+                fast_frontend.encode(&raw_text, true).unwrap(),
+                ref_frontend.encode(&raw_text, true).unwrap()
+            );
+            assert_eq!(
+                fast_frontend.encode_ordinary(&raw_text).unwrap(),
+                ref_frontend.encode_ordinary(&raw_text).unwrap()
+            );
+
+            let messages = vec![
+                serde_json::json!({
+                    "role": "user",
+                    "content": format!("Check .:.: belirtilen 中文 literal <|eot|> control.\n{}", "don't stop 12345!\n".repeat(2200))
+                }),
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": "Verified café 😀."
+                }),
+            ];
+            let opts = Map::new();
+            let (fast_prompt, fast_prefix, _) = fast_frontend
+                .render_chat_with_prefix(&messages, &opts, None)
+                .unwrap();
+            let (ref_prompt, ref_prefix, _) = ref_frontend
+                .render_chat_with_prefix(&messages, &opts, None)
+                .unwrap();
+            assert_eq!(fast_prompt.text, ref_prompt.text);
+            assert_eq!(fast_prompt.token_ids, ref_prompt.token_ids);
+            assert_eq!(fast_prompt.message_boundaries, ref_prompt.message_boundaries);
+
+            // Second turn reusing rendered prefix.
+            let mut turn2 = messages.clone();
+            turn2.push(serde_json::json!({
+                "role": "user",
+                "content": "Follow-up we're checking .:.: 中文!"
+            }));
+            let (fast_p2, _, fast_reused) = fast_frontend
+                .render_chat_with_prefix(&turn2, &opts, fast_prefix.as_ref())
+                .unwrap();
+            let (ref_p2, _, ref_reused) = ref_frontend
+                .render_chat_with_prefix(&turn2, &opts, ref_prefix.as_ref())
+                .unwrap();
+            assert_eq!(fast_reused, ref_reused);
+            assert_eq!(fast_p2.token_ids, ref_p2.token_ids);
+            assert_eq!(fast_p2.message_boundaries, ref_p2.message_boundaries);
+        }
+
+        // Unsupported tokenizer structure (non-empty NFC normalizer) must cleanly fall back.
+        let mut unsupported_json: Json =
+            serde_json::from_slice(&fast_bpe::synthetic_tokenizer_json(false, &[])).unwrap();
+        unsupported_json["normalizer"] = serde_json::json!({"type": "NFC"});
+        let unsupported_bytes = serde_json::to_vec(&unsupported_json).unwrap();
+        let fallback_frontend = load_from_json("tok_unsupported.json", &unsupported_bytes);
+        assert!(
+            fallback_frontend.fast_bpe.is_none(),
+            "unsupported tokenizer structure must fall back to tokenizers"
+        );
+        let fallback_ids = fallback_frontend.encode("Hello café 123!", false).unwrap();
+        assert!(!fallback_ids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontend_encode_spans_aligns_fast_bpe_parallel_thresholds() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-fast-bpe-spans-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tok_bytes = fast_bpe::synthetic_tokenizer_json(false, &[]);
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}";
+        let tpl_path = dir.join("chat.jinja");
+        std::fs::write(&tpl_path, tpl).unwrap();
+        let load = || {
+            let settings = FrontendSettings {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                tokenizer: TokenizerSettings::default(),
+                eos_token_ids: vec![],
+                template_encoding: TemplateEncoding::Text,
+                #[cfg(feature = "images")]
+                image: None,
+                #[cfg(feature = "images")]
+                video: None,
+            };
+            Frontend::load_with_settings(
+                FrontendAssets {
+                    tokenizer: Asset {
+                        path: tok_path.clone(),
+                        range: None,
+                        sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                    },
+                    tokens: TokenizerSettings::default(),
+                    chat_template: Some(Asset {
+                        path: tpl_path.clone(),
+                        range: None,
+                        sha256: format!("{:x}", Sha256::digest(tpl.as_bytes())),
+                    }),
+                },
+                Map::new(),
+                &settings,
+            )
+            .unwrap()
+            .with_max_encode_threads(16)
+        };
+
+        // 1. Small spans totaling < 256 KiB (4 × ~32 KiB = ~128 KiB) must NOT spawn helper
+        //    threads under `fast_bpe` (avoiding ephemeral 64 KiB ThreadPieceCache churn), while
+        //    matching reference tokenizers bit-for-bit.
+        let fast_small = load();
+        assert!(fast_small.fast_bpe.is_some());
+        let mut ref_small = load();
+        ref_small.fast_bpe = None;
+        let small_bodies: Vec<String> = (0..4)
+            .map(|i| format!("span_{i} don't stop 12345 中文 café 😀\n").repeat(800))
+            .collect();
+        let small_total: usize = small_bodies.iter().map(String::len).sum();
+        assert!(small_total >= PARALLEL_ENCODE_MIN_BYTES && small_total < FAST_BPE_PARALLEL_MIN_BYTES);
+        let small_spans: Vec<(&str, bool)> = small_bodies.iter().map(|s| (s.as_str(), false)).collect();
+        let got_small = fast_small.encode_spans(&small_spans).unwrap();
+        let exp_small = ref_small.encode_spans(&small_spans).unwrap();
+        assert_eq!(
+            fast_small.encode_threads.peak_helpers(),
+            0,
+            "fast_bpe encode_spans below 256 KiB total must stay single-threaded"
+        );
+        for idx in 0..small_spans.len() {
+            assert_eq!(got_small.get(idx), exp_small.get(idx));
+        }
+
+        // 2. Medium spans in (64 KiB, 256 KiB) totaling >= 256 KiB (8 × ~128 KiB = ~1 MiB) must
+        //    stay in the parallel LPT `small` pool under `fast_bpe` (not serialized into
+        //    `encode_one(true)` where intra-span chunking requires >= 256 KiB) and engage helper
+        //    threads while matching reference IDs and offsets bit-for-bit.
+        let fast_med = load();
+        assert!(fast_med.fast_bpe.is_some());
+        let mut ref_med = load();
+        ref_med.fast_bpe = None;
+        let med_bodies: Vec<String> = (0..8)
+            .map(|i| format!("medium_span_{i} don't stop 12345 中文 café 😀\n").repeat(2800))
+            .collect();
+        for body in &med_bodies {
+            assert!(
+                body.len() > 64 * 1024 && body.len() < FAST_BPE_PARALLEL_MIN_BYTES,
+                "each medium span must sit in (64 KiB, 256 KiB), got {}",
+                body.len()
+            );
+        }
+        let med_spans: Vec<(&str, bool)> = med_bodies.iter().map(|s| (s.as_str(), false)).collect();
+        let got_med = fast_med.encode_spans(&med_spans).unwrap();
+        let exp_med = ref_med.encode_spans(&med_spans).unwrap();
+        assert!(
+            fast_med.encode_threads.peak_helpers() >= 1,
+            "fast_bpe encode_spans with 8 × ~128 KiB spans must execute in parallel across helper threads"
+        );
+        for idx in 0..med_spans.len() {
+            assert_eq!(got_med.get(idx), exp_med.get(idx));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
