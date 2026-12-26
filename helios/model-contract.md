@@ -203,12 +203,22 @@ per step (`0..=S`) into `CompletionRecord` word 7 (`reserved`). Helios validates
 directly to `/v1/audio/speech` (`wav`, `pcm`, and RFC 9639 verbatim `flac` in
 one-shot, chunked binary, or SSE mode).
 `FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
-`default_language`, and `supports_instructions`; autoregressive graphs may bind
-`LANGUAGE_INDEX` (`49`). When a speech request omits `max_tokens`, the default
+`default_language`, `supports_instructions`, and optional `prompt_format`
+(`SpeechPromptFormat`); autoregressive graphs may bind `LANGUAGE_INDEX` (`49`).
+When `prompt_format` is absent, `/v1/audio/speech` joins optional `instructions`,
+`ref_text`, and `input` with newlines and encodes the combined string with
+`add_special_tokens = true`. When `prompt_format` is present, Helios encodes
+each segment independently with `add_special_tokens = prompt_format.add_special_tokens`,
+prepends `input_text_prefix` to `input` before encoding, and frames each present
+segment with its declared prefix/suffix token IDs (`instructions_prefix_tokens`,
+`instructions_suffix_tokens`, `ref_text_prefix_tokens`, `ref_text_suffix_tokens`,
+`input_prefix_tokens`, `input_suffix_tokens`), eliminating cross-segment BPE
+merges and newline delimiters. When a speech request omits `max_tokens`, the default
 is the remaining context after the full prompt, clamped to 1 through 4096.
 If either `default_max_tokens_per_input_token` or `default_max_tokens_offset`
-is nonzero, the default is also capped at the token count of `input` alone
-multiplied by the first value plus the second, with a minimum of one token.
+is nonzero, the default is also capped at the token count of the spoken input
+segment (including any `input_text_prefix`) multiplied by the first value plus
+the second, with a minimum of one token.
 Instructions and reference transcripts consume context but do not increase
 this cap. Both fields default to zero. An explicit positive `max_tokens`
 replaces the default and remains subject to normal context validation.

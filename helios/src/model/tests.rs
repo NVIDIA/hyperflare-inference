@@ -4076,3 +4076,84 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
         );
     }
 }
+
+#[test]
+fn speech_prompt_format_validation_enforces_vocab_and_capability_bounds() {
+    use super::contract::{SpeechFrontendContract, SpeechPromptFormatContract};
+
+    let mut speech = SpeechFrontendContract {
+        languages: vec!["en".into()],
+        default_language: "en".into(),
+        supports_instructions: false,
+        prompt_format: Some(SpeechPromptFormatContract {
+            instructions_suffix_tokens: vec![1],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        speech.validate().is_err(),
+        "instructions tokens must require supports_instructions=true"
+    );
+
+    speech.supports_instructions = true;
+    speech.validate().unwrap();
+    speech.validate_prompt_format(16, false).unwrap();
+
+    speech.prompt_format.as_mut().unwrap().ref_text_prefix_tokens = vec![2];
+    assert!(
+        speech.validate_prompt_format(16, false).is_err(),
+        "ref_text tokens must require supports_ref_text=true"
+    );
+    speech.validate_prompt_format(16, true).unwrap();
+
+    speech.prompt_format.as_mut().unwrap().input_suffix_tokens = vec![16];
+    assert!(
+        speech.validate_prompt_format(16, true).is_err(),
+        "token IDs >= input_vocabulary must be rejected"
+    );
+
+    // End-to-end PreparedContract::validate wiring against input_vocabulary and supports_ref_text.
+    let mut cfg = config();
+    let manifest = manifest(&cfg);
+    let vocab = cfg.contract.input_vocabulary as u32;
+    cfg.contract.frontend.speech = Some(SpeechFrontendContract {
+        languages: vec!["en".into()],
+        default_language: "en".into(),
+        supports_instructions: true,
+        prompt_format: Some(SpeechPromptFormatContract {
+            input_prefix_tokens: vec![vocab - 1],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    cfg.contract.validate(&manifest).unwrap();
+
+    cfg.contract
+        .frontend
+        .speech
+        .as_mut()
+        .unwrap()
+        .prompt_format
+        .as_mut()
+        .unwrap()
+        .input_prefix_tokens = vec![vocab];
+    assert!(
+        cfg.contract.validate(&manifest).is_err(),
+        "PreparedContract::validate must reject prompt_format token IDs >= input_vocabulary"
+    );
+
+    cfg.contract
+        .frontend
+        .speech
+        .as_mut()
+        .unwrap()
+        .prompt_format = Some(SpeechPromptFormatContract {
+        ref_text_prefix_tokens: vec![1],
+        ..Default::default()
+    });
+    assert!(
+        cfg.contract.validate(&manifest).is_err(),
+        "PreparedContract::validate must reject ref_text framing tokens without supports_ref_text"
+    );
+}

@@ -35,3 +35,53 @@ def test_speech_output_limit_round_trip(rate, offset):
 def test_speech_output_limit_requires_uint32(field, value):
     with pytest.raises(ValueError, match=field):
         c.speech_frontend(**{field: value})
+
+
+def test_speech_prompt_format_round_trip():
+    fmt = c.speech_prompt_format(
+        add_special_tokens=False,
+        input_text_prefix=" ",
+        instructions_prefix_tokens=(2,),
+        instructions_suffix_tokens=(1,),
+        ref_text_prefix_tokens=(3,),
+        ref_text_suffix_tokens=(4,),
+        input_prefix_tokens=(5,),
+        input_suffix_tokens=(6,),
+    )
+    frontend = c.frontend(
+        tools=None,
+        assistant_marker="",
+        message_end_markers=(),
+        prefix_boundary=None,
+        speech=c.speech_frontend(supports_instructions=True, prompt_format=fmt),
+    )
+    message = json_format.ParseDict(frontend, pb.FrontendContract())
+    decoded = pb.FrontendContract.FromString(message.SerializeToString()).speech.prompt_format
+    assert decoded.add_special_tokens is False
+    assert decoded.input_text_prefix == " "
+    assert list(decoded.instructions_prefix_tokens) == [2]
+    assert list(decoded.instructions_suffix_tokens) == [1]
+    assert list(decoded.ref_text_prefix_tokens) == [3]
+    assert list(decoded.ref_text_suffix_tokens) == [4]
+    assert list(decoded.input_prefix_tokens) == [5]
+    assert list(decoded.input_suffix_tokens) == [6]
+
+
+def test_speech_prompt_format_validation():
+    with pytest.raises(ValueError, match="add_special_tokens"):
+        c.speech_prompt_format(add_special_tokens=1)
+    with pytest.raises(ValueError, match="input_text_prefix"):
+        c.speech_prompt_format(input_text_prefix=123)
+    with pytest.raises(ValueError, match="instructions_suffix_tokens"):
+        c.speech_prompt_format(instructions_suffix_tokens=(-1,))
+    with pytest.raises(ValueError, match="input_prefix_tokens"):
+        c.speech_prompt_format(input_prefix_tokens=(2**32,))
+    with pytest.raises(ValueError, match="prompt_format"):
+        c.speech_frontend(prompt_format="invalid")
+    with pytest.raises(ValueError, match="invalid prompt_format keys"):
+        c.speech_frontend(prompt_format={"unknown_key": []})
+    with pytest.raises(ValueError, match="supports_instructions"):
+        c.speech_frontend(
+            supports_instructions=False,
+            prompt_format=c.speech_prompt_format(instructions_suffix_tokens=(1,)),
+        )

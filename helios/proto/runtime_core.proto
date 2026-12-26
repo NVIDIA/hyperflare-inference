@@ -624,6 +624,24 @@ message EnumValues {
   repeated string values = 1;
   string default_value = 2;
 }
+message SpeechPromptFormat {
+  // Whether each text segment is encoded with tokenizer add_special_tokens.
+  bool add_special_tokens = 1;
+  // Optional prefix string prepended to spoken input before tokenizing (for example, " " for SuperBPE).
+  string input_text_prefix = 2;
+  // Token IDs emitted before instructions when instructions is nonempty.
+  repeated uint32 instructions_prefix_tokens = 3;
+  // Token IDs emitted after instructions when instructions is nonempty.
+  repeated uint32 instructions_suffix_tokens = 4;
+  // Token IDs emitted before ref_text when ref_text is nonempty.
+  repeated uint32 ref_text_prefix_tokens = 5;
+  // Token IDs emitted after ref_text when ref_text is nonempty.
+  repeated uint32 ref_text_suffix_tokens = 6;
+  // Token IDs emitted before spoken input.
+  repeated uint32 input_prefix_tokens = 7;
+  // Token IDs emitted after spoken input.
+  repeated uint32 input_suffix_tokens = 8;
+}
 message SpeechFrontend {
   repeated string languages = 1;
   string default_language = 2;
@@ -632,6 +650,9 @@ message SpeechFrontend {
   // Two zeroes leave only the context and 4096-token caps.
   uint32 default_max_tokens_per_input_token = 4;
   uint32 default_max_tokens_offset = 5;
+  // Optional structured per-segment tokenization and token framing for /v1/audio/speech.
+  // When absent, Helios preserves legacy newline-joined string tokenization.
+  SpeechPromptFormat prompt_format = 6;
 }
 message Cluster {
   uint32 world = 1;

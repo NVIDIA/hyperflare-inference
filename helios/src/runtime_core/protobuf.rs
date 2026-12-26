@@ -880,6 +880,61 @@ mod tests {
     }
 
     #[test]
+    fn speech_prompt_format_survives_core_loading_and_preserves_legacy_bytes() {
+        use crate::model::contract::{SpeechFrontendContract, SpeechPromptFormatContract};
+
+        let legacy_bytes = b"\x0a\x02en\x12\x02en\x18\x01";
+        let decoded_legacy = wire::SpeechFrontend::decode(&legacy_bytes[..]).unwrap();
+        assert!(decoded_legacy.prompt_format.is_none());
+
+        let fmt = wire::SpeechPromptFormat {
+            add_special_tokens: false,
+            input_text_prefix: " ".into(),
+            instructions_prefix_tokens: vec![2],
+            instructions_suffix_tokens: vec![1],
+            ref_text_prefix_tokens: vec![3],
+            ref_text_suffix_tokens: vec![4],
+            input_prefix_tokens: vec![5],
+            input_suffix_tokens: vec![6],
+        };
+        let contract = wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                frontend: Some(wire::FrontendContract {
+                    speech: Some(wire::SpeechFrontend {
+                        prompt_format: Some(fmt),
+                        ..decoded_legacy
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        let config = serving_contract(decoded, 1).unwrap();
+        let speech: SpeechFrontendContract = serde_json::from_value(
+            config["model_contract"]["frontend"]["speech"].clone(),
+        )
+        .unwrap();
+        speech.validate().unwrap();
+        speech.validate_prompt_format(16, true).unwrap();
+        assert_eq!(
+            speech.prompt_format,
+            Some(SpeechPromptFormatContract {
+                add_special_tokens: false,
+                input_text_prefix: " ".into(),
+                instructions_prefix_tokens: vec![2],
+                instructions_suffix_tokens: vec![1],
+                ref_text_prefix_tokens: vec![3],
+                ref_text_suffix_tokens: vec![4],
+                input_prefix_tokens: vec![5],
+                input_suffix_tokens: vec![6],
+            })
+        );
+    }
+
+    #[test]
     fn declared_reasoning_effort_survives_core_loading_and_absent_declarations_stay_legacy() {
         use crate::model::contract::{EnumValues, FrontendContract};
 
