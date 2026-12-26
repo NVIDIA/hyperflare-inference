@@ -1347,12 +1347,9 @@ impl TuiState {
                     self.worker_terminated_active_fork = false;
                 }
             }
-            AgentEvent::TurnCompleted {
-                continuation_id, ..
-            } => {
-                self.continuation_id = continuation_id;
-                self.finish_streaming_assistant();
-            }
+            // A model round can leave an ephemeral parent for workers. Only TurnFinished
+            // confirms which continuation survives the whole user turn.
+            AgentEvent::TurnCompleted { .. } => self.finish_streaming_assistant(),
             AgentEvent::LoopBroken {
                 reason,
                 kept_reasoning_chars,
