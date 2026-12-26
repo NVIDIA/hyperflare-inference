@@ -312,6 +312,27 @@ impl CompositeStore {
         Ok(())
     }
 
+    /// Whether any nearer offered ancestor's GPU-to-DRAM copy is still in flight
+    /// ahead of any ancestor `disk` already accepts children under.
+    fn has_inflight_ancestor(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        if self.outbound.len() <= self.parked.len() {
+            return false;
+        }
+        let page_tokens = self.disk.layout().page_tokens;
+        for key in checkpoint.offered() {
+            if checkpoint.tail_below(&key, page_tokens).is_none() {
+                continue;
+            }
+            if !self.dram_only.contains(&key) && self.disk.accepts_children(&key) {
+                return false;
+            }
+            if self.outbound.contains_key(&key) && !self.parked.contains_key(&key) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn covered_endpoint(&self, checkpoint: &PublishedCheckpoint) -> bool {
         !self.disk.is_failed(&checkpoint.key)
             && self
@@ -1717,6 +1738,10 @@ impl CompositeStore {
             self.parked.values().filter(|parked| parked.writing).count(),
             "DiskJob::Write count must match parked.writing count"
         );
+        assert!(
+            self.parked.keys().all(|key| self.outbound.contains_key(key)),
+            "every parked record must remain tracked in outbound"
+        );
     }
 
     fn clear_spill_stalls(&mut self) {
@@ -2350,6 +2375,14 @@ impl HostStore for CompositeStore {
                 return Ok(StoreOutcome::Retry(StoreReason::Inflight));
             }
         }
+        if !self.disk.index().contains(&key)
+            && !self.disk.has_pending_reclaim(key)
+            && !self.memory.index().contains(&key)
+            && self.has_inflight_ancestor(checkpoint)
+        {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+        }
         if let Some(outcome) = self.disk.store_status_with_row_excluding(
             checkpoint,
             !covered,
@@ -2515,6 +2548,7 @@ impl HostStore for CompositeStore {
             || self.disk.index().contains(&key)
             || self.disk.has_pending_reclaim(key)
             || self.memory.index().contains(&key)
+            || self.has_inflight_ancestor(checkpoint)
             || self.covered_endpoint(checkpoint)
         {
             return true;
@@ -12937,6 +12971,465 @@ mod tests {
         store.poll(&mut Vec::new()).unwrap();
         assert_eq!(store.disk.retry_after, None);
         poll_until(&mut store, &mut Vec::new(), |s| s.stats().disk_records >= 1);
+        store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn child_defers_inflight_while_parent_gpu_copy_is_outbound_and_links_delta_once_parked() {
+        let Some(directory) = test_directory("composite", "defer-inflight-parent") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-parent"
+            );
+            return;
+        };
+        let mut store = composite(&directory, 32, 8, 1 << 30);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+
+        let full = history(10 * PAGE_TOKENS);
+        let mut ids = Ids::new();
+        let root = checkpoint(
+            &mut ids,
+            &full,
+            4 * PAGE_TOKENS,
+            None,
+            pages(0..4),
+            4,
+            StateSlotId(1),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &full,
+            6 * PAGE_TOKENS,
+            Some(4 * PAGE_TOKENS),
+            pages(0..6),
+            2,
+            StateSlotId(2),
+        );
+
+        // Start root's GPU-to-DRAM copy without polling: root is outbound, not yet indexed on disk.
+        assert_eq!(store.store(&root).unwrap(), StoreOutcome::Queued);
+        assert!(store.outbound.contains_key(&root.key));
+        assert!(!store.parked.contains_key(&root.key));
+        assert!(!store.disk.index().contains(&root.key));
+
+        // While root is copying GPU-to-DRAM, child must defer with Inflight instead of copying
+        // a 6-page full-chain root.
+        assert_eq!(
+            store.store(&child).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert_eq!(store.outbound_records(), 1);
+        assert!(store.memory.index().node(&child.key).is_none());
+
+        // Once root lands in DRAM and parks (indexed on disk, not yet spilled to NVMe),
+        // progress advances and child queues immediately as a 2-page delta under root.
+        let progress_before = store.stats().progress;
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| {
+            s.parked.contains_key(&root.key) && s.disk.index().contains(&root.key)
+        });
+        assert!(store.stats().progress > progress_before);
+        assert_eq!(store.stats().disk_records, 0);
+
+        assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store.outbound[&child.key].parent, Some(root.key));
+        assert_eq!(store.outbound[&child.key].tail_pages, 2);
+
+        poll_until(&mut store, &mut events, |s| {
+            s.parked.contains_key(&child.key) && s.disk.index().contains(&child.key)
+        });
+        let child_node = store.disk.index().node(&child.key).unwrap();
+        assert_eq!(child_node.parent, Some(root.key));
+        assert_eq!(child_node.tail_pages, 2);
+
+        // Spill both records to disk and verify chain integrity and root-count stats.
+        store.drain_on_shutdown = Duration::from_secs(10);
+        store.drain_on_shutdown();
+        assert_eq!(store.stats().disk_records, 2);
+        assert_eq!(store.stats().root_records[0], [1, 0]);
+        let hit = store.lookup(&full, 0, u64::MAX).expect("delta chain hit");
+        assert_eq!(hit.chain.nodes, [root.key, child.key]);
+
+        store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn child_wakes_and_links_grandparent_when_inflight_parent_fails_or_settles_dram_only() {
+        use crate::copier::{Job, PageCopier, Reply};
+
+        struct FailNthOut {
+            inner: crate::testing::SimulatedGpu,
+            out_calls: usize,
+            fail_on: usize,
+            failed_replies: Vec<Reply>,
+        }
+
+        impl PageCopier for FailNthOut {
+            fn layout(&self) -> &Layout {
+                self.inner.layout()
+            }
+
+            fn submit(&mut self, job: Job) -> Result<()> {
+                if job.direction == crate::Direction::Out {
+                    self.out_calls += 1;
+                    if self.out_calls == self.fail_on {
+                        self.failed_replies.push(Reply {
+                            id: job.id,
+                            window: job.window,
+                            direction: job.direction,
+                            bytes: 0,
+                            elapsed: Duration::from_micros(1),
+                            active_elapsed: None,
+                            result: Err(invalid("injected copy engine fault")),
+                        });
+                        return Ok(());
+                    }
+                }
+                self.inner.submit(job)
+            }
+
+            fn poll(&mut self, out: &mut Vec<Reply>) {
+                out.append(&mut self.failed_replies);
+                self.inner.poll(out);
+            }
+
+            fn in_flight(&self) -> usize {
+                self.failed_replies.len() + self.inner.in_flight()
+            }
+
+            fn close(&mut self) -> Result<()> {
+                self.inner.close()
+            }
+        }
+
+        // Part A: when an in-flight GPU-to-DRAM parent copy fails, child wakes on progress
+        // and attaches to the nearest resident grandparent instead of dumping a root.
+        let Some(dir_a) = test_directory("composite", "defer-inflight-parent-fail") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-parent-fail"
+            );
+            return;
+        };
+        let mut store_a = composite(&dir_a, 32, 8, 1 << 30);
+        let (sim_a, _) = crate::testing::SimulatedGpu::new(&geometry()).unwrap();
+        let copier_a: crate::SharedCopier = Arc::new(std::sync::Mutex::new(FailNthOut {
+            inner: sim_a,
+            out_calls: 0,
+            fail_on: 2,
+            failed_replies: Vec::new(),
+        }));
+        store_a.memory =
+            MemoryStore::new_flat(IDENTITY, store_a.memory.pool().clone(), copier_a).unwrap();
+
+        let full = history(10 * PAGE_TOKENS);
+        let mut ids = Ids::new();
+        let gp = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        let parent = checkpoint(
+            &mut ids,
+            &full,
+            4 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..4),
+            2,
+            StateSlotId(2),
+        );
+        let mut child = checkpoint(
+            &mut ids,
+            &full,
+            6 * PAGE_TOKENS,
+            Some(4 * PAGE_TOKENS),
+            pages(0..6),
+            2,
+            StateSlotId(3),
+        );
+        child.ancestors = vec![parent.key, gp.key];
+
+        // Grandparent lands and parks on disk index.
+        let mut events = Vec::new();
+        assert_eq!(store_a.store(&gp).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store_a, &mut events, |s| {
+            s.parked.contains_key(&gp.key) && s.disk.index().contains(&gp.key)
+        });
+        events.clear();
+
+        // Parent enters GPU-to-DRAM outbound (will fail on poll). Child must wait for nearer parent.
+        assert_eq!(store_a.store(&parent).unwrap(), StoreOutcome::Queued);
+        assert_eq!(
+            store_a.store(&child).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+
+        let progress_before = store_a.stats().progress;
+        poll_until(&mut store_a, &mut events, |s| {
+            !s.outbound.contains_key(&parent.key)
+        });
+        assert!(store_a.stats().progress > progress_before);
+        assert!(!store_a.disk.index().contains(&parent.key));
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == parent.key
+        ));
+
+        // Child wakes and links under grandparent with 4 tail pages (not a 6-page root).
+        assert_eq!(store_a.store(&child).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store_a.outbound[&child.key].parent, Some(gp.key));
+        assert_eq!(store_a.outbound[&child.key].tail_pages, 4);
+        poll_until(&mut store_a, &mut events, |s| {
+            s.disk.index().contains(&child.key)
+        });
+        let child_node = store_a.disk.index().node(&child.key).unwrap();
+        assert_eq!(child_node.parent, Some(gp.key));
+        assert_eq!(child_node.tail_pages, 4);
+
+        store_a.close().unwrap();
+        drop(store_a);
+        let _ = fs::remove_dir_all(&dir_a);
+
+        // Part B: when an in-flight GPU-to-DRAM parent settles as unprofitable `dram_only`,
+        // child wakes on progress, skips `dram_only` parent, and links under grandparent.
+        let Some(dir_b) = test_directory("composite", "defer-inflight-parent-dram-only") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-parent-dram-only"
+            );
+            return;
+        };
+        let mut store_b = composite(&dir_b, 32, 8, 1 << 30);
+        let (copier_b, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store_b.memory =
+            MemoryStore::new_flat(IDENTITY, store_b.memory.pool().clone(), copier_b).unwrap();
+
+        let mut gp_b = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(11),
+        );
+        gp_b.prefill_saved_ns = 50_000_000;
+        let mut parent_b = checkpoint(
+            &mut ids,
+            &full,
+            4 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..4),
+            2,
+            StateSlotId(12),
+        );
+        parent_b.prefill_saved_ns = 1; // unprofitable -> settles into `dram_only`
+        let mut child_b = checkpoint(
+            &mut ids,
+            &full,
+            6 * PAGE_TOKENS,
+            Some(4 * PAGE_TOKENS),
+            pages(0..6),
+            2,
+            StateSlotId(13),
+        );
+        child_b.ancestors = vec![parent_b.key, gp_b.key];
+        child_b.prefill_saved_ns = 50_000_000;
+
+        let mut events_b = Vec::new();
+        assert_eq!(store_b.store(&gp_b).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store_b, &mut events_b, |s| {
+            s.parked.contains_key(&gp_b.key) && s.disk.index().contains(&gp_b.key)
+        });
+
+        assert_eq!(store_b.store(&parent_b).unwrap(), StoreOutcome::Queued);
+        assert_eq!(
+            store_b.store(&child_b).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+
+        let progress_before_b = store_b.stats().progress;
+        poll_until(&mut store_b, &mut events_b, |s| {
+            !s.outbound.contains_key(&parent_b.key) && s.dram_only.contains(&parent_b.key)
+        });
+        assert!(store_b.stats().progress > progress_before_b);
+
+        assert_eq!(store_b.store(&child_b).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store_b.outbound[&child_b.key].parent, Some(gp_b.key));
+        assert_eq!(store_b.outbound[&child_b.key].tail_pages, 4);
+
+        store_b.close().unwrap();
+        drop(store_b);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn covered_same_page_endpoint_defers_while_message_parent_is_outbound() {
+        let Some(directory) = test_directory("composite", "defer-inflight-covered-endpoint") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-covered-endpoint"
+            );
+            return;
+        };
+        let mut store = composite(&directory, 32, 8, 1 << 30);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+
+        let full = history(4 * PAGE_TOKENS);
+        let mut ids = Ids::new();
+        let mut msg_parent = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS + 1,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        msg_parent.capture_role = crate::CaptureRole::Message;
+        let mut ep_child = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS + 5,
+            Some(2 * PAGE_TOKENS + 1),
+            pages(0..2),
+            0,
+            StateSlotId(2),
+        );
+        ep_child.capture_role = crate::CaptureRole::Endpoint;
+
+        // While Message parent is copying GPU-to-DRAM, same-page Endpoint must defer rather
+        // than copying 2 pages + full row as an uncovered root.
+        assert_eq!(store.store(&msg_parent).unwrap(), StoreOutcome::Queued);
+        assert_eq!(
+            store.store(&ep_child).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| {
+            s.parked.contains_key(&msg_parent.key) && s.disk.index().contains(&msg_parent.key)
+        });
+
+        // Once Message parent lands, Endpoint links under it as a rowless 0-page covered record.
+        assert_eq!(store.store(&ep_child).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store.outbound[&ep_child.key].parent, Some(msg_parent.key));
+        assert_eq!(store.outbound[&ep_child.key].tail_pages, 0);
+        let mem_ep = store.memory.index().node(&ep_child.key).unwrap();
+        assert!(mem_ep.location.row.is_none());
+        assert_eq!(mem_ep.location.page_count(), 0);
+
+        store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn can_retry_slabs_opens_for_inflight_ancestor_under_slab_saturation() {
+        let Some(directory) = test_directory("composite", "can-retry-slabs-inflight-ancestor")
+        else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for can-retry-slabs-inflight-ancestor"
+            );
+            return;
+        };
+        let mut store = composite(&directory, MAX_SPILLS + 6, MAX_SPILLS + 5, 1 << 30);
+        let mut ids = Ids::new();
+        let mut roots = Vec::new();
+        // Park MAX_SPILLS + 4 single-page roots, leaving 2 pages + 1 row free above intake.
+        for salt in 1..=MAX_SPILLS as u32 + 4 {
+            roots.push(parked_root(&mut store, &mut ids, salt, PAGE_TOKENS));
+        }
+        let one_root_slots = store.memory.layout().record_slots(1, true);
+        store.spill_parked(roots.len() * one_root_slots);
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+
+        // Parent fits in the remaining 2-page + 1-row headroom; child (3 pages + 1 row)
+        // exceeds free slots while still covered by parked spillable slots.
+        let mut chain_history = PrefixHistory::new(IDENTITY);
+        let chain_tokens: Vec<u32> = (0..(3 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(200))
+            .collect();
+        chain_history.append(&chain_tokens, &[]).unwrap();
+        let parent = checkpoint(
+            &mut ids,
+            &chain_history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(200),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &chain_history,
+            3 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+            pages(0..3),
+            2,
+            StateSlotId(201),
+        );
+        let mut unrelated_history = PrefixHistory::new(IDENTITY);
+        let unrelated_tokens: Vec<u32> = (0..(3 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(202))
+            .collect();
+        unrelated_history.append(&unrelated_tokens, &[]).unwrap();
+        let unrelated = checkpoint(
+            &mut ids,
+            &unrelated_history,
+            3 * PAGE_TOKENS,
+            None,
+            pages(10..13),
+            3,
+            StateSlotId(202),
+        );
+
+        let child_slots = store.memory.layout().record_slots(3, true);
+        assert!(store.memory.fits(child_slots));
+        let short_before = store.memory.shortfall(child_slots);
+        assert!(short_before > 0);
+        assert!(store.has_spillable_slots(short_before));
+
+        // Without an in-flight ancestor, MAX_SPILLS saturation closes `can_retry_slabs`
+        // for both `child` and `unrelated`, and `store(&child)` defers with `Slabs`.
+        assert!(!store.can_retry_slabs(&child));
+        assert!(!store.can_retry_slabs(&unrelated));
+        assert_eq!(
+            store.store(&child).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+
+        // Queue `parent` into non-parked outbound GPU-to-DRAM copy. Pool remains saturated
+        // at MAX_SPILLS with `has_spillable_slots(short_after) == true`.
+        assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+        assert!(store.outbound.contains_key(&parent.key));
+        assert!(!store.parked.contains_key(&parent.key));
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+        let short_after = store.memory.shortfall(child_slots);
+        assert!(short_after > 0);
+        assert!(store.has_spillable_slots(short_after));
+
+        // Unrelated publication stays closed; `child` opens via `has_inflight_ancestor`
+        // and transitions cleanly from `Retry(Slabs)` to `Retry(Inflight)`.
+        assert!(!store.can_retry_slabs(&unrelated));
+        assert!(store.can_retry_slabs(&child));
+        assert_eq!(
+            store.store(&child).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+
         store.close().unwrap();
         drop(store);
         let _ = fs::remove_dir_all(&directory);
