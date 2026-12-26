@@ -154,12 +154,7 @@ fn parse_tool_candidate(
         .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
     let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
     let parameters = function.and_then(|function| function.get("parameters"));
-    let properties = parameters
-        .and_then(|parameters| parameters.get("properties"))
-        .and_then(Value::as_object);
-    let additional_properties = parameters
-        .and_then(|parameters| parameters.get("additionalProperties"))
-        .filter(|v| v.is_object() || v.as_bool() == Some(true));
+    let mut budget = crate::output::tagged::MAX_SCHEMA_WORK;
     let mut arguments = RawArguments::new();
     loop {
         rest = rest.trim_start();
@@ -177,11 +172,14 @@ fn parse_tool_candidate(
         if parameter.is_empty() || arguments.contains_key(parameter) {
             return Err("tool parameter names must be nonempty and unique".into());
         }
-        let schema = properties
-            .and_then(|properties| properties.get(parameter))
-            .or(additional_properties);
-        let Ok(container) = super::tagged::container_parameter(tail, schema.filter(|_| strict))
-        else {
+        let schema = parameters
+            .and_then(|p| super::tagged::lookup_property(p, parameters, parameter, &mut budget));
+        let Ok(container) = super::tagged::container_parameter(
+            tail,
+            schema.filter(|_| strict),
+            parameters,
+            &mut budget,
+        ) else {
             return Ok(Candidate::InJsonString);
         };
         if let Some((value, remaining)) = container
@@ -213,10 +211,15 @@ fn parse_tool_candidate(
         } else {
             value
         };
-        if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
+        if let Some(raw_json) =
+            strict_nonstring_raw(value, schema.filter(|_| strict), parameters, &mut budget)
+        {
             arguments.insert(parameter.into(), raw_json);
         } else {
-            arguments.insert_value(parameter.into(), &parameter_value(value, schema)?)?;
+            arguments.insert_value(
+                parameter.into(),
+                &parameter_value(value, schema, parameters, &mut budget)?,
+            )?;
         }
         rest = tail;
     }
@@ -246,23 +249,36 @@ fn parameter_end(text: &str) -> Option<&str> {
         .strip_prefix('>')
 }
 
-pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value {
+pub(super) fn scalar_parameter_value_with_mask(raw: &str, mask: u8) -> Value {
+    use super::tagged::TypeMask;
+
     let parsed = serde_json::from_str::<Value>(raw);
-    let mut kinds = Vec::new();
-    if parameter_types(schema, &mut kinds) {
+    if mask == TypeMask::ALL {
         return parsed.unwrap_or_else(|_| Value::String(raw.into()));
     }
     let mut value = None;
     for kind in [
-        "null", "integer", "number", "boolean", "object", "array", "string",
+        TypeMask::NULL,
+        TypeMask::INT,
+        TypeMask::NUM,
+        TypeMask::BOOL,
+        TypeMask::OBJ,
+        TypeMask::ARR,
+        TypeMask::STR,
     ] {
-        if !kinds.contains(&kind) {
+        if mask & kind == 0 {
             continue;
         }
         value = match kind {
-            "null" if raw.eq_ignore_ascii_case("null") => Some(Value::Null),
-            "integer" => integer_value(raw),
-            "number" => parsed
+            TypeMask::NULL if raw.eq_ignore_ascii_case("null") => Some(Value::Null),
+            TypeMask::INT => integer_value(raw).or_else(|| {
+                parsed
+                    .as_ref()
+                    .ok()
+                    .filter(|v| v.as_number().is_some_and(super::tagged::is_json_integer))
+                    .cloned()
+            }),
+            TypeMask::NUM => parsed
                 .as_ref()
                 .ok()
                 .filter(|value| value.is_number())
@@ -275,14 +291,14 @@ pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value
                         .and_then(serde_json::Number::from_f64)
                         .map(Value::Number)
                 }),
-            "boolean" => match raw.trim().to_ascii_lowercase().as_str() {
+            TypeMask::BOOL => match raw.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => Some(Value::Bool(true)),
                 "false" | "0" => Some(Value::Bool(false)),
                 _ => None,
             },
-            "object" => parsed.as_ref().ok().filter(|v| v.is_object()).cloned(),
-            "array" => parsed.as_ref().ok().filter(|v| v.is_array()).cloned(),
-            "string" => Some(Value::String(raw.into())),
+            TypeMask::OBJ => parsed.as_ref().ok().filter(|v| v.is_object()).cloned(),
+            TypeMask::ARR => parsed.as_ref().ok().filter(|v| v.is_array()).cloned(),
+            TypeMask::STR => Some(Value::String(raw.into())),
             _ => None,
         };
         if value.is_some() {
@@ -295,42 +311,153 @@ pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value
         .unwrap_or_else(|| Value::String(raw.into()))
 }
 
-pub(super) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
-    let mut value = scalar_parameter_value(raw, schema);
+pub(super) fn scalar_parameter_value(
+    raw: &str,
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
+) -> Value {
+    use super::tagged::{TypeMask, schema_type_mask};
+
+    let mask = if *budget == 0 {
+        TypeMask::ALL
+    } else {
+        schema.map_or(TypeMask::STR, |s| schema_type_mask(s, root, budget))
+    };
+    scalar_parameter_value_with_mask(raw, mask)
+}
+
+pub(super) fn parameter_value(
+    raw: &str,
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
+) -> Result<Value> {
+    let mut value = scalar_parameter_value(raw, schema, root, budget);
     if let Some(schema) = schema {
-        coerce_nested(&mut value, schema, 0);
+        coerce_nested(&mut value, schema, root, 0, budget);
     }
     Ok(value)
 }
 
-fn coerce_nested(value: &mut Value, schema: &Value, depth: usize) {
-    if depth >= 128 {
+fn unwrap_unique_union<'a>(
+    schema: &'a Value,
+    root: Option<&'a Value>,
+    bit: u8,
+    budget: &mut usize,
+) -> &'a Value {
+    unwrap_unique_union_inner(schema, root, bit, 0, budget).unwrap_or(schema)
+}
+
+fn unwrap_unique_union_inner<'a>(
+    schema: &'a Value,
+    root: Option<&'a Value>,
+    bit: u8,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<&'a Value> {
+    use super::tagged::{TypeMask, schema_type_mask};
+
+    if *budget == 0 || depth >= super::tagged::MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    *budget -= 1;
+    let has_direct = if bit == TypeMask::OBJ {
+        schema.get("properties").is_some() || schema.get("additionalProperties").is_some()
+    } else {
+        schema.get("items").is_some() || schema.get("prefixItems").is_some()
+    };
+    if has_direct {
+        return None;
+    }
+    let has_ref = schema.get("$ref").is_some();
+    let all_of = schema.get("allOf").and_then(Value::as_array);
+    let has_all_of = all_of.is_some();
+    if !has_ref && !has_all_of {
+        for key in ["anyOf", "oneOf"] {
+            let Some(branches) = schema
+                .get(key)
+                .and_then(Value::as_array)
+                .filter(|branches| !branches.is_empty())
+            else {
+                continue;
+            };
+            let mut matched = None;
+            let mut ambiguous = false;
+            for branch in branches {
+                if *budget == 0 {
+                    return None;
+                }
+                let branch_mask = schema_type_mask(branch, root, budget);
+                if *budget == 0 {
+                    return None;
+                }
+                if branch_mask & bit != 0 {
+                    if matched.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    matched = Some(branch);
+                }
+            }
+            if ambiguous {
+                return None;
+            }
+            if let Some(branch) = matched {
+                return Some(
+                    unwrap_unique_union_inner(branch, root, bit, depth + 1, budget)
+                        .unwrap_or(branch),
+                );
+            }
+        }
+    }
+    if !has_all_of && let Some(target) = super::tagged::ref_target(schema, root) {
+        return unwrap_unique_union_inner(target, root, bit, depth + 1, budget);
+    }
+    if !has_ref
+        && let Some(branches) = all_of
+        && branches.len() == 1
+    {
+        return unwrap_unique_union_inner(&branches[0], root, bit, depth + 1, budget);
+    }
+    None
+}
+
+fn coerce_nested(
+    value: &mut Value,
+    schema: &Value,
+    root: Option<&Value>,
+    depth: usize,
+    budget: &mut usize,
+) {
+    use super::tagged::{TypeMask, schema_type_mask};
+
+    if *budget == 0 || depth >= super::tagged::MAX_SCHEMA_DEPTH {
         return;
     }
     match value {
         Value::Object(fields) => {
-            let properties = schema.get("properties").and_then(Value::as_object);
-            let additional = schema
-                .get("additionalProperties")
-                .filter(|v| v.is_object() || v.as_bool() == Some(true));
+            let container = unwrap_unique_union(schema, root, TypeMask::OBJ, budget);
             for (key, child) in fields {
-                if let Some(property) = properties.and_then(|p| p.get(key)).or(additional) {
-                    coerce_nested(child, property, depth + 1);
+                if *budget == 0 {
+                    return;
+                }
+                if let Some(property) = super::tagged::lookup_property(container, root, key, budget)
+                {
+                    coerce_nested(child, property, root, depth + 1, budget);
                 }
             }
         }
         Value::Array(items) => {
-            let prefix = schema.get("prefixItems").and_then(Value::as_array);
-            let item_schema = schema
-                .get("items")
-                .filter(|v| v.is_object() || v.as_bool() == Some(true));
+            let container = unwrap_unique_union(schema, root, TypeMask::ARR, budget);
             for (index, child) in items.iter_mut().enumerate() {
-                if let Some(child_schema) = prefix
-                    .and_then(|p| p.get(index))
-                    .filter(|v| v.is_object() || v.as_bool() == Some(true))
-                    .or(item_schema)
+                if *budget == 0 {
+                    return;
+                }
+                if let Some(child_schema) =
+                    super::tagged::lookup_array_item(container, root, index, budget)
                 {
-                    coerce_nested(child, child_schema, depth + 1);
+                    coerce_nested(child, child_schema, root, depth + 1, budget);
                 }
             }
         }
@@ -338,12 +465,11 @@ fn coerce_nested(value: &mut Value, schema: &Value, depth: usize) {
             // Inside an already-parsed JSON container, keep quoted strings when
             // the subschema is unconstrained or allows strings; only coerce
             // strings for schemas that require a non-string JSON type.
-            let mut kinds = Vec::new();
-            let unconstrained = parameter_types(Some(schema), &mut kinds);
-            if !unconstrained && !kinds.contains(&"string") {
-                *value = scalar_parameter_value(text, Some(schema));
+            let mask = schema_type_mask(schema, root, budget);
+            if mask & TypeMask::STR == 0 {
+                *value = scalar_parameter_value_with_mask(text, mask);
                 if value.is_object() || value.is_array() {
-                    coerce_nested(value, schema, depth + 1);
+                    coerce_nested(value, schema, root, depth + 1, budget);
                 }
             }
         }
@@ -357,84 +483,6 @@ fn integer_value(raw: &str) -> Option<Value> {
         .ok()
         .map(Value::from)
         .or_else(|| raw.parse::<u64>().ok().map(Value::from))
-}
-
-fn json_type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-/// Collects the JSON types permitted by `schema` into `kinds`.
-///
-/// Returns `true` when `schema` is a present, unconstrained JSON Schema (such
-/// as `{}` or `true`) that accepts any JSON value. When `schema` is `None`
-/// (undeclared parameter or tool), pushes `"string"` and returns `false`.
-pub(super) fn parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) -> bool {
-    let Some(schema) = schema else {
-        kinds.push("string");
-        return false;
-    };
-    declared_schema_types(schema, kinds, 0)
-}
-
-fn declared_schema_types<'a>(
-    schema: &'a Value,
-    kinds: &mut Vec<&'a str>,
-    depth: usize,
-) -> bool {
-    if depth >= 128 {
-        return true;
-    }
-    if let Some(allowed) = schema.as_bool() {
-        return allowed;
-    }
-    if !schema.is_object() {
-        return false;
-    }
-    let start = kinds.len();
-    match schema.get("type") {
-        Some(Value::String(kind)) => kinds.push(kind),
-        Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
-        _ => {}
-    }
-    if let Some(constant) = schema.get("const") {
-        kinds.push(json_type_name(constant));
-    }
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        kinds.extend(values.iter().map(|value| json_type_name(value)));
-    }
-    if kinds.len() == start {
-        if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
-            kinds.push("object");
-        }
-        if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
-            kinds.push("array");
-        }
-    }
-    let explicit = kinds.len() > start;
-    let mut union_unconstrained = false;
-    for key in ["anyOf", "oneOf"] {
-        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-            for branch in branches {
-                if declared_schema_types(branch, kinds, depth + 1) {
-                    union_unconstrained = true;
-                }
-            }
-        }
-    }
-    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            let _ = declared_schema_types(branch, kinds, depth + 1);
-        }
-    }
-    (!explicit && union_unconstrained) || kinds.len() == start
 }
 
 #[cfg(test)]
@@ -641,8 +689,9 @@ mod tests {
                 json!([1, 2.5]),
             ),
         ] {
+            let mut budget = crate::output::tagged::MAX_SCHEMA_WORK;
             assert_eq!(
-                parameter_value(raw, Some(&schema)).unwrap(),
+                parameter_value(raw, Some(&schema), Some(&schema), &mut budget).unwrap(),
                 expected,
                 "{raw} / {schema}"
             );
@@ -1398,11 +1447,15 @@ mod tests {
         // Plain non-JSON text remains a string under unconstrained schemas,
         // undeclared parameters remain strings, and typeless container schemas
         // still coerce typed nested leaves.
+        let mut budget = crate::output::tagged::MAX_SCHEMA_WORK;
         assert_eq!(
-            parameter_value("plain text", Some(&json!({}))).unwrap(),
+            parameter_value("plain text", Some(&json!({})), None, &mut budget).unwrap(),
             json!("plain text")
         );
-        assert_eq!(parameter_value("42", None).unwrap(), json!("42"));
+        assert_eq!(
+            parameter_value("42", None, None, &mut budget).unwrap(),
+            json!("42")
+        );
         assert_eq!(
             parameter_value(
                 r#"{"items":["3","4"],"const_num":"5","nested":"[{\"n\":\"6\"}]"}"#,
@@ -1416,6 +1469,8 @@ mod tests {
                         }
                     }
                 })),
+                None,
+                &mut budget,
             )
             .unwrap(),
             json!({"items": [3, 4], "const_num": 5, "nested": [{"n": 6}]})
@@ -1575,5 +1630,456 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args["city"].as_str().unwrap(), repeated);
+    }
+
+    #[test]
+    fn local_schema_refs_guide_scalar_nested_and_strict_parameters() {
+        // Non-strict: $defs, definitions, RFC 6901 ~1/~0 escapes, chained $ref,
+        // nested $ref objects/arrays, Pydantic Optional[$ref] (anyOf + null),
+        // top-level $ref parameters, cyclic/dangling/external $ref fallbacks.
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "$defs": {
+                            "Zip": {"type": "string"},
+                            "Flag": {"type": "boolean"},
+                            "AliasZip": {"$ref": "#/$defs/Zip"},
+                            "a/b~c": {"type": "string"},
+                            "Item": {
+                                "type": "object",
+                                "properties": {
+                                    "count": {"type": "integer"},
+                                    "code": {"$ref": "#/$defs/Zip"}
+                                }
+                            },
+                            "Ids": {"type": "array", "items": {"type": "integer"}},
+                            "Loop": {"$ref": "#/$defs/Loop"}
+                        },
+                        "definitions": {
+                            "LegacyStr": {"type": "string"}
+                        },
+                        "type": "object",
+                        "properties": {
+                            "zip": {"$ref": "#/$defs/Zip"},
+                            "alias_zip": {"$ref": "#/$defs/AliasZip"},
+                            "escaped": {"$ref": "#/$defs/a~1b~0c"},
+                            "legacy": {"$ref": "#/definitions/LegacyStr"},
+                            "flag": {"$ref": "#/$defs/Flag"},
+                            "item": {"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}]},
+                            "ids": {"anyOf": [{"$ref": "#/$defs/Ids"}, {"type": "null"}]},
+                            "loop": {"$ref": "#/$defs/Loop"},
+                            "missing": {"$ref": "#/$defs/DoesNotExist"},
+                            "external": {"$ref": "https://example.invalid/schema.json"}
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "top_ref",
+                    "parameters": {
+                        "$defs": {
+                            "Args": {
+                                "type": "object",
+                                "properties": {
+                                    "zip": {"type": "string"},
+                                    "count": {"type": "integer"}
+                                }
+                            }
+                        },
+                        "$ref": "#/$defs/Args"
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "strict_ref",
+                    "strict": true,
+                    "parameters": {
+                        "$defs": {
+                            "BigInt": {"type": "integer"},
+                            "Payload": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["text"],
+                                "properties": {"text": {"type": "string"}}
+                            }
+                        },
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["big", "payload"],
+                        "properties": {
+                            "big": {"$ref": "#/$defs/BigInt"},
+                            "payload": {"anyOf": [{"$ref": "#/$defs/Payload"}, {"type": "null"}]}
+                        }
+                    }
+                }
+            }),
+        ];
+
+        let mut parser = Harness::new(
+            OutputConfig {
+                tools: tools.clone(),
+                ..config()
+            },
+            "chatml-refs".into(),
+        );
+        parser
+            .push(
+                "</think><tool_call><function=lookup>\
+<parameter=zip>12345</parameter>\
+<parameter=alias_zip>true</parameter>\
+<parameter=escaped>42</parameter>\
+<parameter=legacy>null</parameter>\
+<parameter=flag>True</parameter>\
+<parameter=item>{\"count\":\"7\",\"code\":\"009\"}</parameter>\
+<parameter=ids>[\"1\",\"2\"]</parameter>\
+<parameter=loop>99</parameter>\
+<parameter=missing>88</parameter>\
+<parameter=external>77</parameter>\
+</function></tool_call>",
+            )
+            .unwrap();
+        parser.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            parser.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "zip": "12345",
+                "alias_zip": "true",
+                "escaped": "42",
+                "legacy": "null",
+                "flag": true,
+                "item": {"count": 7, "code": "009"},
+                "ids": [1, 2],
+                "loop": 99,
+                "missing": 88,
+                "external": 77
+            })
+        );
+
+        let mut top = Harness::new(
+            OutputConfig {
+                tools: tools.clone(),
+                ..config()
+            },
+            "chatml-top-ref".into(),
+        );
+        top.push("</think><tool_call><function=top_ref><parameter=zip>00123</parameter><parameter=count>007</parameter></function></tool_call>")
+            .unwrap();
+        top.finish().unwrap();
+        let top_args: Value = serde_json::from_str(
+            top.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(top_args, json!({"zip": "00123", "count": 7}));
+
+        let mut strict = Harness::new(
+            OutputConfig { tools, ..config() },
+            "chatml-strict-ref".into(),
+        );
+        strict
+            .push(
+                "</think><tool_call><function=strict_ref>\
+<parameter=big>123456789012345678901234567890</parameter>\
+<parameter=payload>{\"text\":\"a</parameter>b</tool_call>c\"}</parameter>\
+</function></tool_call>",
+            )
+            .unwrap();
+        strict.finish().unwrap();
+        assert_eq!(
+            strict.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"big":123456789012345678901234567890,"payload":{"text":"a</parameter>b</tool_call>c"}}"#
+        );
+
+        // Edge cases: boolean `false` behind `$ref`, sibling `type` narrowing, recursive `"#"`
+        // self-reference, ambiguous object union (must not coerce), and exponential `$ref` DAG.
+        let mut defs = serde_json::Map::new();
+        defs.insert("Zip".into(), json!({"type": "string"}));
+        defs.insert("Never".into(), json!(false));
+        defs.insert("IntOrStr".into(), json!({"type": ["integer", "string"]}));
+        for i in 0..32 {
+            let next = format!("#/$defs/d{}", i + 1);
+            defs.insert(
+                format!("d{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        defs.insert("d32".into(), json!({"type": "string"}));
+        let edge_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "edge",
+                "parameters": {
+                    "$defs": defs,
+                    "type": "object",
+                    "properties": {
+                        "with_never": {"anyOf": [{"$ref": "#/$defs/Zip"}, {"$ref": "#/$defs/Never"}]},
+                        "narrowed": {"$ref": "#/$defs/IntOrStr", "type": "string"},
+                        "ambiguous": {
+                            "anyOf": [
+                                {"type": "object", "properties": {"x": {"type": "integer"}}},
+                                {"type": "object", "properties": {"x": {"type": "string"}}}
+                            ]
+                        },
+                        "node": {"$ref": "#"},
+                        "val": {"type": "integer"},
+                        "dag": {"$ref": "#/$defs/d0"}
+                    }
+                }
+            }
+        })];
+        let mut edge = Harness::new(
+            OutputConfig {
+                tools: edge_tools,
+                ..config()
+            },
+            "chatml-ref-edges".into(),
+        );
+        edge.push(
+            "</think><tool_call><function=edge>\
+<parameter=with_never>12345</parameter>\
+<parameter=narrowed>42</parameter>\
+<parameter=ambiguous>{\"x\":\"123\"}</parameter>\
+<parameter=node>{\"val\":\"7\",\"node\":{\"val\":\"8\"}}</parameter>\
+<parameter=dag>999</parameter>\
+</function></tool_call>",
+        )
+        .unwrap();
+        edge.finish().unwrap();
+        let edge_args: Value = serde_json::from_str(
+            edge.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            edge_args,
+            json!({
+                "with_never": "12345",
+                "narrowed": "42",
+                "ambiguous": {"x": "123"},
+                "node": {"val": 7, "node": {"val": 8}},
+                "dag": 999
+            })
+        );
+    }
+
+    #[test]
+    fn integral_float_literals_and_composite_unions_follow_schema_and_budget() {
+        // Integral float literals match integer schemas in enum/const and multi-type declarations.
+        let mut budget = crate::output::tagged::MAX_SCHEMA_WORK;
+        assert_eq!(
+            parameter_value("1.0", Some(&json!({"enum": [1.0, "a"]})), None, &mut budget).unwrap(),
+            json!(1.0)
+        );
+        assert_eq!(
+            parameter_value(
+                "1.0",
+                Some(&json!({"type": ["integer", "string"]})),
+                None,
+                &mut budget
+            )
+            .unwrap(),
+            json!(1.0)
+        );
+        assert_eq!(
+            parameter_value(
+                "1e3",
+                Some(&json!({"type": ["integer", "string"]})),
+                None,
+                &mut budget
+            )
+            .unwrap(),
+            json!(1e3)
+        );
+        assert_eq!(
+            parameter_value(
+                "1.5",
+                Some(&json!({"type": ["integer", "string"]})),
+                None,
+                &mut budget
+            )
+            .unwrap(),
+            json!("1.5")
+        );
+
+        // Composite `$ref` + `allOf`, `$ref` + `anyOf`, `allOf`-wrapped `Optional[$ref]`, and
+        // empty `anyOf` alongside `oneOf` preserve sibling schemas without dropping branches.
+        let composite_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "comp",
+                "parameters": {
+                    "$defs": {
+                        "Base": {
+                            "type": "object",
+                            "properties": {"base_n": {"type": "integer"}}
+                        },
+                        "Item": {
+                            "type": "object",
+                            "properties": {
+                                "count": {"type": "integer"},
+                                "code": {"type": "string"}
+                            }
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "ref_allof": {
+                            "$ref": "#/$defs/Base",
+                            "allOf": [{"properties": {"extra_n": {"type": "integer"}}}]
+                        },
+                        "ref_anyof": {
+                            "$ref": "#/$defs/Base",
+                            "anyOf": [
+                                {"type": "object", "properties": {"opt_n": {"type": "integer"}}},
+                                {"type": "null"}
+                            ]
+                        },
+                        "allof_opt": {
+                            "allOf": [{"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}]}]
+                        },
+                        "empty_anyof": {
+                            "anyOf": [],
+                            "oneOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}]
+                        }
+                    }
+                }
+            }
+        })];
+        let mut comp = Harness::new(
+            OutputConfig {
+                tools: composite_tools,
+                ..config()
+            },
+            "chatml-composite-unions".into(),
+        );
+        comp.push(
+            "</think><tool_call><function=comp>\
+<parameter=ref_allof>{\"base_n\":\"1\",\"extra_n\":\"2\"}</parameter>\
+<parameter=ref_anyof>{\"base_n\":\"3\"}</parameter>\
+<parameter=allof_opt>{\"count\":\"4\",\"code\":\"005\"}</parameter>\
+<parameter=empty_anyof>{\"count\":\"6\",\"code\":\"007\"}</parameter>\
+</function></tool_call>",
+        )
+        .unwrap();
+        comp.finish().unwrap();
+        let comp_args: Value = serde_json::from_str(
+            comp.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            comp_args,
+            json!({
+                "ref_allof": {"base_n": 1, "extra_n": 2},
+                "ref_anyof": {"base_n": 3},
+                "allof_opt": {"count": 4, "code": "005"},
+                "empty_anyof": {"count": 6, "code": "007"}
+            })
+        );
+
+        // Shared per-call budget bounds wide `anyOf` of 13-level diamond `$ref` branches and
+        // multi-element arrays referencing a 32-level diamond `$ref` DAG.
+        let mut defs = serde_json::Map::new();
+        for i in 0..13 {
+            let next = format!("#/$defs/w{}", i + 1);
+            defs.insert(
+                format!("w{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        defs.insert("w13".into(), json!({"type": "string"}));
+        for i in 0..32 {
+            let next = format!("#/$defs/d{}", i + 1);
+            defs.insert(
+                format!("d{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        defs.insert("d32".into(), json!({"type": "integer"}));
+        let wide_branches: Vec<Value> = (0..128).map(|_| json!({"$ref": "#/$defs/w0"})).collect();
+        let wide_schema = json!({"anyOf": wide_branches});
+        let wide_root = json!({"$defs": defs.clone(), "type": "object", "properties": {"wide": wide_schema.clone()}});
+        let mut union_budget = crate::output::tagged::MAX_SCHEMA_WORK;
+        assert_eq!(
+            unwrap_unique_union(
+                &wide_root["properties"]["wide"],
+                Some(&wide_root),
+                crate::output::tagged::TypeMask::OBJ,
+                &mut union_budget
+            ),
+            &wide_root["properties"]["wide"]
+        );
+        assert_eq!(union_budget, 0);
+
+        let dos_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "dos",
+                "parameters": {
+                    "$defs": defs,
+                    "type": "object",
+                    "properties": {
+                        "wide": wide_schema,
+                        "arr": {"type": "array", "items": {"$ref": "#/$defs/d0"}}
+                    }
+                }
+            }
+        })];
+        let mut dos_wide = Harness::new(
+            OutputConfig {
+                tools: dos_tools.clone(),
+                ..config()
+            },
+            "chatml-shared-budget-wide".into(),
+        );
+        dos_wide
+            .push("</think><tool_call><function=dos><parameter=wide>{\"a\":\"1\"}</parameter></function></tool_call>")
+            .unwrap();
+        dos_wide.finish().unwrap();
+        let wide_args: Value = serde_json::from_str(
+            dos_wide.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wide_args["wide"], json!({"a": "1"}));
+
+        let mut dos_arr = Harness::new(
+            OutputConfig {
+                tools: dos_tools,
+                ..config()
+            },
+            "chatml-shared-budget-arr".into(),
+        );
+        let many_items = format!("[{}]", vec!["\"1\""; 64].join(","));
+        dos_arr
+            .push(&format!(
+                "</think><tool_call><function=dos><parameter=arr>{many_items}</parameter></function></tool_call>"
+            ))
+            .unwrap();
+        dos_arr.finish().unwrap();
+        let arr_args: Value = serde_json::from_str(
+            dos_arr.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(arr_args["arr"].as_array().unwrap().len(), 64);
     }
 }

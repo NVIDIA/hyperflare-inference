@@ -58,74 +58,126 @@ fn element(text: &str, depth: usize) -> Option<(String, Element, &str)> {
     Some((name.to_owned(), value, rest))
 }
 
-fn container(schema: &Value) -> Option<(&str, &Value)> {
+fn container<'a>(
+    schema: &'a Value,
+    root: Option<&'a Value>,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<(&'static str, &'a Value, bool)> {
+    if *budget == 0 || depth >= super::tagged::MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    *budget -= 1;
     for kind in ["array", "object"] {
         if schema["type"].as_str() == Some(kind)
             || schema["type"]
                 .as_array()
                 .is_some_and(|types| types.iter().any(|v| v == kind))
         {
-            return Some((kind, schema));
+            return Some((kind, schema, false));
         }
     }
-    if schema.get("type").is_none() {
-        if schema.get("items").is_some() {
-            return Some(("array", schema));
+    if let Some(ty) = schema.get("type") {
+        if ty.is_string() || ty.is_array() {
+            return None;
+        }
+    } else {
+        if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
+            return Some(("array", schema, false));
         }
         if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
-            return Some(("object", schema));
+            return Some(("object", schema, false));
         }
+    }
+    if let Some(target) = super::tagged::ref_target(schema, root)
+        && let Some((kind, found, narrowed)) = container(target, root, depth + 1, budget)
+    {
+        let narrow_here = narrowed && schema.get("allOf").is_none();
+        return Some((kind, if narrow_here { found } else { schema }, narrow_here));
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(choices) = schema[key].as_array() {
             for choice in choices {
-                if let Some(found) = container(choice) {
-                    return Some(found);
+                if *budget == 0 {
+                    return None;
                 }
+                if let Some((kind, found, _)) = container(choice, root, depth + 1, budget) {
+                    return Some((kind, found, true));
+                }
+            }
+        }
+    }
+    if let Some(choices) = schema["allOf"].as_array() {
+        for choice in choices {
+            if *budget == 0 {
+                return None;
+            }
+            if let Some((kind, found, narrowed)) = container(choice, root, depth + 1, budget) {
+                let narrow_here = narrowed && choices.len() == 1 && schema.get("$ref").is_none();
+                return Some((kind, if narrow_here { found } else { schema }, narrow_here));
             }
         }
     }
     None
 }
 
-fn convert(value: Element, schema: Option<&Value>) -> Value {
+fn convert(
+    value: Element,
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
+) -> Value {
     let schema = schema.filter(|s| s.is_object() || s.as_bool() == Some(true));
-    let shape = schema.and_then(container);
+    let shape = schema.and_then(|s| container(s, root, 0, budget));
     match value {
         Element::Text(text) => {
-            let mut types = Vec::new();
-            let unconstrained = super::chatml::parameter_types(schema, &mut types);
-            if text.trim().is_empty() && !unconstrained && !types.contains(&"string") {
+            use super::tagged::{TypeMask, schema_type_mask};
+
+            let mask = if *budget == 0 {
+                TypeMask::ALL
+            } else {
+                schema.map_or(TypeMask::STR, |s| schema_type_mask(s, root, budget))
+            };
+            if text.trim().is_empty() && mask & TypeMask::STR == 0 {
                 match shape {
-                    Some(("array", _)) => return Value::Array(Vec::new()),
-                    Some(("object", _)) => return Value::Object(Map::new()),
+                    Some(("array", _, _)) => return Value::Array(Vec::new()),
+                    Some(("object", _, _)) => return Value::Object(Map::new()),
                     _ => {}
                 }
             }
-            super::chatml::scalar_parameter_value(&text, schema)
+            super::chatml::scalar_parameter_value_with_mask(&text, mask)
         }
         Element::Children(children) => match shape {
-            Some(("array", schema)) => Value::Array(
+            Some(("array", array_schema, _)) => Value::Array(
                 children
                     .into_iter()
-                    .map(|(_, value)| convert(value, schema.get("items")))
+                    .enumerate()
+                    .map(|(index, (_, value))| {
+                        convert(
+                            value,
+                            super::tagged::lookup_array_item(array_schema, root, index, budget),
+                            root,
+                            budget,
+                        )
+                    })
                     .collect(),
             ),
-            _ => object(children, shape.map(|(_, schema)| schema)),
+            _ => object(children, shape.map(|(_, schema, _)| schema), root, budget),
         },
     }
 }
 
-fn object(elements: Vec<(String, Element)>, schema: Option<&Value>) -> Value {
+fn object(
+    elements: Vec<(String, Element)>,
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
+) -> Value {
     let mut fields = Map::new();
     let mut repeated = HashSet::new();
     for (name, element) in elements {
-        let property = schema.and_then(|s| {
-            s.get("properties")
-                .and_then(|p| p.get(&name))
-                .or_else(|| s.get("additionalProperties"))
-        });
-        let value = convert(element, property);
+        let property = schema.and_then(|s| super::tagged::lookup_property(s, root, &name, budget));
+        let value = convert(element, property, root, budget);
         if let Some(previous) = fields.get_mut(&name) {
             if repeated.insert(name.clone()) {
                 *previous = Value::Array(vec![std::mem::take(previous), value]);
@@ -178,7 +230,11 @@ impl MiniMaxXml {
             if !closed && (values.is_empty() || !parameters.trim().is_empty()) {
                 return Err("unterminated XML invocation".into());
             }
-            calls.push((name.to_owned(), object(values, schema).to_string()));
+            let mut budget = super::tagged::MAX_SCHEMA_WORK;
+            calls.push((
+                name.to_owned(),
+                object(values, schema, schema, &mut budget).to_string(),
+            ));
             rest = next.trim_start();
         }
         if allow_unclosed_invoke && calls.is_empty() {
@@ -481,5 +537,110 @@ mod tests {
             .unwrap();
             assert_eq!(args, json!({"q": "grep </tool_call> pattern"}), "split {split}");
         }
+    }
+
+    #[test]
+    fn local_schema_refs_guide_arrays_objects_and_scalars() {
+        let args = parse(
+            &format!(
+                "{ELEMENT}zip>12345{NAMESPACE}</zip>\
+                 {ELEMENT}ids>{ELEMENT}item>1{NAMESPACE}</item>{ELEMENT}item>2{NAMESPACE}</item>{NAMESPACE}</ids>\
+                 {ELEMENT}empty>{NAMESPACE}</empty>\
+                 {ELEMENT}meta>{ELEMENT}count>007{NAMESPACE}</count>{ELEMENT}code>009{NAMESPACE}</code>{NAMESPACE}</meta>\
+                 {ELEMENT}merged>{ELEMENT}a>001{NAMESPACE}</a>{ELEMENT}b>002{NAMESPACE}</b>{NAMESPACE}</merged>\
+                 {ELEMENT}allof_arr>{ELEMENT}item>010{NAMESPACE}</item>{ELEMENT}item>020{NAMESPACE}</item>{NAMESPACE}</allof_arr>\
+                 {ELEMENT}ref_allof>{ELEMENT}a>003{NAMESPACE}</a>{ELEMENT}count>004{NAMESPACE}</count>{NAMESPACE}</ref_allof>\
+                 {ELEMENT}str_narrow>{NAMESPACE}</str_narrow>"
+            ),
+            json!({
+                "$defs": {
+                    "Zip": {"type": "string"},
+                    "Ids": {"type": "array", "items": {"type": "integer"}},
+                    "IntItems": {"items": {"type": "integer"}},
+                    "Base": {
+                        "type": "object",
+                        "properties": {"a": {"type": "integer"}}
+                    },
+                    "Extra": {
+                        "type": "object",
+                        "properties": {"b": {"type": "string"}}
+                    },
+                    "Meta": {
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "code": {"$ref": "#/$defs/Zip"}
+                        }
+                    }
+                },
+                "properties": {
+                    "zip": {"$ref": "#/$defs/Zip"},
+                    "ids": {"$ref": "#/$defs/Ids"},
+                    "empty": {"anyOf": [{"$ref": "#/$defs/Ids"}, {"type": "null"}]},
+                    "meta": {"anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]},
+                    "merged": {"allOf": [{"$ref": "#/$defs/Base"}, {"$ref": "#/$defs/Extra"}]},
+                    "allof_arr": {"allOf": [{"type": "array"}, {"$ref": "#/$defs/IntItems"}]},
+                    "ref_allof": {
+                        "$ref": "#/$defs/Base",
+                        "allOf": [{"properties": {"count": {"type": "integer"}}}]
+                    },
+                    "str_narrow": {"type": "string", "$ref": "#/$defs/Ids"}
+                }
+            }),
+        );
+        assert_eq!(
+            args,
+            json!({
+                "zip": "12345",
+                "ids": [1, 2],
+                "empty": [],
+                "meta": {"count": 7, "code": "009"},
+                "merged": {"a": 1, "b": "002"},
+                "allof_arr": [10, 20],
+                "ref_allof": {"a": 3, "count": 4},
+                "str_narrow": ""
+            })
+        );
+
+        // Root self-reference (`"#"`) resolves recursively, and exponential diamond `$ref` DAGs
+        // stay bounded within the schema work budget (including non-container leaves so
+        // `container()` genuinely exhausts the budget).
+        let recursive = parse(
+            &format!(
+                "{ELEMENT}val>001{NAMESPACE}</val>{ELEMENT}child>{ELEMENT}val>002{NAMESPACE}</val>{NAMESPACE}</child>"
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "val": {"type": "integer"},
+                    "child": {"$ref": "#"}
+                }
+            }),
+        );
+        assert_eq!(recursive, json!({"val": 1, "child": {"val": 2}}));
+
+        let mut defs = serde_json::Map::new();
+        for i in 0..32 {
+            let next = format!("#/$defs/n{}", i + 1);
+            defs.insert(
+                format!("n{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        defs.insert("n32".into(), json!({"type": "string"}));
+        let dag_schema = json!({"$defs": defs, "properties": {"x": {"$ref": "#/$defs/n0"}}});
+        let mut budget = crate::output::tagged::MAX_SCHEMA_WORK;
+        assert_eq!(
+            container(
+                &dag_schema["properties"]["x"],
+                Some(&dag_schema),
+                0,
+                &mut budget
+            ),
+            None
+        );
+        assert_eq!(budget, 0);
+        let dag = parse(&format!("{ELEMENT}x>123{NAMESPACE}</x>"), dag_schema);
+        assert_eq!(dag, json!({"x": 123}));
     }
 }

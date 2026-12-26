@@ -8,7 +8,7 @@
 
 use super::{Event, Input, ModelOutput, Progress, ReasoningParser, Termination, ToolCallParser};
 use crate::Result;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -1041,17 +1041,317 @@ impl serde::Serialize for RawArguments {
     }
 }
 
+pub(super) const MAX_SCHEMA_DEPTH: usize = 128;
+pub(super) const MAX_SCHEMA_WORK: usize = 32_768;
+pub(super) const COMBINERS: [(&str, bool); 3] =
+    [("allOf", true), ("anyOf", false), ("oneOf", false)];
+const OBJ_KEYS: [&str; 4] = [
+    "properties",
+    "additionalProperties",
+    "patternProperties",
+    "required",
+];
+const ARR_KEYS: [&str; 3] = ["items", "prefixItems", "additionalItems"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TypeMask(pub(super) u8);
+impl TypeMask {
+    pub(super) const NULL: u8 = 1 << 0;
+    pub(super) const BOOL: u8 = 1 << 1;
+    pub(super) const INT: u8 = 1 << 2;
+    pub(super) const NUM: u8 = 1 << 3;
+    pub(super) const STR: u8 = 1 << 4;
+    pub(super) const ARR: u8 = 1 << 5;
+    pub(super) const OBJ: u8 = 1 << 6;
+    pub(super) const ALL: u8 = 0x7f;
+
+    pub(super) fn from_name(name: &str) -> u8 {
+        match name {
+            "null" => Self::NULL,
+            "boolean" => Self::BOOL,
+            "integer" => Self::INT,
+            "number" => Self::INT | Self::NUM,
+            "string" => Self::STR,
+            "array" => Self::ARR,
+            "object" => Self::OBJ,
+            _ => 0,
+        }
+    }
+    pub(super) fn from_value(v: &Value) -> u8 {
+        match v {
+            Value::Null => Self::NULL,
+            Value::Bool(_) => Self::BOOL,
+            Value::Number(n) if is_json_integer(n) => Self::INT,
+            Value::Number(_) => Self::NUM,
+            Value::String(_) => Self::STR,
+            Value::Array(_) => Self::ARR,
+            Value::Object(_) => Self::OBJ,
+        }
+    }
+    pub(super) fn local(obj: &Map<String, Value>) -> u8 {
+        let mut mask = match obj.get("type") {
+            Some(Value::String(k)) => Self::from_name(k),
+            Some(Value::Array(ks)) => ks
+                .iter()
+                .filter_map(Value::as_str)
+                .fold(0, |a, k| a | Self::from_name(k)),
+            _ => Self::ALL,
+        };
+        if let Some(c) = obj.get("const") {
+            mask &= Self::from_value(c);
+        }
+        if let Some(vs) = obj.get("enum").and_then(Value::as_array) {
+            mask &= vs.iter().fold(0, |a, v| a | Self::from_value(v));
+        }
+        mask
+    }
+    pub(super) fn with_implicit(mask: u8, obj: &Map<String, Value>) -> u8 {
+        if mask != Self::ALL
+            || obj.contains_key("type")
+            || obj.contains_key("const")
+            || obj.contains_key("enum")
+            || obj.contains_key("$ref")
+            || COMBINERS.iter().any(|(k, _)| obj.contains_key(*k))
+        {
+            return mask;
+        }
+        let mut imp = 0;
+        if OBJ_KEYS.iter().any(|k| obj.contains_key(*k)) {
+            imp |= Self::OBJ;
+        }
+        if ARR_KEYS.iter().any(|k| obj.contains_key(*k)) {
+            imp |= Self::ARR;
+        }
+        if imp != 0 { imp } else { mask }
+    }
+}
+
+/// JSON Schema 2020-12 section 6.1.1 treats finite numbers with zero fraction as integers.
+pub(super) fn is_json_integer(n: &serde_json::Number) -> bool {
+    n.is_i64()
+        || n.is_u64()
+        || n.as_f64()
+            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 6901 section 6 URI fragment percent-encoding without allocating when absent.
+fn decode_fragment_pointer(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !raw.contains('%') {
+        return Some(std::borrow::Cow::Borrowed(raw));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_digit(bytes[i + 1])?;
+            let lo = hex_digit(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok().map(std::borrow::Cow::Owned)
+}
+
+/// Resolves a same-document JSON Pointer `$ref` (`"#"`, `"#/$defs/..."`, `"#/definitions/..."`,
+/// etc.) against `root` per RFC 6901 section 6. External URIs, anchors, malformed percent or
+/// `~0`/`~1` escapes, and non-schema targets return `None`.
+pub(super) fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let decoded = decode_fragment_pointer(reference.strip_prefix('#')?)?;
+    let pointer = decoded.as_ref();
+    if !pointer.is_empty() && !pointer.starts_with('/') {
+        return None;
+    }
+    let mut chars = pointer.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return None;
+        }
+    }
+    root.pointer(pointer)
+        .filter(|target| target.is_object() || target.is_boolean())
+}
+
+pub(super) fn ref_target<'a>(schema: &'a Value, root: Option<&'a Value>) -> Option<&'a Value> {
+    resolve_local_ref(root?, schema.get("$ref")?.as_str()?)
+}
+
+fn find_in_schema<'a>(
+    schema: &'a Value,
+    root: Option<&'a Value>,
+    depth: usize,
+    budget: &mut usize,
+    pick: &impl Fn(&'a Value) -> Option<&'a Value>,
+) -> Option<&'a Value> {
+    if *budget == 0 || depth >= MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    *budget -= 1;
+    if let Some(found) = pick(schema) {
+        return Some(found);
+    }
+    if let Some(target) = ref_target(schema, root)
+        && let Some(found) = find_in_schema(target, root, depth + 1, budget, pick)
+    {
+        return Some(found);
+    }
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            if *budget == 0 {
+                return None;
+            }
+            if let Some(found) = find_in_schema(branch, root, depth + 1, budget, pick) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the subschema for object property `key`, checking declared `properties` before
+/// `additionalProperties` across local `$ref` chains and `allOf` branches. When sibling `$ref`
+/// or `allOf` branches define the same property key, the first matching declaration wins.
+pub(super) fn lookup_property<'a>(
+    schema: &'a Value,
+    root: Option<&'a Value>,
+    key: &str,
+    budget: &mut usize,
+) -> Option<&'a Value> {
+    find_in_schema(schema, root, 0, budget, &|s| {
+        s.get("properties").and_then(Value::as_object)?.get(key)
+    })
+    .or_else(|| {
+        find_in_schema(schema, root, 0, budget, &|s| {
+            s.get("additionalProperties")
+                .filter(|v| v.is_object() || v.as_bool() == Some(true))
+        })
+    })
+}
+
+/// Resolves the subschema for array element `index`, checking `prefixItems` and Draft-07 tuple
+/// `items: [...]` before scalar `items` and `additionalItems` across local `$ref` chains and
+/// `allOf` branches.
+pub(super) fn lookup_array_item<'a>(
+    schema: &'a Value,
+    root: Option<&'a Value>,
+    index: usize,
+    budget: &mut usize,
+) -> Option<&'a Value> {
+    find_in_schema(schema, root, 0, budget, &|s| {
+        s.get("prefixItems")
+            .and_then(Value::as_array)
+            .and_then(|p| p.get(index))
+            .or_else(|| s.get("items").and_then(Value::as_array)?.get(index))
+            .filter(|v| v.is_object() || v.as_bool() == Some(true))
+    })
+    .or_else(|| {
+        find_in_schema(schema, root, 0, budget, &|s| {
+            match s.get("items") {
+                Some(Value::Array(_)) => s.get("additionalItems"),
+                items => items,
+            }
+            .filter(|v| v.is_object() || v.as_bool() == Some(true))
+        })
+    })
+}
+
+pub(super) fn schema_type_mask(schema: &Value, root: Option<&Value>, budget: &mut usize) -> u8 {
+    schema_type_mask_inner(schema, root, 0, budget).0
+}
+
+fn schema_type_mask_inner(
+    schema: &Value,
+    root: Option<&Value>,
+    depth: usize,
+    budget: &mut usize,
+) -> (u8, bool) {
+    if *budget == 0 || depth >= MAX_SCHEMA_DEPTH {
+        return (TypeMask::ALL, false);
+    }
+    *budget -= 1;
+    let Value::Object(obj) = schema else {
+        return (
+            if *schema == Value::Bool(false) {
+                0
+            } else {
+                TypeMask::ALL
+            },
+            false,
+        );
+    };
+    let mut invalid = obj
+        .get("type")
+        .is_some_and(|t| !t.is_string() && !t.is_array());
+    let mut mask = if invalid { 0 } else { TypeMask::local(obj) };
+    if let Some(target) = ref_target(schema, root) {
+        let (target_mask, target_invalid) = schema_type_mask_inner(target, root, depth + 1, budget);
+        if *budget == 0 {
+            return (TypeMask::ALL, false);
+        }
+        mask &= target_mask;
+        invalid |= target_invalid;
+    }
+    for (key, all) in COMBINERS {
+        let Some(branches) = obj
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|branches| all || !branches.is_empty())
+        else {
+            continue;
+        };
+        let mut sub = if all { TypeMask::ALL } else { 0 };
+        for branch in branches {
+            let (branch_mask, branch_invalid) =
+                schema_type_mask_inner(branch, root, depth + 1, budget);
+            if *budget == 0 {
+                return (TypeMask::ALL, false);
+            }
+            invalid |= branch_invalid;
+            if all {
+                sub &= branch_mask;
+                if sub == 0 {
+                    break;
+                }
+            } else {
+                sub |= branch_mask;
+                if sub == TypeMask::ALL {
+                    break;
+                }
+            }
+        }
+        mask &= sub;
+    }
+    mask = TypeMask::with_implicit(mask, obj);
+    if obj.get("nullable").and_then(Value::as_bool) == Some(true) {
+        mask |= TypeMask::NULL;
+    }
+    (mask, invalid)
+}
+
 /// Preserve exact raw JSON tokens (such as >64-bit integers) on strict non-string scalars.
 pub(super) fn strict_nonstring_raw(
     raw: &str,
     schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
 ) -> Option<Box<serde_json::value::RawValue>> {
-    let kinds = schema?.get("type")?;
-    let is_nonstring = kinds.as_str().is_some_and(|t| t != "string")
-        || kinds
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && !a.iter().any(|k| k.as_str() == Some("string")));
-    if !is_nonstring {
+    let mask = schema_type_mask(schema?, root, budget);
+    if mask == 0 || mask & TypeMask::STR != 0 {
         return None;
     }
     serde_json::from_str::<Box<serde_json::value::RawValue>>(raw.trim()).ok()
@@ -1062,22 +1362,21 @@ pub(super) fn strict_nonstring_raw(
 pub(super) fn container_parameter<'a>(
     raw: &'a str,
     schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
 ) -> std::result::Result<Option<(Box<serde_json::value::RawValue>, &'a str)>, InJsonString> {
     let trimmed = raw.trim_start();
     let first = trimmed.as_bytes().first().copied();
     let expected = match first {
-        Some(b'[') => "array",
-        Some(b'{') => "object",
+        Some(b'[') => TypeMask::ARR,
+        Some(b'{') => TypeMask::OBJ,
         _ => return Ok(None),
     };
-    let kinds = schema.and_then(|s| s.get("type"));
-    if !kinds.is_some_and(|t| {
-        t.as_str() == Some(expected)
-            || t.as_array().is_some_and(|a| {
-                a.iter().any(|k| k.as_str() == Some(expected))
-                    && !a.iter().any(|k| k.as_str() == Some("string"))
-            })
-    }) {
+    let Some(schema) = schema else {
+        return Ok(None);
+    };
+    let mask = schema_type_mask(schema, root, budget);
+    if mask & expected == 0 || mask & TypeMask::STR != 0 {
         return Ok(None);
     }
     let mut stream =
@@ -1095,146 +1394,40 @@ pub(super) fn container_parameter<'a>(
 
 pub(super) struct InJsonString;
 
-pub(crate) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
+pub(super) fn parameter_value(
+    raw: &str,
+    schema: Option<&Value>,
+    root: Option<&Value>,
+    budget: &mut usize,
+) -> Result<Value> {
     // Tool schemas guide tag-to-JSON conversion; non-strict calls retain invalid values.
-    Ok(match declared_value(raw, schema, 0)? {
-        Declared::Value(value) => value,
-        Declared::Unconstrained | Declared::NoMatch => {
-            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
-        }
-    })
-}
-
-enum Declared {
-    Value(Value),
-    Unconstrained,
-    NoMatch,
-}
-
-fn matches_json_kind(value: &Value, kind: &str) -> bool {
-    match kind {
-        "null" => value.is_null(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "number" => value.is_number(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        _ => false,
+    if *budget == 0 {
+        return Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into())));
     }
-}
-
-fn declared_value(raw: &str, schema: Option<&Value>, depth: usize) -> Result<Declared> {
     let Some(schema) = schema else {
-        return Ok(Declared::Value(Value::String(raw.into())));
+        return Ok(Value::String(raw.into()));
     };
-    if depth >= 128 {
-        return Ok(Declared::Unconstrained);
+    let (mask, invalid) = schema_type_mask_inner(schema, root, 0, budget);
+    if mask == TypeMask::ALL {
+        return Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into())));
     }
-    if let Some(allowed) = schema.as_bool() {
-        return Ok(if allowed {
-            Declared::Unconstrained
-        } else {
-            Declared::NoMatch
-        });
+    if mask == TypeMask::STR {
+        return Ok(Value::String(raw.into()));
     }
-    let types = schema.get("type");
-    if types == Some(&Value::String("string".into())) {
-        return Ok(Declared::Value(Value::String(raw.into())));
+    let parsed = serde_json::from_str::<Value>(raw).ok();
+    if let Some(value) = &parsed
+        && !value.is_string()
+        && mask & TypeMask::from_value(value) != 0
+    {
+        return Ok(value.clone());
     }
-    if types.is_none() {
-        if let Some(constant) = schema.get("const") {
-            return Ok(if constant.is_string() {
-                Declared::Value(Value::String(raw.into()))
-            } else {
-                Declared::NoMatch
-            });
-        }
-        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-            if !values.is_empty() && values.iter().all(Value::is_string) {
-                return Ok(Declared::Value(Value::String(raw.into())));
-            }
-            return Ok(Declared::NoMatch);
-        }
-        for key in ["anyOf", "oneOf"] {
-            if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-                let mut string_fallback = None;
-                let mut unconstrained = false;
-                let mut invalid = None;
-                for branch in branches {
-                    match declared_value(raw, Some(branch), depth + 1) {
-                        Ok(Declared::Value(value)) if !value.is_string() => {
-                            return Ok(Declared::Value(value));
-                        }
-                        Ok(Declared::Value(value)) => {
-                            string_fallback.get_or_insert(value);
-                        }
-                        Ok(Declared::Unconstrained) => unconstrained = true,
-                        Ok(Declared::NoMatch) => {}
-                        Err(error) => invalid = invalid.or(Some(error)),
-                    }
-                }
-                if unconstrained {
-                    return Ok(Declared::Unconstrained);
-                }
-                if let Some(value) = string_fallback {
-                    return Ok(Declared::Value(value));
-                }
-                return invalid.map_or(Ok(Declared::NoMatch), Err);
-            }
-        }
-        if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
-            let mut string_fallback = None;
-            let mut all_unconstrained = true;
-            let mut invalid = None;
-            for branch in branches {
-                match declared_value(raw, Some(branch), depth + 1) {
-                    Ok(Declared::Value(value)) if !value.is_string() => {
-                        return Ok(Declared::Value(value));
-                    }
-                    Ok(Declared::Value(value)) => {
-                        all_unconstrained = false;
-                        string_fallback.get_or_insert(value);
-                    }
-                    Ok(Declared::Unconstrained) => {}
-                    Ok(Declared::NoMatch) => all_unconstrained = false,
-                    Err(error) => {
-                        all_unconstrained = false;
-                        invalid = invalid.or(Some(error));
-                    }
-                }
-            }
-            if let Some(value) = string_fallback {
-                return Ok(Declared::Value(value));
-            }
-            if all_unconstrained {
-                return Ok(Declared::Unconstrained);
-            }
-            return invalid.map_or(Ok(Declared::NoMatch), Err);
-        }
-        return Ok(Declared::Unconstrained);
+    if mask & TypeMask::STR != 0 {
+        return Ok(Value::String(raw.into()));
     }
-    let kinds: Vec<_> = match types {
-        Some(Value::String(kind)) => vec![kind.as_str()],
-        Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
-        _ => return Err("invalid tool parameter type declaration".into()),
-    };
-    let parsed: std::result::Result<Value, _> = serde_json::from_str(raw);
-    let mut allow_string = false;
-    for kind in kinds {
-        if kind == "string" {
-            allow_string = true;
-            continue;
-        }
-        if let Ok(value) = &parsed
-            && matches_json_kind(value, kind)
-        {
-            return Ok(Declared::Value(value.clone()));
-        }
+    if invalid {
+        return Err("invalid tool parameter type declaration".into());
     }
-    if allow_string {
-        return Ok(Declared::Value(Value::String(raw.into())));
-    }
-    Ok(Declared::NoMatch)
+    Ok(parsed.unwrap_or_else(|| Value::String(raw.into())))
 }
 
 #[cfg(kani)]
@@ -1567,5 +1760,150 @@ mod tests {
             assert!(!p.in_json_string, "split={split}");
             assert_eq!(p.finish(Termination::Eos).unwrap().len(), 3, "split={split}");
         }
+    }
+
+    #[test]
+    fn resolve_local_ref_and_schema_type_mask_enforce_rfc6901_and_work_bounds() {
+        use serde_json::json;
+
+        let root = json!({
+            "": {"type": "boolean"},
+            "description": "not a schema",
+            "type": "object",
+            "properties": {
+                "x": {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+            },
+            "$defs": {
+                "a": {"b": {"type": "number"}},
+                "a/b": {"type": "string"},
+                "c~d": {"type": "integer"},
+                "a~1b": {"type": "boolean"},
+                "a/0b": {"type": "null"},
+                "my type": {"type": "string"},
+                "Page[Item]": {"type": "object"},
+                "100%": {"type": "integer"},
+                "café": {"type": "string"},
+                "Allow": true,
+                "Deny": false
+            }
+        });
+        assert_eq!(resolve_local_ref(&root, "#"), Some(&root));
+        assert_eq!(
+            resolve_local_ref(&root, "#/"),
+            Some(&json!({"type": "boolean"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a~1b"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/c~0d"),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a~01b"),
+            Some(&json!({"type": "boolean"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a~10b"),
+            Some(&json!({"type": "null"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/my%20type"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/Page%5BItem%5D"),
+            Some(&json!({"type": "object"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/100%25"),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/caf%C3%A9"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a%2Fb"),
+            Some(&json!({"type": "number"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/a%7E1b"),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/properties/x/anyOf/0"),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/Allow"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            resolve_local_ref(&root, "#/$defs/Deny"),
+            Some(&json!(false))
+        );
+
+        for invalid in [
+            "https://example.com/schema.json#/$defs/a~1b",
+            "#anchor",
+            "#/$defs/a~2b",
+            "#/$defs/trailing~",
+            "#/$defs/~~0",
+            "#/$defs/bad%ZZ",
+            "#/$defs/short%2",
+            "#/$defs/bad%FF",
+            "#/properties/x/anyOf/01",
+            "#/properties/x/anyOf/-",
+            "#/description",
+            "#/$defs/Missing",
+        ] {
+            assert_eq!(resolve_local_ref(&root, invalid), None, "{invalid}");
+        }
+
+        // Draft-07 tuple `items: [...]` + `additionalItems` resolves across `$ref`.
+        let tuple_root = json!({
+            "$defs": {
+                "Tuple": {
+                    "type": "array",
+                    "items": [{"type": "string"}, {"type": "integer"}],
+                    "additionalItems": {"type": "boolean"}
+                }
+            },
+            "$ref": "#/$defs/Tuple"
+        });
+        let mut budget = MAX_SCHEMA_WORK;
+        assert_eq!(
+            lookup_array_item(&tuple_root, Some(&tuple_root), 0, &mut budget),
+            Some(&json!({"type": "string"}))
+        );
+        assert_eq!(
+            lookup_array_item(&tuple_root, Some(&tuple_root), 1, &mut budget),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            lookup_array_item(&tuple_root, Some(&tuple_root), 2, &mut budget),
+            Some(&json!({"type": "boolean"}))
+        );
+
+        // Exponential 32-level diamond `$ref` DAG exits cleanly via MAX_SCHEMA_WORK.
+        let mut defs = Map::new();
+        defs.insert("L32".into(), json!({"type": "string"}));
+        for i in (0..32).rev() {
+            let next = format!("#/$defs/L{}", i + 1);
+            defs.insert(
+                format!("L{i}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        let dag =
+            json!({"$defs": defs, "type": "object", "properties": {"x": {"$ref": "#/$defs/L0"}}});
+        let mut dag_budget = MAX_SCHEMA_WORK;
+        assert_eq!(
+            schema_type_mask(&dag["properties"]["x"], Some(&dag), &mut dag_budget),
+            TypeMask::ALL
+        );
+        assert_eq!(dag_budget, 0);
     }
 }
