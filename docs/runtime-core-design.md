@@ -839,9 +839,12 @@ plus the bounce buffer would exceed the per-rank budget). Host-resident
 read directly into mapped host memory via `O_DIRECT` without CUDA staging; unaligned edges,
 alignment-mismatched spans, and strided initializers read through per-worker
 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
-`cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
-mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
-device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
+`cuMemHostRegister_v2` (non-VMM host mapping), fixed `MappedHost` allocations
+align outward to the serving kernel page size before `MAP_FIXED_NOREPLACE`;
+overlapping spans coalesce under the union of their registration flags, and
+adjacent spans coalesce when their flags are identical. Cores with both
+device and mapped-host payloads overlap VMA mapping with device weight uploads;
+Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
 pre-faulting run only when Linux transparent huge page policy is non-blocking
 (matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
 (extending any cut that splits a `MappedHost` allocation to that allocation's

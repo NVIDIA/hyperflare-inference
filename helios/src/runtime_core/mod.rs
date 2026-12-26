@@ -11359,6 +11359,75 @@ pub(super) struct ReservedMappedHostVmas {
     mapped_spans: Vec<(u64, usize, u32)>,
 }
 
+/// Align fixed `Memory::MappedHost` allocation spans outward to the serving kernel page size.
+/// Overlapping spans merge under the union of their `cuMemHostRegister_v2` flags, and adjacent
+/// spans merge when their flags are identical. Callers pass nonempty spans whose flags are
+/// `DEVICEMAP`, optionally with `PORTABLE`, so a union only widens context visibility.
+#[cfg(any(unix, test))]
+fn align_and_merge_mapped_host_spans(
+    spans: Vec<(u64, usize, u32)>,
+    page_size: usize,
+) -> Result<Vec<(u64, usize, u32)>> {
+    if !page_size.is_power_of_two() {
+        return Err(invalid(format!(
+            "invalid host page size {page_size:#x} for mapped host VMA alignment"
+        )));
+    }
+    let mask = page_size as u64 - 1;
+    let mut aligned = spans
+        .into_iter()
+        .map(|(addr, nbytes, flags)| {
+            let end = addr
+                .checked_add(nbytes as u64)
+                .and_then(|end| end.checked_add(mask))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "mapped host span at {addr:#x} exceeds the address space"
+                    ))
+                })?;
+            Ok((addr & !mask, end & !mask, flags))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    aligned.sort_unstable();
+    let mut merged: Vec<(u64, u64, u32)> = Vec::with_capacity(aligned.len());
+    for (start, end, flags) in aligned {
+        match merged.last_mut() {
+            Some(last) if start < last.1 || (start == last.1 && flags == last.2) => {
+                last.1 = last.1.max(end);
+                last.2 |= flags;
+            }
+            _ => merged.push((start, end, flags)),
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(start, end, flags)| (start, (end - start) as usize, flags))
+        .collect())
+}
+
+#[cfg(unix)]
+fn mapped_host_vma_error(
+    span_addr: u64,
+    span_bytes: usize,
+    page_size: usize,
+    error: std::io::Error,
+) -> Error {
+    let message = match error.raw_os_error() {
+        Some(libc::EEXIST) => {
+            format!("host address collision at {span_addr:#x} ({span_bytes:#x} bytes): {error}")
+        }
+        Some(libc::EINVAL) => format!(
+            "invalid mapped host VMA at {span_addr:#x} ({span_bytes:#x} bytes, page size \
+             {page_size:#x}): {error}; fixed mapped host spans must be page-aligned"
+        ),
+        _ => format!(
+            "cannot reserve mapped host VMA at {span_addr:#x} ({span_bytes:#x} bytes, page size \
+             {page_size:#x}): {error}"
+        ),
+    };
+    invalid(message)
+}
+
 /// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`
 /// and apply non-blocking THP advice without pre-faulting physical pages.
 #[cfg(unix)]
@@ -11371,9 +11440,11 @@ unsafe fn reserve_mapped_host_vmas(
     use std::sync::atomic::Ordering;
 
     unsafe {
-        // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
-        // transparent huge pages can span layer boundaries without losing alignment edges.
-        let mut spans: Vec<(u64, usize, u32)> = core
+        // Align fixed MappedHost allocations outward to the serving page size and coalesce
+        // overlapping or adjacent spans before pinning so 4 KiB-gapped regions exported on
+        // 4 KiB hosts map cleanly on 64 KiB kernels and transparent huge pages can span layer
+        // boundaries without losing alignment edges.
+        let spans: Vec<(u64, usize, u32)> = core
             .allocations
             .iter()
             .filter(|a| {
@@ -11397,21 +11468,8 @@ unsafe fn reserve_mapped_host_vmas(
         if spans.is_empty() {
             return Ok(ReservedMappedHostVmas::default());
         }
-        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
-        let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
-        for (addr, nbytes, flags) in spans {
-            if let Some(last) = merged.last_mut()
-                && last.2 == flags
-                && last.0.checked_add(last.1 as u64) == Some(addr)
-            {
-                last.1 = last
-                    .1
-                    .checked_add(nbytes)
-                    .ok_or_else(|| invalid("coalesced mapped host size overflow"))?;
-            } else {
-                merged.push((addr, nbytes, flags));
-            }
-        }
+        let page_size = crate::os::page_size();
+        let merged = align_and_merge_mapped_host_spans(spans, page_size)?;
         let mut guard = MappedHostGuard::new();
         let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
         for (span_addr, span_bytes, flags) in merged {
@@ -11426,10 +11484,18 @@ unsafe fn reserve_mapped_host_vmas(
                 -1,
                 0,
             );
-            if mapped != span_addr as Handle {
+            if mapped == libc::MAP_FAILED {
                 let error = std::io::Error::last_os_error();
+                return Err(mapped_host_vma_error(
+                    span_addr, span_bytes, page_size, error,
+                ));
+            }
+            if mapped != span_addr as Handle {
+                libc::munmap(mapped, span_bytes);
                 return Err(invalid(format!(
-                    "host address collision at {span_addr:#x}: {error}"
+                    "fixed mapped host VMA at {span_addr:#x} ({span_bytes:#x} bytes) returned \
+                     {:#x}; MAP_FIXED_NOREPLACE is required",
+                    mapped as usize
                 )));
             }
             guard.outcome.mappings.push((span_addr, span_bytes));
@@ -12792,6 +12858,172 @@ mod persisting_l2_limit_tests {
                 .unwrap();
         }
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+mod mapped_host_vma_tests {
+    #[test]
+    fn mapped_host_vma_spans_align_outward_and_merge_64k_kernel_pages() {
+        use super::align_and_merge_mapped_host_spans;
+
+        let base = 12u64 << 40;
+        // A 4 KiB-host layout: a 0x91000-byte region, then 0x1000-byte regions every 8 KiB.
+        // On a 64 KiB kernel the second region starts at 0xc0000092000.
+        let spans = vec![
+            (base, 0x91000, 2),
+            (base + 0x92000, 0x1000, 2),
+            (base + 0x94000, 0x1000, 2),
+            (base + 0x96000, 0x1000, 2),
+        ];
+        assert_eq!(
+            align_and_merge_mapped_host_spans(spans.clone(), 4096).unwrap(),
+            spans
+        );
+        assert_eq!(
+            align_and_merge_mapped_host_spans(spans, 65536).unwrap(),
+            vec![(base, 0xa0000, 2)]
+        );
+
+        // A single unaligned span maps the full 64 KiB page containing it.
+        assert_eq!(
+            align_and_merge_mapped_host_spans(vec![(base + 0x92000, 0x1000, 2)], 65536).unwrap(),
+            vec![(base + 0x90000, 0x10000, 2)]
+        );
+    }
+
+    #[test]
+    fn mapped_host_vma_spans_merge_overlapping_flags_and_keep_adjacent_differing_flags_separate() {
+        use super::align_and_merge_mapped_host_spans;
+
+        let base = 12u64 << 40;
+        assert_eq!(
+            align_and_merge_mapped_host_spans(
+                vec![(base, 0x10000, 2), (base + 0x10000, 0x10000, 2)],
+                65536,
+            )
+            .unwrap(),
+            vec![(base, 0x20000, 2)]
+        );
+        assert_eq!(
+            align_and_merge_mapped_host_spans(
+                vec![(base, 0x10000, 2), (base + 0x10000, 0x10000, 3)],
+                65536,
+            )
+            .unwrap(),
+            vec![(base, 0x10000, 2), (base + 0x10000, 0x10000, 3)]
+        );
+
+        let merged = align_and_merge_mapped_host_spans(
+            vec![(base + 0x2000, 0x1000, 2), (base + 0x8000, 0x1000, 3)],
+            65536,
+        )
+        .unwrap();
+        assert_eq!(merged, vec![(base, 0x10000, 3)]);
+    }
+
+    #[test]
+    fn mapped_host_vma_spans_reject_invalid_page_size_and_overflow() {
+        use super::align_and_merge_mapped_host_spans;
+
+        for page_size in [0, 6000] {
+            let error = align_and_merge_mapped_host_spans(vec![(0x10000, 0x1000, 2)], page_size)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid host page size"), "{error}");
+        }
+        let error = align_and_merge_mapped_host_spans(vec![(u64::MAX - 0x1fff, 0x1000, 2)], 65536)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds the address space"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_host_vma_error_distinguishes_collision_from_invalid_alignment() {
+        use super::mapped_host_vma_error;
+
+        let span_addr = 0xc0000092000u64;
+        let collision = mapped_host_vma_error(
+            span_addr,
+            0x1000,
+            65536,
+            std::io::Error::from_raw_os_error(libc::EEXIST),
+        )
+        .to_string();
+        assert!(collision.contains("host address collision"), "{collision}");
+        assert!(collision.contains("0xc0000092000"), "{collision}");
+
+        let invalid_request = mapped_host_vma_error(
+            span_addr,
+            0x1000,
+            65536,
+            std::io::Error::from_raw_os_error(libc::EINVAL),
+        )
+        .to_string();
+        assert!(
+            invalid_request.contains("invalid mapped host VMA"),
+            "{invalid_request}"
+        );
+        assert!(
+            invalid_request.contains("page size 0x10000"),
+            "{invalid_request}"
+        );
+        assert!(
+            invalid_request.contains("must be page-aligned"),
+            "{invalid_request}"
+        );
+        assert!(!invalid_request.contains("collision"), "{invalid_request}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserve_mapped_host_vmas_reports_occupied_span_as_host_address_collision() {
+        use super::{
+            Core, HashMap, Memory,
+            format::{Allocation, Context},
+            reserve_mapped_host_vmas,
+        };
+
+        let page_size = crate::os::page_size();
+        static OCCUPIED: u8 = 0;
+        let occupied = std::ptr::addr_of!(OCCUPIED) as u64;
+        let core = Core {
+            resources: HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![Allocation {
+                name: "occupied".into(),
+                nbytes: page_size,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(occupied),
+                memory: Memory::MappedHost,
+                sizing: None,
+            }],
+            strided_initializers: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let peer_readers = HashMap::new();
+        let existing = HashMap::new();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let error = unsafe {
+            reserve_mapped_host_vmas(&peer_readers, &existing, &core, &cancel)
+                .err()
+                .expect("occupied fixed VA must fail")
+        };
+        let text = error.to_string();
+        assert!(text.contains("host address collision"), "{text}");
+        assert!(!text.contains("invalid mapped host VMA"), "{text}");
     }
 }
 
