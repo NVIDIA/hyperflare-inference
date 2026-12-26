@@ -183,6 +183,15 @@ An explicit disjoint 64-seed range (`--seeds START:END`) may replace
 only and cannot qualify a policy. Heldout failures never weaken gates or
 authorize retuning on heldout seeds.
 
+To screen decode timing confirmation, replace `--screen-grid` with
+`--policies retained-refresh --initial-discovery interpolated --alpha 0.002
+--confirm-decode`. For rectangular decode graphs, equal width implies equal
+draft depth and packed capacity per row. A confirmed smaller batch with lower
+time per row makes a larger batch's single measurement eligible for funded
+refresh. The `cold-offload-decode` stress case measures the first 30 s with
+16 decoders, a 1.4× slowdown for the first 100 ms of busy time and correlated
+timing noise (`cv = 0.12`, `rho = 0.5`).
+
 Acceptance gates enforced by `scripts/scheduling_sim/learning_analysis.py` and
 `tests/test_scheduling_utility.py`:
 
