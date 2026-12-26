@@ -195,11 +195,13 @@ def _execution_identity(source_identity, source, device, kernels, bindings=()):
 class InductorSelections:
     """One canonical winner per exact generated kernel across a preparation catalog."""
 
-    def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None):
+    def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None,
+                 reconcile_across_ranks=True):
         self.device = torch.device(device)
         self.coordinator = coordinator
         self.lock_gpu_clocks = lock_gpu_clocks
         self.source_identity = source_identity
+        self.reconcile_across_ranks = bool(reconcile_across_ranks)
         self.winners = {}
         self.winner_keys = {}
         self.instances = {}
@@ -352,12 +354,15 @@ class InductorSelections:
             for cache_key, entry in bindings.items():
                 combined_bindings[(id(bound), cache_key)] = entry
         was_all_frozen = all(per_bound_was_frozen)
-        inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
-        variants = {}
-        for variant, identities in self._gather((variant_tag, inventory)):
-            if variant in variants and variants[variant] != identities:
-                raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
-            variants[variant] = identities
+        if self.reconcile_across_ranks:
+            inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
+            variants = {}
+            for variant, identities in self._gather((variant_tag, inventory)):
+                if variant in variants and variants[variant] != identities:
+                    raise RuntimeError(
+                        f"equivalent compiled forward variant {variant!r} has different Inductor kernels"
+                    )
+                variants[variant] = identities
         failure = None
         try:
             with warmup(), self._tuning(combined_bindings, frozen=was_all_frozen):
@@ -403,13 +408,14 @@ class InductorSelections:
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
-        gathered = self._gather(actual)
-        agreed = {}
-        for rank in gathered:
-            for identity, selection in rank.items():
-                if identity in agreed and agreed[identity] != selection:
-                    raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
-                agreed[identity] = selection
+        if self.reconcile_across_ranks:
+            gathered = self._gather(actual)
+            agreed = {}
+            for rank in gathered:
+                for identity, selection in rank.items():
+                    if identity in agreed and agreed[identity] != selection:
+                        raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
+                    agreed[identity] = selection
         for bound in bounds:
             self._installed_updates.discard(id(bound))
         return frozenset(id(bound) for bound, modified in zip(bounds, any_bound_modified, strict=True) if modified)
@@ -432,6 +438,25 @@ class InductorSelections:
         import torch.distributed as dist
 
         local = {identity: tuner for identity, _, tuner in bindings.values()}
+        if not self.reconcile_across_ranks:
+            changed = set()
+            failure = None
+            try:
+                for identity, tuner in local.items():
+                    if identity not in self.winners:
+                        selected = _selected(tuner)
+                        self.winners[identity] = pickle.dumps(selected)
+                        self.winner_keys[identity] = (vars(selected.config), selected.kernel.cubin_raw)
+                for identity in local:
+                    winner_key = self.winner_keys.get(identity)
+                    for tuner in self.instances.get(identity, {}).values():
+                        if not _tuner_matches_winner(tuner, winner_key):
+                            _install(tuner, self.winners[identity])
+                            changed.add(identity)
+            except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+            self._check(failure)
+            return changed
         inventories = self._gather(sorted(local))
         owners = {}
         for rank, identities in enumerate(inventories):

@@ -36,3 +36,17 @@ def test_jobs_end_after_matching_collectives_and_keep_dependency_groups(monkeypa
 def test_single_rank_jobs_count_every_request(monkeypatch):
     monkeypatch.setattr(tuning, "_REQUESTS_PER_JOB", 2)
     assert jobs([request(name) for name in "abcde"], coordinator=False) == [["a", "b"], ["c", "d"], ["e"]]
+
+
+def test_jobs_explicit_split_overrides_local_integrated_flag(monkeypatch):
+    monkeypatch.setattr(tuning, "_COLLECTIVES_PER_JOB", 2)
+    reqs = tuple(request(f"c{i}", collective=True) for i in range(3))
+    discrete = SimpleNamespace(_integrated=False, _coordinator=object())
+    integrated = SimpleNamespace(_integrated=True, _coordinator=object())
+    assert [[item.name for item in job] for job in RecordedPreparationSession._jobs(discrete, reqs, split=True)] == [
+        ["c0", "c1"],
+        ["c2"],
+    ]
+    assert [[item.name for item in job] for job in RecordedPreparationSession._jobs(integrated, reqs, split=False)] == [
+        ["c0", "c1", "c2"],
+    ]

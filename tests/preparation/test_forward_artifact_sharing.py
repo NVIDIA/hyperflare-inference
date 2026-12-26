@@ -925,3 +925,579 @@ def test_wedged_compiler_worker_fails_when_no_progress_exceeds_timeout(tmp_path)
         assert not any(message.startswith("Compile model forwards complete in") for message in messages)
     assert not list(root.rglob("*.forward"))
     assert not list(root.rglob("*.tmp"))
+
+
+def test_forward_cache_key_distinguishes_shared_memory_limits(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation import aot
+
+    props = SimpleNamespace(
+        name="NVIDIA GB10",
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        shared_memory_per_block_optin=232448,
+        shared_memory_per_multiprocessor=232448,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    base = aot.ForwardCache(namespace={"m": 1}, device="cuda:0", root=tmp_path)
+
+    props_block = SimpleNamespace(**{**vars(props), "shared_memory_per_block_optin": 101376})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props_block)
+    smaller_block = aot.ForwardCache(namespace={"m": 1}, device="cuda:0", root=tmp_path)
+
+    props_mp = SimpleNamespace(**{**vars(props), "shared_memory_per_multiprocessor": 101376})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props_mp)
+    smaller_mp = aot.ForwardCache(namespace={"m": 1}, device="cuda:0", root=tmp_path)
+
+    assert len({base.root, smaller_block.root, smaller_mp.root}) == 3
+    assert len({base._hardware_key, smaller_block._hardware_key, smaller_mp._hardware_key}) == 3
+
+
+class _FakeTritonConfig:
+    def __init__(self, block_m):
+        self.block_m = block_m
+
+
+class _FakeTritonKernel:
+    def __init__(self, cubin_raw):
+        self.cubin_raw = cubin_raw
+        self.cubin_path = None
+
+
+class _FakeStaticTritonResult:
+    def __init__(self, block_m, cubin_raw, device=0):
+        self.config = _FakeTritonConfig(block_m)
+        self.kernel = _FakeTritonKernel(cubin_raw)
+        self.compile_meta = {"device": device, "device_type": "cuda"}
+
+
+class _FakeTritonTuner:
+    def __init__(self, kernel_name, block_m, cubin_raw, device=0):
+        self.inductor_meta = {"kernel_name": kernel_name}
+        self.triton_meta = {"device": device}
+        self.compile_results = [_FakeStaticTritonResult(block_m, cubin_raw, device=device)]
+        self.launchers = [object()]
+        self._cached_launcher = None
+        self.installed = False
+
+    def autotune_to_one_config(self, *args, **kwargs):
+        pass
+
+    def _combo_sequential_autotune(self, *args, **kwargs):
+        pass
+
+    def coordinate_descent_tuning(self, *args, **kwargs):
+        pass
+
+    def bench(self, *args, **kwargs):
+        pass
+
+    def _precompile_config(self, *args, **kwargs):
+        return self.compile_results[0]
+
+    def _prune_compile_results_to_launcher(self, launcher):
+        pass
+
+    def _make_launchers(self):
+        self.launchers = [object()]
+        self.installed = True
+
+
+def _heterogeneous_aot_and_inductor_rank(rank, store, root, mode, outcome):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as dist
+    from ignition.preparation import aot, compile_pool, inductor_tuning
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=2)
+        compiled_by = []
+        share_calls = []
+
+        class Pool(_Pool):
+            def submit_payload(self, payload, path):
+                from ignition.preparation.forward_metadata import loads
+
+                fwd = loads(payload)
+                compiled_by.append((fwd.rank, Path(path).name))
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_text(f"owner={fwd.rank}:sm={fwd.sm}")
+                from concurrent.futures import Future
+
+                fut = Future()
+                fut.set_result(None)
+                return fut
+
+        observed_frozen = []
+
+        class RealCohortSelections(inductor_tuning.InductorSelections):
+            def register(self, bound):
+                state = bound.artifact._artifacts
+                tuner = _FakeTritonTuner(
+                    kernel_name="triton_red_fused_0",
+                    block_m=128 if rank == 0 else 64,
+                    cubin_raw=b"cubin-48sm" if rank == 0 else b"cubin-40sm",
+                    device=0,
+                )
+                # Rank 0 and rank 1 share the same kernel identity, plus rank 0 has an extra
+                # kernel identity when hardware differs (proving inventory check does not fail).
+                bindings = {"k0": ("shared_triton_id", None, tuner)}
+                if rank == 0 and mode == "heterogeneous_multihost":
+                    extra = _FakeTritonTuner("triton_extra_0", 256, b"cubin-extra", device=0)
+                    bindings["k1"] = ("rank0_only_id", None, extra)
+                for identity, _, t in bindings.values():
+                    self.instances.setdefault(identity, {})[id(t)] = t
+                self.forwards[id(bound)] = state.compiled_fn, state.compiler_graph, bindings
+
+            def freeze(self, bound, *, update_serialized=True):
+                backend, _, bindings = self.forwards[id(bound)]
+                backend._tuning_frozen = True
+                tuner = bindings["k0"][2]
+                observed_frozen.append((
+                    self.reconcile_across_ranks,
+                    tuner.compile_results[0].config.block_m,
+                    tuner.compile_results[0].kernel.cubin_raw,
+                    tuner.installed,
+                ))
+
+        compile_pool.CompilePool = Pool
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            1, 128 << 30, 16, 32 << 30, 8 << 30
+        )
+        inductor_tuning.InductorSelections = RealCohortSelections
+        inductor_tuning._prune_static_compile_results = lambda tuner, *, require_single=True: tuner.compile_results[0]
+        inductor_tuning._materialize_selected_cubin = lambda result: None
+        torch.cuda.current_stream = lambda device: SimpleNamespace(synchronize=lambda: None)
+
+        orig_share_artifacts = aot._share_artifacts
+
+        def tracking_share(owned, group, ranks, root=None):
+            share_calls.append(owned)
+            return orig_share_artifacts(owned, group, ranks, root=root)
+
+        aot._share_artifacts = tracking_share
+
+        def strict_load(self, forward, path, required=False, before_run=None):
+            text = Path(path).read_text()
+            expected = f"owner={forward.rank}:sm={forward.sm}"
+            if text != expected:
+                raise aot.BindingMismatch(f"loaded foreign artifact {text!r}, expected {expected!r}")
+            return aot.BoundForward(_Artifact(lambda owner: None, text.encode()), forward, True)
+
+        aot.ForwardCache._load = strict_load
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        if mode == "heterogeneous_multihost":
+            host_root = root / f"host{rank}" / "forwards"
+            sm = 48 if rank == 0 else 40
+            cache._forwards_root = host_root
+            cache.root = host_root / f"hw_{sm}sm"
+            cache._hardware_key = ("NVIDIA GB10", 12, 1, 232448, 232448, sm)
+            cache._shared_hardware = True
+            hosts = ("host0", "host1")
+        elif mode == "same_host_divergent_scratch":
+            shared_root = root / "forwards"
+            sm = 48
+            cache._forwards_root = shared_root
+            cache.root = shared_root / "hw_48sm"
+            cache._hardware_key = ("NVIDIA GB10", 12, 1, 232448, 232448, 48)
+            cache._shared_hardware = False
+            hosts = ("host0", "host0")
+        else:
+            raise ValueError(mode)
+        cache.root.mkdir(parents=True, exist_ok=True)
+        cache.device = "cpu"
+        cache.headroom_bytes = 0
+        cache.options = aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+
+        fwd = _Forward("shared")
+        fwd.rank = rank
+        fwd.sm = sm
+        functions = {"decode1": fwd}
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD,
+            ranks=(0, 1),
+            hosts=hosts,
+            spans_hosts=len(set(hosts)) > 1,
+            local_ranks=1 if len(set(hosts)) > 1 else 2,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        selected = cache._prepare_ranks(
+            functions,
+            {"decode1": "decode1"},
+            coordinator,
+            progress=lambda msg: None,
+            materialize=lambda: None,
+            warmup=nullcontext,
+            before_run=None,
+        )
+        assert list(selected) == ["decode1"]
+        assert len(observed_frozen) == 1
+        reconcile_flag, final_block_m, final_cubin, installed = observed_frozen[0]
+        assert reconcile_flag is False
+        outcome.put((
+            rank,
+            (
+                "ok",
+                compiled_by,
+                share_calls,
+                final_block_m,
+                final_cubin,
+                installed,
+                sorted(p.name for p in cache.root.glob("*.bin")),
+            ),
+        ))
+    except BaseException:
+        import traceback
+
+        outcome.put((rank, ("err", traceback.format_exc())))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["heterogeneous_multihost", "same_host_divergent_scratch"])
+def test_heterogeneous_forward_cache_and_inductor_selections_isolate_per_rank(tmp_path, mode):
+    context = multiprocessing.get_context("spawn")
+    outcome = context.Queue()
+    store = tmp_path / f"store_{mode}"
+    procs = [
+        context.Process(target=_heterogeneous_aot_and_inductor_rank, args=(rank, str(store), tmp_path, mode, outcome))
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    results = dict(outcome.get(timeout=60) for _ in procs)
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+    for rank in range(2):
+        status = results[rank][0]
+        assert status == "ok", results[rank]
+    _, compiled0, share0, block0, cubin0, installed0, files0 = results[0]
+    _, compiled1, share1, block1, cubin1, installed1, files1 = results[1]
+    # Each rank compiled its own forward locally; zero cross-host artifact transfers occurred.
+    assert [owner for owner, _ in compiled0] == [0]
+    assert [owner for owner, _ in compiled1] == [1]
+    assert share0 == [] and share1 == []
+    # Each rank retained its own Triton winner without rank 0 overwriting rank 1.
+    assert (block0, cubin0) == (128, b"cubin-48sm")
+    assert (block1, cubin1) == (64, b"cubin-40sm")
+    assert installed0 is False and installed1 is False
+    # Same-host divergent scratch_limit disambiguates on-disk filenames so ranks do not overwrite each other.
+    if mode == "same_host_divergent_scratch":
+        assert len(files0) == 2 and len(files1) == 2
+    else:
+        assert len(files0) == 1 and len(files1) == 1
+
+
+def _same_host_heterogeneous_budget_rank(rank, store, root, scenario, outcome):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as dist
+    from ignition.preparation import aot, compile_pool, inductor_tuning
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=2)
+        pool_entries = []
+        compiled_by = []
+
+        class Pool(_Pool):
+            def __enter__(self):
+                pool_entries.append((rank, self.workers))
+                return self
+
+            def submit_payload(self, payload, path):
+                from concurrent.futures import Future
+                from ignition.preparation.forward_metadata import loads
+
+                fwd = loads(payload)
+                compiled_by.append(fwd.rank)
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_text(f"owner={fwd.rank}:sm={fwd.sm}")
+                fut = Future()
+                fut.set_result(None)
+                return fut
+
+        class Selections(inductor_tuning.InductorSelections):
+            def register(self, bound):
+                state = bound.artifact._artifacts
+                self.forwards[id(bound)] = state.compiled_fn, state.compiler_graph, {}
+
+            def freeze(self, bound, *, update_serialized=True):
+                self.forwards[id(bound)][0]._tuning_frozen = True
+
+        compile_pool.CompilePool = Pool
+        # Host memory fits exactly 1 compiler worker (40 GiB available, 8 GiB headroom, 32 GiB worker).
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            2, 40 << 30, 16, 32 << 30, 8 << 30
+        )
+        inductor_tuning.InductorSelections = Selections
+        torch.cuda.current_stream = lambda device: SimpleNamespace(synchronize=lambda: None)
+
+        def strict_load(self, forward, path, required=False, before_run=None):
+            if not Path(path).exists():
+                if required:
+                    raise FileNotFoundError(path)
+                return None
+            text = Path(path).read_text()
+            expected = f"owner={forward.rank}:sm={forward.sm}"
+            if text != expected:
+                raise aot.BindingMismatch(f"loaded foreign artifact {text!r}, expected {expected!r}")
+            return aot.BoundForward(_Artifact(lambda owner: None, text.encode()), forward, True)
+
+        aot.ForwardCache._load = strict_load
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+
+        sm = 48 if rank == 0 else 40
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache._forwards_root = root / "forwards"
+        cache.root = cache._forwards_root / f"hw_{sm}sm"
+        cache.root.mkdir(parents=True, exist_ok=True)
+        cache._hardware_key = ("NVIDIA GB10", 12, 1, 232448, 232448, sm)
+        cache._shared_hardware = True
+        cache.device = "cpu"
+        cache.headroom_bytes = 0
+        cache.options = aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+
+        fwd = _Forward("shared")
+        fwd.rank = rank
+        fwd.sm = sm
+        if scenario == "warm_rank0_missing_rank1" and rank == 0:
+            warm_path = cache._path(fwd, name="decode1.shared", signature="decode1")
+            warm_path.write_text("owner=0:sm=48")
+
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD,
+            ranks=(0, 1),
+            hosts=("host0", "host0"),
+            spans_hosts=False,
+            local_ranks=2,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        selected = cache._prepare_ranks(
+            {"decode1": fwd},
+            {"decode1": "decode1"},
+            coordinator,
+            progress=lambda msg: None,
+            materialize=lambda: None,
+            warmup=nullcontext,
+            before_run=None,
+        )
+        outcome.put((rank, ("ok", list(selected), pool_entries, compiled_by)))
+    except BaseException as exc:
+        outcome.put((rank, ("err", f"{type(exc).__name__}: {exc}", pool_entries)))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_same_host_heterogeneous_worker_allocation_and_starvation(tmp_path):
+    context = multiprocessing.get_context("spawn")
+
+    # Case 1: counts=[0, 1] on a single host with 1-worker RAM -> rank 1 gets the worker cleanly,
+    # rank 0 starts no idle CompilePool, and both ranks bind their own artifacts.
+    outcome = context.Queue()
+    store = tmp_path / "store_warm0"
+    procs = [
+        context.Process(
+            target=_same_host_heterogeneous_budget_rank,
+            args=(rank, str(store), tmp_path / "warm0", "warm_rank0_missing_rank1", outcome),
+        )
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    results = dict(outcome.get(timeout=60) for _ in procs)
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+    assert results[0] == ("ok", ["decode1"], [], [])
+    assert results[1] == ("ok", ["decode1"], [(1, 1)], [1])
+
+    # Case 2: counts=[1, 1] on a single host with 1-worker RAM -> symmetric MemoryError on both
+    # ranks before either rank enters CompilePool.
+    outcome2 = context.Queue()
+    store2 = tmp_path / "store_starved"
+    procs2 = [
+        context.Process(
+            target=_same_host_heterogeneous_budget_rank,
+            args=(rank, str(store2), tmp_path / "starved", "both_missing_starved", outcome2),
+        )
+        for rank in range(2)
+    ]
+    for proc in procs2:
+        proc.start()
+    results2 = dict(outcome2.get(timeout=60) for _ in procs2)
+    for proc in procs2:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+    for rank in range(2):
+        status, message, pool_entries = results2[rank]
+        assert status == "err"
+        assert "MemoryError: ranks [1] have missing forwards on heterogeneous hardware" in message
+        assert pool_entries == []
+
+
+class _FilteredForward(_Forward):
+    compilation_namespace_exclude = ("tiered_moe_offload",)
+
+
+def _same_host_filtered_root_isolation_rank(rank, store, root, outcome):
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as dist
+    from ignition.preparation import aot, compile_pool, inductor_tuning
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=2)
+        compiled_paths = []
+
+        class Pool(_Pool):
+            def submit(self, forward, path, **kwargs):
+                compiled_paths.append(str(path))
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_text(f"owner={forward.rank}")
+                fut = Future()
+                fut.set_result(None)
+                return fut
+
+        class Selections(inductor_tuning.InductorSelections):
+            def register(self, bound):
+                state = bound.artifact._artifacts
+                self.forwards[id(bound)] = state.compiled_fn, state.compiler_graph, {}
+
+            def freeze(self, bound, *, update_serialized=True):
+                self.forwards[id(bound)][0]._tuning_frozen = True
+
+        compile_pool.CompilePool = Pool
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            4, 128 << 30, 16, 32 << 30, 8 << 30
+        )
+        inductor_tuning.InductorSelections = Selections
+        torch.cuda.current_stream = lambda device: SimpleNamespace(synchronize=lambda: None)
+
+        def strict_load(self, forward, path, required=False, before_run=None):
+            if not Path(path).exists():
+                if required:
+                    raise FileNotFoundError(path)
+                return None
+            text = Path(path).read_text()
+            expected = f"owner={forward.rank}"
+            if text != expected:
+                raise aot.BindingMismatch(f"loaded foreign artifact {text!r}, expected {expected!r}")
+            return aot.BoundForward(_Artifact(lambda owner: None, text.encode()), forward, True)
+
+        aot.ForwardCache._load = strict_load
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache._forwards_root = root / "forwards"
+        cache._namespace = {"model": "qwen38", "tiered_moe_offload": f"mode-{rank}"}
+        cache._key_tail = ("tail",)
+        cache._sources_digest = "00" * 32
+        cache._excluded_roots = {}
+        cache.root = cache._forwards_root / f"primary_rank{rank}"
+        cache.root.mkdir(parents=True, exist_ok=True)
+        cache._hardware_key = ("NVIDIA GB10", 12, 1, 232448, 232448, 48)
+        cache._shared_hardware = False
+        cache.device = "cpu"
+        cache.headroom_bytes = 0
+        cache.options = aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+
+        fwd = _FilteredForward("shared")
+        fwd.rank = rank
+        filtered_root = cache._root_for(fwd.compilation_namespace_exclude)
+        assert filtered_root != cache.root
+
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD,
+            ranks=(0, 1),
+            hosts=("host0", "host0"),
+            spans_hosts=False,
+            local_ranks=2,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        selected = cache._prepare_ranks(
+            {"vision": fwd},
+            {"vision": "vision"},
+            coordinator,
+            progress=lambda msg: None,
+            materialize=lambda: None,
+            warmup=nullcontext,
+            before_run=None,
+        )
+        outcome.put((rank, ("ok", list(selected), compiled_paths, str(filtered_root))))
+    except BaseException as exc:
+        outcome.put((rank, ("err", f"{type(exc).__name__}: {exc}")))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_same_host_isolated_filtered_roots_do_not_collide_on_disk(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    outcome = context.Queue()
+    store = tmp_path / "filtered_root_store"
+    procs = [
+        context.Process(
+            target=_same_host_filtered_root_isolation_rank,
+            args=(rank, str(store), tmp_path, outcome),
+        )
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    results = dict(outcome.get(timeout=60) for _ in procs)
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+    assert results[0][0] == "ok" and results[1][0] == "ok"
+    assert results[0][3] == results[1][3]
+    assert len(results[0][2]) == 1 and len(results[1][2]) == 1
+    assert Path(results[0][2][0]).parent == Path(results[0][3])
+    assert Path(results[1][2][0]).parent == Path(results[1][3])
+    assert results[0][2][0] != results[1][2][0]
+
+
+def test_inductor_warm_bounds_skips_inventory_gather_when_reconcile_disabled(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation import inductor_tuning
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: SimpleNamespace(synchronize=lambda: None))
+    gathered = []
+    sel = inductor_tuning.InductorSelections("cuda:0", coordinator=SimpleNamespace(), reconcile_across_ranks=False)
+    sel._gather = lambda value: (gathered.append(value), [value])[1]
+    sel._check = lambda failure: None
+
+    tuner = SimpleNamespace(
+        compiled_kernels=[SimpleNamespace(config=SimpleNamespace(x=1), kernel=SimpleNamespace(cubin_raw=b"k"))],
+        best_config=SimpleNamespace(x=1),
+        compile_results=[SimpleNamespace(config=SimpleNamespace(x=1), kernel=SimpleNamespace(cubin_raw=b"k"))],
+    )
+    monkeypatch.setattr(inductor_tuning, "_selected", lambda _t: SimpleNamespace(
+        config=SimpleNamespace(x=1), kernel=SimpleNamespace(cubin_raw=b"k")
+    ))
+    bound = SimpleNamespace()
+    backend = SimpleNamespace(_tuning_frozen=True)
+    sel.forwards[id(bound)] = (backend, None, {"k": ("kernel-id-0", None, tuner)})
+
+    modified = sel._warm_bounds((bound,), lambda: None, nullcontext, variant_tag="shared")
+    assert modified == frozenset()
+    # Only the modified-flag exchange ran; the kernel inventory gather was skipped.
+    assert gathered == [(False,)]

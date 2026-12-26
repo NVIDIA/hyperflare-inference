@@ -24,6 +24,7 @@ from b12x.preparation import (
 from .scratch import ScratchArena
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
 from .host_memory import candidate_scratch_limit, cpu_workers, release_unused, tuning_limits
+from .kv_codec import effective_device_sm_count
 
 
 # Requests per tuning job on an integrated GPU: collective declarations with a coordinator,
@@ -137,6 +138,7 @@ class RecordedPreparationSession(PreparationSession):
         self._tune_status = "collecting"
         self._terminal_collected = False
         self._sharded = False
+        self._hardware_matches = True
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
         self._extra_auxiliary_streams = []
@@ -195,7 +197,7 @@ class RecordedPreparationSession(PreparationSession):
 
         return torch.cuda.get_device_properties(self.device.ordinal).is_integrated
 
-    def _jobs(self, requests):
+    def _jobs(self, requests, *, split=None):
         """Split tuning into jobs on an integrated GPU, whose compiler processes share system memory.
 
         b12x's compiler processes keep every program they compile, about 2.4 MB each, and
@@ -203,7 +205,7 @@ class RecordedPreparationSession(PreparationSession):
         Jobs keep dependency groups whole. With a coordinator, every job ends after the same
         collective declarations on every rank, so ranks enter matching jobs together.
         """
-        if not self._integrated:
+        if not (self._integrated if split is None else split):
             return (requests,)
         names = {request.name: index for index, request in enumerate(requests)}
         parent = list(range(len(requests)))
@@ -320,6 +322,8 @@ class RecordedPreparationSession(PreparationSession):
                     result.close()
                 raise
             return result
+        if not requests:
+            return None
         return self._prepare_job(requests, progress=progress, autotune=self.autotune)
 
     def register_finalizer(self, callback):
@@ -428,27 +432,104 @@ class RecordedPreparationSession(PreparationSession):
             pools = 1 if self._coordinator is None else self._coordinator.local_ranks
             if self.tuning_replica is not None:
                 pools = self.tuning_replica.processes
-            limit = candidate_scratch_limit(self.device.ordinal, pools=pools,
-                headroom_bytes=self.headroom_bytes, pending_persistent_bytes=envelope.pending_persistent_nbytes)
-            if self._replica_coordinator is not None:
-                limit = min(self._replica_coordinator.gather(limit))
-            elif self._coordinator is not None:
+            local_limit = candidate_scratch_limit(
+                self.device.ordinal,
+                pools=pools,
+                headroom_bytes=self.headroom_bytes,
+                pending_persistent_bytes=envelope.pending_persistent_nbytes,
+            )
+            def apply_limit(target_limit, *, force=False):
+                nonlocal envelope, parallel, required
+                self.configure_scratch_limit(target_limit)
+                if force or required > target_limit:
+                    envelopes.clear()
+                    envelope, parallel = requirements()
+                    required = max(envelope.scratch_nbytes, parallel)
+
+            limit = local_limit
+            all_have_arena = getattr(self, "_all_have_scratch_arena", True)
+            if self._replica_coordinator is not None and all_have_arena:
+                limits = self._replica_coordinator.gather(local_limit)
+                tp = self.tuning_replica.tensor_parallel
+                slot_limit = min(limits[self._replica_coordinator.rank::tp])
+                if getattr(self, "_hardware_matches", True) and tp > 1:
+                    common_limit = min(limits)
+                    apply_limit(common_limit)
+                    fits_common = required <= common_limit
+                    if all(self._replica_coordinator.gather(fits_common)):
+                        limit = common_limit
+                    else:
+                        self._replica_coordinator.share_across_ranks = False
+                        self._hardware_matches = False
+                        limit = slot_limit
+                        apply_limit(limit, force=True)
+                else:
+                    limit = slot_limit
+                    apply_limit(limit)
+            elif (
+                self._replica_coordinator is None
+                and self._coordinator is not None
+                and getattr(self, "_hardware_matches", True)
+                and all_have_arena
+            ):
                 from .rank_group import minimum_across_ranks
 
-                limit = minimum_across_ranks(limit, self._coordinator.group)
-            self.configure_scratch_limit(limit)
-            if required > limit:
-                envelopes.clear()
-                envelope, parallel = requirements()
-                required = max(envelope.scratch_nbytes, parallel)
-                if required > limit:
-                    raise MemoryError(f"concurrent kernel scratch requires {required} bytes; "
-                                      f"the shared tuning budget is {limit} bytes")
+                common_limit = minimum_across_ranks(local_limit, self._coordinator.group)
+                apply_limit(common_limit)
+                fits_common = required <= common_limit
+                if self._coordinator.same_on_every_rank(fits_common) and fits_common:
+                    limit = common_limit
+                else:
+                    self._hardware_matches = False
+                    limit = local_limit
+                    apply_limit(limit, force=True)
+            else:
+                apply_limit(limit)
+            local_ok = required <= limit
+            all_local_ok = local_ok
+            if all_have_arena:
+                if self._replica_coordinator is not None:
+                    all_local_ok = all(self._replica_coordinator.gather(local_ok))
+                elif self._coordinator is not None:
+                    all_local_ok = self._coordinator.same_on_every_rank(local_ok) and local_ok
+            if not local_ok:
+                raise MemoryError(
+                    f"concurrent kernel scratch requires {required} bytes; "
+                    f"the local tuning budget is {limit} bytes"
+                )
+            if not all_local_ok:
+                raise MemoryError(
+                    "concurrent kernel scratch exceeded the tuning budget on another preparation rank"
+                )
         arena.reserve(required)
         return {"initial_bytes": before, "candidate_scratch_bytes": required,
                 "parallel_candidate_scratch_bytes": parallel,
                 "candidate_reserved_bytes": arena.nbytes,
                 "pending_persistent_bytes": envelope.pending_persistent_nbytes}
+
+    def _tuning_hardware_key(self, *, include_scratch=True):
+        device = self.device
+        identity = getattr(device, "identity", None)
+        if identity is None:
+            return None
+        sm_count = getattr(identity, "sm_count", None)
+        ordinal = getattr(device, "ordinal", None)
+        if (
+            isinstance(sm_count, int)
+            and not isinstance(sm_count, bool)
+            and sm_count >= 1
+            and ordinal is not None
+        ):
+            effective_sms = effective_device_sm_count(ordinal, sm_count)
+        else:
+            effective_sms = sm_count
+        key = (
+            identity,
+            effective_sms,
+            getattr(device, "max_shared_memory_per_block", None),
+            getattr(device, "max_shared_memory_per_multiprocessor", None),
+        )
+        return (*key, getattr(self, "scratch_limit", None)) if include_scratch else key
 
     def tune(self, *, progress=None, show_progress=False, console=None):
         self._require_collecting()
@@ -461,6 +542,8 @@ class RecordedPreparationSession(PreparationSession):
                 raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
+            self._hardware_matches = True
+            self._all_have_scratch_arena = self._scratch_arena is not None
             shard_rank = None
             shard_ranks = None
             if self.tuning_replica is not None:
@@ -473,18 +556,36 @@ class RecordedPreparationSession(PreparationSession):
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
                 reports = self._replica_coordinator.gather(
-                    (self.device.identity, _local_tuning_catalog(requests))
+                    (self._tuning_hardware_key(include_scratch=False), _local_tuning_catalog(requests))
                 )
                 identities = [item[0] for item in reports]
-                corresponding = identities[rank::self.tuning_replica.tensor_parallel]
-                if any(identity != corresponding[0] for identity in corresponding[1:]):
-                    raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
+                for slot in range(self.tuning_replica.tensor_parallel):
+                    corresponding = identities[slot::self.tuning_replica.tensor_parallel]
+                    if corresponding[0] is None or any(identity != corresponding[0] for identity in corresponding[1:]):
+                        raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
+                self._all_have_scratch_arena = all(
+                    self._replica_coordinator.gather(self._scratch_arena is not None)
+                )
+                serving_identities = identities[:self.tuning_replica.tensor_parallel]
+                self._hardware_matches = all(
+                    identity == serving_identities[0] for identity in serving_identities[1:]
+                )
                 if self.autotune:
                     share_across_ranks = (
                         self.tuning_replica.tensor_parallel > 1
                         and all(item == reports[0] for item in reports[1:])
                     )
                     self._replica_coordinator.share_across_ranks = share_across_ranks
+                scratch_arena = self._reserve_scratch(requests)
+                if self._hardware_matches:
+                    scratch_limits = self._replica_coordinator.gather(
+                        getattr(self, "scratch_limit", None)
+                    )
+                    if any(limit != scratch_limits[0] for limit in scratch_limits[1:]):
+                        self._hardware_matches = False
+                        self._replica_coordinator.share_across_ranks = False
+                if self.autotune:
+                    share_across_ranks = self._replica_coordinator.share_across_ranks
                     if share_across_ranks:
                         self._sharded = True
                         shard_rank = self.tuning_replica.index * self.tuning_replica.tensor_parallel + rank
@@ -493,32 +594,46 @@ class RecordedPreparationSession(PreparationSession):
                         shard_rank = self.tuning_replica.index
                         shard_ranks = tuple(range(self.tuning_replica.replicas))
                     self.configure_tuning_shard(shard_rank, shard_ranks)
-            elif self.autotune and self._coordinator is not None:
-                import torch.distributed as dist
+            else:
+                if self._coordinator is not None:
+                    hardware_key = self._tuning_hardware_key(include_scratch=False)
+                    self._hardware_matches = (
+                        self._coordinator.same_on_every_rank(hardware_key)
+                        and hardware_key is not None
+                    )
+                    has_arena = self._scratch_arena is not None
+                    self._all_have_scratch_arena = (
+                        self._coordinator.same_on_every_rank(has_arena)
+                        and has_arena
+                    )
+                scratch_arena = self._reserve_scratch(requests)
+                if self._coordinator is not None:
+                    if self._hardware_matches:
+                        post_hardware_key = self._tuning_hardware_key()
+                        self._hardware_matches = (
+                            self._coordinator.same_on_every_rank(post_hardware_key)
+                            and post_hardware_key is not None
+                        )
+                    if self.autotune and self._hardware_matches:
+                        import torch.distributed as dist
 
-                # Candidate shards must cover the same local races on every rank.
-                self._sharded = self._coordinator.same_on_every_rank(
-                    (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
-                # Seed every host with rank zero's cached selections before tuning,
-                # whether the catalog is fully sharded or partially sharded, so
-                # independent host caches cannot diverge on warm retries.
-                if self._coordinator.spans_hosts:
-                    self._coordinator.share_selections(self.selection_cache())
-                if self._sharded:
-                    shard_rank = dist.get_rank()
-                    shard_ranks = self._coordinator.ranks
-                    self.configure_tuning_shard(shard_rank, shard_ranks)
-                else:
-                    partial_shards = True
-            scratch_arena = self._reserve_scratch(requests)
-            if partial_shards:
-                device = self.device
-                partial_shards = self._coordinator.same_on_every_rank((
-                    getattr(device, "identity", None),
-                    getattr(device, "max_shared_memory_per_block", None),
-                    getattr(device, "max_shared_memory_per_multiprocessor", None),
-                    self.scratch_limit,
-                )) and getattr(device, "identity", None) is not None
+                        # Candidate shards must cover the same local races on matching
+                        # hardware geometry, effective SM count, and scratch budget.
+                        self._sharded = self._coordinator.same_on_every_rank(
+                            _local_tuning_catalog(requests)
+                        )
+                        # Seed every host with rank zero's cached selections before
+                        # tuning, whether the catalog is fully sharded or partially
+                        # sharded, so independent host caches cannot diverge on warm
+                        # retries.
+                        if self._coordinator.spans_hosts:
+                            self._coordinator.share_selections(self.selection_cache())
+                        if self._sharded:
+                            shard_rank = dist.get_rank()
+                            shard_ranks = self._coordinator.ranks
+                            self.configure_tuning_shard(shard_rank, shard_ranks)
+                        else:
+                            partial_shards = True
             release_unused()
             # Compiler pools share the memory and CPUs of ranks on this host only.
             pools = 1 if self._coordinator is None else self._coordinator.local_ranks
@@ -535,10 +650,69 @@ class RecordedPreparationSession(PreparationSession):
                 bounded = max(1, bounded)
             if bounded < self.compile_workers:
                 self.configure_compile_workers(bounded)
-            jobs = self._jobs(requests)
+            split_jobs = None
+            if self._replica_coordinator is not None:
+                split_jobs = any(self._replica_coordinator.gather(bool(self._integrated)))
+            elif self._coordinator is not None:
+                split_jobs = any(
+                    self._coordinator.gather_tuning_metadata(lambda: bool(self._integrated))
+                )
+            jobs = self._jobs(requests) if split_jobs is None else self._jobs(requests, split=split_jobs)
+            if self._coordinator is not None and self._replica_coordinator is None:
+                if split_jobs:
+                    def describe_jobs():
+                        collective_jobs = {}
+                        for job_index, job in enumerate(jobs):
+                            for request in job:
+                                if request.collective is not None:
+                                    key = (request.collective.key, tuple(request.collective.ranks))
+                                    collective_jobs.setdefault(key, set()).add(job_index)
+                        return (
+                            len(jobs),
+                            {key: tuple(sorted(indices)) for key, indices in collective_jobs.items()},
+                        )
+
+                    job_reports = self._coordinator.gather_tuning_metadata(describe_jobs)
+                    lengths = [length for length, _ in job_reports]
+                    seen_collectives = {}
+                    misaligned = False
+                    for _, collective_jobs in job_reports:
+                        for key, indices in collective_jobs.items():
+                            previous = seen_collectives.setdefault(key, indices)
+                            if previous != indices:
+                                misaligned = True
+                                break
+                        if misaligned:
+                            break
+                    if misaligned or (
+                        self._sharded and any(length != lengths[0] for length in lengths[1:])
+                    ):
+                        jobs = (requests,)
+                    elif not self._sharded:
+                        max_jobs = max(lengths)
+                        if len(jobs) < max_jobs:
+                            jobs = jobs + ((),) * (max_jobs - len(jobs))
+                elif not self._sharded:
+                    max_jobs = max(self._coordinator.gather_tuning_metadata(lambda: len(jobs)))
+                    if len(jobs) < max_jobs:
+                        jobs = jobs + ((),) * (max_jobs - len(jobs))
             with self._tuning_clocks():
                 for index, job in enumerate(jobs, 1):
-                    batches = self._mixed_tuning_batches(job) if partial_shards else ((job, "ordinary"),)
+                    if partial_shards:
+                        batches = self._mixed_tuning_batches(job)
+                    elif (
+                        self._coordinator is not None
+                        and self._replica_coordinator is None
+                        and not self._sharded
+                    ):
+                        has_collectives = any(
+                            self._coordinator.gather_tuning_metadata(
+                                lambda: any(request.collective is not None for request in job)
+                            )
+                        )
+                        batches = ((job, "collective" if has_collectives else "ordinary"),)
+                    else:
+                        batches = ((job, "ordinary"),)
                     for batch, coordination in batches:
                         # A completed b12x job stops its live display.
                         with ExitStack() as display_stack:
@@ -563,13 +737,14 @@ class RecordedPreparationSession(PreparationSession):
             if self.is_cancelled():
                 raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
+                    and self._hardware_matches
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)):
                 configs, changed = self._coordinator.reconcile_selections(requests)
                 if changed:
                     if shard_ranks is not None:
                         self.configure_tuning_shard(0, (0,))
                     try:
-                        for job in self._jobs(requests):
+                        for job in jobs:
                             plans = {plan for request in job for plan in iter_plans(request)}
                             results.append(self._coordinator.prepare(self, job, progress=progress,
                                 autotune=self.autotune,
@@ -588,6 +763,7 @@ class RecordedPreparationSession(PreparationSession):
                     "config": request.plan.contract.config_payload(selection.config).to_dict(),
                     "coverage": FrozenMapping(coverage.get(request.name, {})).to_dict()})
             if (self._coordinator is not None
+                    and self._hardware_matches
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)
                     and (self._sharded or self._coordinator.spans_hosts)):
                 self._coordinator.agree_selections(selections)
@@ -606,9 +782,18 @@ class RecordedPreparationSession(PreparationSession):
                         plan.memory_requirements().scratch_nbytes)
                     required = max(selected.scratch_nbytes, parallel)
                     self._scratch_arena.trim(required, reallocate=storage is not None)
-                    if self._coordinator is None:
+                    # Heterogeneous ranks retain distinct per-rank kernel selections
+                    # and finalize their own scratch layouts locally.
+                    finalize_group = (
+                        self._coordinator.group
+                        if self._coordinator is not None
+                        and self._hardware_matches
+                        and self._all_have_scratch_arena
+                        else None
+                    )
+                    if finalize_group is None:
                         self._scratch_arena.freeze()
-                    self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
+                    self._scratch_arena.finalize(group=finalize_group)
                     self._scratch_arena.freeze()
                     scratch_arena.update(selected_scratch_bytes=required,
                                          parallel_selected_scratch_bytes=parallel,
