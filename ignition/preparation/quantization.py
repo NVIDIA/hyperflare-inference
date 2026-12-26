@@ -11,7 +11,7 @@ _MODELOPT_OR_MXFP8_ERROR = "expected modelopt MIXED_PRECISION or mxfp8 with unqu
 
 def _compile_exclusions(patterns):
     if isinstance(patterns, (str, bytes)):
-        raise ValueError("mxfp8 excluded modules must be a list of module names")
+        raise ValueError("mxfp8 excluded modules must be a list or tuple of module names")
     exact = set()
     normalized = []
     for pattern in patterns:
@@ -19,8 +19,9 @@ def _compile_exclusions(patterns):
             raise ValueError(f"mxfp8 excluded module entry must be a nonempty string, got {pattern!r}")
         if any(not part for part in pattern.split(".")):
             raise ValueError(f"mxfp8 excluded module entry must not contain empty dot segments, got {pattern!r}")
-        normalized.append(pattern)
-        exact.add(pattern)
+        if pattern not in exact:
+            exact.add(pattern)
+            normalized.append(pattern)
     return tuple(normalized), frozenset(exact)
 
 
@@ -67,12 +68,10 @@ class MXFP8QuantizedLayers:
         return {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
 
     def get(self, key: object, default=None):
-        if not isinstance(key, str) or not key or self.is_excluded(key):
+        try:
+            return self[key]  # type: ignore[index]
+        except KeyError:
             return default
-        return {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
-
-    def __bool__(self) -> bool:
-        return True
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, MXFP8QuantizedLayers):
@@ -113,7 +112,7 @@ def _mxfp8_quantized_layers(quant: Mapping) -> MXFP8QuantizedLayers:
     if raw_excluded is None:
         raw_excluded = ()
     elif not isinstance(raw_excluded, (list, tuple)):
-        raise ValueError("mxfp8 excluded modules must be a list of module names")
+        raise ValueError("mxfp8 excluded modules must be a list or tuple of module names")
     return MXFP8QuantizedLayers(raw_excluded)
 
 

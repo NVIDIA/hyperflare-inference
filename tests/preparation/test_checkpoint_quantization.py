@@ -481,6 +481,9 @@ def test_mxfp8_quantized_layers_immutability_equality_and_direct_construction():
     b = MXFP8QuantizedLayers(["model.visual", "lm_head", "lm_head"])
     c = MXFP8QuantizedLayers(["lm_head"])
     assert a == b
+    assert len(a.modules_to_not_convert) == len(b.modules_to_not_convert) == 2
+    assert repr(a) == repr(b)
+    assert b.modules_to_not_convert == ("model.visual", "lm_head")
     assert a != c
     assert a.__eq__({"lm_head": {}}) is NotImplemented
 
