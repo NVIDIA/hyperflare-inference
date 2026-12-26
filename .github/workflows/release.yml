@@ -131,7 +131,7 @@ jobs:
           mkdir check
           tar -xzf "$ARCHIVE" -C check
           for file in LICENSE NOTICE THIRD_PARTY_NOTICES.md licenses/FlashInfer.txt licenses/libibverbs.txt \
-            licenses/PyTorch.txt third_party/rust/README.md third_party/rust-standard-library/version.txt; do
+            licenses/Oniguruma.txt licenses/PyTorch.txt third_party/rust/README.md third_party/rust-standard-library/version.txt; do
             if [[ ! -s "check/flare/$file" ]]; then
               echo "::error::$ARCHIVE lacks flare/$file."
               exit 1
@@ -386,7 +386,7 @@ jobs:
           . ./scripts/dev_windows.ps1
           $extract = Join-Path $env:RUNNER_TEMP 'flare-archive'
           Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $extract
-          foreach ($file in @('flare.exe', 'flare-app.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'licenses\PyTorch.txt',
+          foreach ($file in @('flare.exe', 'flare-app.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'licenses\Oniguruma.txt', 'licenses\PyTorch.txt',
                   'third_party\rust\README.md', 'third_party\rust-standard-library\version.txt', 'third_party\nuget\README.md')) {
               $path = Join-Path $extract "flare\$file"
               if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {

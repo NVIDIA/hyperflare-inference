@@ -25,6 +25,7 @@ helios/**
 !helios/native/
 !helios/native/**
 !helios/licenses/
+!helios/licenses/Oniguruma.txt
 !helios/licenses/PyTorch.txt
 !eos/
 eos/**
