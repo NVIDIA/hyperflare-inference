@@ -181,14 +181,17 @@
     callbacks in external recipe packages (`hyperflare-recipes`) consuming
     `PreparedWeightImporter`. See runtime-core-design.md.
 
-[ ] Run the host offload isolation measurements for the memory tier and the
-    composite store with qualify/host_cache_isolation.py in
-    local-inference-lab/hyperflare-recipes. Every threshold in
-    prefix-cache-offload.md section 4 must hold before enabling derived host
-    prefix-cache defaults (centralized `~/.cache/flare/prefix-cache`, discrete
-    single-host warm DRAM with 0 on unified/multi-host, `--lossless-kv-compression
-    auto`, bounded 15s-30s shutdown drain, and graceful degradation under tight
-    `--memory-limit`).
+[ ] Complete remaining host offload isolation measurements (discrete PCIe
+    single-host and multi-rank TP runs with qualify/host_cache_isolation.py in
+    local-inference-lab/hyperflare-recipes, plus a matched decode-under-inbound
+    p99 check and 32K cold-GPU disk-only restore). Single-GPU unified-memory
+    GB10 (SM121) 600 s memory-tier and composite-store runs pass all copy-out
+    and 33.9K prefill thresholds (recorded in prefix-cache-offload.md section 4).
+    Every threshold in prefix-cache-offload.md section 4 must hold on discrete
+    hardware before enabling derived host prefix-cache defaults (centralized
+    `~/.cache/flare/prefix-cache`, discrete single-host warm DRAM with 0 on
+    unified/multi-host, `--lossless-kv-compression auto`, bounded 15s-30s
+    shutdown drain, and graceful degradation under tight `--memory-limit`).
 
 [ ] Qualify automatic embedding-table tiering (`--embedding-table-storage auto`),
     copy-engine background batch sizing, adaptive MTP verification, and RoCE
