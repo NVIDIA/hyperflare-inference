@@ -684,3 +684,189 @@ def test_multi_host_topology_preserves_integrated_gpu_flag(monkeypatch):
         restored = host_ranks.topology_gpu(host_ranks.local_topology(gpu), gpu.index)
         assert restored == gpu
 
+
+@pytest.mark.parametrize(
+    ("page_tokens", "concurrency", "expected_pages"),
+    [
+        (0, 4, 0),
+        (64, 4, 4 * 128),
+        (128, 8, 8 * 64),
+        (192, 4, 4 * 43),
+        (384, 3, 3 * 22),
+        (768, 16, 16 * 11),
+        (1024, 2, 2 * 8),
+        (16384, 4, 4 * 1),
+    ],
+)
+def test_minimum_pages_uses_ceiling_division_matching_helios(page_tokens, concurrency, expected_pages):
+    params = RecipeParameters(max_concurrency=concurrency, prefill_chunk=4096)
+    base = _recipe(device_gib=2, ranks=(1,), parameters=params)
+    context = 262144 if page_tokens == 0 else max(65536, page_tokens * 8)
+    if page_tokens > 0 and context % page_tokens:
+        context = ((context + page_tokens - 1) // page_tokens) * page_tokens
+    ckpt = replace(base.checkpoints[0], context=context)
+    page_bytes = 0 if page_tokens == 0 else 1 * MIB
+    recipe = replace(
+        base,
+        context=context,
+        page_tokens=page_tokens,
+        checkpoints=(ckpt,),
+        ranks=MappingProxyType({1: RankCosts(state_row_bytes=1 * MIB, page_bytes=page_bytes, graph_bytes=512 * MIB)}),
+    )
+    fitted = planning.fit(recipe, ckpt, (_gpu(0, free_gib=80),), parameters=params)
+    assert fitted.minimum_pages == expected_pages
+    if page_tokens > 0:
+        assert fitted.minimum_pages == concurrency * ((planning.MINIMUM_REQUEST_TOKENS + page_tokens - 1) // page_tokens)
+        assert (fitted.minimum_pages // concurrency) * page_tokens >= planning.MINIMUM_REQUEST_TOKENS
+
+
+def test_minimum_pages_ceiling_rejects_shortfall_plan():
+    # page_tokens=768, concurrency=16 requires 176 pages (16 * ceil(8192/768)), not 160 (floor).
+    page_bytes = 64 * MIB
+    params = RecipeParameters(max_concurrency=16, prefill_chunk=4096, reserve_bytes=0)
+    base = _recipe(device_gib=1, ranks=(1,), parameters=params)
+    context = 768 * 128
+    ckpt = replace(base.checkpoints[0], context=context)
+    recipe = replace(
+        base,
+        context=context,
+        page_tokens=768,
+        checkpoints=(ckpt,),
+        ranks=MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0)}),
+    )
+    # 1 GiB weights + 1 GiB headroom + 168 pages * 64 MiB leaves 168 pages: >= 160 (floor) but < 176 (ceil).
+    short_gpu = planning.Gpu(0, "Short", "GPU-0000", 32 * GIB, 2 * GIB + 168 * page_bytes, (12, 0))
+    exact_gpu = planning.Gpu(1, "Exact", "GPU-0001", 32 * GIB, 2 * GIB + 176 * page_bytes, (12, 0))
+
+    short_fit = planning.fit(recipe, ckpt, (short_gpu,), parameters=params)
+    exact_fit = planning.fit(recipe, ckpt, (exact_gpu,), parameters=params)
+    assert short_fit.minimum_pages == 176
+    assert short_fit.pages == 176
+    assert short_fit.fixed_bytes + short_fit.page_bytes > short_fit.supply_bytes
+    assert not short_fit.fits
+    assert exact_fit.pages == 176
+    assert exact_fit.fits
+
+
+def test_automatic_selection_requires_prefill_chunk_to_fit_context(monkeypatch):
+    # Each page holds 64 tokens at 16 MiB: 128 pages (8,192 tokens) take 2 GiB; 256 pages (16,384 tokens) take 4 GiB.
+    page_bytes = 16 * MIB
+    params = RecipeParameters(max_concurrency=1, prefill_chunk=16384, reserve_bytes=0)
+    base = _recipe(device_gib=10, ranks=(1, 2), parameters=params)
+    recipe = replace(
+        base,
+        page_tokens=64,
+        ranks=MappingProxyType({
+            1: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+            2: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+        }),
+    )
+    ckpt = recipe.checkpoints[0]
+    # Headroom at prefill_chunk=16384 is 1 GiB + 12288 * 128 KiB = 2.5 GiB.
+    headroom = planning.HEADROOM_BYTES + (16384 - planning.HEADROOM_CHUNK_TOKENS) * planning.HEADROOM_CHUNK_TOKEN_BYTES
+    # GPU 0 fits minimum_pages (128 pages = 8,192 tokens) at TP=1, but context < prefill_chunk=16384.
+    # GPU 1 fits 300 pages (19,200 tokens) at TP=1, satisfying prefill_chunk <= context.
+    small_gpu = planning.Gpu(0, "Small", "GPU-0000", 96 * GIB, 10 * GIB + headroom + 128 * page_bytes, (12, 0))
+    large_gpu = planning.Gpu(1, "Large", "GPU-0001", 96 * GIB, 10 * GIB + headroom + 300 * page_bytes, (12, 0))
+
+    selected = planning.plan(recipe, ckpt, (small_gpu, large_gpu), parameters=params)
+    assert selected.gpus == (large_gpu,)
+    assert selected.context >= params.prefill_chunk
+
+    # When TP=1 only reaches 8,192 tokens on both GPUs but TP=2 halves weights and fits 16,384 tokens,
+    # automatic world-size selection advances to TP=2 instead of failing on TP=1.
+    small_pair = (small_gpu, replace(small_gpu, index=1, uuid="GPU-0001"))
+    tp2_plan = planning.plan(recipe, ckpt, small_pair, parameters=params)
+    assert tp2_plan.world_size == 2
+    assert tp2_plan.context >= params.prefill_chunk
+
+    # Explicit --gpus still surfaces the exact UsageError when the chosen GPU cannot hold prefill_chunk.
+    with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds"):
+        planning.plan(recipe, ckpt, (small_gpu, large_gpu), selected=(0,), parameters=params)
+
+    # When no world size can hold prefill_chunk even though minimum_pages fit, plan still raises UsageError
+    # rather than falling back to a non-fitting GPU with more raw free bytes and raising CapacityError.
+    tp1_only = replace(recipe, ranks=MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0)}))
+    with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds"):
+        planning.plan(tp1_only, ckpt, (small_gpu,), parameters=params)
+
+    # Small integrated GPU (<= 16 GiB total) uses SMALL_INTEGRATED_HEADROOM_BYTES so it fits minimum_pages,
+    # while a discrete GPU with slightly more raw free memory still falls short of discrete headroom.
+    monkeypatch.setattr(planning, "is_small_integrated_memory", lambda total_bytes: total_bytes <= 16 * GIB)
+    small_tp1 = replace(
+        _recipe(device_gib=2, ranks=(1,), parameters=params),
+        page_tokens=64,
+        ranks=MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0)}),
+    )
+    small_ckpt = small_tp1.checkpoints[0]
+    int_headroom = (
+        planning.SMALL_INTEGRATED_HEADROOM_BYTES
+        + (16384 - planning.HEADROOM_CHUNK_TOKENS) * planning.HEADROOM_CHUNK_TOKEN_BYTES
+    )
+    integrated_fit = planning.Gpu(
+        0, "Integrated", "GPU-0000", 16 * GIB, 2 * GIB + int_headroom + 140 * page_bytes, (12, 1), integrated=True,
+    )
+    discrete_short = planning.Gpu(
+        1, "Discrete", "GPU-0001", 16 * GIB, 2 * GIB + int_headroom + 148 * page_bytes, (12, 0), integrated=False,
+    )
+    assert discrete_short.free_bytes > integrated_fit.free_bytes
+    assert planning.fit(small_tp1, small_ckpt, (integrated_fit,), parameters=params).fits
+    assert not planning.fit(small_tp1, small_ckpt, (discrete_short,), parameters=params).fits
+    with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds"):
+        planning.plan(small_tp1, small_ckpt, (integrated_fit, discrete_short), parameters=params)
+
+
+def test_capacity_relief_options_require_prefill_chunk_to_fit():
+    # Capacity relief must not suggest a --max-concurrency or --gpus option whose context < prefill_chunk.
+    page_bytes = 16 * MIB
+    params = RecipeParameters(max_concurrency=2, prefill_chunk=16384, reserve_bytes=0)
+    base = _recipe(device_gib=10, ranks=(1, 2), parameters=params)
+    recipe = replace(
+        base,
+        page_tokens=64,
+        ranks=MappingProxyType({
+            1: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+            2: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+        }),
+    )
+    ckpt = recipe.checkpoints[0]
+    headroom = planning.HEADROOM_BYTES + (16384 - planning.HEADROOM_CHUNK_TOKENS) * planning.HEADROOM_CHUNK_TOKEN_BYTES
+    # On GPU 0 alone, 140 pages fit mc=1 (8,960 tokens < 16,384) and do not fit mc=2 (needs 256 pages).
+    # So --max-concurrency 1 must NOT be suggested on GPU 0; --gpus 0-1 (TP=2) fits 16,384 and should be suggested.
+    gpu0 = planning.Gpu(0, "G0", "GPU-0000", 96 * GIB, 10 * GIB + headroom + 140 * page_bytes, (12, 0))
+    gpu1 = planning.Gpu(1, "G1", "GPU-0001", 96 * GIB, 10 * GIB + headroom + 140 * page_bytes, (12, 0))
+    with pytest.raises(CapacityError) as exc:
+        planning.plan(recipe, ckpt, (gpu0, gpu1), selected=(0,), parameters=params)
+    msg = str(exc.value)
+    assert "--max-concurrency 1" not in msg
+    assert "--gpus 0-1" in msg
+
+    # When TP=2 fits minimum_pages (< 16,384 tokens) while TP=4 fits >= 16,384 tokens,
+    # larger-GPU capacity relief must skip TP=2 and suggest --gpus 0-3 instead of --gpus 0-1.
+    mc1_params = RecipeParameters(max_concurrency=1, prefill_chunk=16384, reserve_bytes=0)
+    tp4_base = _recipe(device_gib=20, ranks=(1, 2, 4), parameters=mc1_params)
+    tp4_recipe = replace(
+        tp4_base,
+        page_tokens=64,
+        ranks=MappingProxyType({
+            1: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+            2: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+            4: RankCosts(state_row_bytes=0, page_bytes=page_bytes, graph_bytes=0),
+        }),
+    )
+    tp4_ckpt = tp4_recipe.checkpoints[0]
+    # 20 GiB total weights: TP=1 needs 20 GiB (fails), TP=2 needs 10 GiB + 192 pages (12,288 < 16,384),
+    # TP=4 needs 5 GiB + 320+ pages (> 16,384).
+    four_gpus = tuple(
+        planning.Gpu(i, f"G{i}", f"GPU-000{i}", 96 * GIB, 10 * GIB + headroom + 192 * page_bytes, (12, 0))
+        for i in range(4)
+    )
+    tp2_check = planning.fit(tp4_recipe, tp4_ckpt, four_gpus[:2], parameters=mc1_params)
+    tp4_check = planning.fit(tp4_recipe, tp4_ckpt, four_gpus, parameters=mc1_params)
+    assert tp2_check.fits and tp2_check.context < mc1_params.prefill_chunk
+    assert tp4_check.fits and tp4_check.context >= mc1_params.prefill_chunk
+    with pytest.raises(CapacityError) as exc4:
+        planning.plan(tp4_recipe, tp4_ckpt, four_gpus, selected=(0,), parameters=mc1_params)
+    msg4 = str(exc4.value)
+    assert "--gpus 0-1" not in msg4
+    assert "--gpus 0-3" in msg4
