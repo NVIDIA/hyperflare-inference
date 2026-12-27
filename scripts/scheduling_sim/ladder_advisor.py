@@ -355,6 +355,13 @@ class MemoryModel:
 
 def build_synthetic_catalog(spec: LadderSpec, *, timing_model: str = "blackwell") -> tuple[Graph, ...]:
     """Construct a deterministic graph catalog for ``spec`` using synthetic timing curves."""
+    graphs, _ = _synthetic_catalog(spec, timing_model)
+    return graphs
+
+
+def _synthetic_catalog(spec: LadderSpec, timing_model: str) -> tuple[tuple[Graph, ...], dict[str, int] | None]:
+    """Build the graphs and count packed shapes lost to the rectangular approximation."""
+    coverage = None
     if timing_model not in ("blackwell", "gb10", "synthetic"):
         raise ValueError("timing_model must be one of: blackwell, gb10, synthetic")
 
@@ -389,18 +396,20 @@ def build_synthetic_catalog(spec: LadderSpec, *, timing_model: str = "blackwell"
             spec.effective_token_capacity,
             spec.effective_graph_budget,
         )
-        seen_bw: set[tuple[int, int]] = set()
+        bucket_sizes: Counter[tuple[int, int]] = Counter()
+        skipped = 0
         for batch, packed_tokens in packed:
             eff_width = min(max_width, packed_tokens // batch)
             if eff_width < 2:
                 # Rectangular simulator graphs assign every lane the same verification
                 # width; sub-2x packed shapes (such as 1.5x floors) cannot serve a full
                 # batch at width 2, and width 1 is already covered by decode-b{batch}-w1.
+                skipped += 1
                 continue
             key = (batch, eff_width)
-            if key in seen_bw:
+            bucket_sizes[key] += 1
+            if bucket_sizes[key] > 1:
                 continue
-            seen_bw.add(key)
             graphs.append(
                 Graph(
                     f"packed-b{batch}-w{eff_width}-t{packed_tokens}",
@@ -409,6 +418,12 @@ def build_synthetic_catalog(spec: LadderSpec, *, timing_model: str = "blackwell"
                     width=eff_width,
                 )
             )
+        coverage = {
+            "modeled_buckets": len(bucket_sizes),
+            "skipped_shapes": skipped,
+            "combined_shapes": sum(bucket_sizes.values()) - len(bucket_sizes),
+            "combined_buckets": sum(size > 1 for size in bucket_sizes.values()),
+        }
     else:
         for batch, width in cap.speculative_shapes(
             spec.max_concurrency,
@@ -445,7 +460,7 @@ def build_synthetic_catalog(spec: LadderSpec, *, timing_model: str = "blackwell"
                 )
             )
 
-    return tuple(graphs)
+    return tuple(graphs), coverage
 
 
 def filter_catalog_for_ladder(catalog: Sequence[Graph], spec: LadderSpec) -> tuple[Graph, ...]:
@@ -939,12 +954,12 @@ def recommend_ladder(
     value = Value(decode_value)
     stats = trace_statistics(records)
 
-    def _catalog_for(spec: LadderSpec) -> tuple[Graph, ...]:
+    def _catalog_for(spec: LadderSpec) -> tuple[tuple[Graph, ...], dict[str, int] | None]:
         if measured_catalog is not None:
-            return filter_catalog_for_ladder(measured_catalog, spec)
-        return build_synthetic_catalog(spec, timing_model=timing_model)
+            return filter_catalog_for_ladder(measured_catalog, spec), None
+        return _synthetic_catalog(spec, timing_model)
 
-    stock_catalog = _catalog_for(stock_spec)
+    stock_catalog, stock_coverage = _catalog_for(stock_spec)
     baseline = replay_trace(
         records,
         stock_catalog,
@@ -972,6 +987,7 @@ def recommend_ladder(
     evaluations: list[dict[str, Any]] = []
     chosen_spec = stock_spec
     chosen_metrics = baseline
+    chosen_coverage = stock_coverage
     guardrail_passed = True
     promotions = 0
 
@@ -985,9 +1001,10 @@ def recommend_ladder(
         )
         if cand_spec == stock_spec:
             cand_metrics = baseline
+            cand_coverage = stock_coverage
             passed, reasons = True, []
         else:
-            cand_catalog = _catalog_for(cand_spec)
+            cand_catalog, cand_coverage = _catalog_for(cand_spec)
             cand_metrics = replay_trace(
                 records,
                 cand_catalog,
@@ -1023,6 +1040,7 @@ def recommend_ladder(
         if passed:
             chosen_spec = cand_spec
             chosen_metrics = cand_metrics
+            chosen_coverage = cand_coverage
             guardrail_passed = True
             break
 
@@ -1075,12 +1093,14 @@ def recommend_ladder(
             "ladder": stock_spec.to_dict(),
             "export_flags": stock_spec.export_flags(),
             "graph_breakdown": stock_breakdown,
+            **({"packed_coverage": stock_coverage} if stock_coverage is not None else {}),
             "simulation": baseline.to_dict(),
         },
         "recommended": {
             "ladder": chosen_spec.to_dict(),
             "export_flags": chosen_spec.export_flags(),
             "graph_breakdown": rec_breakdown,
+            **({"packed_coverage": chosen_coverage} if chosen_coverage is not None else {}),
             "simulation": chosen_metrics.to_dict(),
         },
         "deltas": deltas,
@@ -1164,6 +1184,14 @@ def format_report(report: dict[str, Any]) -> str:
             f"{mem['est_total_with_graphs_gib']:+.3f} GiB"
         ),
     ]
+    for label, section in (("Stock", stock), ("Recommended", rec)):
+        coverage = section.get("packed_coverage")
+        if coverage is not None:
+            lines.append(
+                f"  {label} packed verification | modeled buckets={coverage['modeled_buckets']} "
+                f"| skipped below width 2={coverage['skipped_shapes']} "
+                f"| extra shapes={coverage['combined_shapes']} in {coverage['combined_buckets']} shared buckets"
+            )
     if "reclaimed_kv_pages" in mem:
         kv_line = (
             f"  KV headroom: {mem['reclaimed_kv_pages']:+d} pages "
