@@ -39,6 +39,7 @@ _SECTIONS = {
               "embedding_table_share": str},
     "roce": {"devices": list, "traffic_class": int},
     "updates": {"auto": bool},
+    "doctor": {"disable_pcie_relaxed_ordering_warning": bool},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
@@ -82,6 +83,7 @@ _BUILT_IN = {
     "roce.devices": (),
     "roce.traffic_class": 0,
     "updates.auto": True,
+    "doctor.disable_pcie_relaxed_ordering_warning": False,
 }
 
 

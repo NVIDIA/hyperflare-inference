@@ -1144,6 +1144,28 @@ embedding_table_storage = "ram"
     }
 
     #[test]
+    fn doctor_requires_a_boolean_to_suppress_the_relaxed_ordering_warning() {
+        for text in [
+            "",
+            "[doctor]",
+            "[doctor]\ndisable_pcie_relaxed_ordering_warning = false",
+        ] {
+            let config = Configuration::parse(text).unwrap();
+            assert!(!config.doctor.disable_pcie_relaxed_ordering_warning);
+        }
+        let config = Configuration::parse("[doctor]\ndisable_pcie_relaxed_ordering_warning = true")
+            .unwrap();
+        assert!(config.doctor.disable_pcie_relaxed_ordering_warning);
+        for invalid in [
+            "[doctor]\ndisable_pcie_relaxed_ordering_warning = 'true'",
+            "[doctor]\ndisable_pcie_relaxed_ordering_warning = 1",
+            "[doctor]\ndisable_pcie_relaxed_ordering_warnings = true",
+        ] {
+            assert!(Configuration::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn roce_devices_and_traffic_class_configure_this_host_only() {
         let args = ["flare", "run", "model"];
         let (_, run) = configured("", &args, &[]);
