@@ -1121,19 +1121,41 @@ def main():
                  "        }\n"
                  "        self.drain_peer_replies()?;\n"
                  "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
-                 "            protocol::check_completion_deadline(\n"
-                 "                &self.pending,\n"
-                 "                self.local.manifest(),\n"
-                 "                self.timeout,\n"
-                 "            )?;\n"
+                 "            let pending_count = self.pending.len();\n"
+                 "            if let Some(frame) = self.pending.front_mut() {\n"
+                 "                let now = self.watchdog_state.graph_now();\n"
+                 "                if frame\n"
+                 "                    .deadline\n"
+                 "                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "                {\n"
+                 "                    return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                        frame,\n"
+                 "                        self.local.manifest(),\n"
+                 "                        now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                        frame.deadline.stalled(now),\n"
+                 "                        pending_count,\n"
+                 "                    )));\n"
+                 "                }\n"
+                 "            }\n"
                  "            return Ok(None);\n"
                  "        };",
                  "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
-                 "        protocol::check_completion_deadline(\n"
-                 "            &self.pending,\n"
-                 "            self.local.manifest(),\n"
-                 "            self.timeout,\n"
-                 "        )?;\n"
+                 "        let pending_count = self.pending.len();\n"
+                 "        if let Some(frame) = self.pending.front_mut() {\n"
+                 "            let now = self.watchdog_state.graph_now();\n"
+                 "            if frame\n"
+                 "                .deadline\n"
+                 "                .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "            {\n"
+                 "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                    frame,\n"
+                 "                    self.local.manifest(),\n"
+                 "                    now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                    frame.deadline.stalled(now),\n"
+                 "                    pending_count,\n"
+                 "                )));\n"
+                 "            }\n"
+                 "        }\n"
                  "        if let Some(completion) = self.local.poll()? {\n"
                  "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
                  "        }\n"
@@ -2143,16 +2165,23 @@ def main():
                 [
                     ("parallel poll_ranks enforces deadline before draining completions",
                      "        if let Some(completion) = self.local.poll()? {",
-                     "        protocol::check_completion_deadline(\n"
-                     "            &self.pending,\n"
-                     "            self.local.manifest(),\n"
-                     "            self.timeout,\n"
-                     "        )?;\n"
+                     "        if let Some(frame) = self.pending.front() {\n"
+                     "            let now = self.watchdog_state.graph_now();\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) {\n"
+                     "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                     "                    frame,\n"
+                     "                    self.local.manifest(),\n"
+                     "                    now.saturating_duration_since(frame.progress.deadline.dispatched),\n"
+                     "                    frame.progress.deadline.stalled(now),\n"
+                     "                    self.pending.len(),\n"
+                     "                )));\n"
+                     "            }\n"
+                     "        }\n"
                      "        if let Some(completion) = self.local.poll()? {",
                      "already-completed frame must be harvested after host pause"),
                     ("parallel poll_ranks commits expired uncommitted frame",
                      "            if !frame.completions.iter().all(Option::is_some)\n"
-                     "                && frame.dispatched.elapsed() > self.timeout\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
                      "            {\n"
                      "                break;\n"
                      "            }",
@@ -2162,7 +2191,7 @@ def main():
                      "expired uncommitted frame must not launch rank 0"),
                     ("parallel poll_ranks commits tail behind expired incomplete head",
                      "            if !frame.completions.iter().all(Option::is_some)\n"
-                     "                && frame.dispatched.elapsed() > self.timeout\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
                      "            {\n"
                      "                break;\n"
                      "            }\n"
@@ -2170,7 +2199,7 @@ def main():
                      "            if !protocol::ready_to_commit(frame) { break; }",
                      "            if frame.committed { continue; }\n"
                      "            if !protocol::ready_to_commit(frame) { break; }\n"
-                     "            if frame.dispatched.elapsed() > self.timeout { break; }",
+                     "            if frame.progress.deadline.expired(now, self.timeout) { break; }",
                      "rank 0 must not launch Fence(2) behind expired incomplete Fence(1)"),
                 ],
             )

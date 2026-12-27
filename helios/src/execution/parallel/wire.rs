@@ -38,6 +38,7 @@ pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
 pub(super) const GRAMMAR_MASKS: u8 = 24;
+pub(super) const DISK_PROGRESS: u8 = 25;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -631,7 +632,7 @@ fn grammar_masks_packet_bytes(index_bytes: usize, masks_bytes: usize) -> Option<
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        15,
+        16,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

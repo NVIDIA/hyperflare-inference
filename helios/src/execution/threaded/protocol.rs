@@ -407,6 +407,7 @@ pub(crate) fn check_completion_deadline<P: PendingFrame>(
             frame,
             manifest,
             elapsed,
+            elapsed,
             pending.len(),
         )));
     }
@@ -417,6 +418,7 @@ pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
     frame: &P,
     manifest: &ExecutionManifest,
     elapsed: Duration,
+    stalled: Duration,
     pending_count: usize,
 ) -> String {
     let mut message = String::from("tensor-parallel graph completion deadline expired:");
@@ -455,6 +457,7 @@ pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
         pending_count,
         elapsed.as_millis(),
     );
+    let _ = write!(message, " stall_ms={}", stalled.as_millis());
     if !frame.committed() && !frame.ready().is_empty() {
         let mut peers_ready = Vec::new();
         let mut peers_not_ready = Vec::new();
