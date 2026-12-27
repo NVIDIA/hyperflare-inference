@@ -330,6 +330,7 @@ impl LoadOptions {
             .and_then(|p| p.execution.as_ref())
             .ok_or_else(|| invalid("model core has no serving contract"))?;
         let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
+        let has_encode = execution.graphs.iter().any(|g| g.kind == "encode");
         let has_text = execution.graphs.iter().any(|g| {
             crate::execution::GraphKind::try_from(g.kind.as_str())
                 .is_ok_and(crate::execution::GraphKind::is_text_forward)
@@ -372,6 +373,7 @@ impl LoadOptions {
             let mut names = HashSet::new();
             let mut variants = HashSet::new();
             let mut saw_diffusion = false;
+            let mut saw_encode = false;
             let mut saw_text = false;
             let mut saw_vision = false;
             let mut saw_text_lifecycle = false;
@@ -380,6 +382,8 @@ impl LoadOptions {
                 let kind = GraphKind::try_from(graph.kind.as_str())?;
                 if kind.is_diffusion() {
                     saw_diffusion = true;
+                } else if kind == GraphKind::Encode {
+                    saw_encode = true;
                 } else if kind == GraphKind::Vision {
                     saw_vision = true;
                 } else if kind.is_text_forward() {
@@ -430,13 +434,29 @@ impl LoadOptions {
                             && graph.token_capacity > 0
                             && graph.speculation_enabled != Some(true)
                     }
+                    GraphKind::Encode => {
+                        graph.speculation_enabled != Some(true)
+                            && usize::try_from(graph.batch_capacity)
+                                .ok()
+                                .zip(usize::try_from(graph.token_capacity).ok())
+                                .zip(usize::try_from(graph.packed_token_capacity).ok())
+                                .is_some_and(|((b, t), p)| {
+                                    crate::execution::valid_encode_geometry(
+                                        b,
+                                        t,
+                                        p,
+                                        REQUEST_LANES,
+                                    )
+                                })
+                    }
                     _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
                 let mut output_names = HashSet::new();
                 let valid_outputs = graph.output_bindings.iter().all(|binding| {
                     !binding.buffer_name.is_empty()
                         && output_names.insert(binding.buffer_name.as_str())
-                }) && (kind != GraphKind::DiffusionDecode || !graph.output_bindings.is_empty());
+                }) && (!matches!(kind, GraphKind::DiffusionDecode | GraphKind::Encode)
+                    || !graph.output_bindings.is_empty());
                 let output_key: Vec<(String, bool)> = graph
                     .output_bindings
                     .iter()
@@ -448,7 +468,7 @@ impl LoadOptions {
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
                     || (kind == GraphKind::Speculative && (graph.packed_token_capacity < graph.batch_capacity
                         || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)))
-                    || (!matches!(kind, GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    || (!matches!(kind, GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Encode)
                         && graph.packed_token_capacity != 0)
                     || (graph.confidence_width > 0 && (kind != GraphKind::Speculative
                         || graph.draft_tokens != Some(graph.confidence_width)))
@@ -470,8 +490,17 @@ impl LoadOptions {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }
-            if saw_diffusion != has_diffusion || saw_text != has_text || saw_vision != has_vision {
+            if saw_diffusion != has_diffusion
+                || saw_encode != has_encode
+                || saw_text != has_text
+                || saw_vision != has_vision
+            {
                 return Err(invalid("selected graph families differ between ranks"));
+            }
+            if saw_encode && (saw_text || saw_diffusion || saw_vision || saw_text_lifecycle) {
+                return Err(invalid(
+                    "stateless encode graphs cannot be mixed with other graph families",
+                ));
             }
             if !saw_text && saw_text_lifecycle {
                 return Err(invalid(
@@ -504,6 +533,7 @@ impl LoadOptions {
             execution.graphs.retain(|graph| {
                 within_batch_limit(graph, active, limits)
                     && (is_diffusion_kind(&graph.kind)
+                        || graph.kind == "encode"
                         || graph.speculation_enabled.is_none_or(|value| value == enabled))
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
@@ -528,9 +558,14 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
-            if !saw_diffusion && !saw_text {
+            if !saw_diffusion && !saw_encode && !saw_text {
                 return Err(invalid(format!(
                     "rank {rank} lacks serving graphs within selected geometry"
+                )));
+            }
+            if saw_encode && !execution.graphs.iter().any(|g| g.kind == "encode") {
+                return Err(invalid(format!(
+                    "rank {rank} lacks encode graph within selected geometry"
                 )));
             }
             if saw_diffusion {
@@ -691,6 +726,7 @@ fn is_diffusion_kind(kind: &str) -> bool {
 struct BatchLimits {
     text_max_batch: u64,
     diffusion_max_batch: u64,
+    encode_max_batch: u64,
 }
 
 fn batch_limits(
@@ -715,9 +751,16 @@ fn batch_limits(
         .map(|g| g.batch_capacity)
         .min()
         .unwrap_or(active as u64);
+    let encode_max_batch = graphs
+        .iter()
+        .filter(|g| g.kind == "encode" && g.batch_capacity >= active as u64)
+        .map(|g| g.batch_capacity)
+        .min()
+        .unwrap_or(active as u64);
     BatchLimits {
         text_max_batch,
         diffusion_max_batch,
+        encode_max_batch,
     }
 }
 
@@ -728,6 +771,9 @@ fn within_batch_limit(
 ) -> bool {
     if is_diffusion_kind(&graph.kind) {
         return graph.batch_capacity <= limits.diffusion_max_batch;
+    }
+    if graph.kind == "encode" {
+        return graph.batch_capacity <= limits.encode_max_batch;
     }
     if graph.kind == "vision" {
         return graph.batch_capacity == 1;

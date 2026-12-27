@@ -664,7 +664,7 @@ fn require_audio_speech(state: &HttpState) -> Result<&Arc<ModelRuntime>> {
     }
     match &state.runtime {
         ServingRuntime::Text { model, .. } => Ok(model),
-        ServingRuntime::Diffusion(_) => Err(Error::admission(
+        ServingRuntime::Diffusion(_) | ServingRuntime::Encode(_) => Err(Error::admission(
             AdmissionError::Feature,
             "autoregressive audio speech generation is not supported by this model core",
         )),

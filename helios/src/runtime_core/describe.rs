@@ -366,13 +366,13 @@ pub(super) fn describe_index(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let diffusion_only = contract
+    let zero_kv = contract
         .model_contract
         .as_ref()
-        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+        .is_some_and(crate::core::schema::is_zero_kv_contract);
     let sampling = match index.sampling_defaults.as_ref() {
         Some(sampling) => Some(sampling),
-        None if diffusion_only => None,
+        None if zero_kv => None,
         None => return Err(invalid("model core lacks sampling defaults")),
     };
     let mut kv_page_bytes = 0u64;
@@ -462,13 +462,13 @@ pub(super) fn describe_payload(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let diffusion_only = contract
+    let zero_kv = contract
         .model_contract
         .as_ref()
-        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+        .is_some_and(crate::core::schema::is_zero_kv_contract);
     let sampling = match core.sampling_defaults.as_ref() {
         Some(sampling) => Some(sampling),
-        None if diffusion_only => None,
+        None if zero_kv => None,
         None => return Err(invalid("model core lacks sampling defaults")),
     };
     let mut kv_page_bytes = 0u64;

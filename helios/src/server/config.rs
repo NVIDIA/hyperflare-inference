@@ -249,7 +249,7 @@ impl Bootstrap {
             ))
         })?;
         let (sampling_defaults, sampling_ranges) =
-            if contract.is_diffusion_only() && object.get("sampling_defaults").is_none_or(Value::is_null)
+            if contract.is_zero_kv() && object.get("sampling_defaults").is_none_or(Value::is_null)
             {
                 (
                     crate::model::SamplingParameters::default(),
@@ -296,7 +296,7 @@ impl Bootstrap {
                     ))
                 })?;
         }
-        let diffusion_only = contract.is_diffusion_only();
+        let zero_kv = contract.is_zero_kv();
         let prepared_sequence_tokens = usize::try_from(integer("max_sequence_tokens", None)?)
             .map_err(|_| "prepared context extent overflow")?;
         let mut model = ModelConfig {
@@ -317,7 +317,7 @@ impl Bootstrap {
                 max_sequence_tokens: prepared_sequence_tokens,
                 prefill_chunk_size: usize::try_from(integer(
                     "prefill_chunk_size",
-                    Some(if diffusion_only { 0 } else { 4096 }),
+                    Some(if zero_kv { 0 } else { 4096 }),
                 )?)
                     .map_err(|error| {
                         crate::ExecutionError::Manifest(crate::Failure::caused_by(
@@ -325,13 +325,13 @@ impl Bootstrap {
                             error,
                         ))
                     })?,
-                pages: u32::try_from(integer("pages", diffusion_only.then_some(0))?).map_err(|error| {
+                pages: u32::try_from(integer("pages", zero_kv.then_some(0))?).map_err(|error| {
                     crate::ExecutionError::Manifest(crate::Failure::caused_by(
                         "page capacity overflow",
                         error,
                     ))
                 })?,
-                snapshots: u32::try_from(integer("snapshots", diffusion_only.then_some(0))?).map_err(|error| {
+                snapshots: u32::try_from(integer("snapshots", zero_kv.then_some(0))?).map_err(|error| {
                     crate::ExecutionError::Manifest(crate::Failure::caused_by(
                         "state row capacity overflow",
                         error,
@@ -369,7 +369,7 @@ impl Bootstrap {
                 .unwrap_or_default(),
             max_new_tokens: u32::try_from(integer(
                 "max_new_tokens",
-                Some(if diffusion_only {
+                Some(if zero_kv {
                     0
                 } else {
                     integer("max_sequence_tokens", None)?
@@ -484,7 +484,7 @@ impl Bootstrap {
                 crate::scheduler::DiffusionPolicyConfig::throughput(),
             ),
             Some(Value::String(value)) if value == "interactive" => {
-                reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_policy=interactive")?;
+                reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_policy=interactive")?;
                 (
                     crate::scheduler::PolicyConfig::interactive(),
                     crate::scheduler::DiffusionPolicyConfig::default(),
@@ -503,7 +503,7 @@ impl Bootstrap {
             ("scheduler_ttft_target_ms", &mut scheduling_policy.ttft_target_ms, false),
         ] {
             if let Some(value) = object.get(name) {
-                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
+                reject_for_zero_kv(model.contract.is_zero_kv(), name)?;
                 *coefficient = value.as_f64()
                     .filter(|value| value.is_finite() && *value >= 0.0 && (!positive || *value > 0.0))
                     .ok_or_else(|| if positive { format!("{name} must be finite and positive") }
@@ -511,8 +511,8 @@ impl Bootstrap {
             }
         }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
-            reject_for_diffusion(
-                model.contract.is_diffusion_only(),
+            reject_for_zero_kv(
+                model.contract.is_zero_kv(),
                 "scheduler_checkpoint_extra_work_fraction",
             )?;
             scheduling_policy.checkpoint_extra_work_fraction = value.as_f64()
@@ -520,17 +520,17 @@ impl Bootstrap {
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
         if let Some(value) = object.get("scheduler_ttft_max_chunk") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_max_chunk")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_max_chunk")?;
             scheduling_policy.ttft_max_chunk = value.as_u64().and_then(|v| usize::try_from(v).ok())
                 .ok_or("scheduler_ttft_max_chunk must be a nonnegative integer")?;
         }
         if let Some(value) = object.get("scheduler_ttft_decode_interleave") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_decode_interleave")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_decode_interleave")?;
             scheduling_policy.ttft_decode_interleave = value.as_u64().and_then(|v| u32::try_from(v).ok())
                 .ok_or("scheduler_ttft_decode_interleave must be a nonnegative 32-bit integer")?;
         }
         if let Some(value) = object.get("scheduler_ttft_order") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_order")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_order")?;
             use crate::scheduler::TtftOrder;
             scheduling_policy.ttft_order = match value.as_str() {
                 Some("oldest") => TtftOrder::Oldest,
@@ -539,25 +539,25 @@ impl Bootstrap {
             };
         }
         if let Some(value) = object.get("scheduler_prefill_tail_merge") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_tail_merge")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_prefill_tail_merge")?;
             scheduling_policy.prefill_tail_merge = value
                 .as_bool()
                 .ok_or("scheduler_prefill_tail_merge must be a boolean")?;
         }
         if let Some(value) = object.get("scheduler_prefill_tail_balance") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_tail_balance")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_prefill_tail_balance")?;
             scheduling_policy.prefill_tail_balance = value
                 .as_bool()
                 .ok_or("scheduler_prefill_tail_balance must be a boolean")?;
         }
         if let Some(value) = object.get("scheduler_prefill_merge_min_rows") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_merge_min_rows")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_prefill_merge_min_rows")?;
             scheduling_policy.prefill_merge_min_rows = value.as_u64().and_then(|v| usize::try_from(v).ok())
                 .ok_or("scheduler_prefill_merge_min_rows must be a nonnegative integer")?;
         }
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
-            reject_for_diffusion(
-                model.contract.is_diffusion_only(),
+            reject_for_zero_kv(
+                model.contract.is_zero_kv(),
                 "mtp_adaptive_verification_alpha",
             )?;
             match value {
@@ -630,7 +630,7 @@ impl Bootstrap {
             sleep_from_config,
             raw_wake_on_request,
             wake_from_config,
-            model.contract.is_diffusion_only(),
+            model.contract.is_zero_kv(),
         )?;
         let server = ServerConfig {
             log_to_stderr: true,
@@ -736,10 +736,11 @@ fn parse_core_parameter_defaults(value: &Value) -> Result<crate::model::CorePara
     Ok(result)
 }
 
-fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
-    if is_diffusion_only {
+fn reject_for_zero_kv(is_zero_kv: bool, name: &str) -> Result<()> {
+    if is_zero_kv {
         return Err(
-            format!("server configuration {name} is not supported for diffusion models").into(),
+            format!("server configuration {name} is not supported for diffusion or encode models")
+                .into(),
         );
     }
     Ok(())
@@ -797,7 +798,7 @@ impl ServerConfig {
         model: &ModelConfig,
     ) -> Result<()> {
         if self.thinking_token_budget.is_some() {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "thinking_token_budget")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "thinking_token_budget")?;
             let unsupported = "server configuration thinking_token_budget is not supported by this model's reasoning format";
             let messages = [serde_json::json!({"role":"user", "content":""})];
             let options = serde_json::Map::new();

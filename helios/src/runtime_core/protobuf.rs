@@ -181,17 +181,17 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
 
 pub(super) fn frontend_settings_for(
     value: wire::FrontendSettings,
-    diffusion: bool,
+    zero_kv: bool,
 ) -> Result<serde_json::Value> {
     let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
-    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+    if !zero_kv && encoder == wire::PromptEncoder::PromptRawText {
         return Err(invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or encode models",
         ));
     }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
-    if (!diffusion && value.eos_token_ids.is_empty())
+    if (!zero_kv && value.eos_token_ids.is_empty())
         || value.eos_token_ids.len() > 8
         || value
             .eos_token_ids
@@ -200,7 +200,7 @@ pub(super) fn frontend_settings_for(
             .len()
             != value.eos_token_ids.len()
     {
-        return Err(invalid(if diffusion {
+        return Err(invalid(if zero_kv {
             "EOS token IDs must be at most eight distinct values"
         } else {
             "EOS token IDs must be one through eight distinct values"
@@ -3191,5 +3191,103 @@ mod payload_tests {
         let video_contract_tokens: crate::model::contract::ImageTokenLayout =
             serde_json::from_value(serde_json::to_value(&video_tokens_rt).unwrap()).unwrap();
         assert_eq!(video_contract_tokens.video_feature_token, Some(248_057));
+    }
+
+    #[test]
+    fn encode_contract_wire_tags_and_mode_round_trip_with_legacy_compatibility() {
+        use prost::Message as _;
+
+        assert_eq!(wire::GraphOperation::Encode as i32, 19);
+        assert_eq!(wire::OutputKind::EmbeddingF32 as i32, 10);
+        assert_eq!(wire::OutputKind::ScoreF32 as i32, 11);
+        assert_eq!(wire::ValueSource::SharedPrefixLength as i32, 53);
+        assert_eq!(crate::model::contract::GraphOperation::Encode as i32, 19);
+        assert_eq!(crate::model::contract::OutputKind::EmbeddingF32 as i32, 10);
+        assert_eq!(crate::model::contract::OutputKind::ScoreF32 as i32, 11);
+        assert_eq!(crate::model::contract::ValueSource::SharedPrefixLength as i32, 53);
+
+        let encode_fe = wire::EncodeFrontendContract {
+            single_prefix_tokens: vec![0],
+            single_suffix_tokens: vec![2],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: "Retrieve relevant passages.".into(),
+            allow_pretokenized: true,
+        };
+        let model = wire::ModelContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 250_002,
+            graphs: vec![wire::GraphContract {
+                graph: "encode_b1_t64_p64".into(),
+                kind: wire::GraphOperation::Encode as i32,
+                inputs: vec![wire::ValueBinding {
+                    buffer: "shared_prefix_length".into(),
+                    source: wire::ValueSource::SharedPrefixLength as i32,
+                    indexing: wire::InputIndexing::Scalar as i32,
+                    ..Default::default()
+                }],
+                outputs: vec![wire::OutputBinding {
+                    buffer: "emb_out".into(),
+                    kind: wire::OutputKind::EmbeddingF32 as i32,
+                    rate_hz: 0,
+                    default_variant: true,
+                }],
+                ..Default::default()
+            }],
+            frontend: Some(wire::FrontendContract {
+                encode: Some(encode_fe),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::core::schema::contract_mode(&model),
+            crate::core::schema::ContractMode::Encode
+        );
+        assert!(crate::core::schema::is_encode_contract(&model));
+        assert!(crate::core::schema::is_zero_kv_contract(&model));
+
+        let restored = wire::ModelContract::decode(model.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, model);
+        let decoded_fe: crate::model::contract::FrontendContract = serde_json::from_value(
+            serde_json::to_value(restored.frontend.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let enc = decoded_fe.encode.unwrap();
+        assert_eq!(enc.single_prefix_tokens, vec![0]);
+        assert_eq!(enc.pair_doc_prefix_tokens, vec![2, 2]);
+        assert_eq!(enc.default_instruction, "Retrieve relevant passages.");
+        assert!(enc.allow_pretokenized);
+
+        // Encode deployments allow omitted sampling_defaults and raw text frontend.
+        let core_body = payload::CoreBody {
+            frontend: Some(wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                prompt_encoder: wire::PromptEncoder::PromptRawText as i32,
+                ..Default::default()
+            }),
+            sampling_defaults: None,
+            ..Default::default()
+        };
+        let encode_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120-encode".into(),
+            architecture: vec![12, 0],
+            ranks: vec![payload::RankCommitment {
+                rank: 0,
+                body_digest: vec![0x22; 32],
+            }],
+            contract: Some(wire::ServingContract {
+                model_contract: Some(model),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &encode_dep, &mut catalog).unwrap();
+        let raw_fe = frontend_settings_for(core_body.frontend.unwrap(), true).unwrap();
+        assert_eq!(raw_fe["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
     }
 }

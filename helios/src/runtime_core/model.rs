@@ -771,10 +771,10 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-        let diffusion_only = serving
+        let zero_kv = serving
             .model_contract
             .as_ref()
-            .is_some_and(crate::core::schema::is_diffusion_only_contract);
+            .is_some_and(crate::core::schema::is_zero_kv_contract);
         let mut server_config = protobuf::serving_contract(
             serving,
             cores
@@ -785,7 +785,7 @@ impl LoadCatalog {
         )?;
         if let Some(defaults) = descriptor.sampling_defaults.take() {
             server_config["sampling_defaults"] = protobuf::sampling_defaults(defaults)?;
-        } else if !diffusion_only {
+        } else if !zero_kv {
             return Err(invalid("model core lacks sampling defaults"));
         }
         server_config["frontend"] = protobuf::frontend_settings_for(
@@ -793,7 +793,7 @@ impl LoadCatalog {
                 .frontend
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
-            diffusion_only,
+            zero_kv,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {

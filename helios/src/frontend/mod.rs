@@ -1944,6 +1944,73 @@ impl Frontend {
         Ok(encode_with_budget(&self.ordinary_tokenizer, text, false, &self.encode_threads)?.0)
     }
 
+    /// Encodes `text` without the added vocabulary or offset tracking.
+    pub fn encode_ordinary_fast(&self, text: &str) -> Result<Vec<u32>> {
+        let encoding = self
+            .ordinary_tokenizer
+            .encode_fast(text, false)
+            .map_err(map_tokenizer_error)?;
+        Ok(encoding.get_ids().to_vec())
+    }
+
+    /// Encodes a batch of strings without the added vocabulary or offset tracking,
+    /// using bounded thread parallelism from `self.encode_threads` when multiple inputs arrive.
+    pub fn encode_ordinary_batch(&self, texts: &[&str]) -> Result<Vec<Vec<u32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 || self.encode_threads.max_threads() < 2 {
+            let mut results = Vec::with_capacity(texts.len());
+            for &text in texts {
+                results.push(self.encode_ordinary_fast(text)?);
+            }
+            return Ok(results);
+        }
+        let permit = self.encode_threads.acquire(texts.len());
+        let workers = permit.threads().min(texts.len());
+        if workers < 2 {
+            let mut results = Vec::with_capacity(texts.len());
+            for &text in texts {
+                results.push(self.encode_ordinary_fast(text)?);
+            }
+            return Ok(results);
+        }
+        let chunk_size = texts.len().div_ceil(workers);
+        let tokenizer = &self.ordinary_tokenizer;
+        let chunk_results: Vec<Result<Vec<Vec<u32>>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = texts
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &text in chunk {
+                            let encoding = tokenizer
+                                .encode_fast(text, false)
+                                .map_err(map_tokenizer_error)?;
+                            out.push(encoding.get_ids().to_vec());
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                            "tokenizer worker panicked",
+                        ))))
+                    })
+                })
+                .collect()
+        });
+        let mut results = Vec::with_capacity(texts.len());
+        for chunk in chunk_results {
+            results.extend(chunk?);
+        }
+        Ok(results)
+    }
+
     /// Encodes raw prompt text with `add_special_tokens = false` and no chat template rendering.
     pub fn encode_raw(&self, text: &str) -> Result<Vec<u32>> {
         self.encode(text, false)

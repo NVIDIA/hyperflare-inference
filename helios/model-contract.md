@@ -164,8 +164,10 @@ single-buffered bulk readback outputs:
   `IMAGE_RGBA_U8 = 2` with `uint8 [B, H, W, 4]`, `IMAGE_PREVIEW_RGB_U8 = 3`
   with `uint8 [B, Hp, Wp, 3]`, `VIDEO_RGB_U8 = 4` with `uint8 [B, T, H, W, 3]`
   and positive `rate_hz`, `AUDIO_PCM_F32 = 5` with `float32 [B, C, S]` and
-  positive `rate_hz`, and `VIDEO_NV12_U8 = 9` with `uint8 [B, T, H * 3 / 2, W]`,
-  even `W` and `H`, BT.709 limited-range NV12, and positive `rate_hz` FPS)
+  positive `rate_hz`, `VIDEO_NV12_U8 = 9` with `uint8 [B, T, H * 3 / 2, W]`,
+  even `W` and `H`, BT.709 limited-range NV12, and positive `rate_hz` FPS,
+  `EMBEDDING_F32 = 10` with `float32 [B, D]` and `rate_hz == 0`, and
+  `SCORE_F32 = 11` with `float32 [B, S]` and `rate_hz == 0`)
   require a 1:1 match with `ExecutionGraph.output_bindings` on the same graph,
   match their registered `Execution.buffers` geometry (`shape[0] ==
   batch_capacity`, contiguous `nbytes`), and allow at most one
@@ -174,7 +176,7 @@ single-buffered bulk readback outputs:
 `CoreCapabilities::from_contract` (`helios/src/model/capabilities.rs`) derives
 input modalities (`text` from `PROMPT_TOKEN` / `PROMPT_AND_PENDING_TOKEN`,
 `image` from `vision` capacity or `IMAGE_TENSOR`), output modalities (`text`,
-`image`, `video`, `audio`), image-editing / image-to-video support
+`image`, `video`, `audio`, `embedding`, `score`), image-editing / image-to-video support
 (`vision.enabled()` paired with a `DIFFUSION_ENCODE` graph binding
 `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`), logprob support, image output variants
 (reading `(width, height)` from each output buffer's `[B, H, W, C]` shape and
@@ -219,6 +221,36 @@ Voice conditioning uses reference audio via
 (`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via
 `AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
 or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
+
+### Stateless encoder graphs (`GraphOperation::ENCODE`)
+
+Stateless single-pass encoder cores declare `ENCODE` (`GraphOperation` 19)
+graphs exclusively, with zero paged KV storage (`pages == 0`, `page_tokens == 0`,
+`snapshots == 0`), zero continuation state rows (`state_rows == 0`, empty
+`GraphContract.state`, absent `draft_cursor` and `pending_token`), zero output
+vocabulary (`vocabulary == 0`, positive `input_vocabulary`), omitted
+`sampling_defaults`, and `PromptEncoder::PROMPT_RAW_TEXT` (`4`) with only the
+`tokenizer` payload asset. Each `ENCODE` graph declares at least one bulk
+float32 output—`EMBEDDING_F32` (`10`, `float32 [B, D]`, `D > 0`, `rate_hz == 0`)
+and/or `SCORE_F32` (`11`, `float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
+by `ExecutionGraph.output_bindings`, and all `ENCODE` graphs in one core declare
+identical output kinds and dimensions. `ENCODE` graphs may bind `LIVE_ROWS`,
+`REQUEST_SLOT`, `REQUEST_GENERATION`, `QUERY_LENGTH`, `PROMPT_TOKEN`,
+`PROMPT_POSITION`, `CORE_PARAMETER`, and optional scalar `SHARED_PREFIX_LENGTH`
+(`ValueSource` 53, `int32`/`int64 [1]`, carrying the verified leading token
+count shared identically across every active item in a packed cross-encoder
+batch, or `0` when items do not share a prefix).
+
+`FrontendContract.encode` (`EncodeFrontendContract`, field 13) declares
+recipe-owned framing token slices (`single_prefix_tokens`,
+`single_suffix_tokens`, `pair_prefix_tokens`, `pair_query_prefix_tokens`,
+`pair_doc_prefix_tokens`, `pair_suffix_tokens`, each validated against
+`input_vocabulary`), optional `default_instruction`, and `allow_pretokenized`.
+All pooling, full-vector normalization, and classification or sigmoid heads
+execute inside captured CUDA graphs; Helios derives the bucket catalog directly
+from the loaded manifest, greedily packs and micro-coalesces requests into the
+smallest matching `(packed_token_capacity, token_capacity, batch_capacity)`
+bucket, and scatters validated finite float32 readbacks in request order.
 
 ### Iterative diffusion and omni graphs
 

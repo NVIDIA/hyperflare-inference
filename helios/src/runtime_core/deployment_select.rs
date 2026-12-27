@@ -207,10 +207,10 @@ impl DeploymentCapabilities {
         let architecture = [deployment.architecture[0], deployment.architecture[1]];
         let contract = deployment.contract.as_ref();
         let model_contract = contract.and_then(|c| c.model_contract.as_ref());
-        let diffusion_only =
-            model_contract.is_some_and(crate::core::schema::is_diffusion_only_contract);
+        let zero_kv =
+            model_contract.is_some_and(crate::core::schema::is_zero_kv_contract);
         let raw_page_tokens = contract.map_or(0, |c| c.page_tokens);
-        let page_tokens = if diffusion_only && raw_page_tokens == 0 {
+        let page_tokens = if zero_kv && raw_page_tokens == 0 {
             0
         } else {
             raw_page_tokens.max(1)
@@ -242,7 +242,7 @@ impl DeploymentCapabilities {
                 .max()
                 .unwrap_or(0) as u64
         };
-        let logical_page_tokens = if diffusion_only && raw_page_tokens == 0 {
+        let logical_page_tokens = if zero_kv && raw_page_tokens == 0 {
             model_contract
                 .and_then(|model| model.cache.as_ref())
                 .map_or(0, |cache| cache.page_tokens)
@@ -269,10 +269,12 @@ impl DeploymentCapabilities {
         let is_spec_graph = |graph: &rwire::GraphContract, exec: Option<&rwire::ExecutionGraph>| {
             match exec {
                 Some(eg) => {
-                    let is_diffusion = crate::execution::GraphKind::try_from(eg.kind.as_str())
-                        .is_ok_and(crate::execution::GraphKind::is_diffusion);
+                    let is_stateless_or_diffusion =
+                        crate::execution::GraphKind::try_from(eg.kind.as_str()).is_ok_and(|k| {
+                            k.is_diffusion() || k.is_encode()
+                        });
                     eg.kind != "decode"
-                        && (is_diffusion || eg.speculation_enabled != Some(false))
+                        && (is_stateless_or_diffusion || eg.speculation_enabled != Some(false))
                         && eg.draft_source != 2
                 }
                 None => graph.kind != rwire::GraphOperation::Decode as i32,
@@ -4921,6 +4923,7 @@ mod tests {
                 image_tokens: None,
                 speech: None,
                 reasoning_effort: None,
+                encode: None,
             },
             core_parameters: vec![],
         };

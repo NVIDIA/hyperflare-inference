@@ -434,12 +434,14 @@ pub enum ContractMode {
     Text,
     DiffusionOnly,
     Omni,
+    Encode,
 }
 
 /// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
 pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
     let mut has_diffusion = false;
     let mut has_text = false;
+    let mut has_encode = false;
     for graph in &model.graphs {
         match crate::runtime_core::wire::GraphOperation::try_from(graph.kind) {
             Ok(
@@ -456,12 +458,14 @@ pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> Contra
                 | crate::runtime_core::wire::GraphOperation::Speculative
                 | crate::runtime_core::wire::GraphOperation::Mixed,
             ) => has_text = true,
+            Ok(crate::runtime_core::wire::GraphOperation::Encode) => has_encode = true,
             _ => {}
         }
     }
-    match (has_text, has_diffusion) {
-        (false, true) => ContractMode::DiffusionOnly,
-        (true, true) => ContractMode::Omni,
+    match (has_text, has_diffusion, has_encode) {
+        (false, true, false) => ContractMode::DiffusionOnly,
+        (true, true, false) => ContractMode::Omni,
+        (false, false, true) => ContractMode::Encode,
         _ => ContractMode::Text,
     }
 }
@@ -477,6 +481,19 @@ pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
 /// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
 pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::DiffusionOnly
+}
+
+/// Whether a protobuf `ModelContract` declares stateless encode graphs exclusively.
+pub fn is_encode_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    contract_mode(model) == ContractMode::Encode
+}
+
+/// Whether a protobuf `ModelContract` uses zero paged KV storage (`DiffusionOnly` or `Encode`).
+pub fn is_zero_kv_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    matches!(
+        contract_mode(model),
+        ContractMode::DiffusionOnly | ContractMode::Encode
+    )
 }
 
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
@@ -499,8 +516,10 @@ pub fn validate_deployment(
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
     }
-    if deployment_contract_mode(body) != ContractMode::DiffusionOnly
-        && core.sampling_defaults.is_none()
+    if !matches!(
+        deployment_contract_mode(body),
+        ContractMode::DiffusionOnly | ContractMode::Encode
+    ) && core.sampling_defaults.is_none()
     {
         return Err(invalid("core has no sampling defaults"));
     }

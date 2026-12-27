@@ -341,7 +341,8 @@ must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 `scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, `vision`,
-`audio_encode`, `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
+`audio_encode`, `encode`, `diffusion_encode`, `diffusion_denoise`, and
+`diffusion_decode`:
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
@@ -368,6 +369,13 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   `patches_per_feature`.
 - `audio_encode` uses `batch_capacity = 1` and `token_capacity = 1`, encoding
   one reference-audio input into a prepared speaker-embedding feature slot.
+- `encode` executes a stateless single-pass batch forward (`1 <= B <=
+  request_slots`, `1 <= T <= i32::MAX`, effective `P = packed_token_capacity`
+  when nonzero or `B * T` when zero, satisfying `max(B, T) <= P <= min(B * T,
+  i32::MAX)`, `draft_tokens == 0`, `prefill_capacity == 0`,
+  `speculation_enabled != true`), requires at least one `output_bindings` entry
+  backing an `EMBEDDING_F32` or `SCORE_F32` buffer, and drains before and after
+  each launch because its bulk readback buffers are single-buffered.
 - `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
   `batch_capacity` in `1..=request_slots` (at most 64), `speculation_enabled`
   disabled or absent, and positive `token_capacity` (prompt token capacity for

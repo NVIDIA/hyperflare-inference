@@ -515,7 +515,7 @@ pub(super) struct Metrics {
     speculative_draft_tokens: u64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 9],
+    pub http_requests: [AtomicU64; 11],
     pub completed: AtomicU64,
     request_e2e: Histogram<21>,
     request_choices: Histogram<6>,
@@ -542,7 +542,7 @@ pub(super) struct Metrics {
     replay_readiness_wait_ns: AtomicU64,
     grammar_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
-    launches: [AtomicU64; 13],
+    launches: [AtomicU64; 14],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -906,6 +906,8 @@ impl Metrics {
     pub const HTTP_REQUEST_IMAGES_EDITS: usize = 6;
     pub const HTTP_REQUEST_TOKENIZE: usize = 7;
     pub const HTTP_REQUEST_VIDEOS: usize = 8;
+    pub const HTTP_REQUEST_EMBEDDINGS: usize = 9;
+    pub const HTTP_REQUEST_RERANK: usize = 10;
 
     /// Records one completed text-model step that computed `tokens` prompt tokens
     /// and committed generated tokens in total. A step in which no lane made
@@ -935,6 +937,7 @@ impl Metrics {
             GraphKind::DiffusionDenoise => 10,
             GraphKind::DiffusionDecode => 11,
             GraphKind::AudioEncode => 12,
+            GraphKind::Encode => 13,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
@@ -1543,6 +1546,8 @@ impl Metrics {
             "images_edits",
             "tokenize",
             "videos",
+            "embeddings",
+            "rerank",
         ]
         .into_iter()
         .zip(&self.http_requests)
@@ -1865,6 +1870,7 @@ impl Metrics {
             "diffusion_denoise",
             "diffusion_decode",
             "audio_encode",
+            "encode",
         ]
         .into_iter()
         .zip(&self.launches)
@@ -3395,16 +3401,19 @@ mod tests {
             text.lines()
                 .filter(|line| line.starts_with("flare_graph_launches_total{"))
                 .count(),
-            13
+            14
         );
         assert!(text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"tokenize\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"videos\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"embeddings\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"rerank\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_encode\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_denoise\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_decode\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"audio_encode\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"encode\"} 0\n"));
     }
     #[test]
     fn persistent_worker_prometheus_metrics_render_only_when_present() {

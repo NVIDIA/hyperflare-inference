@@ -802,7 +802,7 @@ impl ContinuationService for ContinuationsGrpc {
         let config = self.state.runtime.config();
         let (text_model, has_grammar) = match &self.state.runtime {
             ServingRuntime::Text { model, grammar } => (Some(model), grammar.is_some()),
-            ServingRuntime::Diffusion(_) => (None, false),
+            ServingRuntime::Diffusion(_) | ServingRuntime::Encode(_) => (None, false),
         };
         let tool_kind = config.contract.frontend.tools.as_ref().map(|t| t.kind);
         let strict_tools = has_grammar && tool_kind.is_some_and(supports_strict_tools_dialect);

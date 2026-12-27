@@ -1936,6 +1936,8 @@ mod tests {
             preview_images: false,
             image_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             video_outputs: vec![
                 VideoOutputVariant {

@@ -45,6 +45,10 @@ const IMAGE_PROTOCOL: &str = "images-generations";
 const VIDEO_PROTOCOL: &str = "videos";
 /// The profile's token for the audio-speech route under `/v1`.
 const AUDIO_SPEECH_PROTOCOL: &str = "audio-speech";
+/// The profile's token for the embeddings route under `/v1`.
+const EMBEDDINGS_PROTOCOL: &str = "embeddings";
+/// The profile's token for the rerank route under `/v1`.
+const RERANK_PROTOCOL: &str = "rerank";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -83,6 +87,12 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.serves_audio_speech() {
         tokens.push(AUDIO_SPEECH_PROTOCOL);
+    }
+    if capabilities.serves_embeddings() {
+        tokens.push(EMBEDDINGS_PROTOCOL);
+    }
+    if capabilities.serves_rerank() {
+        tokens.push(RERANK_PROTOCOL);
     }
     (!tokens.is_empty()).then(|| tokens.join(","))
 }
@@ -1198,6 +1208,8 @@ mod tests {
             image_outputs: vec![],
             video_outputs: vec![],
             audio_outputs: vec![],
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             iteration_bounds: None,
         };
@@ -1240,6 +1252,26 @@ mod tests {
             Some("videos")
         );
         assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Audio])), None);
+
+        let mut emb = caps(vec![Modality::Embedding]);
+        emb.embedding_dim = Some(1024);
+        assert_eq!(
+            protocols_for_capabilities(&emb).as_deref(),
+            Some("embeddings")
+        );
+        let mut rerank = caps(vec![Modality::Score]);
+        rerank.score_dim = Some(1);
+        assert_eq!(
+            protocols_for_capabilities(&rerank).as_deref(),
+            Some("rerank")
+        );
+        let mut both = caps(vec![Modality::Embedding, Modality::Score]);
+        both.embedding_dim = Some(1024);
+        both.score_dim = Some(1);
+        assert_eq!(
+            protocols_for_capabilities(&both).as_deref(),
+            Some("embeddings,rerank")
+        );
     }
 
     #[test]
@@ -1524,6 +1556,8 @@ mod tests {
             image_outputs: Vec::new(),
             video_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             iteration_bounds: None,
         };

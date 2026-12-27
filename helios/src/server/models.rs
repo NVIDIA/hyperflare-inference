@@ -189,6 +189,12 @@ impl ModelCatalog {
             flare.insert("default_video_seconds".into(), json!(default_video_seconds));
             flare.insert("video_i2v".into(), json!(capabilities.image_editing));
         }
+        if let Some(dim) = capabilities.embedding_dim {
+            flare.insert("embedding_dim".into(), json!(dim));
+        }
+        if let Some(dim) = capabilities.score_dim {
+            flare.insert("score_dim".into(), json!(dim));
+        }
         if let Some(bounds) = capabilities.iteration_bounds {
             flare.insert(
                 "steps".into(),
@@ -252,6 +258,10 @@ impl ModelCatalog {
             "video_generation"
         } else if capabilities.serves_audio_speech() {
             "audio_speech"
+        } else if capabilities.serves_embeddings() {
+            "embedding"
+        } else if capabilities.serves_rerank() {
+            "rerank"
         } else {
             "chat"
         };
@@ -276,6 +286,13 @@ impl ModelCatalog {
         if capabilities.serves_audio_speech() {
             supported_endpoints.push("/v1/audio/speech");
             supported_endpoints.push("/v1/audio/voices");
+        }
+        if capabilities.serves_embeddings() {
+            supported_endpoints.push("/v1/embeddings");
+        }
+        if capabilities.serves_rerank() {
+            supported_endpoints.push("/v1/rerank");
+            supported_endpoints.push("/rerank");
         }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
@@ -338,6 +355,12 @@ impl ModelCatalog {
         }
         if capabilities.serves_audio_speech() {
             ollama_capabilities.push("audio_speech");
+        }
+        if capabilities.serves_embeddings() {
+            ollama_capabilities.push("embedding");
+        }
+        if capabilities.serves_rerank() {
+            ollama_capabilities.push("rerank");
         }
         let details = json!({
             "parent_model": "",
@@ -993,6 +1016,8 @@ mod tests {
             preview_images: false,
             image_outputs: vec![],
             audio_outputs: vec![],
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             video_outputs: vec![crate::model::VideoOutputVariant {
                 graph_name: "decode_720p".into(),

@@ -16,16 +16,81 @@ use crate::{
 pub fn validate(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
     let has_text = config.contract.has_text();
     let has_diffusion = config.contract.has_diffusion();
+    let has_encode = config.contract.has_encode();
     let wrap = |error: crate::Error| match error {
         crate::Error::Execution(crate::ExecutionError::Manifest(_)) => error,
         _ => crate::ExecutionError::Manifest(crate::Failure::caused_by(error.to_string(), error))
             .into(),
     };
+    if has_encode {
+        if has_text || has_diffusion {
+            return Err(wrap(
+                "stateless encode graphs cannot be mixed with text or diffusion graphs".into(),
+            ));
+        }
+        validate_encode_inner(config, manifest).map_err(wrap)?;
+        return Ok(());
+    }
     if has_text || !has_diffusion {
         validate_inner(config, manifest).map_err(wrap)?;
     }
     if has_diffusion {
         validate_diffusion_inner(config, manifest, has_text).map_err(wrap)?;
+    }
+    Ok(())
+}
+
+fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
+    manifest.validate()?;
+    if config.max_top_logprobs != 0
+        || config.logprob_token_id_capacity != 0
+        || manifest.max_top_logprobs()? != 0
+        || manifest.logprob_token_id_capacity() != 0
+    {
+        return Err("stateless encode cores do not support generation logprobs".into());
+    }
+    config.contract.validate(manifest)?;
+    if config.model_id.is_empty()
+        || config.limits.max_active == 0
+        || config.limits.max_active > manifest.max_active
+        || config.limits.request_slots != manifest.request_capacity()
+        || config.limits.max_sequence_tokens == 0
+        || config.limits.max_sequence_tokens > config.prepared_sequence_tokens
+        || config.limits.prefill_chunk_size != 0
+        || config.limits.pages != 0
+        || config.limits.snapshots != 0
+        || config.contract.cache.page_tokens != 0
+        || config.contract.vocabulary != 0
+        || config.completion_token_capacity != manifest.completion_token_capacity
+        || config.eos_token_ids.len() > 8
+        || !config.speculative_widths.is_empty()
+        || config.speculative_fixed_width.is_some()
+    {
+        return Err("invalid prepared encode model configuration".into());
+    }
+    if manifest.graphs.is_empty()
+        || manifest.graphs.iter().any(|graph| graph.kind != GraphKind::Encode)
+    {
+        return Err("stateless encode core must declare only encode graphs".into());
+    }
+    let mut seen_buckets = std::collections::HashSet::new();
+    for graph in &manifest.graphs {
+        let key = (
+            graph.batch_capacity,
+            graph.token_capacity,
+            graph.packed_tokens(),
+        );
+        if !seen_buckets.insert(key) {
+            return Err(format!(
+                "duplicate encode bucket (B={}, T={}, P={})",
+                key.0, key.1, key.2
+            )
+            .into());
+        }
+    }
+    let capabilities = crate::model::CoreCapabilities::from_contract(&config.contract, manifest)?;
+    if capabilities.embedding_dim.is_none() && capabilities.score_dim.is_none() {
+        return Err("prepared encode model declares no embedding or score output ports".into());
     }
     Ok(())
 }
