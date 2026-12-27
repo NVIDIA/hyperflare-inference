@@ -335,9 +335,13 @@ in `CompositeStore`.
   execute as one worker job without separate `Open`/`Close` round-trips: raw
   `ReadWindow` opens the file for direct I/O, validates its header and
   checksums in scratch memory, reads its payload, verifies xxh3 checksums, and
-  closes the handle, while packed `ReadPackedWindow` reads and validates v4
-  metadata via buffered `File::open`, returns the packed payload for
-  copier-side CRC verification and decode, and closes the handle. For raw
+  closes the handle, while packed `ReadPackedWindow`, `Open`+`ReadPacked`, and
+  `FilePin::read_packed` open v4 files for direct I/O (`O_DIRECT`) and read
+  arbitrary unaligned metadata and payload ranges through `io_uring` (or
+  Windows IOCP) into 4 KiB-aligned staging buffers (falling back to buffered
+  I/O paired with `flare_eos::release_page_cache` only when the filesystem
+  refuses direct I/O), returning the packed payload for copier-side CRC
+  verification and decode before closing the handle. For raw
   device restores, `Staged` reads and verifies replicated
   shares at stored width. Multiple pages can share one staging slot. A
   replicated row spans the full width of separate slots. The mapped copier reads
@@ -363,7 +367,10 @@ in `CompositeStore`.
   succeeds. Records exceeding evictable DRAM stream directly through intake via
   `disk.store`. `lookup` queries the disk index (including parked/in-flight
   entries served from DRAM). `fetch` uploads DRAM residents directly, promotes
-  missing nodes via `read_into` into evictable DRAM slabs when the chain fits
+  missing nodes via `read_into` (or `read_into_packed` for v4 compressed
+  records, sizing DRAM retention checks and slab allocations from the packed
+  physical page and row byte lengths rather than uncompressed counts) into
+  evictable DRAM slabs when the chain fits
   (an interior ancestor sharing its parent's last page owns zero pages and uses
   an empty resident stand-in without reading), or streams directly via
   `disk.fetch` when the chain exceeds DRAM retention without evicting residents.

@@ -357,7 +357,7 @@ impl Header {
     /// Return `Some(Ok(len))` for a v4 header with a valid directory length,
     /// `Some(Err(()))` for a v4 header whose directory length is zero or
     /// exceeds `packed::MAX_DIRECTORY`, and `None` for non-v4 headers.
-    fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
+    pub(crate) fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
         if header.len() >= 185
             && header[..8] == MAGIC
             && header[8..12] == packed::REVISION.to_le_bytes()

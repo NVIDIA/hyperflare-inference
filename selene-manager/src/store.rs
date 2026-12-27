@@ -87,6 +87,9 @@ pub struct Location {
     pub retry: Instant,
     pub admitted: Instant,
     pub bytes: u64,
+    /// Exact contribution of this record to `Store::nvme_charged` (`header.length(row)` when
+    /// disk-backed, writing to NVMe, or promoted; `0` for unpromoted RAM-only or dead records).
+    pub nvme_bytes: u64,
 }
 
 /// What a finished Put should do to the tree entry for its key.
@@ -102,6 +105,18 @@ impl Location {
     /// and remains anchored in the tree solely until outstanding pins clear.
     fn is_dead(&self) -> bool {
         self.invalidated
+    }
+
+    /// Exact logical NVMe footprint this record owes to `--nvme`.
+    fn desired_nvme_bytes(&self, row: bool) -> u64 {
+        if self.is_dead() {
+            return 0;
+        }
+        if self.disk.is_some() || self.writing || self.promoted {
+            self.header.length(row)
+        } else {
+            0
+        }
     }
 
     /// Whether a disk job is writing or truncating this record's file.
@@ -233,16 +248,18 @@ struct FilledWindows {
 
 /// Physical resources a Put occupies, for the shape (arena or streamed) it
 /// will actually get. The arena shape sums buddy-rounded per-window chunk extents
-/// (with record metadata held in an off-arena aligned heap buffer); the streaming
-/// shape is the disk record plus one fixed staging hold of two of its largest
-/// windows. `unit` keeps the largest indivisible window separate so an oversized
-/// window is never mistaken for a whole-record requirement.
+/// bounded by `--memory` (with record metadata held in an off-arena aligned heap
+/// buffer) and charges `--nvme` only when the put will commit as promoted; the
+/// streaming shape charges `--nvme` with the logical disk record plus one fixed
+/// staging hold of two of its largest windows. `unit` keeps the largest indivisible
+/// window separate so an oversized window is never mistaken for a whole-record
+/// requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PutRequirement {
     streaming: bool,
-    /// Charge against the overall budget (`charge_total`).
+    /// Charge against the NVMe budget (`charge_total`).
     charge: u64,
-    /// Portion retained until the Put finishes (arena extent or disk record).
+    /// Portion added to `nvme_charged` until the Put finishes.
     reservation: u64,
     /// Region bytes the shape needs in total.
     allocation: u64,
@@ -251,13 +268,13 @@ struct PutRequirement {
 }
 
 impl PutRequirement {
-    fn arena(extent: u64) -> Self {
+    fn arena(allocation: u64, nvme_charge: u64) -> Self {
         Self {
             streaming: false,
-            charge: extent,
-            reservation: extent,
-            allocation: extent,
-            unit: extent,
+            charge: nvme_charge,
+            reservation: nvme_charge,
+            allocation,
+            unit: allocation,
         }
     }
 
@@ -647,7 +664,11 @@ pub struct Store {
     disk_progress: Instant,
     clock: u64,
     metrics: Metrics,
-    charged: u64,
+    /// Exact logical bytes charged against `--nvme`: disk-backed records,
+    /// in-flight writebacks, promoted dirty records, retired files, and
+    /// active NVMe-bound puts. Excludes unpromoted RAM-only records and DRAM
+    /// buddy-allocator slack (which are bounded strictly by `--memory`).
+    nvme_charged: u64,
     /// The highest `charge_total` seen at an admission or a tick.
     reserved_peak: u64,
     writeback: HashSet<(NamespaceId, Key)>,
@@ -974,7 +995,7 @@ impl Store {
                 shutdown_unflushed,
                 ..Metrics::default()
             },
-            charged: 0,
+            nvme_charged: 0,
             reserved_peak: 0,
             writeback: HashSet::new(),
             pending_former_tips: HashSet::new(),
@@ -1032,12 +1053,13 @@ impl Store {
                             retry: Instant::now(),
                             admitted: Instant::now(),
                             bytes,
+                            nvme_bytes: bytes,
                         },
                     ) {
                         observer.fail_phase("namespace index failed");
                         return Err(invalid(error.to_string()));
                     }
-                    store.charged += bytes;
+                    store.nvme_charged += bytes;
                 }
                 store.namespaces.insert(id, namespace);
                 store.refresh_durability(id, None);
@@ -1449,9 +1471,7 @@ impl Store {
             namespace.resident.remove(&node.key);
             namespace.unpromoted.remove(&(node.accessed(), node.key));
             self.writeback.remove(&(id, node.key));
-            if node.location.memory.is_some() || node.location.disk.is_some() {
-                self.charged = self.charged.saturating_sub(node.location.bytes);
-            }
+            self.nvme_charged = self.nvme_charged.saturating_sub(node.location.nvme_bytes);
             if let Some(disk) = &node.location.disk {
                 disk.retire();
             } else if let Some(prior_disk) =
@@ -1494,34 +1514,93 @@ impl Store {
         namespace.tree.access_ancestors_at(&key, clock);
     }
 
+    fn sync_node_nvme_charge(&mut self, id: NamespaceId, key: Key) {
+        let Some(node) = self
+            .namespaces
+            .get_mut(&id)
+            .and_then(|ns| ns.tree.node_mut(&key))
+        else {
+            return;
+        };
+        let desired = node.location.desired_nvme_bytes(node.row);
+        let current = node.location.nvme_bytes;
+        if desired != current {
+            self.nvme_charged = self.nvme_charged.saturating_sub(current) + desired;
+            node.location.nvme_bytes = desired;
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_nvme_charged_invariant(&self) {
+        let live: u64 = self
+            .namespaces
+            .values()
+            .flat_map(|ns| ns.tree.nodes())
+            .map(|n| n.location.nvme_bytes)
+            .sum();
+        let retired: u64 = self
+            .retired_records
+            .iter()
+            .map(|(_, _, loc)| loc.nvme_bytes)
+            .sum();
+        let inflight: u64 = self
+            .sessions
+            .values()
+            .flat_map(|s| s.ops.values())
+            .filter_map(|open| match &open.operation {
+                Operation::Put(put) if !put.finished => Some(put.reservation),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            self.nvme_charged,
+            live + retired + inflight,
+            "nvme_charged drift: live={live}, retired={retired}, inflight={inflight}"
+        );
+    }
+
     fn promote_ancestors(&mut self, id: NamespaceId, key: Key, include_self: bool) {
         self.clock += 1;
         let clock = self.clock;
-        let namespace = self.namespaces.get_mut(&id).unwrap();
-        if !namespace.unpromoted.is_empty() {
+        let mut newly_promoted = Vec::new();
+        let mut protected = Vec::new();
+        {
+            let namespace = self.namespaces.get_mut(&id).unwrap();
             let mut cursor = Some(key);
             let mut is_self = true;
             while let Some(k) = cursor {
                 let Some(node) = namespace.tree.node(&k) else {
                     break;
                 };
+                protected.push(k);
                 if !node.location.promoted {
                     namespace.unpromoted.remove(&(node.accessed(), k));
-                    if !include_self && is_self {
+                    if include_self || !is_self {
+                        newly_promoted.push(k);
+                    } else {
                         namespace.unpromoted.insert((clock, k));
                     }
                 }
                 cursor = node.parent;
                 is_self = false;
             }
+            let mut is_self = true;
+            namespace.tree.visit_ancestors_at(&key, clock, |loc| {
+                if include_self || !is_self {
+                    loc.promoted = true;
+                }
+                is_self = false;
+            });
         }
-        let mut is_self = true;
-        namespace.tree.visit_ancestors_at(&key, clock, |loc| {
-            if include_self || !is_self {
-                loc.promoted = true;
+        if !newly_promoted.is_empty() {
+            for k in newly_promoted {
+                self.sync_node_nvme_charge(id, k);
             }
-            is_self = false;
-        });
+            if self.config.root.is_some() && self.charge_total() > self.config.nvme {
+                let _ = self.make_room_with(Some(id), 0, &protected);
+            }
+            self.note_reserved();
+        }
     }
 
     fn reused(&mut self, id: NamespaceId, key: Key) {
@@ -1658,11 +1737,12 @@ impl Store {
         }
     }
 
-    /// The NVMe limit covers retained records and arena extents, unfinished disk
-    /// records, and streamed puts' staging holds. Restore and export windows are
-    /// bounded separately by `--staging`.
+    /// The NVMe limit covers disk-backed records, in-flight writebacks, promoted
+    /// dirty records, unfinished NVMe-bound puts, and streamed puts' staging holds.
+    /// Unpromoted RAM-only records and DRAM buddy slack are bounded strictly by
+    /// `--memory`. Restore and export windows are bounded separately by `--staging`.
     fn charge_total(&self) -> u64 {
-        self.charged.saturating_add(self.put_staging_held())
+        self.nvme_charged.saturating_add(self.put_staging_held())
     }
 
     /// Staging held until each streamed Put and its disk writes finish.
@@ -2030,7 +2110,7 @@ impl Store {
         if self.config.root.is_none() || self.config.nvme == 0 {
             return true;
         }
-        self.charged.saturating_mul(5) >= self.config.nvme.saturating_mul(4)
+        self.nvme_charged.saturating_mul(5) >= self.config.nvme.saturating_mul(4)
     }
 
     fn collect_arena_victims(&self, require_durable: bool, excluded: &[Key]) -> ArenaVictims {
@@ -2661,13 +2741,16 @@ impl Store {
             .into_iter()
             .chain(replacement.then_some(request.key))
             .collect();
-        // Admission charges the durable budget with the shape's full reservation:
-        // the chunked arena capacity (at least the logical record file size) or
-        // for a streamed record its file and mandatory two-window staging hold.
+        // Admission charges `--nvme` only for NVMe-bound shapes: streamed puts
+        // (logical file length plus two-window staging hold) and arena puts that
+        // will commit as promoted (logical file length). New unpromoted arena
+        // puts stay strictly within `--memory` until promotion or writeback.
         // Only the record's own charge can make it OVERSIZE; a shortage caused by
         // what else must stay resident is a Budget refusal.
-        let charge = selected.charge;
-        if !rootless && charge > self.config.nvme {
+        let will_promote_self = initial_old
+            .as_ref()
+            .is_some_and(|node| node.location.promoted || node.children() > 0);
+        if !rootless && selected.streaming && selected.charge > self.config.nvme {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
@@ -2691,8 +2774,12 @@ impl Store {
                 &selected_pins,
             ) {
                 Some(record_mem) => {
-                    let charge = (record_mem.capacity() as u64).max(child_header.length(row));
-                    let requirement = PutRequirement::arena(charge);
+                    let nvme_charge = if !rootless && will_promote_self {
+                        child_header.length(row)
+                    } else {
+                        0
+                    };
+                    let requirement = PutRequirement::arena(record_mem.capacity() as u64, nvme_charge);
                     memory = Some(Arc::new(record_mem));
                     (
                         child_header,
@@ -2730,9 +2817,8 @@ impl Store {
                     ) {
                         RootChoice::Store(record_mem) => {
                             row = request.row;
-                            let charge =
-                                (record_mem.capacity() as u64).max(root_header.length(row));
-                            let requirement = PutRequirement::arena(charge);
+                            let requirement =
+                                PutRequirement::arena(record_mem.capacity() as u64, 0);
                             memory = Some(Arc::new(record_mem));
                             let root_pins: Vec<Key> =
                                 replacement.then_some(request.key).into_iter().collect();
@@ -2794,7 +2880,7 @@ impl Store {
                 return;
             }
         }
-        if !self.make_room_with(Some(id), requirement.charge, &pins) {
+        if requirement.charge > 0 && !self.make_room_with(Some(id), requirement.charge, &pins) {
             drop(memory);
             for key in &pins {
                 let _ = self.namespaces.get_mut(&id).unwrap().tree.unpin(key);
@@ -2846,7 +2932,7 @@ impl Store {
         } else {
             None
         };
-        self.charged += requirement.reservation;
+        self.nvme_charged += requirement.reservation;
         // The hold is allocated, and counts from here.
         let held_now = staging_hold
             .as_ref()
@@ -2999,6 +3085,7 @@ impl Store {
             .map(|(_, _, _, key, id)| (id, key))
     }
 
+    #[cfg(test)]
     fn oldest(
         &self,
         eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
@@ -3157,8 +3244,8 @@ impl Store {
         let node = &mut namespace.tree[&key];
         let bytes = node.location.header.length(node.row);
         node.location.memory = None;
-        self.charged = self.charged - node.location.bytes + bytes;
         node.location.bytes = bytes;
+        self.sync_node_nvme_charge(id, key);
         self.delta(id, CatalogKind::Changed, key);
     }
 
@@ -3191,7 +3278,7 @@ impl Store {
                 && chunk_sum <= arena_bytes
                 && max_chunk <= arena_bytes
             {
-                return PutRequirement::arena(chunk_sum.max(length));
+                return PutRequirement::arena(chunk_sum, 0);
             }
         }
         let unit = grants
@@ -3263,30 +3350,28 @@ impl Store {
                 }
                 counts
             });
-            let candidate = self.oldest_for_eviction(&attached, |id, node| {
-                (node.location.durable
-                    && (node.children() == 0
-                        || (compact
-                            && node.row
-                            && node.parent.is_some()
-                            && node.children() == 1
-                            && node.location.header.capture_role() == CaptureRole::Endpoint
-                            && counts.get(&(id, node.key)).is_some_and(|&n| n > 0))))
-                    || (!node.location.durable
-                        && !node.location.promoted
-                        && node.children() == 0)
-            });
-            let Some((id, key)) = candidate else {
-                // Releasing clean arena buddy slack on durable interior nodes can
-                // reclaim charged budget without waiting for dirty writebacks.
-                if let Some((id, key)) = self.oldest(|_, node| {
+            let candidate = self
+                .oldest_for_eviction(&attached, |id, node| {
                     node.location.durable
-                        && node.location.memory.is_some()
-                        && node.location.bytes > node.location.header.length(node.row)
-                }) {
-                    self.release_arena(id, key);
-                    continue;
-                }
+                        && (node.children() == 0
+                            || (compact
+                                && node.row
+                                && node.parent.is_some()
+                                && node.children() == 1
+                                && node.location.header.capture_role() == CaptureRole::Endpoint
+                                && counts.get(&(id, node.key)).is_some_and(|&n| n > 0)))
+                })
+                .or_else(|| {
+                    // Only unanchor a durable ancestor by evicting an unpromoted RAM leaf
+                    // when no directly evictable durable leaf or compactable interior exists.
+                    self.oldest_for_eviction(&attached, |_, node| {
+                        !node.location.durable
+                            && !node.location.promoted
+                            && node.children() == 0
+                            && node.parent.is_some()
+                    })
+                });
+            let Some((id, key)) = candidate else {
                 // If NVMe budget is saturated with dirty promoted records (including dirty
                 // children anchoring durable parents), kick all idle writers so writeback
                 // cannot stall at 100% reserved budget with 0% NVMe I/O.
@@ -4211,6 +4296,7 @@ impl Store {
             retry: Instant::now(),
             admitted: Instant::now(),
             bytes,
+            nvme_bytes: 0,
         };
         let mut rescan = false;
         let inserted = {
@@ -4230,6 +4316,7 @@ impl Store {
                 if node.location.promoted || node.children() > 0 {
                     new_location.promoted = true;
                 }
+                new_location.nvme_bytes = new_location.desired_nvme_bytes(row);
                 let old = std::mem::replace(&mut node.location, new_location);
                 rescan = old.durable;
                 node.row = row;
@@ -4238,6 +4325,8 @@ impl Store {
                 self.retired_records.push((id, key, old));
                 true
             } else {
+                let mut location = location;
+                location.nvme_bytes = location.desired_nvme_bytes(row);
                 namespace
                     .tree
                     .insert(
@@ -4297,12 +4386,14 @@ impl Store {
                 }));
             }
         }
+        let new_nvme = self.namespaces[&id].tree[&key].location.nvme_bytes;
+        self.nvme_charged = self.nvme_charged.saturating_sub(reservation) + new_nvme;
         if header.parent.is_some() {
             self.promote_ancestors(id, key, false);
         } else {
             self.touch_ancestors(id, key);
         }
-        self.charged = self.charged.saturating_sub(reservation) + bytes;
+        self.note_reserved();
         self.refresh_durability(id, (!rescan).then_some(key));
         let mut ancestor = header.parent;
         while let Some(key) = ancestor {
@@ -4372,23 +4463,26 @@ impl Store {
             return;
         }
         let mut freed_arena = false;
-        if let Some(memory) = node.location.memory.as_mut().and_then(Arc::get_mut) {
-            let before = memory.capacity() as u64;
-            memory.truncate_row(node.location.header.row_segment);
-            let after = memory.capacity() as u64;
-            let bytes = after.max(node.location.header.length(false));
-            self.charged = self.charged.saturating_sub(node.location.bytes.saturating_sub(bytes));
-            node.location.bytes = bytes;
-            freed_arena = after < before;
-        }
-        node.row = false;
+        let row_bytes = {
+            let node = &mut self.namespaces.get_mut(&id).unwrap().tree[&parent];
+            if let Some(memory) = node.location.memory.as_mut().and_then(Arc::get_mut) {
+                let before = memory.capacity() as u64;
+                memory.truncate_row(node.location.header.row_segment);
+                let after = memory.capacity() as u64;
+                node.location.bytes = after.max(node.location.header.length(false));
+                freed_arena = after < before;
+            }
+            node.row = false;
+            node.location.header.row_record_bytes()
+        };
+        self.sync_node_nvme_charge(id, parent);
         let action = self
             .metrics
             .record_actions
             .entry((CaptureRole::Endpoint, "former_tip"))
             .or_default();
         action.0 += 1;
-        action.1 += node.location.header.row_record_bytes();
+        action.1 += row_bytes;
         self.metrics.compactions += 1;
         self.delta(id, CatalogKind::Changed, parent);
         if freed_arena {
@@ -5088,7 +5182,7 @@ impl Store {
             if !replaced || location.reading() {
                 true
             } else {
-                self.charged = self.charged.saturating_sub(location.bytes);
+                self.nvme_charged = self.nvme_charged.saturating_sub(location.nvme_bytes);
                 false
             }
         });
@@ -5192,6 +5286,7 @@ impl Store {
                         .unwrap()
                         .tree
                         .unpin(&key);
+                    self.sync_node_nvme_charge(namespace, key);
                     if failed && completion.invalidated {
                         if !self.invalidate_disk_record(namespace, key) {
                             self.refresh_durability(namespace, Some(key));
@@ -5358,7 +5453,7 @@ impl Store {
             let _ = namespace.tree.unpin(pin);
         }
         namespace.inflight.remove(&key);
-        self.charged = self.charged.saturating_sub(reservation);
+        self.nvme_charged = self.nvme_charged.saturating_sub(reservation);
         Some((id, pins, key))
     }
 
@@ -5446,6 +5541,7 @@ impl Store {
                 .unwrap();
             node.location.disk = None;
             node.location.retry = Instant::now() + Duration::from_millis(100);
+            self.sync_node_nvme_charge(id, key);
             self.refresh_durability(id, None);
             return true;
         }
@@ -5456,10 +5552,10 @@ impl Store {
             node.location.disk = None;
             node.location.durable = false;
             node.location.invalidated = true;
-            self.charged = self.charged.saturating_sub(node.location.bytes);
             node.location.bytes = 0;
             namespace.tree.drop_row(&key);
         }
+        self.sync_node_nvme_charge(id, key);
         // Prune evictable broken descendants bottom-up; pinned/active descendants stay
         // indexed until unpinned with `durable = false`.
         let _ = self.evict_subtree(id, key);
@@ -5686,7 +5782,44 @@ impl Store {
         let Some(key) = self.writable_ancestor(id, target, reason != "eviction") else {
             return;
         };
-        let node = &namespace.tree[&key];
+        if !self.writers.iter().any(|w| w.is_idle()) {
+            return;
+        }
+        let (length, need, promoted) = {
+            let node = &self.namespaces[&id].tree[&key];
+            let length = node.location.header.length(node.row);
+            (
+                length,
+                length.saturating_sub(node.location.nvme_bytes),
+                node.location.promoted,
+            )
+        };
+        if self.config.root.is_some()
+            && (need > 0 || self.charge_total() > self.config.nvme)
+        {
+            if !promoted && key == target && reason == "eviction" {
+                // Background unpromoted writebacks only absorb free NVMe headroom;
+                // never evict durable NVMe records for an unpromoted leaf.
+                if self.charge_total().saturating_add(need) > self.config.nvme {
+                    self.writeback.remove(&(id, target));
+                    return;
+                }
+            } else if !self.make_room_with(Some(id), need, &[key, target]) {
+                if let Some(node) = self
+                    .namespaces
+                    .get_mut(&id)
+                    .and_then(|ns| ns.tree.node_mut(&key))
+                {
+                    node.location.retry = Instant::now() + Duration::from_millis(100);
+                }
+                return;
+            }
+        }
+        let namespace = &self.namespaces[&id];
+        let Some(node) = namespace.tree.node(&key) else {
+            self.writeback.remove(&(id, target));
+            return;
+        };
         let Some(writer) = self.writers.iter().find(|w| w.is_idle()) else {
             return;
         };
@@ -5697,7 +5830,6 @@ impl Store {
         let Some(temporary) = namespace.temporary(job) else {
             return;
         };
-        let length = node.location.header.length(node.row);
         let path = namespace.path(key).unwrap();
         let spans = memory.disk_spans(length);
         // SAFETY: `memory` is stored in `self.jobs[job]` (`_memory`) until the disk
@@ -5729,6 +5861,8 @@ impl Store {
         let location = &mut tree[&key].location;
         location.writing = true;
         location.job = Some(job);
+        self.sync_node_nvme_charge(id, key);
+        self.note_reserved();
     }
 
     fn schedule_writeback(&mut self) {
@@ -7191,10 +7325,10 @@ mod tests {
             ("staging-hold-fit", M, Some(64 * M), 16 * M, vec![4000], 8 * M, vec![], 0, 1, None),
             ("temporary-pressure", 48 * K, None, 8 * M, vec![4000], 1000, vec![1], 32 * K, 6, Some(Budget)),
             ("pressure-released", 48 * K, None, 8 * M, vec![4000], 1000, vec![1], 0, 6, None),
-            ("rounded-charge-tight", 2 * M, Some(1_250_000), 8 * M, vec![4000], 1000, vec![], 0, 300, Some(Oversize)),
-            ("rounded-charge-fit", 2 * M, Some(1_500_000), 8 * M, vec![4000], 1000, vec![], 0, 300, None),
+            ("logical-nvme-tight", 2 * M, Some(1_240_000), 8 * M, vec![4000], 1000, vec![], 0, 300, Some(Oversize)),
+            ("rounded-arena-fits-logical-nvme", 2 * M, Some(1_250_000), 8 * M, vec![4000], 1000, vec![], 0, 300, None),
             ("retained-chain", 64 * K, None, 8 * M, vec![4000], 1000, vec![5, 10], 0, 16, Some(Budget)),
-            ("parent-disk-charge", 64 * K, Some(56 * K), 8 * M, vec![4000], 1000, vec![5], 0, 10, Some(Budget)),
+            ("parent-unpromoted-child-fits-ram", 64 * K, Some(56 * K), 8 * M, vec![4000], 1000, vec![5], 0, 10, None),
             ("four-open-children", 8 * M, Some(24 * M), 8 * M, vec![4000], 4096 * 1023, vec![1], 0, 2, None),
         ];
         for (label, arena, disk, staging, planes, row, ancestors, held, pages, refusal) in cases {
@@ -7482,6 +7616,7 @@ mod tests {
                 retry: now,
                 admitted: now,
                 bytes: 0,
+                nvme_bytes: 0,
             },
         ));
 
@@ -7573,13 +7708,15 @@ mod tests {
             digest: [0; 16],
         };
         let one_page = crate::record::new_header(&value, key(64), None, [0; 16], 1).unwrap();
-        // The arena shape charges its 16 KiB extent.
+        // The arena shape reserves its 8 KiB payload extent in DRAM (`allocation`)
+        // (metadata lives off-arena) and charges 0 against `--nvme` until promotion
+        // or writeback.
         let arena = store.put_requirement(&one_page, 16 * 1024, true);
         assert!(!arena.streaming);
-        assert_eq!(arena.charge, 16 * 1024);
-        assert_eq!(arena.reservation, 16 * 1024);
-        assert_eq!(arena.allocation, 16 * 1024);
-        assert_eq!(arena.unit, 16 * 1024);
+        assert_eq!(arena.charge, 0);
+        assert_eq!(arena.reservation, 0);
+        assert_eq!(arena.allocation, 8 * 1024);
+        assert_eq!(arena.unit, 8 * 1024);
         // 128 pages and a 4 KiB row: 524 KiB of disk record plus a fixed
         // hold of two 512 KiB windows.
         let many = crate::record::new_header(&value, key(128 * 64), None, [0; 16], 128).unwrap();
@@ -7614,7 +7751,8 @@ mod tests {
     ) {
         let header = crate::record::new_header(value, key, parent, [0; 16], tail).unwrap();
         let bytes = record_charge(&header, true);
-        store.charged += bytes;
+        let nvme_bytes = header.length(true);
+        store.nvme_charged += nvme_bytes;
         store
             .namespaces
             .get_mut(&id)
@@ -7641,6 +7779,7 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    nvme_bytes,
                 },
             )
             .unwrap();
@@ -8507,6 +8646,7 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes: 0,
+                    nvme_bytes: 0,
                 },
             )
             .unwrap();
@@ -8536,6 +8676,7 @@ mod tests {
                 retry: Instant::now(),
                 admitted: Instant::now(),
                 bytes: 0,
+                nvme_bytes: 0,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, parent, [0; 16], 1, true, true, location)
@@ -9319,6 +9460,7 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    nvme_bytes: header.length(true),
                 },
             )
             .unwrap();
@@ -9356,7 +9498,7 @@ mod tests {
         for (key, above, tail) in [(parent, None, 1), (child, Some(parent), 1)] {
             let header = crate::record::new_header(&value, key, above, [0; 16], tail).unwrap();
             let bytes = header.length_with_row();
-            store.charged += bytes;
+            store.nvme_charged += bytes;
             let location = Location {
                 header,
                 memory: None,
@@ -9369,6 +9511,7 @@ mod tests {
                 retry: Instant::now(),
                 admitted: Instant::now(),
                 bytes,
+                nvme_bytes: bytes,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, above, [0; 16], tail as usize, true, true, location)
@@ -9608,7 +9751,7 @@ mod tests {
                 true,
                 true,
                 Location {
-                    header,
+                    header: header.clone(),
                     memory: Some(extent),
                     disk: None,
                     durable: false,
@@ -9619,6 +9762,7 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    nvme_bytes: header.length(true),
                 },
             )
             .unwrap();
@@ -9821,7 +9965,8 @@ mod tests {
                 true,
             ));
             let bytes = record_charge(header, true);
-            store.charged += bytes;
+            let nvme_bytes = header.length(true);
+            store.nvme_charged += nvme_bytes;
             store
                 .namespaces
                 .get_mut(&id)
@@ -9846,18 +9991,19 @@ mod tests {
                         retry: Instant::now(),
                         admitted: Instant::now(),
                         bytes,
+                        nvme_bytes,
                     },
                 )
                 .unwrap();
         }
-        let charged = store.charged;
+        let charged = store.nvme_charged;
         assert!(!store.evict_memory(id, root_key));
-        assert_eq!(store.charged, charged);
+        assert_eq!(store.nvme_charged, charged);
         assert!(store.namespaces[&id].tree.node(&root_key).is_some());
         assert!(store.evict_memory(id, child_key));
         assert!(store.namespaces[&id].tree.node(&child_key).is_none());
         assert!(store.evict_memory(id, root_key));
-        assert_eq!(store.charged, 0);
+        assert_eq!(store.nvme_charged, 0);
         assert!(store.namespaces[&id].tree.node(&root_key).is_none());
         drop(store);
         let _ = fs::remove_dir_all(directory);
@@ -10680,7 +10826,7 @@ mod tests {
             consumed_tokens: pages * 64,
             digest: [digest; 16],
         };
-        let charge = store.namespaces[&id].tree[&key(fork)].location.bytes;
+        let charge = store.namespaces[&id].tree[&key(fork)].location.nvme_bytes;
         // Room is made by evicting the two leaves, oldest first. Once the leaf with the
         // row is gone, the fork's only remaining child has no row, so it keeps its row.
         store.config.nvme = 2 * charge;
@@ -10725,7 +10871,7 @@ mod tests {
         tree.access_at(&key(middle), 1);
         tree.access_at(&key(top), 2);
         tree.access_at(&key(leaf), 3);
-        let charge = tree[&key(top)].location.bytes;
+        let charge = tree[&key(top)].location.nvme_bytes;
         store.config.nvme = 3 * charge;
         assert!(store.make_room_evict(0));
         finish_jobs(&mut store);
@@ -10989,7 +11135,7 @@ mod tests {
         store.cancel(1, 1);
         store.cancel(1, 2);
         store.pump();
-        assert_eq!(store.charged, 0);
+        assert_eq!(store.nvme_charged, 0);
         assert_eq!(store.charge_total(), 0);
         let directory = store.shm_directory();
         drop(store);
@@ -11628,7 +11774,7 @@ mod tests {
                     .last_used = SystemTime::UNIX_EPOCH;
             }
         }
-        let before = store.charged;
+        let before = store.nvme_charged;
         let evictions = store.metrics.evictions;
         store.tick();
         assert!(store.namespaces.values().all(|ns| ns.tree.len() == 6));
@@ -11639,7 +11785,7 @@ mod tests {
                 .metrics_text()
                 .contains("selene_expired_total{tier=\"dram\"} 128\n")
         );
-        assert!(store.charged < before);
+        assert!(store.nvme_charged < before);
         store.tick();
         assert!(store.namespaces.values().all(|ns| ns.tree.len() == 6));
         drop(store);
@@ -11819,6 +11965,7 @@ mod tests {
     }
 
     fn test_location(header: Header, memory: Option<Arc<RecordMemory>>, bytes: u64) -> Location {
+        let nvme_bytes = header.length(true);
         Location {
             header,
             memory,
@@ -11831,6 +11978,7 @@ mod tests {
             retry: Instant::now(),
             admitted: Instant::now(),
             bytes,
+            nvme_bytes,
         }
     }
 
@@ -12458,7 +12606,7 @@ mod tests {
         buf[metadata.len()..page_end].copy_from_slice(&page_payload);
         buf[page_end..logical_len].copy_from_slice(&row_payload);
         let charge = extent.capacity() as u64;
-        store.charged += charge;
+        store.nvme_charged += logical_len as u64;
         store
             .namespaces
             .get_mut(&id)
@@ -12765,7 +12913,7 @@ mod tests {
         assert_eq!(n1.location.bytes, 0);
         assert!(!n1.row);
         assert!(!store.namespaces[&id].tree[&k2].location.durable);
-        assert_eq!(store.charged, store.namespaces[&id].tree[&k2].location.bytes);
+        assert_eq!(store.nvme_charged, store.namespaces[&id].tree[&k2].location.nvme_bytes);
 
         let snap = store.snapshot(id).unwrap();
         assert!(snap.iter().all(|entry| entry.key != k1));
@@ -12816,7 +12964,7 @@ mod tests {
         store.release_pins(id, VecDeque::from([k2]));
         assert!(store.namespaces[&id].tree.node(&k1).is_none());
         assert!(store.namespaces[&id].tree.node(&k2).is_none());
-        assert_eq!(store.charged, 0);
+        assert_eq!(store.nvme_charged, 0);
     }
 
     #[test]
@@ -12836,7 +12984,13 @@ mod tests {
         let h1 = crate::record::new_header(&value, k1, None, [0; 16], 4).unwrap();
         let bytes1 = h1.length(false);
         let e1 = store.memory.allocate(16 << 10).unwrap();
-        store.charged += bytes1;
+        store.nvme_charged += bytes1;
+        let mut loc1 = test_location(
+            h1.clone(),
+            Some(Arc::new(RecordMemory::from_payload_extent(&h1, e1, false))),
+            bytes1,
+        );
+        loc1.nvme_bytes = bytes1;
         store
             .namespaces
             .get_mut(&id)
@@ -12849,11 +13003,7 @@ mod tests {
                 4,
                 false,
                 true,
-                test_location(
-                    h1.clone(),
-                    Some(Arc::new(RecordMemory::from_payload_extent(&h1, e1, false))),
-                    bytes1,
-                ),
+                loc1,
             )
             .unwrap();
         store.refresh_durability(id, Some(k1));
@@ -13032,7 +13182,7 @@ mod tests {
 
         let (mut store, gate, entered, release) =
             open_gated_store("wb-expire-disk-leaf", 4 * extent, |config| {
-                config.nvme = disk_len + extent as u64;
+                config.nvme = 2 * disk_len + header.length(false);
             });
         store.hello(1, 0, None, value.clone()).unwrap();
         let id = store.sessions[&1].namespace;
@@ -13045,7 +13195,8 @@ mod tests {
         assert!(store.namespaces[&id].tree[&k1].location.durable);
         store.namespaces.get_mut(&id).unwrap().tree.pin(&k1).unwrap();
 
-        // Fill the remaining NVMe budget with dirty `k2` in RAM.
+        // Fill the remaining NVMe budget with dirty promoted `k2` and page-only promoted `k3`
+        // in RAM so a row-carrying replacement of `k3` requires NVMe budget.
         let k2 = Key {
             digest: [2; 16],
             ..page_key(1)
@@ -13053,15 +13204,22 @@ mod tests {
         let e2 = store.memory.allocate(extent).unwrap();
         insert_memory_node(&mut store, id, &value, k2, None, 1, e2);
         store.refresh_durability(id, Some(k2));
-        assert_eq!(store.charge_total(), store.config.nvme);
 
-        // Submit `k3`: RAM has plenty of space, but NVMe budget is full and `k1` is pinned,
-        // so `k3` starts writeback on `k2` and parks as a budget waiter (`arena_bytes == None`).
-        gate.arm();
         let k3 = Key {
             digest: [3; 16],
             ..page_key(1)
         };
+        let e3 = store.memory.allocate(extent).unwrap();
+        insert_memory_node(&mut store, id, &value, k3, None, 1, e3);
+        store.namespaces.get_mut(&id).unwrap().tree.drop_row(&k3);
+        store.sync_node_nvme_charge(id, k3);
+        store.refresh_durability(id, Some(k3));
+        assert_eq!(store.charge_total(), store.config.nvme);
+
+        // Submit row-carrying replacement of promoted `k3`: RAM has space, but NVMe budget is
+        // full and `k1` is pinned, so `k3` starts writeback on `k2` and parks as a budget
+        // waiter (`arena_chunks == None`).
+        gate.arm();
         let mut put_rx = submit_and_dispatch(
             &mut store,
             1,
@@ -13175,7 +13333,7 @@ mod tests {
         assert!(store.namespaces[&id].tree.node(&k2).is_none());
         assert!(store.namespaces[&id].tree.node(&k1).is_none());
         assert!(store.pending_invalidated.is_empty());
-        assert_eq!(store.charged, 0);
+        assert_eq!(store.nvme_charged, 0);
     }
 
     #[test]
@@ -13252,6 +13410,7 @@ mod tests {
             Some(Arc::new(RecordMemory::from_record_extent(&h1, e1_new, true))),
             bytes1,
         );
+        let nvme1 = new_loc.nvme_bytes;
         store
             .namespaces
             .get_mut(&id)
@@ -13260,7 +13419,7 @@ mod tests {
             .node_mut(&k1)
             .unwrap()
             .location = new_loc;
-        store.charged += bytes1;
+        store.nvme_charged += nvme1;
 
         // Even if `(id, k1)` is still in `pending_invalidated`, dropping the reader and pumping
         // must recheck `location.is_dead()` and preserve BOTH the healthy replacement and child.
@@ -14298,16 +14457,180 @@ mod tests {
         assert!(!store.namespaces[&id].tree[&u].location.promoted);
         assert!(store.namespaces[&id].tree[&u].row);
 
-        // Force make_room_evict to evict U first (unpromoted), then D (durable) under P.
-        // Without filtering row_parent on node.location.durable, evicting U decrements
-        // counts[(id, P)] from 1 to 0, and evicting D panics with u32 underflow (or wraps
-        // to u32::MAX in release).
-        let p_bytes = store.namespaces[&id].tree[&p].location.bytes;
+        // Primary eviction reclaims durable leaf D without disturbing unpromoted RAM sibling U
+        // (which consumes 0 NVMe budget). When budget drops below P, fallback eviction removes U
+        // to unanchor P without underflowing durable row counts, then evicts P.
+        let p_bytes = store.namespaces[&id].tree[&p].location.nvme_bytes;
         store.config.nvme = p_bytes;
         assert!(store.make_room_evict(0));
-        assert!(store.namespaces[&id].tree.node(&u).is_none());
+        assert!(store.namespaces[&id].tree.node(&u).is_some());
         assert!(store.namespaces[&id].tree.node(&d).is_none());
         assert!(store.namespaces[&id].tree.node(&p).is_some());
+        store.config.nvme = 0;
+        assert!(store.make_room_evict(0));
+        assert!(store.namespaces[&id].tree.node(&u).is_none());
+        assert!(store.namespaces[&id].tree.node(&p).is_none());
+        store.assert_nvme_charged_invariant();
+    }
+
+    #[test]
+    fn nvme_96_percent_fill_under_high_unpromoted_ram_churn_suffers_zero_budget_refusals() {
+        // Reproduce NVIDIA/hyperflare-inference#1506: NVMe files sit at ~96% of `--nvme`
+        // (above the 80% pressure threshold so unpromoted records never flush), while
+        // unpromoted RAM-only puts with non-power-of-two sizes (up to ~2x buddy slack)
+        // churn continuously through a `--memory` arena larger than the free NVMe headroom.
+        let value = descriptor();
+        let sample = crate::record::new_header(&value, page_key(3), None, [0; 16], 3).unwrap();
+        // 3 pages (12 KiB) + 4 KiB row = 16 KiB payload (32 KiB buddy extent vs 24 KiB logical).
+        let disk_len = sample.length(true);
+        let durable_count = 24u64;
+        let durable_total = durable_count * disk_len;
+        // 24 durable records occupy 96% of `--nvme` (1 record of real disk headroom).
+        let nvme_limit = durable_total + disk_len;
+        let arena_bytes = 256 << 10; // 256 KiB DRAM arena >> 24 KiB free NVMe headroom.
+        let mut store = RootTestStore::open("issue-1506-nvme-churn", arena_bytes, |config, _| {
+            config.nvme = nvme_limit;
+        });
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Populate 24 durable disk-only records (96% of `--nvme`).
+        for i in 0..durable_count {
+            let k = Key {
+                consumed_tokens: 3 * 64,
+                digest: [0x10 + i as u8; 16],
+            };
+            let h = crate::record::new_header(&value, k, None, [0; 16], 3).unwrap();
+            let path = store.namespaces[&id].path(k).unwrap();
+            fs::write(&path, vec![0u8; h.length(true) as usize]).unwrap();
+            let ns = store.namespaces.get_mut(&id).unwrap();
+            ns.tree
+                .insert(
+                    k,
+                    None,
+                    [0; 16],
+                    3,
+                    true,
+                    true,
+                    Location {
+                        header: h,
+                        memory: None,
+                        disk: Some(Arc::new(DiskExtent::new(path))),
+                        durable: true,
+                        promoted: true,
+                        invalidated: false,
+                        writing: false,
+                        job: None,
+                        retry: Instant::now(),
+                        admitted: Instant::now(),
+                        bytes: disk_len,
+                        nvme_bytes: disk_len,
+                    },
+                )
+                .unwrap();
+            store.nvme_charged += disk_len;
+        }
+        assert_eq!(store.nvme_charged, durable_total);
+        assert!(store.nvme_under_pressure());
+        store.assert_nvme_charged_invariant();
+
+        // Churn 40 unpromoted 3-page puts (each 24 KiB logical / 32 KiB buddy) through DRAM.
+        // Total unpromoted DRAM churn far exceeds the 24 KiB free NVMe headroom.
+        for i in 0..40u64 {
+            let k = Key {
+                consumed_tokens: 3 * 64,
+                digest: [0x80 + (i as u8); 16],
+            };
+            commit_endpoint_put(&mut store, id, i + 1, k, None, 3, 3);
+            store.assert_nvme_charged_invariant();
+        }
+        assert_eq!(store.metrics.retry_budget, 0);
+        // Real durable NVMe records stay untouched and `nvme_charged` reflects real NVMe only.
+        assert_eq!(store.nvme_charged, durable_total);
+        assert_eq!(store.charge_total(), durable_total);
+        for i in 0..durable_count {
+            let k = Key {
+                consumed_tokens: 3 * 64,
+                digest: [0x10 + i as u8; 16],
+            };
+            assert!(
+                store.namespaces[&id].tree.node(&k).is_some(),
+                "durable NVMe record {i} must not be evicted by unpromoted RAM churn"
+            );
+        }
+        // Promoting an unpromoted RAM record charges exact logical `header.length(row)`
+        // and fits within the remaining 1-record NVMe headroom without eviction.
+        let last_ram = Key {
+            consumed_tokens: 3 * 64,
+            digest: [0x80 + 39; 16],
+        };
+        assert!(!store.namespaces[&id].tree[&last_ram].location.promoted);
+        store.reused(id, last_ram);
+        assert!(store.namespaces[&id].tree[&last_ram].location.promoted);
+        assert_eq!(store.nvme_charged, durable_total + disk_len);
+        assert_eq!(store.charge_total(), nvme_limit);
+        store.assert_nvme_charged_invariant();
+
+        // Promoting a second RAM record pushes past `--nvme` and evicts one cold NVMe leaf
+        // so `charge_total()` remains bounded by `--nvme`.
+        let prev_ram = Key {
+            consumed_tokens: 3 * 64,
+            digest: [0x80 + 38; 16],
+        };
+        store.reused(id, prev_ram);
+        assert!(store.charge_total() <= nvme_limit);
+        store.assert_nvme_charged_invariant();
+    }
+
+    #[test]
+    fn nvme_under_pressure_ignores_unpromoted_ram_and_buddy_slack() {
+        let value = descriptor();
+        // 3 pages (12 KiB) + 4 KiB row -> 24 KiB logical disk vs 32 KiB buddy extent.
+        let sample = crate::record::new_header(&value, page_key(3), None, [0; 16], 3).unwrap();
+        let disk_len = sample.length(true);
+        // Set `--nvme` so 10 durable records = 75% (< 80% threshold).
+        let durable_count = 10u64;
+        let durable_total = durable_count * disk_len;
+        let nvme_limit = (durable_total * 4) / 3; // 75% fill.
+        let mut store = RootTestStore::open("nvme-pressure-decoupled", 512 << 10, |config, _| {
+            config.nvme = nvme_limit;
+        });
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        for i in 0..durable_count {
+            let k = Key {
+                consumed_tokens: 3 * 64,
+                digest: [0x20 + i as u8; 16],
+            };
+            commit_endpoint_put(&mut store, id, i + 1, k, None, 3, 3);
+            store.request_writeback(id, k);
+            finish_jobs(&mut store);
+            // Keep clean RAM copies resident: buddy slack must not inflate `nvme_charged`.
+            assert!(store.namespaces[&id].tree[&k].location.memory.is_some());
+            assert!(store.namespaces[&id].tree[&k].location.durable);
+        }
+        assert_eq!(store.nvme_charged, durable_total);
+        assert!(
+            !store.nvme_under_pressure(),
+            "75% real NVMe with clean RAM copies must stay below 80% pressure threshold"
+        );
+
+        // Add 4 unpromoted RAM-only records (96 KiB logical / 128 KiB buddy); without
+        // decoupling these would push charged > 100% of `--nvme`.
+        for i in 0..4u64 {
+            let k = Key {
+                consumed_tokens: 3 * 64,
+                digest: [0x90 + i as u8; 16],
+            };
+            commit_endpoint_put(&mut store, id, 100 + i, k, None, 3, 3);
+        }
+        assert_eq!(store.nvme_charged, durable_total);
+        assert!(
+            !store.nvme_under_pressure(),
+            "unpromoted RAM-only records must not trip 80% NVMe pressure"
+        );
+        store.assert_nvme_charged_invariant();
     }
 
     #[test]

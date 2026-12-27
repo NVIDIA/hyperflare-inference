@@ -220,6 +220,25 @@ fn resident_copy(
         })
 }
 
+/// Physical slab counts (`page_slots`, `row_slots`) needed in `MemoryStore` to
+/// hold a v4 packed record's compressed pages and optional row.
+fn packed_record_slots(
+    packed: &crate::shared::packed::Layout,
+    row: bool,
+    slab_bytes: usize,
+) -> (usize, usize) {
+    let slab = slab_bytes as u64;
+    let page_bytes = packed.page_offset(packed.page_count());
+    let page_slots = usize::try_from(page_bytes.div_ceil(slab)).unwrap_or(usize::MAX);
+    let row_slots = if row {
+        let row_bytes = packed.physical_bytes().saturating_sub(page_bytes);
+        usize::try_from(row_bytes.div_ceil(slab)).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    (page_slots, row_slots)
+}
+
 impl CompositeStore {
     /// Compose a flat memory store with a staged disk store. Each tier owns
     /// its transfer queues; disk staging serves records that cannot stay in RAM.
@@ -371,8 +390,28 @@ impl CompositeStore {
         ))
     }
 
+    fn promoted_node_slots(
+        &self,
+        header: &crate::record::Header,
+        tail_pages: usize,
+        row: bool,
+        existing_row_slots: usize,
+    ) -> usize {
+        let slab_bytes = self.memory.pool().page_bytes();
+        match header.packed.as_deref() {
+            Some(packed) => {
+                let (page_slots, row_slots) = packed_record_slots(packed, row, slab_bytes);
+                page_slots.saturating_add(if row { row_slots } else { existing_row_slots })
+            }
+            None => tail_pages.saturating_add(if row {
+                self.memory.layout().row_slots()
+            } else {
+                existing_row_slots
+            }),
+        }
+    }
+
     pub fn retains_chain(&self, chain: &Match) -> bool {
-        let layout = self.memory.layout();
         let mut slots = self.memory.held_slots();
         for (position, key) in chain.nodes.iter().enumerate() {
             let Some(node) = self.disk.index().node(key) else {
@@ -396,19 +435,25 @@ impl CompositeStore {
                     // existing physical slabs instead of re-allocating uncompressed tail slots.
                     memory.location.slots()
                 } else {
-                    node.tail_pages
-                        + if row {
-                            layout.row_slots()
-                        } else {
-                            memory.location.row.as_ref().map_or(0, Vec::len)
-                        }
+                    let existing_row_slots = memory.location.row.as_ref().map_or(0, Vec::len);
+                    self.promoted_node_slots(
+                        &node.location.header,
+                        node.tail_pages,
+                        row,
+                        existing_row_slots,
+                    )
                 };
-                slots += need;
+                slots = slots.saturating_add(need);
                 if memory.pinned() || !memory.ready || !memory.location.durable {
                     slots -= memory.location.slots();
                 }
             } else {
-                slots += node.tail_pages + if row { layout.row_slots() } else { 0 };
+                slots = slots.saturating_add(self.promoted_node_slots(
+                    &node.location.header,
+                    node.tail_pages,
+                    row,
+                    0,
+                ));
             }
         }
         self.memory.fits(slots)
@@ -1872,16 +1917,28 @@ impl CompositeStore {
         bucket: [u8; 16],
         row: bool,
     ) -> Result<()> {
-        let needed = self.memory.layout().record_slots(tail_pages, row);
-        if self.memory.fits(needed) && self.memory.free_retention_slots() < needed {
-            self.thin_rows_for(needed);
-        }
         let source = self
             .disk
             .record(&key)
             .ok_or_else(|| invalid("host chain names a record that is not indexed on disk"))?;
         let path = source.path.clone();
         let header = source.header.clone();
+        let slab_bytes = self.memory.pool().page_bytes();
+        let (page_slots, row_slots) = match header.packed.as_deref() {
+            Some(packed) => packed_record_slots(packed, row, slab_bytes),
+            None => (
+                tail_pages,
+                if row {
+                    self.memory.layout().row_slots()
+                } else {
+                    0
+                },
+            ),
+        };
+        let needed = page_slots.saturating_add(row_slots);
+        if self.memory.fits(needed) && self.memory.free_retention_slots() < needed {
+            self.thin_rows_for(needed);
+        }
         if needed > 0 {
             if !self.memory.fits(needed) {
                 return Err(invalid("no host memory slots could be freed for the record"));
@@ -1892,10 +1949,23 @@ impl CompositeStore {
                 return Err(invalid("no host memory slots could be freed for the record"));
             }
         }
-        let record = self
-            .memory
-            .allocate_record(key, bucket, tail_pages, row)?
-            .ok_or_else(|| invalid("no host memory slots could be freed for the record"))?;
+        let record = if let Some(packed) = header.packed.as_deref() {
+            self.memory
+                .allocate_packed_record(
+                    key,
+                    bucket,
+                    tail_pages,
+                    packed.offer().first_page,
+                    page_slots,
+                    row_slots,
+                    row,
+                )?
+                .ok_or_else(|| invalid("no host memory slots could be freed for the record"))?
+        } else {
+            self.memory
+                .allocate_record(key, bucket, tail_pages, row)?
+                .ok_or_else(|| invalid("no host memory slots could be freed for the record"))?
+        };
         let pool = self.memory.pool();
         let pages = pool.addresses(&record.pages);
         let row = record.row.as_ref().map(|slots| pool.addresses(slots));
@@ -8062,6 +8132,173 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. })),
             "resident compressed chain must restore purely from DRAM with backing files absent"
+        );
+        for (i, expected) in expected_pages.iter().enumerate() {
+            assert_eq!(&gpu.pages.lock().unwrap()[&(100 + i as u32)], expected);
+        }
+        assert_eq!(gpu.rows.lock().unwrap()[&8], expected_row);
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn retains_chain_and_start_read_promote_non_resident_compressed_chain_by_physical_slabs() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let Some(directory) = test_directory("packed-promote-size", "1") else {
+            return;
+        };
+        let geometry = vec![rank(PAGE_TOKENS, &[("kv", 4096)], 4096)];
+        let layout = Layout::new(&geometry).unwrap();
+        let gpu = GpuMemory::default();
+        let plan = Arc::new(Plan::new(4096, &[]).unwrap());
+        let h = history(10 * PAGE_TOKENS + 2);
+        let expected_pages: Vec<Vec<u8>> = (0..10usize)
+            .map(|p| (0..4096).map(|j| ((j / 64 + p) % 3) as u8).collect())
+            .collect();
+        for (p, data) in expected_pages.iter().enumerate() {
+            gpu.pages.lock().unwrap().insert(p as u32, data.clone());
+        }
+        let expected_row: Vec<u8> = (0..4096).map(|j| ((j / 64) % 2) as u8).collect();
+        gpu.rows.lock().unwrap().insert(0, expected_row.clone());
+        gpu.rows.lock().unwrap().insert(1, expected_row.clone());
+        // Warm unrelated record `warm` (2 pages + 1 row, compressed into 2 slabs).
+        let warm_h = history(12 * PAGE_TOKENS + 5);
+        for p in 20..22u32 {
+            gpu.pages.lock().unwrap().insert(p, expected_pages[0].clone());
+        }
+        gpu.rows.lock().unwrap().insert(2, expected_row.clone());
+
+        // Pool capacity of 7 slots: smaller than raw 10-page + 1-row chain (11 slots)
+        // and smaller than `warm` (2 slabs) + raw `c1` (5 slots) + raw `c2` (6 slots),
+        // yet comfortably holds `warm` + compressed `c1` + compressed `c2` simultaneously.
+        let pool = SlabPool::new(layout.page_record_bytes, 7, 0).unwrap();
+        let mem_copier = CodecCopier::new(
+            layout.clone(),
+            [13; 32],
+            plan.clone(),
+            plan.clone(),
+            gpu.clone(),
+        )
+        .shared();
+        let disk_copier = CodecCopier::new(
+            layout.clone(),
+            [13; 32],
+            plan.clone(),
+            plan,
+            gpu.clone(),
+        )
+        .shared();
+        let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let disk = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_copier,
+                DiskThread::start("packed-promote-size").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+
+        let mut ids = Ids::new();
+        let c1 = checkpoint(
+            &mut ids,
+            &h,
+            5 * PAGE_TOKENS + 1,
+            None,
+            (0..5).map(crate::PageId).collect(),
+            5,
+            crate::StateSlotId(0),
+        );
+        let c2 = checkpoint(
+            &mut ids,
+            &h,
+            10 * PAGE_TOKENS + 2,
+            Some(c1.key.consumed_tokens),
+            (0..10).map(crate::PageId).collect(),
+            5,
+            crate::StateSlotId(1),
+        );
+        let warm = checkpoint(
+            &mut ids,
+            &warm_h,
+            2 * PAGE_TOKENS + 1,
+            None,
+            (20..22).map(crate::PageId).collect(),
+            2,
+            crate::StateSlotId(2),
+        );
+        // Capture and spill `c1` and `c2`, evicting each from DRAM so both are non-resident,
+        // then capture and spill `warm` so it stays resident in DRAM.
+        for c in [&c1, &c2] {
+            assert_eq!(store.store(c).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, &mut Vec::new(), |s| s.memory.record(&c.key).is_some());
+            store.spill(c.key);
+            poll_until(&mut store, &mut Vec::new(), |s| {
+                s.disk.index().node(&c.key).is_some_and(|n| n.ready)
+            });
+            store.memory.remove_record(&c.key).unwrap();
+        }
+        assert_eq!(store.store(&warm).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut Vec::new(), |s| s.memory.record(&warm.key).is_some());
+        store.spill(warm.key);
+        poll_until(&mut store, &mut Vec::new(), |s| {
+            s.disk.index().node(&warm.key).is_some_and(|n| n.ready)
+        });
+        assert!(store.memory.record(&c1.key).is_none());
+        assert!(store.memory.record(&c2.key).is_none());
+        assert!(store.memory.record(&warm.key).is_some());
+
+        // Non-resident compressed chain fits DRAM retention by physical slabs (even though
+        // uncompressed 11 slots exceeds the 7-slot pool).
+        let hit = store.lookup(&h, 0, u64::MAX).unwrap();
+        assert_eq!(hit.key, c2.key);
+        assert!(
+            store.retains_chain(&hit.chain),
+            "non-resident compressed chain must satisfy retains_chain from physical bytes"
+        );
+
+        // Promoting `c1 -> c2` from NVMe into DRAM must succeed AND keep `warm` resident
+        // without over-evicting for uncompressed slot counts.
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: c2.key,
+                    pages: (100..110).map(crate::PageId).collect(),
+                    slot: crate::StateSlotId(8),
+                },
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| s.inbound.is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. })),
+            "non-resident compressed chain promotion must succeed"
+        );
+        assert!(
+            store.memory.record(&c1.key).is_some_and(|r| r.packed.is_some()),
+            "c1 must be promoted into DRAM"
+        );
+        assert!(
+            store.memory.record(&c2.key).is_some_and(|r| r.packed.is_some()),
+            "c2 must be promoted into DRAM"
+        );
+        assert!(
+            store.memory.record(&warm.key).is_some(),
+            "warm DRAM resident must not be over-evicted during packed promotion"
         );
         for (i, expected) in expected_pages.iter().enumerate() {
             assert_eq!(&gpu.pages.lock().unwrap()[&(100 + i as u32)], expected);

@@ -1563,14 +1563,14 @@ async fn l0_55_cancelled_get_lease_keeps_its_bytes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_60_restore_is_not_refused_when_the_nvme_budget_is_full() {
-    // One streamed record and two arena records fill the durable budget close
-    // to --nvme. A restore window is transient staging traffic, not a durable
-    // reservation, so the disk read must still be served.
+    // One streamed record and two promoted arena records fill the durable NVMe
+    // budget close to --nvme. A restore window is transient staging traffic, not
+    // a durable reservation, so the disk read must still be served.
     let base = base("restore-budget");
     let mut config = Config::new(
         base.join("records"),
         base.join("run/m.sock"),
-        1024 * 1024,
+        2 * 1024 * 1024,
         3_200_000,
     );
     config.name = instance_name("restore-budget");
@@ -1578,8 +1578,11 @@ async fn l0_60_restore_is_not_refused_when_the_nvme_budget_is_full() {
     host.run();
     let mut client = host.client().await;
     let streamed = client.store(key(512 * 64), None).await;
-    client.store(key(64 * 64), None).await;
-    client.store(key(64 * 64 + 1), None).await;
+    client.store(key(128 * 64), None).await;
+    client.store(key(128 * 64 + 1), None).await;
+    // Promote both arena records so their exact logical sizes count toward --nvme.
+    let _ = client.fetch(&[key(128 * 64)], 0, 128).await;
+    let _ = client.fetch(&[key(128 * 64 + 1)], 0, 128).await;
     assert!(
         host.gauge("nvme_reserved_bytes") > 3_000_000,
         "the durable budget must be nearly full: {}",
@@ -2031,8 +2034,11 @@ async fn full_pool_admits_concurrent_large_puts() {
         writer.store(key(leaf), Some(key(root))).await;
     }
     drop(writer);
-    // Recovered seed records occupy their file lengths. Three new arena extents use 1536 KiB.
-    host.config.nvme = 1550 * 1024;
+    // Recovered seed records occupy ~820 KiB on disk; cap --nvme at 860 KiB so
+    // three new unpromoted arena puts (~268 KiB logical each, ~804 KiB combined)
+    // admit concurrently in RAM without evicting durable NVMe leaves, and once
+    // promoted they reclaim the older durable leaves cleanly.
+    host.config.nvme = 860 * 1024;
     host.restart();
     let mut writer = host.client().await;
     let mut a = host.client().await;
@@ -2048,14 +2054,29 @@ async fn full_pool_admits_concurrent_large_puts() {
     }
     for tokens in [4096, 4160, 4224] {
         assert!(
-            writer.candidate(tokens).await.is_none(),
-            "old leaf survived"
+            writer.candidate(tokens).await.is_some(),
+            "durable NVMe leaf {tokens} must not be evicted by unpromoted RAM puts"
         );
     }
     for tokens in [4097, 4098, 4099] {
         assert!(
             writer.candidate(tokens).await.is_some(),
             "new put is missing"
+        );
+        // Promoting each new record via a Get hit charges its logical disk length
+        // against --nvme and evicts older durable NVMe leaves to stay within budget.
+        let _ = writer.fetch(&[key(tokens)], 0, 64).await;
+    }
+    for tokens in [4096, 4160, 4224] {
+        assert!(
+            writer.candidate(tokens).await.is_none(),
+            "old leaf survived after new puts promoted"
+        );
+    }
+    for tokens in [4097, 4098, 4099] {
+        assert!(
+            writer.candidate(tokens).await.is_some(),
+            "promoted put is missing"
         );
     }
     assert_eq!(host.gauge("retry_budget_total"), 0);

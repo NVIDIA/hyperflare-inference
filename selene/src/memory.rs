@@ -715,20 +715,47 @@ impl Core {
         row: bool,
         durable: bool,
     ) -> Result<Option<MemoryRecord>> {
-        let needed = self.layout.record_slots(tail_pages, row);
+        let row_slots = if row { self.layout.row_slots() } else { 0 };
+        self.allocate_with_slots(
+            key,
+            parent,
+            bucket,
+            tail_pages,
+            tail_pages,
+            row_slots,
+            row,
+            durable,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_with_slots(
+        &mut self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        page_slots: usize,
+        row_slots: usize,
+        row: bool,
+        durable: bool,
+        packed: Option<Arc<PackedMemory>>,
+    ) -> Result<Option<MemoryRecord>> {
+        let needed = page_slots.saturating_add(if row { row_slots } else { 0 });
         let Some(mut slots) = self.allocate_slots(needed, row) else {
             return Ok(None);
         };
-        let row_slots = slots.split_off(tail_pages);
-        let page_slots = MemoryRecord::count_page_slots(&slots);
+        let row_slabs = slots.split_off(page_slots);
+        let actual_page_slots = MemoryRecord::count_page_slots(&slots);
         let record = MemoryRecord {
             capture_role: crate::CaptureRole::Endpoint,
             pages: slots,
-            page_slots,
-            row: row.then_some(row_slots),
+            page_slots: actual_page_slots,
+            row: row.then_some(row_slabs),
             durable,
             replication: Default::default(),
-            packed: None,
+            packed,
         };
         // The index requires a root's tail to cover its whole chain; a flat
         // store's roots hold only their checkpoint's tail, so their count is
@@ -2023,6 +2050,36 @@ impl Core {
         row: bool,
     ) -> Result<Option<MemoryRecord>> {
         self.allocate(key, None, bucket, tail_pages, row, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_packed_record(
+        &mut self,
+        key: PrefixKey,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        first_page: u64,
+        page_slots: usize,
+        row_slots: usize,
+        row: bool,
+    ) -> Result<Option<MemoryRecord>> {
+        let placeholder = Arc::new(PackedMemory {
+            first_page,
+            page_count: tail_pages,
+            pages: Vec::new(),
+            row: None,
+        });
+        self.allocate_with_slots(
+            key,
+            None,
+            bucket,
+            tail_pages,
+            page_slots,
+            row_slots,
+            row,
+            true,
+            Some(placeholder),
+        )
     }
 
     fn complete_record(&mut self, key: &PrefixKey, success: bool) -> Result<()> {
@@ -3773,6 +3830,31 @@ impl MemoryStore {
         row: bool,
     ) -> Result<Option<MemoryRecord>> {
         self.core.allocate_record(key, bucket, tail_pages, row)
+    }
+
+    /// Allocate physical slabs sized to a v4 packed record's compressed payload
+    /// (`page_slots` + optional `row_slots`), keeping logical `page_count` equal
+    /// to `tail_pages` until `complete_packed_record` populates the directory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_packed_record(
+        &mut self,
+        key: PrefixKey,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        first_page: u64,
+        page_slots: usize,
+        row_slots: usize,
+        row: bool,
+    ) -> Result<Option<MemoryRecord>> {
+        self.core.allocate_packed_record(
+            key,
+            bucket,
+            tail_pages,
+            first_page,
+            page_slots,
+            row_slots,
+            row,
+        )
     }
 
     /// Finish a record from `allocate_record`: on success it becomes ready and
