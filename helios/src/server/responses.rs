@@ -31,7 +31,7 @@ const COMPACTION_HMAC_DOMAIN: &[u8] = b"flare-compaction-v1\0";
 
 /// Server-owned summarization instruction appended as the final user message on a
 /// `compaction_trigger` pass so the preceding prompt prefix remains cache-compatible.
-pub(super) const COMPACTION_SUMMARIZATION_PROMPT: &str = "\
+const COMPACTION_SUMMARIZATION_PROMPT: &str = "\
 You are performing a context checkpoint compaction. Write a concise, self-contained handoff \
 summary of the conversation so far so another assistant instance can seamlessly continue the \
 task without seeing the earlier turns.\n\
@@ -130,18 +130,20 @@ impl CompactionCodec {
         if payload_b64.is_empty() || tag_b64.is_empty() || tag_b64.contains('.') {
             return Err("malformed compaction encrypted_content envelope".into());
         }
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_b64)
+        let mut signed = Vec::with_capacity(
+            COMPACTION_HMAC_DOMAIN.len() + base64::decoded_len_estimate(payload_b64.len()),
+        );
+        signed.extend_from_slice(COMPACTION_HMAC_DOMAIN);
+        URL_SAFE_NO_PAD
+            .decode_vec(payload_b64, &mut signed)
             .map_err(|_| "malformed compaction encrypted_content payload")?;
         let tag = URL_SAFE_NO_PAD
             .decode(tag_b64)
             .map_err(|_| "malformed compaction encrypted_content signature")?;
-        let mut signed = Vec::with_capacity(COMPACTION_HMAC_DOMAIN.len() + payload.len());
-        signed.extend_from_slice(COMPACTION_HMAC_DOMAIN);
-        signed.extend_from_slice(&payload);
         ring::hmac::verify(&self.key, &signed, &tag)
             .map_err(|_| "compaction encrypted_content failed server authentication")?;
-        let parsed: CompactionPayload<'_> = serde_json::from_slice(&payload)
+        let payload = &signed[COMPACTION_HMAC_DOMAIN.len()..];
+        let parsed: CompactionPayload<'_> = serde_json::from_slice(payload)
             .map_err(|_| "invalid compaction encrypted_content payload")?;
         if parsed.v != 1 {
             return Err(inference::unsupported(
@@ -343,7 +345,7 @@ impl ResponseStore {
         Self::try_with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, DEFAULT_TTL)
     }
 
-    pub fn try_with_limits(
+    fn try_with_limits(
         max_entries: usize,
         max_bytes: usize,
         ttl: Duration,

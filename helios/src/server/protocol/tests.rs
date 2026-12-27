@@ -5147,19 +5147,41 @@ fn compaction_trigger_decode_validation_and_replay_authentication() {
     };
     assert!(delta_msgs.is_empty());
 
-    // Duplicate and non-terminal triggers, generate=false, and continuation overrides fail.
+    // Duplicate and non-terminal triggers, generate=false, and continuation/generation-prompt overrides fail.
     for invalid in [
         json!({"input": [{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "after"}]}),
         json!({"input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}, {"type": "compaction_trigger"}]}),
         json!({"input": [{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "mid"}, {"type": "compaction_trigger"}]}),
         json!({"generate": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
         json!({"continue_final_message": true, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": "content", "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": 1, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"chat_template_kwargs": {"continue_final_message": true}, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
         json!({"add_generation_prompt": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": null, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": 0, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": "", "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"chat_template_kwargs": {"add_generation_prompt": null}, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"chat_template_kwargs": {"add_generation_prompt": false}, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
     ] {
         assert!(
             decode_with_compaction(Protocol::Responses, invalid.clone(), false, Some(&codec))
                 .is_err(),
             "expected invalid compaction request to fail: {invalid}"
+        );
+    }
+
+    // Explicit add_generation_prompt: true and non-continuing continue_final_message values are accepted.
+    for valid in [
+        json!({"add_generation_prompt": true, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": null, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": "", "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+    ] {
+        assert!(
+            decode_with_compaction(Protocol::Responses, valid.clone(), false, Some(&codec))
+                .is_ok(),
+            "expected valid compaction request to succeed: {valid}"
         );
     }
 
@@ -5275,13 +5297,14 @@ fn compaction_encoder_emits_single_compaction_item_and_preserves_lifecycle() {
     assert_eq!(started[1].data["type"], "response.in_progress");
     assert_eq!(started[1].data["sequence_number"], 1);
 
-    // Reasoning, text, and stray tool calls emit zero intermediate frames during compaction.
+    // Reasoning, text, and stray (including malformed or unclosed) tool calls emit zero
+    // intermediate frames and do not abort compaction.
     let mid = encoder
         .apply(
             0,
             vec![
                 Event::Reasoning("internal thought".into()),
-                Event::Content("  Goal: ship remote compaction.\nNext: run tests.  ".into()),
+                Event::Content("  Goal: ship remote compaction.\n".into()),
                 Event::ToolBegin {
                     index: 0,
                     name: "lookup".into(),
@@ -5289,9 +5312,15 @@ fn compaction_encoder_emits_single_compaction_item_and_preserves_lifecycle() {
                 },
                 Event::ToolArguments {
                     index: 0,
-                    text: "{}".into(),
+                    text: "{bad}".into(),
                 },
                 Event::ToolEnd { index: 0 },
+                Event::ToolBegin {
+                    index: 1,
+                    name: "lookup".into(),
+                    id: Some("call_2".into()),
+                },
+                Event::Content("Next: run tests.  ".into()),
             ],
         )
         .unwrap();

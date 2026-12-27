@@ -289,11 +289,16 @@ fn finalize_cached_response(
         return None;
     }
     let (conversation, prefix) = if is_compaction {
-        let summary = encoder.compaction_summary()?;
-        (
-            vec![responses::compacted_context_message(summary.to_owned())],
-            None,
-        )
+        match encoder.compaction_summary() {
+            Some(summary) => (
+                vec![responses::compacted_context_message(summary.to_owned())],
+                None,
+            ),
+            // An incomplete compaction turn that hit max_output_tokens before emitting
+            // summary text still updates store/WebSocket state so the returned ID stays
+            // addressable, preserving pre-compaction history without the ephemeral prompt.
+            None => (std::mem::take(canonical_conversation), None),
+        }
     } else {
         if let Some(assistant) = encoder.assistant_message() {
             push_or_merge_message(canonical_conversation, assistant);
@@ -1043,8 +1048,18 @@ pub(super) async fn start_generation(
                     stop_sequence,
                     ..
                 } => {
+                    let decoder_termination = if encoder.tool_limit_reached(index) {
+                        crate::output::Termination::Cancelled
+                    } else if is_compaction && termination == crate::output::Termination::Eos {
+                        // Compaction discards stray tool calls; treat EOS like a non-EOS
+                        // boundary for the output parser so an unclosed stray tool call
+                        // does not fail a turn that already produced summary text.
+                        crate::output::Termination::UserStop
+                    } else {
+                        termination
+                    };
                     let result = decoders[index]
-                        .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
+                        .finish(decoder_termination)
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
                             if let Some(generation) = &generations[index] {

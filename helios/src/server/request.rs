@@ -296,11 +296,32 @@ fn prepare_inference_inner(
         object.insert("max_tokens".into(), limit.into());
     }
     let object = &object;
-    let structured = opts.constraint.is_some();
+    // Compaction runs unconstrained by task output grammars, so output parsing
+    // must stay in ordinary (non-structured) mode to strip reasoning tags.
+    let structured = opts.constraint.is_some() && !opts.compaction;
     if let super::inference::Input::Conversation(messages) = &request.input {
         validate_media_parts(messages, processor)?;
     }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let effective_continue = options
+        .get("continue_final_message")
+        .or_else(|| frontend.template_default("continue_final_message"));
+    let continuation = requests_continuation(effective_continue);
+    if opts.compaction {
+        let disallowed_continue = effective_continue.is_some_and(|v| {
+            !matches!(v, Value::Null | Value::Bool(false))
+                && !matches!(v, Value::String(s) if s.is_empty())
+        });
+        let effective_generation_prompt = options
+            .get("add_generation_prompt")
+            .or_else(|| frontend.template_default("add_generation_prompt"));
+        if continuation
+            || disallowed_continue
+            || effective_generation_prompt != Some(&Value::Bool(true))
+        {
+            return Err("compaction_trigger requires a new assistant generation turn".into());
+        }
+    }
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -442,11 +463,6 @@ fn prepare_inference_inner(
         ToolChoice::Required
             | ToolChoice::Named(_)
             | ToolChoice::Allowed { required: true, .. }
-    );
-    let continuation = requests_continuation(
-        options
-            .get("continue_final_message")
-            .or_else(|| frontend.template_default("continue_final_message")),
     );
     // A call requirement constrains the wire format, not the argument schema. Keep
     // completion-time validation alone when the request cannot use a tool grammar.

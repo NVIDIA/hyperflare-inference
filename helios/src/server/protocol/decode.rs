@@ -1129,15 +1129,18 @@ pub(crate) fn decode_with_compaction(
                 if !generate {
                     return Err("compaction_trigger cannot be combined with generate=false".into());
                 }
-                let continues_assistant = options
+                let disallowed_continue = options
                     .template
                     .get("continue_final_message")
                     .is_some_and(|v| {
-                        v == &Value::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty())
+                        !matches!(v, Value::Null | Value::Bool(false))
+                            && !matches!(v, Value::String(s) if s.is_empty())
                     });
-                if continues_assistant
-                    || options.template.get("add_generation_prompt") == Some(&Value::Bool(false))
-                {
+                let disallowed_generation_prompt = options
+                    .template
+                    .get("add_generation_prompt")
+                    .is_some_and(|v| v != &Value::Bool(true));
+                if disallowed_continue || disallowed_generation_prompt {
                     return Err(
                         "compaction_trigger requires a new assistant generation turn".into(),
                     );

@@ -181,6 +181,7 @@ pub(crate) struct Encoder {
     previous_response_id: Option<String>,
     store: bool,
     compaction: Option<std::sync::Arc<crate::server::responses::CompactionCodec>>,
+    compaction_text: String,
     compaction_item: Option<Value>,
     compaction_summary: Option<String>,
 }
@@ -249,6 +250,7 @@ impl Encoder {
             previous_response_id: None,
             store: false,
             compaction: None,
+            compaction_text: String::new(),
             compaction_item: None,
             compaction_summary: None,
         }
@@ -644,10 +646,9 @@ impl Encoder {
     pub fn apply(&mut self, index: usize, events: Vec<Event>) -> Result<Vec<Frame>> {
         if self.is_compaction() {
             for event in events {
-                if matches!(event, Event::TokenLogprobs(_) | Event::ContentLogprobs(_)) {
-                    continue;
+                if let Event::Content(text) = event {
+                    self.compaction_text.push_str(&text);
                 }
-                let _ = self.outputs[index].apply(event, &self.id)?;
             }
             return Ok(vec![]);
         }
@@ -820,34 +821,25 @@ impl Encoder {
         }
         let stop = if tool_limit { None } else { stop };
         if let Some(codec) = self.compaction.clone() {
-            let _ = self.outputs[index].finish(cause)?;
-            self.outputs[index].discard_abandoned();
             let reason = if cause == Termination::OutputLimit {
                 "length"
             } else {
                 "stop"
             };
-            let summary: String = self.outputs[index]
-                .blocks
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let trimmed = summary.trim();
+            let trimmed = self.compaction_text.trim();
             if trimmed.is_empty() && reason != "length" {
                 return Err("compaction completed without producing summary text".into());
             }
             let mut frames = vec![];
             if !trimmed.is_empty() {
+                let summary = trimmed.to_owned();
                 let item = json!({
                     "id": format!("cmp_{}", self.id.strip_prefix("resp-").unwrap_or(&self.id)),
                     "type": "compaction",
-                    "encrypted_content": codec.seal(trimmed),
+                    "encrypted_content": codec.seal(&summary),
                 });
                 self.compaction_item = Some(item.clone());
-                self.compaction_summary = Some(trimmed.to_owned());
+                self.compaction_summary = Some(summary);
                 frames.push(self.named(
                     "response.output_item.added",
                     json!({"output_index": 0, "item": item.clone()}),

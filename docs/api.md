@@ -842,8 +842,9 @@ empty summary; opaque encrypted-only reasoning histories are rejected. Plaintext
 `POST /v1/responses` (buffered JSON and SSE) and WebSocket `response.create`
 support Codex Remote Compaction V2 through a single terminal
 `{"type": "compaction_trigger"}` input item. Duplicate or non-terminal
-triggers, `generate: false`, `continue_final_message`, and
-`add_generation_prompt: false` are rejected with HTTP 400 (`status: 400`
+triggers, `generate: false`, `continue_final_message`, and non-`true`
+`add_generation_prompt` values (including template defaults that disable a new
+assistant generation turn) are rejected with HTTP 400 (`status: 400`
 WebSocket error event).
 
 On a compaction pass, Helios preserves `instructions`, `tools`,
@@ -868,12 +869,16 @@ decode into model-visible context across stateless (`store: false`) requests;
 foreign opaque payloads and unknown envelope versions fail closed with HTTP 400
 (`unsupported_feature`), and malformed, tampered, or cross-process local
 envelopes fail closed with HTTP 400 (`invalid_request_error`). For `store: true`
-entries and WebSocket connection-local state, a completed compaction turn
-replaces the retained conversation with the compacted summary context and clears
-the pre-compaction `RenderedPrefix` so subsequent `previous_response_id`
-continuations tokenize identically to stateless `compaction` replay. Standalone
-`POST /v1/responses/compact` and threshold-driven `context_management`
-compaction on `/v1/responses` are not supported.
+entries and WebSocket connection-local state, a compaction turn that produces a
+summary replaces the retained conversation with the compacted summary context
+and clears the pre-compaction `RenderedPrefix` so subsequent
+`previous_response_id` continuations tokenize identically to stateless
+`compaction` replay; an incomplete compaction turn that hits `max_output_tokens`
+before emitting summary text retains the pre-compaction conversation (without
+the ephemeral summarization turn) and clears `RenderedPrefix` so the returned
+response ID remains addressable. Standalone `POST /v1/responses/compact` and
+threshold-driven `context_management` compaction on `/v1/responses` are not
+supported.
 
 ## Reasoning, sampling, and usage
 

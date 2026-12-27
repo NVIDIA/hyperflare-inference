@@ -22,6 +22,14 @@ use tokio_tungstenite::{
 
 /// Byte-level ChatML fixture with `<think>...</think>` reasoning and Qwen function-tag tool calls.
 fn responses_tool_fixture() -> Fixture {
+    let mut defaults = serde_json::Map::new();
+    defaults.insert("add_generation_prompt".into(), Value::Bool(true));
+    responses_tool_fixture_with_defaults(defaults)
+}
+
+fn responses_tool_fixture_with_defaults(
+    template_defaults: serde_json::Map<String, Value>,
+) -> Fixture {
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
         "flare-responses-ws-{}-{}",
@@ -94,7 +102,7 @@ fn responses_tool_fixture() -> Fixture {
                 range: None,
             }),
         },
-        serde_json::Map::new(),
+        template_defaults,
     )
     .unwrap();
 
@@ -2263,6 +2271,15 @@ async fn responses_compaction_http_sse_stateless_and_store_true_flows() {
             .unwrap()
             .starts_with("flare-compaction-v1:")
     );
+    assert_eq!(
+        state
+            .responses
+            .compaction()
+            .open(compaction_item["encrypted_content"].as_str().unwrap())
+            .unwrap(),
+        "Goal: fix calculator.py.\nCompleted: verified add() bug.\nNext: patch and run unittest.",
+        "compaction under text.format must strip <think>...</think> reasoning before sealing"
+    );
     let completed = &sse_events[4]["response"];
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["output"], json!([compaction_item]));
@@ -3174,4 +3191,540 @@ async fn responses_compaction_real_prefix_cache_reuses_cached_tokens_over_http_s
     let _ = state.shutdown_tx.send(true);
     server_task.abort();
     assert!(model.close().drained);
+}
+
+#[tokio::test]
+async fn responses_compaction_text_format_reasoning_only_and_unclosed_stray_tool_calls() {
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+    let state = ws_test_state(sender, None);
+    let frontend = state.frontend.clone();
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let worker_frontend = frontend.clone();
+    let worker = thread::spawn(move || {
+        let replies: &[&str] = &[
+            // 0: Reasoning-only under text.format must fail compaction rather than seal <think>.
+            "<think>Only private reasoning with no summary.</think>",
+            // 1: Summary followed by an unclosed stray tool call at EOS must succeed with only the summary.
+            "<think>Private note.</think>Summary: fix add() in calculator.py.<tool_call><function=lookup>",
+        ];
+        for &reply in replies {
+            let Ok(message) = receiver.recv() else { break };
+            let incoming = message.into_text().remove(0);
+            let tokens = worker_frontend.encode(reply, false).unwrap();
+            let prompt_tokens = incoming.prompt.tokens.len();
+            if let Some(admission) = incoming.admission.lock().unwrap().take() {
+                let _ = admission.send(Ok(()));
+            }
+            for &tok in &tokens {
+                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+            }
+            let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens: tokens.len() as u32,
+                reused_prompt_tokens: 0,
+                reason: "stop",
+                termination: crate::output::Termination::Eos,
+                stop_sequence: None,
+            });
+        }
+    });
+
+    let tools = json!([{
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up file content.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        }
+    }]);
+    let text_ctrl = json!({
+        "format": {
+            "type": "json_schema",
+            "name": "status_reply",
+            "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok"],
+                "properties": {"ok": {"type": "boolean"}}
+            }
+        }
+    });
+
+    // 1. Reasoning-only output under text.format: json_schema must fail compaction.
+    let (st, failed) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": false,
+            "tools": tools,
+            "text": text_ctrl,
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect calculator.py."},
+                {"type": "compaction_trigger"}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+
+    // 2. Valid summary followed by an unclosed stray tool call at EOS must seal only the summary.
+    let (st, ok_resp) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": false,
+            "tools": tools,
+            "text": text_ctrl,
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect calculator.py."},
+                {"type": "compaction_trigger"}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["status"], "completed");
+    let encrypted = ok_resp["output"][0]["encrypted_content"].as_str().unwrap();
+    assert_eq!(
+        state.responses.compaction().open(encrypted).unwrap(),
+        "Summary: fix add() in calculator.py."
+    );
+
+    worker.join().unwrap();
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn responses_compaction_truncated_empty_summary_retains_pre_compaction_state() {
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+    let state = ws_test_state(sender, None);
+    let frontend = state.frontend.clone();
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+    let worker_captured = captured.clone();
+    let worker_frontend = frontend.clone();
+    let worker = thread::spawn(move || {
+        let replies: &[(&str, crate::output::Termination)] = &[
+            // 0: HTTP Turn 1 (store: true)
+            ("Initial analysis.", crate::output::Termination::Eos),
+            // 1: HTTP store: true compaction truncated during reasoning (OutputLimit)
+            ("<think>still thinking when cut off", crate::output::Termination::OutputLimit),
+            // 2: HTTP follow-up chained from incomplete compaction ID
+            ("Continued from pre-compaction history.", crate::output::Termination::Eos),
+            // 3: HTTP baseline chained directly from Turn 1 ID
+            ("Continued from pre-compaction history.", crate::output::Termination::Eos),
+            // 4: WS Turn 1 (store: false)
+            ("WS initial analysis.", crate::output::Termination::Eos),
+            // 5: WS store: false compaction truncated during reasoning (OutputLimit)
+            ("<think>ws cut off", crate::output::Termination::OutputLimit),
+            // 6: WS follow-up chained from incomplete store: false compaction ID
+            ("WS continued.", crate::output::Termination::Eos),
+            // 7: WS store: true compaction truncated during reasoning (OutputLimit)
+            ("<think>ws stored cut off", crate::output::Termination::OutputLimit),
+        ];
+        for &(reply, term) in replies {
+            let Ok(message) = receiver.recv() else { break };
+            let incoming = message.into_text().remove(0);
+            worker_captured
+                .lock()
+                .unwrap()
+                .push(incoming.prompt.tokens.clone());
+            let tokens = worker_frontend.encode(reply, false).unwrap();
+            let prompt_tokens = incoming.prompt.tokens.len();
+            if let Some(admission) = incoming.admission.lock().unwrap().take() {
+                let _ = admission.send(Ok(()));
+            }
+            for &tok in &tokens {
+                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+            }
+            let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens: tokens.len() as u32,
+                reused_prompt_tokens: 0,
+                reason: if term == crate::output::Termination::OutputLimit {
+                    "length"
+                } else {
+                    "stop"
+                },
+                termination: term,
+                stop_sequence: None,
+            });
+        }
+    });
+
+    // 1. HTTP Turn 1 (store: true).
+    let (st, turn1) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": true,
+            "instructions": "Be terse.",
+            "input": "Inspect calculator.py."
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{turn1}");
+    let turn1_id = turn1["id"].as_str().unwrap().to_owned();
+
+    // 2. HTTP store: true compaction truncated before emitting summary text.
+    let (st, trunc_http) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": true,
+            "previous_response_id": turn1_id,
+            "instructions": "Be terse.",
+            "max_output_tokens": 16,
+            "input": [{"type": "compaction_trigger"}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{trunc_http}");
+    assert_eq!(trunc_http["status"], "incomplete");
+    assert_eq!(trunc_http["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(trunc_http["output"], json!([]));
+    assert_eq!(trunc_http["store"], true);
+    let trunc_http_id = trunc_http["id"].as_str().unwrap().to_owned();
+
+    // GET /v1/responses/{id} must succeed for the stored incomplete compaction response.
+    let (st, fetched) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/responses/{trunc_http_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["id"], trunc_http_id);
+    assert_eq!(fetched["status"], "incomplete");
+    assert_eq!(fetched["output"], json!([]));
+
+    // Chaining from the incomplete compaction ID must preserve pre-compaction history
+    // identically to chaining directly from Turn 1 (without the ephemeral summarization prompt).
+    let (st, chained_from_trunc) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": false,
+            "previous_response_id": trunc_http_id,
+            "instructions": "Be terse.",
+            "input": "Follow up."
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chained_from_trunc}");
+
+    let (st, chained_from_turn1) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": false,
+            "previous_response_id": turn1_id,
+            "instructions": "Be terse.",
+            "input": "Follow up."
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chained_from_turn1}");
+
+    let (st, deleted) = send_http(
+        addr,
+        "DELETE",
+        &format!("/v1/responses/{trunc_http_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted"], true);
+
+    // 3. WebSocket store: false truncated empty-summary compaction updates local_cache.
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "store": false,
+            "instructions": "Be terse.",
+            "input": "WS task."
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_turn1_id = loop {
+        let ev = read_ws_json(&mut ws).await;
+        if ev["type"] == "response.completed" {
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "store": false,
+            "previous_response_id": ws_turn1_id,
+            "instructions": "Be terse.",
+            "max_output_tokens": 16,
+            "input": [{"type": "compaction_trigger"}]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_trunc_id = loop {
+        let ev = read_ws_json(&mut ws).await;
+        if ev["type"] == "response.incomplete" {
+            assert_eq!(ev["response"]["output"], json!([]));
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    // Chaining to ws_trunc_id must succeed via updated local_cache.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "store": false,
+            "previous_response_id": ws_trunc_id,
+            "instructions": "Be terse.",
+            "input": "Continue WS task."
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_after_id = loop {
+        let ev = read_ws_json(&mut ws).await;
+        if ev["type"] == "response.completed" {
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    // 4. WebSocket store: true truncated empty-summary compaction inserts into ResponseStore
+    //    and clears local_cache so the prior store: false ID is no longer locally addressable.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "store": true,
+            "previous_response_id": ws_after_id,
+            "instructions": "Be terse.",
+            "max_output_tokens": 16,
+            "input": [{"type": "compaction_trigger"}]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_stored_trunc_id = loop {
+        let ev = read_ws_json(&mut ws).await;
+        if ev["type"] == "response.incomplete" {
+            assert_eq!(ev["response"]["store"], true);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    let (st, ws_fetched) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/responses/{ws_stored_trunc_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ws_fetched}");
+    assert_eq!(ws_fetched["status"], "incomplete");
+
+    // Prior store: false local_cache entry must have been cleared by the store: true turn.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "store": false,
+            "previous_response_id": ws_after_id,
+            "input": "Should fail because local_cache was cleared."
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err = read_ws_json(&mut ws).await;
+    assert_eq!(err["type"], "error", "{err}");
+    assert_eq!(err["status"], 400, "{err}");
+    assert_eq!(err["error"]["code"], "previous_response_not_found", "{err}");
+
+    worker.join().unwrap();
+    let prompts = captured.lock().unwrap();
+    assert_eq!(prompts.len(), 8);
+    assert_eq!(
+        prompts[2], prompts[3],
+        "chaining from incomplete empty-summary compaction must match pre-compaction history"
+    );
+
+    drop(ws);
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn responses_compaction_enforces_effective_template_defaults_for_generation_turn() {
+    // 1. template_defaults setting add_generation_prompt: false blocks compaction unless
+    //    the request explicitly overrides add_generation_prompt: true.
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(4);
+    let mut defaults = serde_json::Map::new();
+    defaults.insert("add_generation_prompt".into(), Value::Bool(false));
+    let state = http_state_for(
+        responses_tool_fixture_with_defaults(defaults),
+        sender,
+        None,
+        &[],
+    );
+    let frontend = state.frontend.clone();
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let worker = thread::spawn(move || {
+        if let Ok(message) = receiver.recv() {
+            let incoming = message.into_text().remove(0);
+            let tokens = frontend.encode("Summary with explicit override.", false).unwrap();
+            let prompt_tokens = incoming.prompt.tokens.len();
+            if let Some(admission) = incoming.admission.lock().unwrap().take() {
+                let _ = admission.send(Ok(()));
+            }
+            for &tok in &tokens {
+                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+            }
+            let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens: tokens.len() as u32,
+                reused_prompt_tokens: 0,
+                reason: "stop",
+                termination: crate::output::Termination::Eos,
+                stop_sequence: None,
+            });
+        }
+    });
+
+    let (st, err) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "compaction_trigger"}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "invalid_request_error", "{err}");
+
+    let (st, ok_resp) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "add_generation_prompt": true,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "compaction_trigger"}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["status"], "completed");
+
+    worker.join().unwrap();
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+
+    // 2. template_defaults setting continue_final_message: true also blocks compaction.
+    let (sender2, _receiver2) = mpsc::sync_channel::<WorkerMessage>(2);
+    let mut cont_defaults = serde_json::Map::new();
+    cont_defaults.insert("add_generation_prompt".into(), Value::Bool(true));
+    cont_defaults.insert("continue_final_message".into(), Value::Bool(true));
+    let state2 = http_state_for(
+        responses_tool_fixture_with_defaults(cont_defaults),
+        sender2,
+        None,
+        &[],
+    );
+    let app2 = router(state2.clone(), &[], state2.max_body_bytes);
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server_task2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+
+    let (st, err2) = send_http(
+        addr2,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "compaction_trigger"}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err2}");
+    assert_eq!(err2["error"]["code"], "invalid_request_error", "{err2}");
+
+    let _ = state2.shutdown_tx.send(true);
+    server_task2.abort();
 }
