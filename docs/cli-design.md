@@ -280,9 +280,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--no-scheduler-cost-cache` stays hidden for profiling runs.
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
-  never inferred from `W`; uncaptured draft reductions fail before GPU
-  allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
-  retaining draft weights (freeing weights needs `--no-mtp` export).
+  never inferred from `W`; a positive draft limit must leave an eligible graph
+  catalog that satisfies the generation geometry described under
+  [`flare inspect`](#53-flare-inspect), or it fails before GPU allocation.
+  `--mtp-draft-tokens 0` disables draft execution/maintenance while retaining
+  draft weights (freeing weights needs `--no-mtp` export).
   `--[no-]mtp-adaptive-verification` stays hidden for live test compatibility;
   verification token budget and alpha curves are calibrated in code and
   `scripts/scheduling_sim/`. Execution ABI labels do not gate loading, and
@@ -901,6 +903,16 @@ flags: `--memory-map`, `--graphs`, `--frontend`, `--all`, `--json`, `--plain`,
 `--unverified` (primary metadata only; conflicts with `--publisher-keys` /
 `--trust-store`). Declaring `DEVICE_POOL`, `async_transfers`, `external_extents`,
 tuning graphs, or persistent workers adds dynamic-pool output in text and JSON.
+The Model panel lists each captured MTP draft depth with the batch capacities
+of its speculative graphs (`draft depths`; JSON
+`speculation.captured_draft_depths`, read from the first inspected rank;
+unverified payload inspection omits it).
+Speculation widths and draft depths are independent: packed verification can
+capture shallower graphs at small batch capacities. With speculation enabled,
+`--mtp-draft-tokens N` limits each graph shape and sampling mode to its deepest
+eligible draft depth at or below `N`, and each retained lifecycle or width-one
+speculative batch capacity `B` requires a wider speculative graph when `2 × B`
+fits the selected verification token capacity.
 
 ### 5.4 `flare doctor`
 
