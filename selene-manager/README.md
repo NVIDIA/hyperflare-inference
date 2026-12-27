@@ -172,8 +172,10 @@ state `4`) and shares one 270 s budget from the stop signal across claim drain a
 (leaving 30 s inside the 5-minute container grace for teardown). It drains in-flight claims,
 puts, and connected put/rank fences for up to `min(max_claim_deadline + 2 s, 240 s)` (32 s
 default), closes sessions with `SHUTDOWN`, and flushes dirty arena records in remaining time
-across up to 4 write-back workers (parent-first per independent chain, prioritizing `Message`,
-`Anchor`, root, fork, and tip rows while skipping page-only leaves). Any unfenced holder stays
+across up to 4 write-back workers (parent-first per independent chain, prioritizing promoted
+records ahead of unpromoted leaves and `Message`, `Anchor`, root, fork, and tip rows ahead of
+interior endpoints, skipping page-only leaves and unpromoted leaves that exceed free `--nvme`
+headroom so shutdown never evicts durable NVMe records). Any unfenced holder stays
 recorded for restart.
 
 **Disk layout, recovery, and faults.** `--root` holds one `<16 hex>-<32 hex>` directory per
@@ -297,8 +299,10 @@ Non-obvious metric semantics:
 - `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (exact logical
   lengths of disk-backed files, active writebacks, promoted dirty records, and unfinished
   NVMe-bound puts, plus staging holds of unfinished streamed puts) and excludes unpromoted
-  RAM-only records, DRAM buddy slack, and claim/export windows. `selene_staging_allocated_bytes`
-  tracks all staging in use (claim/export windows plus streamed-put holds) bounded by `--staging`.
+  RAM-only records, DRAM buddy slack, and claim/export windows. `selene_arena_only_bytes`
+  remains buddy-rounded arena capacity for undurable arena-resident records, and
+  `selene_staging_allocated_bytes` tracks all staging in use (claim/export windows plus
+  streamed-put holds) bounded by `--staging`.
 - `selene_shutdown_unflushed_records` and `selene_shutdown_unflushed_bytes` (rooted managers
   only) report missing writes and arena bytes from the preceding shutdown. Startup reads and
   deletes `last-shutdown`, so the gauges are absent on first start or after a crash and `0`

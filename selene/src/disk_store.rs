@@ -2783,6 +2783,7 @@ impl DiskStore {
             row_bytes: self.layout.row_record_bytes,
             keys,
             releases: a.releases.clone(),
+            packed_reader: Default::default(),
         }))
     }
 

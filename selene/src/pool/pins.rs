@@ -16,7 +16,7 @@ use flare_eos::FileReadAt;
 
 use crate::{
     Error, PrefixKey, Result,
-    disk::{DirectReader, ReadAhead},
+    disk::{DirectFile, DirectReader, ReadAhead},
     geometry::BLOCK_BYTES,
     record::Header,
 };
@@ -272,11 +272,21 @@ enum OpenSpan {
         file: File,
         ahead: Option<ReadAhead>,
     },
-    /// v4 packed record reads via `O_DIRECT` + `io_uring` (or IOCP) into 4 KiB-aligned staging.
-    PackedDirect(Box<DirectReader>),
+    /// v4 packed record reads via `O_DIRECT` + `io_uring` (or IOCP) sharing
+    /// `FilePin::packed_reader`'s ring and 4 KiB-aligned staging buffer.
+    PackedDirect(DirectFile),
     /// Buffered fallback for v4 packed reads on filesystems refusing `O_DIRECT`,
     /// releasing page cache after each window and on drop.
     PackedBuffered(File),
+}
+
+/// Shared lazy `O_DIRECT` reader state owned by a [`FilePin`] across all its v4 spans.
+#[derive(Default)]
+pub(crate) enum PackedDirectState {
+    #[default]
+    Uninit,
+    Ready(Box<DirectReader>),
+    Unavailable,
 }
 
 impl Drop for OpenSpan {
@@ -303,6 +313,21 @@ pub struct FilePin {
     pub(crate) row_bytes: u64,
     pub(crate) keys: Vec<PrefixKey>,
     pub(crate) releases: Releases,
+    pub(crate) packed_reader: PackedDirectState,
+}
+
+impl FilePin {
+    fn packed_staging_capacity(&self) -> usize {
+        let max_span_bytes = self
+            .spans
+            .iter()
+            .filter_map(|s| s.header.packed.as_ref().map(|p| p.physical_bytes()))
+            .max()
+            .unwrap_or(0);
+        // Add one block for unaligned start/end rounding; DirectReader clamps to
+        // `[BLOCK_BYTES, AHEAD_BLOCK_BYTES]`.
+        usize::try_from(max_span_bytes.saturating_add(BLOCK_BYTES)).unwrap_or(usize::MAX)
+    }
 }
 
 impl HostPin for FilePin {
@@ -409,25 +434,38 @@ impl HostPin for FilePin {
             self.read(window, out)?;
             return Ok(len);
         }
-        let span = self
-            .spans
-            .get_mut(window.record as usize)
-            .ok_or_else(|| Error::new("window names no record"))?;
-        let layout = span
+        let span_index = window.record as usize;
+        if span_index >= self.spans.len() {
+            return Err(Error::new("window names no record"));
+        }
+        let layout = self.spans[span_index]
             .header
             .packed
             .as_ref()
             .ok_or_else(|| Error::new("record file is not stored packed"))?
             .clone();
-        let path = span.path.clone();
+        let path = self.spans[span_index].path.clone();
         let io = |what: &str, e: std::io::Error| {
             Error::caused_by(format!("{what} {}", path.display()), e)
         };
-        if span.open.is_none() {
-            span.open = Some(match DirectReader::open(&span.path)? {
-                Some(reader) => OpenSpan::PackedDirect(Box::new(reader)),
+        if self.spans[span_index].open.is_none() {
+            if matches!(self.packed_reader, PackedDirectState::Uninit) {
+                let staging_cap = self.packed_staging_capacity();
+                self.packed_reader = match DirectReader::with_capacity(staging_cap) {
+                    Ok(reader) => PackedDirectState::Ready(Box::new(reader)),
+                    // Fall back to buffered I/O + release_page_cache if ring or staging setup
+                    // fails (for example under OS fd or memlock limits), matching ReadAhead.
+                    Err(_) => PackedDirectState::Unavailable,
+                };
+            }
+            let direct = match &mut self.packed_reader {
+                PackedDirectState::Ready(reader) => reader.open(&path)?,
+                PackedDirectState::Uninit | PackedDirectState::Unavailable => None,
+            };
+            self.spans[span_index].open = Some(match direct {
+                Some(file) => OpenSpan::PackedDirect(file),
                 None => {
-                    let file = File::open(&span.path).map_err(|e| io("cannot open", e))?;
+                    let file = File::open(&path).map_err(|e| io("cannot open", e))?;
                     OpenSpan::PackedBuffered(file)
                 }
             });
@@ -460,15 +498,18 @@ impl HostPin for FilePin {
             .get_mut(..len)
             .ok_or_else(|| Error::new("packed put window buffer too small"))?;
         if len > 0 {
-            let at = span.header.page_segment + start_rel;
-            match span.open.as_mut().expect("opened") {
-                OpenSpan::PackedDirect(reader) => {
-                    reader.read_exact_at(at, out)?;
+            let at = self.spans[span_index].header.page_segment + start_rel;
+            match self.spans[span_index].open.as_mut().expect("opened") {
+                OpenSpan::PackedDirect(file) => {
+                    let PackedDirectState::Ready(reader) = &mut self.packed_reader else {
+                        return Err(Error::new("direct reader missing for open packed file"));
+                    };
+                    reader.read_exact_at(file, at, out)?;
                 }
                 OpenSpan::PackedBuffered(file) => {
-                    file.read_exact_at(out, at)
-                        .map_err(|e| io("cannot read packed window of", e))?;
+                    let read = file.read_exact_at(out, at);
                     flare_eos::release_page_cache_range(file, at, len as u64);
+                    read.map_err(|e| io("cannot read packed window of", e))?;
                 }
                 OpenSpan::Raw { .. } => {
                     return Err(Error::new("expected packed reader for v4 record"));
@@ -476,13 +517,13 @@ impl HostPin for FilePin {
             }
         }
         let (record_first, record_pages, record_has_row) = {
-            let record = &self.chain.records[window.record as usize];
+            let record = &self.chain.records[span_index];
             (record.first_page, record.pages, record.row)
         };
         if window.first_page + window.page_count >= record_first + record_pages
             && (window.row || !record_has_row)
         {
-            self.spans[window.record as usize].open = None;
+            self.spans[span_index].open = None;
         }
         Ok(len)
     }
@@ -785,6 +826,7 @@ mod tests {
             row_bytes: 4096,
             keys: vec![header.key],
             releases: Releases::default(),
+            packed_reader: PackedDirectState::default(),
         };
         // Windows of 5 pages in order, a window skipped (read later), then the tail.
         let mut check = |first: u32, count: u32, row: bool| {
@@ -862,6 +904,7 @@ mod tests {
             row_bytes: row_bytes as u64,
             keys: vec![header.key],
             releases: Releases::default(),
+            packed_reader: PackedDirectState::default(),
         };
         let mut dst = vec![0u8; pages as usize * page + row_bytes];
         let window = HostWindow {
@@ -947,6 +990,7 @@ mod tests {
             row_bytes: 4096,
             keys: Vec::new(),
             releases: Releases::default(),
+            packed_reader: PackedDirectState::default(),
         };
         let mut dst = vec![0u8; 500 * page as usize];
         for record in 0..400u32 {
@@ -1060,13 +1104,70 @@ mod tests {
         let direct_supported = flare_eos::direct_file(&path, false).is_ok();
 
         let nodes = [(header.key, page_lengths.len())];
+        // Also write a second packed span with distinct bytes to verify one shared DirectReader
+        // serves multiple spans without cross-file staging-cache aliasing or 4 MiB per-span churn.
+        let second_payload = vec![0x9du8; 2_500];
+        let second_header = Header::new(
+            &geometry,
+            [1; 32],
+            [2; 16],
+            key(16 * (page_lengths.len() as u64 + 1), 10),
+            Some(header.key),
+            [4; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+        .with_packed(PackedOffer {
+            first_page: page_lengths.len() as u64,
+            units: vec![PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: page_lengths.len() as u64,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x42u8; 32],
+                original_length: page_bytes,
+                stored_length: second_payload.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(&second_payload),
+                original_crc: crc32(&second_payload) ^ 0x5555_6666,
+                raw_xxh3: 0,
+            }],
+        })
+        .unwrap();
+        let mut second_bytes = second_header.packed_metadata().unwrap();
+        second_bytes.extend_from_slice(&second_payload);
+        let second_path = directory.join("packed2.ckpt");
+        std::fs::write(&second_path, &second_bytes).unwrap();
+
         let mut pin = FilePin {
-            chain: host_chain(16, 0, true, &nodes),
-            spans: vec![FileSpan::new(path, header.clone())],
+            chain: HostChain {
+                records: vec![
+                    crate::pool::HostRecord {
+                        key: header.key,
+                        first_page: 0,
+                        pages: page_lengths.len() as u32,
+                        row: true,
+                    },
+                    crate::pool::HostRecord {
+                        key: second_header.key,
+                        first_page: 0,
+                        pages: 1,
+                        row: false,
+                    },
+                ],
+                total_pages: (page_lengths.len() + 1) as u64,
+                row: false,
+            },
+            spans: vec![
+                FileSpan::new(path, header.clone()),
+                FileSpan::new(second_path, second_header.clone()),
+            ],
             page_bytes,
             row_bytes,
-            keys: vec![header.key],
+            keys: vec![header.key, second_header.key],
             releases: Releases::default(),
+            packed_reader: PackedDirectState::default(),
         };
 
         // Sequential window [0..2), out-of-order window [4..6), back to [2..4), then row.
@@ -1096,14 +1197,50 @@ mod tests {
                     assert!(
                         matches!(
                             pin.spans[0].open.as_ref(),
-                            Some(OpenSpan::PackedDirect(reader)) if reader.is_direct()
+                            Some(OpenSpan::PackedDirect(file)) if file.is_direct()
                         ),
                         "expected O_DIRECT PackedDirect reader on direct-capable filesystem"
                     );
                 }
             }
         }
-        assert!(pin.spans[0].open.is_none(), "closing last window releases reader");
+        assert!(pin.spans[0].open.is_none(), "closing last window releases span 0 file");
+        let reader_ptr = match &pin.packed_reader {
+            PackedDirectState::Ready(reader) => {
+                assert!(
+                    reader.staging_capacity() < 4 << 20,
+                    "small packed chain must size staging proportionally, got {}",
+                    reader.staging_capacity()
+                );
+                Some((&**reader) as *const DirectReader)
+            }
+            _ => None,
+        };
+        let mut dst = vec![0u8; second_payload.len() + 16];
+        let got = pin
+            .read_packed(
+                &HostWindow {
+                    record: 1,
+                    first_page: 0,
+                    page_count: 1,
+                    row: false,
+                },
+                &mut dst,
+            )
+            .unwrap();
+        assert_eq!(got, second_payload.len());
+        assert_eq!(&dst[..got], second_payload.as_slice());
+        assert!(pin.spans[1].open.is_none(), "closing last window releases span 1 file");
+        if let Some(ptr) = reader_ptr {
+            let PackedDirectState::Ready(reader) = &pin.packed_reader else {
+                panic!("shared direct reader disappeared between spans");
+            };
+            assert_eq!(
+                (&**reader) as *const DirectReader, ptr,
+                "multi-span FilePin must reuse one DirectReader across spans"
+            );
+        }
+        let _ = nodes;
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

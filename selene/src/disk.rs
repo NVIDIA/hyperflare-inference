@@ -2088,6 +2088,35 @@ impl Worker {
         Ok(Arc::new(buf))
     }
 
+    fn open_and_verify_packed_reader(
+        &mut self,
+        path: &Path,
+        expected: &Header,
+    ) -> Result<(File, bool, u64, Header)> {
+        let (file, direct) = self.open_packed_reader(path)?;
+        let result = (|| -> Result<(u64, Header)> {
+            let meta = self.read_packed_metadata(&file, direct, path)?;
+            let header = Header::decode(&meta)
+                .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
+            if &header != expected {
+                return Err(invalid(format!(
+                    "record file {} has a different header than the indexed record",
+                    path.display()
+                )));
+            }
+            Ok((meta.len() as u64, header))
+        })();
+        match result {
+            Ok((meta_len, header)) => Ok((file, direct, meta_len, header)),
+            Err(error) => {
+                if !direct {
+                    flare_eos::release_page_cache(&file);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn read_packed_window(
         &mut self,
         path: &Path,
@@ -2106,28 +2135,16 @@ impl Worker {
                 path.display()
             )));
         }
-        let (file, direct) = self.open_packed_reader(path)?;
-        let meta = self.read_packed_metadata(&file, direct, path)?;
-        let header = Header::decode(&meta)
-            .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
-        if header != expected {
-            if !direct {
-                flare_eos::release_page_cache(&file);
-            }
-            return Err(invalid(format!(
-                "record file {} has a different header than the indexed record",
-                path.display()
-            )));
-        }
+        let (file, direct, _, _) = self.open_and_verify_packed_reader(path, &expected)?;
         let mut buf = vec![0u8; length];
         if length > 0 {
             if direct {
                 read_direct_range(&mut self.ring, &mut self.scratch, &file, offset, &mut buf)?;
                 self.trace_direct_read(&file);
             } else {
-                file.read_exact_at(&mut buf, offset)
-                    .map_err(|e| io_failure(format!("read packed record {}", path.display()), e))?;
+                let read = file.read_exact_at(&mut buf, offset);
                 flare_eos::release_page_cache(&file);
+                read.map_err(|e| io_failure(format!("read packed record {}", path.display()), e))?;
             }
         } else if !direct {
             flare_eos::release_page_cache(&file);
@@ -2140,19 +2157,8 @@ impl Worker {
             return Err(invalid(format!("disk job {} is already open", id.0)));
         }
         if expected.packed.is_some() {
-            let (file, direct) = self.open_packed_reader(&path)?;
-            let meta = self.read_packed_metadata(&file, direct, &path)?;
-            let header = Header::decode(&meta)
-                .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
-            if header != expected {
-                if !direct {
-                    flare_eos::release_page_cache(&file);
-                }
-                return Err(invalid(format!(
-                    "record file {} has a different header than the indexed record",
-                    path.display()
-                )));
-            }
+            let (file, direct, meta_len, header) =
+                self.open_and_verify_packed_reader(&path, &expected)?;
             self.records.insert(
                 id,
                 Record::Reading(Reading {
@@ -2163,7 +2169,7 @@ impl Worker {
                     direct,
                 }),
             );
-            return Ok((meta.len() as u64, header));
+            return Ok((meta_len, header));
         }
         let file = flare_eos::direct_file(&path, false)
             .map_err(|error| direct_open_failure("open record file", &path, error))?;
@@ -3071,6 +3077,18 @@ impl Ring {
                     }
                     Err(error) => {
                         self.free.push(slot);
+                        let needed = required_end.map_or(chunk.length as usize, |end| {
+                            end.saturating_sub(chunk.offset)
+                                .min(chunk.length.into()) as usize
+                        });
+                        if !write
+                            && needed == 0
+                            && error.raw_os_error()
+                                == Some(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32)
+                        {
+                            pending = chunks.next();
+                            continue;
+                        }
                         failure = Some(Self::transfer_error(
                             "submit direct I/O",
                             error,
@@ -3217,6 +3235,36 @@ impl Drop for AlignedBuffer {
     }
 }
 
+/// Fill `staging` with the `BLOCK_BYTES`-aligned window covering
+/// `cursor..chunk_end` (up to `staging.length` bytes), returning
+/// `(aligned_start, chunk_end, bytes_moved)`.
+fn fill_direct_staging(
+    ring: &mut Ring,
+    staging: &mut AlignedBuffer,
+    file: &File,
+    cursor: u64,
+    total_end: u64,
+) -> Result<(u64, u64, u64)> {
+    let block = BLOCK_BYTES;
+    let cap = staging.length as u64;
+    debug_assert!(cap >= block && cap.is_multiple_of(block));
+    let aligned_start = cursor - (cursor % block);
+    let chunk_end = total_end.min(aligned_start.saturating_add(cap));
+    let aligned_end = chunk_end
+        .checked_next_multiple_of(block)
+        .ok_or_else(|| invalid("direct read length overflow"))?;
+    let transfer_len = usize::try_from(aligned_end - aligned_start)
+        .map_err(|_| invalid("direct read length overflow"))?;
+    debug_assert!(transfer_len <= staging.length);
+    let span = Span {
+        address: staging.address(),
+        offset: aligned_start,
+        length: transfer_len,
+    };
+    let moved = ring.transfer_until(file, &[span], false, Some(chunk_end))?;
+    Ok((aligned_start, chunk_end, moved))
+}
+
 /// Read `dst.len()` bytes at arbitrary `offset` from an `O_DIRECT`-opened `file`
 /// through `ring` and `BLOCK_BYTES`-aligned `staging`, returning an error on EOF
 /// before `offset + dst.len()`.
@@ -3230,30 +3278,14 @@ fn read_direct_range(
     if dst.is_empty() {
         return Ok(());
     }
-    let block = BLOCK_BYTES;
-    let cap = staging.length as u64;
-    debug_assert!(cap >= block && cap.is_multiple_of(block));
     let total_end = offset
         .checked_add(dst.len() as u64)
         .ok_or_else(|| invalid("direct read offset overflow"))?;
     let mut cursor = offset;
     let mut written = 0usize;
     while cursor < total_end {
-        let aligned_start = cursor - (cursor % block);
-        let max_end = aligned_start.saturating_add(cap);
-        let chunk_end = total_end.min(max_end);
-        let aligned_end = chunk_end
-            .checked_next_multiple_of(block)
-            .ok_or_else(|| invalid("direct read length overflow"))?;
-        let transfer_len = usize::try_from(aligned_end - aligned_start)
-            .map_err(|_| invalid("direct read length overflow"))?;
-        debug_assert!(transfer_len <= staging.length);
-        let span = Span {
-            address: staging.address(),
-            offset: aligned_start,
-            length: transfer_len,
-        };
-        ring.transfer_until(file, &[span], false, Some(chunk_end))?;
+        let (aligned_start, chunk_end, _) =
+            fill_direct_staging(ring, staging, file, cursor, total_end)?;
         let head = (cursor - aligned_start) as usize;
         let take = (chunk_end - cursor) as usize;
         dst[written..written + take].copy_from_slice(&staging.as_slice()[head..head + take]);
@@ -3263,21 +3295,58 @@ fn read_direct_range(
     Ok(())
 }
 
-/// Reusable `O_DIRECT` + `io_uring` (or Windows IOCP) reader for arbitrary
-/// unaligned byte ranges of v4 packed record files, bypassing the OS page cache.
-pub(crate) struct DirectReader {
+/// One `O_DIRECT`-opened v4 packed record file bound to a [`DirectReader`].
+pub(crate) struct DirectFile {
     file: File,
+    id: u64,
+}
+
+impl DirectFile {
+    #[cfg(all(test, unix))]
+    pub(crate) fn is_direct(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.file` is an open descriptor owned by `self`.
+        unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETFL) & libc::O_DIRECT != 0 }
+    }
+}
+
+/// Reusable `O_DIRECT` + `io_uring` (or Windows IOCP) reader state shared across
+/// v4 packed record files in a `FilePin`, bypassing the OS page cache without
+/// allocating a new ring and staging buffer per file.
+pub(crate) struct DirectReader {
     ring: Ring,
     staging: AlignedBuffer,
+    cached_id: u64,
     cached_start: u64,
     cached_end: u64,
+    next_id: u64,
 }
 
 impl DirectReader {
-    /// Open `path` with `O_DIRECT`. Returns `Ok(None)` when the filesystem
-    /// refuses direct I/O so callers can fall back to buffered I/O with
-    /// `release_page_cache`.
-    pub(crate) fn open(path: &Path) -> Result<Option<Self>> {
+    /// Create a shared direct reader with a `BLOCK_BYTES`-aligned staging buffer
+    /// sized to `capacity` (clamped to `[BLOCK_BYTES, AHEAD_BLOCK_BYTES]`).
+    pub(crate) fn with_capacity(capacity: usize) -> Result<Self> {
+        let block = BLOCK_BYTES as usize;
+        let staging_bytes = capacity
+            .checked_next_multiple_of(block)
+            .unwrap_or(AHEAD_BLOCK_BYTES)
+            .clamp(block, AHEAD_BLOCK_BYTES);
+        let ring = Ring::new()?;
+        let staging = AlignedBuffer::new(staging_bytes)?;
+        Ok(Self {
+            ring,
+            staging,
+            cached_id: 0,
+            cached_start: 0,
+            cached_end: 0,
+            next_id: 1,
+        })
+    }
+
+    /// Open `path` with `O_DIRECT` and bind it to this reader's completion queue.
+    /// Returns `Ok(None)` when the filesystem refuses direct I/O so callers can
+    /// fall back to buffered I/O with `release_page_cache`.
+    pub(crate) fn open(&mut self, path: &Path) -> Result<Option<DirectFile>> {
         let file = match flare_eos::direct_file(path, false) {
             Ok(file) => file,
             Err(e) if is_direct_unsupported(&e) => return Ok(None),
@@ -3288,34 +3357,33 @@ impl DirectReader {
                 ));
             }
         };
-        let ring = Ring::new()?;
         #[cfg(windows)]
-        ring.queue
+        self.ring
+            .queue
             .attach(&file)
             .map_err(|e| io_failure("attach packed record reader", e))?;
-        let staging = AlignedBuffer::new(AHEAD_BLOCK_BYTES)?;
-        Ok(Some(Self {
-            file,
-            ring,
-            staging,
-            cached_start: 0,
-            cached_end: 0,
-        }))
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        Ok(Some(DirectFile { file, id }))
     }
 
-    pub(crate) fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_exact_at(
+        &mut self,
+        file: &DirectFile,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<()> {
         if dst.is_empty() {
             return Ok(());
         }
-        let block = BLOCK_BYTES;
-        let cap = self.staging.length as u64;
         let total_end = offset
             .checked_add(dst.len() as u64)
             .ok_or_else(|| invalid("direct read offset overflow"))?;
         let mut cursor = offset;
         let mut written = 0usize;
         while cursor < total_end {
-            if cursor >= self.cached_start && cursor < self.cached_end {
+            if self.cached_id == file.id && cursor >= self.cached_start && cursor < self.cached_end
+            {
                 let take = (self.cached_end.min(total_end) - cursor) as usize;
                 let head = (cursor - self.cached_start) as usize;
                 dst[written..written + take]
@@ -3324,21 +3392,14 @@ impl DirectReader {
                 written += take;
                 continue;
             }
-            let aligned_start = cursor - (cursor % block);
-            let chunk_end = total_end.min(aligned_start.saturating_add(cap));
-            let aligned_end = chunk_end
-                .checked_next_multiple_of(block)
-                .ok_or_else(|| invalid("direct read length overflow"))?;
-            let transfer_len = usize::try_from(aligned_end - aligned_start)
-                .map_err(|_| invalid("direct read length overflow"))?;
-            let span = Span {
-                address: self.staging.address(),
-                offset: aligned_start,
-                length: transfer_len,
-            };
-            let moved = self
-                .ring
-                .transfer_until(&self.file, &[span], false, Some(chunk_end))?;
+            // Clear cached bounds before submitting I/O so a failed transfer that
+            // overwrites `self.staging` cannot serve stale bytes for the old offset range.
+            self.cached_id = 0;
+            self.cached_start = 0;
+            self.cached_end = 0;
+            let (aligned_start, chunk_end, moved) =
+                fill_direct_staging(&mut self.ring, &mut self.staging, &file.file, cursor, total_end)?;
+            self.cached_id = file.id;
             self.cached_start = aligned_start;
             self.cached_end = aligned_start.saturating_add(moved);
             let head = (cursor - aligned_start) as usize;
@@ -3351,11 +3412,9 @@ impl DirectReader {
         Ok(())
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn is_direct(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `self.file` is an open descriptor owned by `self`.
-        unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETFL) & libc::O_DIRECT != 0 }
+    #[cfg(test)]
+    pub(crate) fn staging_capacity(&self) -> usize {
+        self.staging.length
     }
 }
 
@@ -6507,6 +6566,44 @@ mod tests {
         assert!(err.contains("different header"), "{err}");
 
         thread.close().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn direct_reader_invalidates_cached_bounds_on_failed_transfer() {
+        let Some(directory) = test_directory("direct-reader-error-invalidation") else {
+            return;
+        };
+        let path = directory.join("sample.bin");
+        let content: Vec<u8> = (0..10_000usize).map(|i| (i * 31 + 7) as u8).collect();
+        fs::write(&path, &content).unwrap();
+
+        let mut reader = DirectReader::with_capacity(BLOCK_BYTES as usize).unwrap();
+        let file = reader
+            .open(&path)
+            .unwrap()
+            .expect("direct_directory supports O_DIRECT");
+
+        // First read populates cached bounds for block 0..4096.
+        let mut first = vec![0u8; 512];
+        reader.read_exact_at(&file, 100, &mut first).unwrap();
+        assert_eq!(first, &content[100..612]);
+        assert!(reader.cached_end > reader.cached_start);
+
+        // An EOF-exceeding read starting outside the cached window overwrites staging
+        // and must invalidate cached bounds before returning an error.
+        let mut oob = vec![0u8; 4096];
+        assert!(reader.read_exact_at(&file, 8192, &mut oob).is_err());
+        assert_eq!(reader.cached_id, 0);
+        assert_eq!(reader.cached_start, 0);
+        assert_eq!(reader.cached_end, 0);
+
+        // A subsequent read of the original offset must re-read from disk and return
+        // exact bytes rather than overwritten staging data.
+        let mut again = vec![0u8; 512];
+        reader.read_exact_at(&file, 100, &mut again).unwrap();
+        assert_eq!(again, &content[100..612]);
+
         fs::remove_dir_all(&directory).unwrap();
     }
 }
