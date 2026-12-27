@@ -238,7 +238,7 @@ def _child_tuning_gpus_arg(
     available = {gpu.index for gpu in host.gpus}
     if any(index not in available for index in tuning_pool):
         raise UsageError("--tuning-gpus names a GPU outside the visible device list")
-    tp_gpus = tuple(range(tp)) if tp_gpus_arg is None else planning.parse_gpus(tp_gpus_arg)
+    tp_gpus = tuple(gpu.index for gpu in host.gpus[:tp]) if tp_gpus_arg is None else planning.parse_gpus(tp_gpus_arg)
     if len(tp_gpus) != tp:
         raise UsageError(f"--gpus {tp_gpus_arg!r} provides {len(tp_gpus)} GPU(s), expected {tp}")
     tuning_set = set(tuning_pool)
@@ -282,6 +282,19 @@ def _normalize_plan_entries(specs):
                 )
             )
     return tuple(normalized)
+
+
+def _select_local_rank_gpu(host_gpus: tuple[planning.Gpu, ...], flag_value: str | None) -> planning.Gpu:
+    """Resolve the single local GPU for a multi-host rank by its reported index."""
+    selected = (
+        planning.parse_gpus(flag_value)
+        if flag_value is not None
+        else ((host_gpus[0].index,) if host_gpus else (0,))
+    )
+    by_index = {gpu.index: gpu for gpu in host_gpus}
+    if len(selected) != 1 or selected[0] not in by_index:
+        raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
+    return by_index[selected[0]]
 
 
 def _export_unified(
@@ -336,6 +349,7 @@ def _export_unified(
     rendezvous_host: str | None = None
     cluster_gpus: tuple = ()
     local_gpu_index = 0
+    local_gpu: planning.Gpu | None = None
     gpu_pool: tuple[int, ...] = ()
 
     if multi_host:
@@ -355,10 +369,8 @@ def _export_unified(
             max_tp = max(tp_sizes)
             if max_tp > args.ranks:
                 raise UsageError(f"max --tp {max_tp} exceeds --ranks {args.ranks}")
-        selected = planning.parse_gpus(args.gpus or "0")
-        if len(selected) != 1 or selected[0] >= len(host.gpus):
-            raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
-        local_gpu_index = selected[0]
+        local_gpu = _select_local_rank_gpu(host.gpus, args.gpus)
+        local_gpu_index = local_gpu.index
         if not model.cached(hub_cache):
             raise UsageError(f"{model.checkpoint.alias} is not cached; a single-host export downloads it")
         rendezvous_host, _ = parse_address(args.rendezvous)
@@ -376,7 +388,7 @@ def _export_unified(
                 raise CapacityError(
                     f"host has {len(host.gpus)} visible GPU(s), fewer than max --tp {max_tp}"
                 )
-            gpu_pool = tuple(range(max_tp))
+            gpu_pool = tuple(gpu.index for gpu in host.gpus[:max_tp])
 
     iter_tps: tuple[int | None, ...] = tp_sizes if tp_sizes else (None,)
     effective_command = getattr(args, "command", None) or "export"
@@ -474,6 +486,7 @@ def _export_unified(
         return merged
 
     if multi_host:
+        assert local_gpu is not None
         token_file = (
             str(args.checkpoint_token_file)
             if getattr(args, "checkpoint_token_file", None) is not None
@@ -483,7 +496,7 @@ def _export_unified(
             args.rendezvous,
             args.ranks,
             identity=source_identity(),
-            topology=local_topology(host.gpus[local_gpu_index]),
+            topology=local_topology(local_gpu),
             checkpoint_token_file=token_file,
         )
 
@@ -957,7 +970,12 @@ def export(args) -> int:
                         f"--tp {requested_tp} disagrees with --gpus {args.gpus!r} ({len(selected)} GPUs)"
                     )
             else:
-                args.gpus = ",".join(str(i) for i in range(requested_tp))
+                host = Host.discover()
+                if len(host.gpus) < requested_tp:
+                    raise CapacityError(
+                        f"host has {len(host.gpus)} visible GPU(s), fewer than --tp {requested_tp}"
+                    )
+                args.gpus = ",".join(str(gpu.index) for gpu in host.gpus[:requested_tp])
     if getattr(args, 'no_weights', False) and not (cache / 'blobs').is_dir():
         raise UsageError('--no-weights requires an existing blob cache; export or convert a core first')
     weight_source = reuse_weights = None
@@ -1036,10 +1054,7 @@ def _export_hosts(args, *, destination=None, weight_source=None):
     lcm_shards = getattr(args, "lcm_shards", None)
     parameters = resolve_parameters(model, args, configuration, multi_host=True, lcm_shards=lcm_shards)
     host = Host.discover()
-    selected = planning.parse_gpus(args.gpus or "0")
-    if len(selected) != 1 or selected[0] >= len(host.gpus):
-        raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
-    local = (host.gpus[selected[0]],)
+    local = (_select_local_rank_gpu(host.gpus, args.gpus),)
     rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
                                 topology=local_topology(local[0]),
                                 checkpoint_fabric=_checkpoint_fabric(args),
@@ -1283,17 +1298,15 @@ def debug_serve(args) -> int:
                     configuration.get("server.port", args.port).value)
     rendezvous = None
     if args.ranks == 1:
-        gpus = host.gpus if args.gpus is None else tuple(host.gpus[i] for i in planning.parse_gpus(args.gpus))
+        gpus = host.gpus
+        selected = None if args.gpus is None else planning.parse_gpus(args.gpus)
         local = gpus
     else:
         from ignition.preparation.host_ranks import HostRendezvous, local_topology, source_identity, topology_gpu
 
         if args.rendezvous is None:
             raise UsageError("--ranks greater than one requires --rendezvous ADDRESS:PORT for the peer hosts")
-        selected = planning.parse_gpus(args.gpus or "0")
-        if len(selected) != 1 or selected[0] >= len(host.gpus):
-            raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
-        local = (host.gpus[selected[0]],)
+        local = (_select_local_rank_gpu(host.gpus, args.gpus),)
         rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
                                     topology=local_topology(local[0]),
                                     checkpoint_fabric=_checkpoint_fabric(args),
@@ -1302,11 +1315,12 @@ def debug_serve(args) -> int:
         with phase(progress, "Wait for tensor-parallel hosts") as stage:
             topologies = rendezvous.accept(report=stage.update)
         gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+        selected = tuple(gpu.index for gpu in gpus)
     plan = planning.plan(
         model.recipe,
         model.checkpoint,
         gpus,
-        selected=None if args.ranks == 1 and args.gpus is None else tuple(range(len(gpus))),
+        selected=selected,
         parameters=parameters,
         reserve_bytes=configuration.reserve_bytes,
         cache_states=args.prefix_cache_states,
@@ -1448,9 +1462,12 @@ def join(args) -> int:
     configuration = Configuration.load(args.config)
     hub_cache = configuration.directory("hub_cache")
     host = Host.discover()
-    if not 0 <= args.gpu < len(host.gpus):
-        raise UsageError(f"--gpu {args.gpu} names a GPU this host does not have")
-    gpu = host.gpus[args.gpu]
+    if args.gpu is None:
+        if not host.gpus:
+            raise UsageError("no visible CUDA GPU found on this host")
+        gpu = host.gpus[0]
+    else:
+        gpu, = planning.select_gpus(host.gpus, (args.gpu,), flag="--gpu")
     identity = source_identity()
     token_file = (
         str(args.checkpoint_token_file)
@@ -1466,7 +1483,7 @@ def join(args) -> int:
         return serve_peer_session(
             control,
             rank=args.rank,
-            gpu=args.gpu,
+            gpu=gpu.index,
             world=args.ranks,
             config=args.config,
             checkpoint_token_file=getattr(args, "checkpoint_token_file", None),

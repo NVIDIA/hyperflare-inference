@@ -2037,13 +2037,20 @@ class RecipeParameters(ParameterGroup):
         options: list[str] = []
         for limit in range(self.max_concurrency - 1, 0, -1):
             candidate = replace(self, max_concurrency=limit)
+            clamped_images: int | None = None
             if candidate.vision is not None and candidate.vision.image_concurrency is not None:
-                candidate = replace(
-                    candidate,
-                    vision=replace(candidate.vision, image_concurrency=min(candidate.vision.image_concurrency, limit)),
-                )
+                clamped = min(candidate.vision.image_concurrency, limit)
+                if clamped != candidate.vision.image_concurrency:
+                    clamped_images = clamped
+                    candidate = replace(
+                        candidate,
+                        vision=replace(candidate.vision, image_concurrency=clamped),
+                    )
             if attempt(candidate) is not None:
-                options.append(f"--max-concurrency {limit}")
+                option = f"--max-concurrency {limit}"
+                if clamped_images is not None:
+                    option += f" --image-concurrency {clamped_images}"
+                options.append(option)
                 break
         if self.vision is not None:
             options.extend(self.vision.capacity_relief_options(attempt, ctx))
