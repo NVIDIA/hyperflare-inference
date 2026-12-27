@@ -82,6 +82,7 @@ fn selene_and_cache_server_alias_show_help() {
         assert!(stdout.contains("--staging"), "{stdout}");
         assert!(stdout.contains("--nvme"), "{stdout}");
         assert!(stdout.contains("--listen"), "{stdout}");
+        assert!(stdout.contains("Global --config is not used"), "{stdout}");
     }
     let top = flare_bin().arg("--help").output().unwrap();
     assert!(top.status.success());
@@ -92,13 +93,70 @@ fn selene_and_cache_server_alias_show_help() {
 
 #[test]
 fn selene_rejects_global_config_flag() {
-    let output = flare_bin()
-        .args(["--config", "/tmp/nonexistent-flare.toml", "selene"])
+    for args in [
+        ["--config", "/tmp/nonexistent-flare.toml", "selene"],
+        ["selene", "--config", "/tmp/nonexistent-flare.toml"],
+    ] {
+        let output = flare_bin().args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--config"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn duplicate_pool_name_emits_failed_phase_row() {
+    let base = std::env::temp_dir().join(unique_name("dup-pool"));
+    fs::create_dir_all(base.join("run")).unwrap();
+    let socket1 = base.join("run/one.sock");
+    let socket2 = base.join("run/two.sock");
+    let name = unique_name("dup-pool");
+    let _shm = ShmCleanup::new(&name, &socket1);
+    let mut first = flare_bin()
+        .args([
+            "selene",
+            "--name",
+            &name,
+            "--socket",
+            socket1.to_str().unwrap(),
+            "--memory",
+            "8M",
+            "--staging",
+            "8M",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(|| socket1.exists());
+    let second = flare_bin()
+        .args([
+            "selene",
+            "--name",
+            &name,
+            "--socket",
+            socket2.to_str().unwrap(),
+            "--memory",
+            "8M",
+            "--staging",
+            "8M",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--config"), "{stderr}");
+    unsafe {
+        libc::kill(first.id() as i32, libc::SIGTERM);
+    }
+    assert!(first.wait().unwrap().success());
+    assert!(!second.status.success());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("[  FAILED  ] Acquire pool lock."),
+        "expected FAILED Acquire pool lock row: {stderr}"
+    );
+    assert!(stderr.contains("already in use"), "{stderr}");
+    let _ = fs::remove_dir_all(base);
 }
 
 #[test]
@@ -307,11 +365,20 @@ fn sigkill_never_blocks_a_restart_on_the_same_instance() {
     assert!(status.success(), "{status:?}");
     assert!(!socket.exists());
     let log = fs::read_to_string(base.join("second.err")).unwrap();
+    let shm_ok = log
+        .find("[    OK    ] Open shared memory.")
+        .unwrap_or_else(|| panic!("missing Open shared memory OK row: {log}"));
+    let reclaim_pos = log
+        .find("reclaimed stale instance")
+        .unwrap_or_else(|| panic!("missing reclaim log: {log}"));
+    let reuse_pos = log
+        .find("reused its shared regions")
+        .unwrap_or_else(|| panic!("missing reuse log: {log}"));
+    assert!(log.contains("(1 files)"), "missing reclaim count: {log}");
     assert!(
-        log.contains("reclaimed stale instance") && log.contains("(1 files)"),
-        "missing reclaim log: {log}"
+        reclaim_pos > shm_ok && reuse_pos > shm_ok,
+        "shared-memory notices must print after Open shared memory finishes:\n{log}"
     );
-    assert!(log.contains("reused its shared regions"), "{log}");
     assert!(!directory.join("generation.tmp").exists());
     assert_eq!((before("arena"), before("staging")), (arena, staging));
     let _ = fs::remove_dir_all(base);

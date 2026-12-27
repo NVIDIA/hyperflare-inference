@@ -72,7 +72,8 @@ to overwrite an existing `bin/flare` entry that is not a symlink resolving
 inside the install directory.
 
 On installer-managed hosts, normal CLI invocations (and `flare-app.exe`
-launches on Windows, excluding `flare agent`, `flare update`, and `--offline`)
+launches on Windows, excluding `flare agent`, `flare selene`, `flare update`,
+and `--offline`)
 opportunistically spawn a detached background check at most once every 6 hours
 (with a 1-hour error backoff), strictly moving forward across stable
 `vMAJOR.MINOR.PATCH` releases verified against `SHA256SUMS`, ELF/PE headers,

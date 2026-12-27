@@ -352,7 +352,7 @@ target (for example `--test pool_l0`).
 
 ### Two-host TCP and TLS data-channel verification
 
-Use two Linux hosts on the same network (`HOST_A` running `selene` and `HOST_B` running
+Use two Linux hosts on the same network (`HOST_A` running `flare selene` and `HOST_B` running
 single-process `flare run` with a compatible signed model core) to qualify remote `DATA_CHANNEL`
 manager-store puts, cold-GPU restores, and encryption-mode/CA startup refusals beyond loopback
 unit tests. This procedure covers single-process manager-store transfers over TCP and TLS; it does
@@ -368,7 +368,7 @@ fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `t
      --listen <HOST_A_IP>:19400 --metrics 127.0.0.1:19408
    ```
 
-   - Confirm `selene` logs the network-listening startup warning documented in **Network and RDMA**
+   - Confirm `flare selene` logs the network-listening startup warning documented in **Network and RDMA**
      showing `plaintext` and data address `<HOST_A_IP>:19401`.
    - On `HOST_B`, start `flare run <CORE> --prefix-cache-pool tls:<HOST_A_IP>:19400` and confirm
      startup fails without downgrading to plaintext.
@@ -392,16 +392,16 @@ fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `t
      scrape `HOST_B`'s `/metrics` (`flare_host_cache_*`) and `HOST_A`'s `/metrics`
      (`selene_hits_total`).
    - Stop `HOST_B` with `SIGTERM` and confirm exit `0`; then scrape `HOST_A`'s `/metrics` to verify
-     `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3` before stopping `selene`
+     `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3` before stopping `flare selene`
      with `SIGTERM`.
 
 2. **TLS.** Issue a test CA (`ca.pem`) and server certificate (`server.pem`, `server-key.pem`) whose
    SAN matches `<HOST_A_IP>` (or the hostname clients dial) and copy `ca.pem` to `HOST_B`. Start
-   `selene` on `HOST_A` with the same memory/NVMe/staging sizing, a distinct `--name`, `--socket`,
+   `flare selene` on `HOST_A` with the same memory/NVMe/staging sizing, a distinct `--name`, `--socket`,
    and `--root`, `--listen <HOST_A_IP>:19410` (data on `19411`), `--metrics 127.0.0.1:19418`, and
    `--tls-cert /path/to/server.pem --tls-key /path/to/server-key.pem`.
 
-   - Confirm `selene` logs the startup warning showing `TLS` and data address `<HOST_A_IP>:19411`.
+   - Confirm `flare selene` logs the startup warning showing `TLS` and data address `<HOST_A_IP>:19411`.
    - On `HOST_B`, verify both startup refusals: plaintext `--prefix-cache-pool <HOST_A_IP>:19410`
      fails without downgrading, and `--prefix-cache-pool tls:<HOST_A_IP>:19410` without
      `--prefix-cache-pool-ca` (when the CA is not in the host trust store) fails certificate
@@ -420,6 +420,6 @@ fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `t
   output, `selene_hits_total{...,tier="memory"} >= 1` on `HOST_A`, and
   `flare_host_cache_fetched_total >= 1`, `flare_host_cache_bytes_in_total > 0`, and
   `flare_host_cache_fetch_failed_total == 0` on `HOST_B`.
-- After `HOST_B` stops cleanly and before `selene` receives `SIGTERM`,
-  `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3`, and every `flare` and `selene`
+- After `HOST_B` stops cleanly and before `flare selene` receives `SIGTERM`,
+  `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3`, and every `flare` and `flare selene`
   process exits `0` on `SIGTERM`.

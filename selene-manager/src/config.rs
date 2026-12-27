@@ -257,31 +257,6 @@ impl Config {
     }
 }
 
-/// Parse a byte size with an optional binary K, M, G or T suffix (with optional B/iB).
-pub fn parse_size(text: &str) -> io::Result<u64> {
-    let trimmed = text.trim();
-    let digits_end = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let (number, suffix) = trimmed.split_at(digits_end);
-    if number.is_empty() {
-        return Err(invalid(format!("invalid byte size {text:?}")));
-    }
-    let multiplier = match suffix.trim().to_ascii_uppercase().as_str() {
-        "" | "B" => 1u64,
-        "K" | "KB" | "KIB" => 1u64 << 10,
-        "M" | "MB" | "MIB" => 1u64 << 20,
-        "G" | "GB" | "GIB" => 1u64 << 30,
-        "T" | "TB" | "TIB" => 1u64 << 40,
-        _ => return Err(invalid(format!("invalid byte size {text:?}"))),
-    };
-    number
-        .parse::<u64>()
-        .ok()
-        .and_then(|value| value.checked_mul(multiplier))
-        .ok_or_else(|| invalid(format!("invalid byte size {text:?}")))
-}
-
 /// A manager name is also a directory name.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -308,22 +283,6 @@ mod tests {
         assert_eq!(config.memory, 1 << 30);
         assert_eq!(config.staging, 4 << 30);
         assert!(config.listen.is_none() && !config.rdma);
-    }
-
-    #[test]
-    fn size_suffixes_are_binary() {
-        assert_eq!(parse_size("1K").unwrap(), 1024);
-        assert_eq!(parse_size("1KiB").unwrap(), 1024);
-        assert_eq!(parse_size("2M").unwrap(), 2 << 20);
-        assert_eq!(parse_size("2MiB").unwrap(), 2 << 20);
-        assert_eq!(parse_size("3G").unwrap(), 3 << 30);
-        assert_eq!(parse_size("3GiB").unwrap(), 3 << 30);
-        assert_eq!(parse_size("1T").unwrap(), 1 << 40);
-        assert_eq!(parse_size("1TiB").unwrap(), 1 << 40);
-        assert_eq!(parse_size("4096").unwrap(), 4096);
-        assert!(parse_size("").is_err());
-        assert!(parse_size("1X").is_err());
-        assert!(parse_size("K").is_err());
     }
 
     #[test]

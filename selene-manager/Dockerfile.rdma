@@ -31,4 +31,6 @@ RUN apt-get update \
         libnl-3-200 libnl-route-3-200 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/flare /usr/local/bin/flare
-ENTRYPOINT ["/usr/local/bin/flare", "selene"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/flare"]
+CMD ["selene", "--help"]

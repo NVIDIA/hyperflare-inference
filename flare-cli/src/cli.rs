@@ -103,7 +103,7 @@ pub enum Command {
     /// Run the Selene prefix-cache pool server for cross-instance KV sharing (Linux).
     #[command(
         visible_alias = "cache-server",
-        after_help = "Sizes accept binary K, M, G, and T suffixes (with optional B or iB)."
+        after_help = "Sizes accept binary K, M, G, and T suffixes (with optional B or iB).\nGlobal --config is not used; configure the cache server with CLI flags."
     )]
     Selene(SeleneArgs),
 }
@@ -4771,5 +4771,27 @@ mod cache_cli_tests {
         );
         assert!(Cli::try_parse_from(["flare", "update", "--background", "--check"]).is_err());
         assert!(Cli::try_parse_from(["flare", "update", "--background", "--force"]).is_err());
+    }
+
+    #[test]
+    fn selene_size_parser_uses_binary_suffixes() {
+        assert_eq!(parse_selene_size("4096").unwrap(), 4096);
+        assert_eq!(parse_selene_size("4096B").unwrap(), 4096);
+        assert_eq!(parse_selene_size(" 1K ").unwrap(), 1024);
+        assert_eq!(parse_selene_size("1KB").unwrap(), 1024);
+        assert_eq!(parse_selene_size("1KiB").unwrap(), 1024);
+        assert_eq!(parse_selene_size("2m").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("2MB").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("2MiB").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("3G").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("3GB").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("3GiB").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("1T").unwrap(), 1 << 40);
+        assert_eq!(parse_selene_size("1TB").unwrap(), 1 << 40);
+        assert_eq!(parse_selene_size("1TiB").unwrap(), 1 << 40);
+        assert!(parse_selene_size("").is_err());
+        assert!(parse_selene_size("1X").is_err());
+        assert!(parse_selene_size("K").is_err());
+        assert!(parse_selene_size("99999999999999999999T").is_err());
     }
 }

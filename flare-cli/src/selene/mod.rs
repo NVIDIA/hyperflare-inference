@@ -7,6 +7,7 @@
 //! Selene prefix-cache pool server command (`flare selene` / `flare cache-server`) and boot
 //! progress rendering.
 
+#[cfg(any(target_os = "linux", test))]
 mod banner;
 
 use crate::cli::SeleneArgs;
@@ -14,7 +15,7 @@ use crate::cli::SeleneArgs;
 #[cfg(target_os = "linux")]
 pub fn run(args: SeleneArgs) -> Result<(), Box<dyn std::error::Error>> {
     use flare_helios::startup::{Phase, StartupProgress};
-    use selene_manager::control::{self, ReadySummary, StartupObserver};
+    use selene_manager::control::{self, StartupObserver};
     use std::{
         io::{IsTerminal, Write},
         sync::{Arc, atomic::AtomicBool},
@@ -66,17 +67,16 @@ pub fn run(args: SeleneArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         fn fail_phase(&mut self, detail: &str) {
-            if let Some((phase, _)) = self.active.take() {
-                phase.detail(detail);
-                drop(phase);
-            }
+            let phase = self
+                .active
+                .take()
+                .map(|(phase, _)| phase)
+                .unwrap_or_else(|| self.progress.phase("Cache server", None));
+            phase.detail(detail);
+            drop(phase);
         }
 
-        fn warn(&mut self, message: &str) {
-            eprintln!("{message}");
-        }
-
-        fn ready(&mut self, _summary: &ReadySummary) {
+        fn ready(&mut self) {
             self.progress.complete();
         }
     }

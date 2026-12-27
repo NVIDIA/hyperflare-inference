@@ -103,10 +103,6 @@ fn palette(key: u8) -> Style {
             fg: Some((204, 198, 192)),
             bold: false,
         },
-        b'g' => Style {
-            fg: Some((255, 224, 158)),
-            bold: true,
-        },
         // Background star and hyperflare eruption: signature Hyperflare solar plasma ramp.
         b'0' => Style {
             fg: Some((132, 12, 10)),
@@ -229,7 +225,7 @@ mod tests {
                 assert!(
                     matches!(
                         b,
-                        b' ' | b'W' | b'L' | b'S' | b's' | b'z' | b'a'..=b'd' | b'f' | b'g' | b'0'..=b'8'
+                        b' ' | b'W' | b'L' | b'S' | b's' | b'z' | b'a'..=b'd' | b'f' | b'0'..=b'8'
                     ),
                     "unexpected style key {:?} on row {row}",
                     b as char

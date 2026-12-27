@@ -259,12 +259,27 @@ fn cleanup_stale_pool_name_temps(dir: &File) {
 }
 
 pub(crate) fn bind_pool_name_at(dir: &File, root: &Path, pool_name: &str) -> Result<()> {
-    bind_pool_name_at_with_hooks(
+    let mut notices = Vec::new();
+    let result = bind_pool_name_at_collecting_notice(dir, root, pool_name, &mut notices);
+    for notice in notices {
+        eprintln!("{notice}");
+    }
+    result
+}
+
+pub(crate) fn bind_pool_name_at_collecting_notice(
+    dir: &File,
+    root: &Path,
+    pool_name: &str,
+    notices: &mut Vec<String>,
+) -> Result<()> {
+    bind_pool_name_at_with_hooks_and_notices(
         dir,
         root,
         pool_name,
         || POOL_NAME_SEQ.fetch_add(1, Ordering::Relaxed),
         |d| d.sync_all(),
+        notices,
     )
 }
 
@@ -286,12 +301,30 @@ fn pool_name_mismatch_error(root: &Path, existing: &str, pool_name: &str) -> io:
     ))
 }
 
+#[cfg(test)]
 fn bind_pool_name_at_with_hooks(
+    dir: &File,
+    root: &Path,
+    pool_name: &str,
+    next_seq: impl FnMut() -> u64,
+    sync_dir: impl FnMut(&File) -> io::Result<()>,
+) -> Result<()> {
+    let mut notices = Vec::new();
+    let result =
+        bind_pool_name_at_with_hooks_and_notices(dir, root, pool_name, next_seq, sync_dir, &mut notices);
+    for notice in notices {
+        eprintln!("{notice}");
+    }
+    result
+}
+
+fn bind_pool_name_at_with_hooks_and_notices(
     dir: &File,
     root: &Path,
     pool_name: &str,
     mut next_seq: impl FnMut() -> u64,
     mut sync_dir: impl FnMut(&File) -> io::Result<()>,
+    notices: &mut Vec<String>,
 ) -> Result<()> {
     validate_pool_name(pool_name)?;
     cleanup_stale_pool_name_temps(dir);
@@ -335,10 +368,10 @@ fn bind_pool_name_at_with_hooks(
                         drop(_guard);
                         sync_dir(dir)?;
                         if has_namespaces {
-                            eprintln!(
+                            notices.push(format!(
                                 "selene: bound existing --root {} to pool '{pool_name}'",
                                 root.display()
-                            );
+                            ));
                         }
                         return Ok(());
                     }
@@ -543,7 +576,7 @@ fn recover_with_guard(
         }
         scanned_dirs += 1;
         on_progress(
-            scanned_dirs.min(total_dirs.max(scanned_dirs)),
+            scanned_dirs,
             total_dirs.max(scanned_dirs),
             recovered_records,
             recovered_bytes,
