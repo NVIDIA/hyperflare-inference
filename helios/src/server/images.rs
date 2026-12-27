@@ -336,6 +336,7 @@ fn decode_request(
     contract: &PreparedContract,
     capabilities: &CoreCapabilities,
     max_n: usize,
+    request_priority: bool,
 ) -> Result<DecodedImageRequest> {
     if !capabilities.produces(crate::model::Modality::Image) {
         return Err(Error::admission(
@@ -355,6 +356,13 @@ fn decode_request(
             "request body must be a JSON object",
         )
     })?;
+
+    if request_priority && object.contains_key("service_tier") {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "service_tier is not supported for image endpoints",
+        ));
+    }
 
     for field in UNSUPPORTED_STANDARD_IMAGE_FIELDS {
         if let Some(value) = object.get(field)
@@ -793,6 +801,7 @@ pub(super) async fn generate(
         &state.runtime.config().contract,
         &state.capabilities,
         state.ingress_capacity,
+        state.request_priority,
     ) {
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
@@ -1216,6 +1225,7 @@ async fn parse_multipart_edit_payload(
     bytes: axum::body::Bytes,
     max_encoded_bytes: usize,
     contract: &PreparedContract,
+    request_priority: bool,
 ) -> Result<(Value, Vec<RawImagePayload>)> {
     let request = Request::from_parts(parts, axum::body::Body::from(bytes));
     let mut multipart = Multipart::from_request(request, &()).await.map_err(|error| {
@@ -1368,6 +1378,12 @@ async fn parse_multipart_edit_payload(
                     })?;
                     fields.insert("adapters".into(), parsed);
                 }
+            }
+            "service_tier" if request_priority => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "service_tier is not supported for image endpoints",
+                ));
             }
             other if UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&other) => {
                 let text = field.text().await.map_err(|error| {
@@ -1685,7 +1701,9 @@ pub(super) async fn edit(
                 &id,
             );
         }
-        match parse_multipart_edit_payload(parts, bytes, max_encoded_bytes, contract).await {
+        match parse_multipart_edit_payload(
+            parts, bytes, max_encoded_bytes, contract, state.request_priority,
+        ).await {
             Ok(parsed) => parsed,
             Err(failure) => return rejection(&state, &id, "decode", failure),
         }
@@ -1732,6 +1750,7 @@ pub(super) async fn edit(
         &config.contract,
         &state.capabilities,
         state.ingress_capacity,
+        state.request_priority,
     ) {
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
@@ -2465,6 +2484,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -3128,6 +3148,9 @@ pub(crate) mod tests {
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
             ("prefill_servers", json!(["http://127.0.0.1:8001"])),
+            ("scheduler_request_priority", json!(true)),
+            ("scheduler_request_priority", json!(false)),
+            ("scheduler_max_interactive_burst", json!(4)),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;
@@ -4103,6 +4126,7 @@ pub(crate) mod tests {
 
         // Submit 2 text requests and 2 diffusion requests concurrently (4 > max_active = 2).
         let make_text_prompt = |seed: u64| Prompt {
+            service_tier: Default::default(),
             tokens: vec![b'h' as u32, b'i' as u32, 128],
             message_boundaries: Vec::new(),
             data: PromptData::default(),
@@ -4267,6 +4291,7 @@ pub(crate) mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -4824,6 +4849,7 @@ pub(crate) mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -5518,6 +5544,7 @@ pub(crate) mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            request_priority: true,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -5586,6 +5613,33 @@ pub(crate) mod tests {
         let small_png =
             encode_image_bytes(64, 32, 3, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
         let small_b64 = base64::engine::general_purpose::STANDARD.encode(&small_png);
+        for tier in [json!("priority"), Value::Null, json!(false)] {
+            let (status, _, bytes) = send_json(
+                addr, "POST", "/v1/images/generations",
+                Some(json!({ "prompt": "cat", "service_tier": tier })),
+            ).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let err: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err["error"]["code"], "unsupported_feature");
+            assert!(err["error"]["message"].as_str().unwrap().contains("service_tier"));
+        }
+        for (status, _, bytes) in [
+            send_multipart(addr, "/v1/images/edits", "bound-tier", &[
+                ("image", Some(("in.png", "image/png")), &small_png),
+                ("prompt", None, b"paint sky blue"),
+                ("service_tier", None, b"flex"),
+            ]).await,
+            send_json(addr, "POST", "/v1/images/edits", Some(json!({
+                "image": format!("data:image/png;base64,{small_b64}"),
+                "prompt": "paint sky blue",
+                "service_tier": "priority"
+            }))).await,
+        ] {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let err: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err["error"]["code"], "unsupported_feature");
+            assert!(err["error"]["message"].as_str().unwrap().contains("service_tier"));
+        }
         let (mask_mp_status, _, mask_mp_bytes) = send_multipart(
             addr,
             "/v1/images/edits",
@@ -5965,6 +6019,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
 
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -6049,6 +6104,7 @@ pub(crate) mod tests {
             "/v1/images/edits",
             "bound-diff-only-edit",
             &[
+                ("service_tier", None, b"flex"),
                 ("image", Some(("in.png", "image/png")), &landscape_png),
                 ("prompt", None, b"watercolor"),
                 ("seed", None, b"123"),
@@ -6124,6 +6180,7 @@ pub(crate) mod tests {
             Some(json!({
                 "image": format!("data:image/png;base64,{landscape_b64}"),
                 "prompt": "neon",
+                "service_tier": null,
                 "size": "16x16",
                 "n": 2,
                 "seed": 40,
@@ -6302,6 +6359,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -6488,6 +6546,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -6592,6 +6651,7 @@ pub(crate) mod tests {
                 "prompt": "cat",
                 "size": "16x16",
                 "num_inference_steps": 2,
+                "service_tier": "priority",
                 "cfg_scale": 7.25
             })),
         )
@@ -6891,6 +6951,7 @@ pub(crate) mod tests {
 
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -7146,6 +7207,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -7401,6 +7463,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -7771,6 +7834,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let (shutdown_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -8012,6 +8076,7 @@ pub(crate) mod tests {
         let response_model = runtime.config().model_id.clone();
         let (shutdown_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -8442,6 +8507,7 @@ pub(crate) mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model: "preview-diff".to_owned(),
+            request_priority: false,
             started: std::time::Instant::now(),
             generated: Mutex::new(std::collections::VecDeque::new()),
             accepting: Mutex::new(true),
@@ -8770,6 +8836,7 @@ pub(crate) mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model: "edit-preview".to_owned(),
+            request_priority: false,
             started: std::time::Instant::now(),
             generated: Mutex::new(std::collections::VecDeque::new()),
             accepting: Mutex::new(true),

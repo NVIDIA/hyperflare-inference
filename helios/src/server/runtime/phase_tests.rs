@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicUsize;
 #[path = "capture_pressure_tests.rs"]
 mod capture_pressure_tests;
 
+#[path = "priority_tests.rs"]
+mod priority_tests;
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
@@ -233,6 +235,7 @@ impl Fixture {
     fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
         Prompt {
             tokens,
+            service_tier: Default::default(),
             message_boundaries: vec![],
             data,
             conditioned_inputs: vec![],
@@ -278,6 +281,7 @@ impl Fixture {
         (
             Incoming {
                 _capacity: None,
+                queued_at: 0,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt,
@@ -4281,18 +4285,36 @@ fn host_restore_waits_for_a_copyout_pin_without_live_requests() {
 
 #[test]
 fn failed_restores_readmit_the_request_without_the_host_store() {
-    for reject_at_fetch in [false, true] {
+    for (priority_enabled, reject_at_fetch) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let fixture = Fixture::new();
         let (sender, receiver) = mpsc::channel();
         let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
         sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
+        if priority_enabled {
+            worker
+                .scheduler
+                .configure_policy(crate::scheduler::PolicyConfig {
+                    priority: crate::scheduler::PriorityConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+        }
         let mut store = FakeStore::new(Some(hit));
         store.reject_fetch = reject_at_fetch;
         worker.attach_store(Some(Box::new(store)));
         let free_pages = worker.scheduler.free_page_count();
         let free_snapshots = worker.scheduler.free_snapshot_count();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(
+            worker.scheduler.admission_clock(),
+            u64::from(priority_enabled)
+        );
         if !reject_at_fetch {
             let handle = worker.active[0].as_ref().unwrap().request;
             assert_eq!(
@@ -4311,6 +4333,10 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
             assert_eq!(worker.parked.len(), 1);
             assert!(!worker.parked[0].0.host_lookup);
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+            assert_eq!(
+                worker.scheduler.admission_clock(),
+                2 * u64::from(priority_enabled)
+            );
         }
         let handle = worker.active[0].as_ref().unwrap().request;
         let live = worker.scheduler.request(handle).unwrap();
@@ -5971,6 +5997,7 @@ fn http_state_for_manifest(
             .unwrap(),
     );
     Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -8845,6 +8872,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         vision_token_indices[2 + i] = i as i32;
     }
     let prompt = Prompt {
+        service_tier: Default::default(),
         tokens: tokens.clone(),
         message_boundaries: Vec::new(),
         data: PromptData {
@@ -17296,6 +17324,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     });
     model.attach_sleep_controller(mock_sleep.clone());
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -17672,6 +17701,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     });
     model.attach_sleep_controller(faulty.clone());
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -18179,6 +18209,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -18585,6 +18616,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -18780,6 +18812,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
     );
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -20017,6 +20050,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let idle_timeout = Duration::from_millis(400);
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
@@ -20659,6 +20693,7 @@ impl ControlledWakeHarness {
 
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -24033,6 +24068,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
 
     let tokens: Vec<u32> = (1..=64).collect();
     let make_prompt = |max_new: u32| Prompt {
+        service_tier: Default::default(),
         tokens: tokens.clone(),
         message_boundaries: vec![32],
         data: PromptData {
@@ -26533,6 +26569,7 @@ async fn http_cache_capacity_endpoint_enforces_auth_validation_and_round_trip() 
         ids: Default::default(),
         api_key: Some("secret-resize-key".into()),
         allowed_origins: Vec::new(),
+        request_priority: false,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -29039,6 +29076,7 @@ async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
     });
     model.attach_sleep_controller(mock.clone());
     let state = Arc::new(HttpState {
+        request_priority: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {

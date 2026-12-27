@@ -421,6 +421,7 @@ impl PrefillService for PrefillGrpc {
             grammar: None,
             tml_guard: None,
             ignore_eos: false,
+            service_tier: crate::scheduler::ServiceTier::Standard,
             cache_salt: None,
             cache_write_policy: PrefixCacheWritePolicy::GpuOnly,
             logprobs: false,
