@@ -2118,10 +2118,12 @@ impl Store {
         if self.config.root.is_none() || self.config.nvme == 0 {
             return true;
         }
-        self.nvme_charged.saturating_mul(5) >= self.config.nvme.saturating_mul(4)
+        self.charge_total().saturating_mul(5) >= self.config.nvme.saturating_mul(4)
     }
 
     fn collect_arena_victims(&self, require_durable: bool, excluded: &[Key]) -> ArenaVictims {
+        let charge_total = self.charge_total();
+        let nvme_headroom = self.config.nvme.saturating_sub(charge_total);
         let shed_unpromoted = !require_durable || self.nvme_under_pressure();
         let mut entries: Vec<((u8, u64, std::cmp::Reverse<u64>), ArenaVictim, &RecordMemory)> =
             Vec::new();
@@ -2145,8 +2147,16 @@ impl Store {
                         continue;
                     }
                     let durable_clean = node.location.durable;
+                    let exceeds_headroom = !shed_unpromoted
+                        && !node.location.promoted
+                        && node
+                            .location
+                            .header
+                            .length(node.row)
+                            .saturating_sub(node.location.nvme_bytes)
+                            > nvme_headroom;
                     let ephemeral_leaf = !durable_clean
-                        && shed_unpromoted
+                        && (shed_unpromoted || exceeds_headroom)
                         && !node.location.promoted
                         && node.children() == 0
                         && !excluded.contains(&node.key);
@@ -2333,25 +2343,41 @@ impl Store {
             self.request_writeback(id, key);
             started += 1;
         }
+        let mut attempted_blocked = Vec::new();
         while started < idle && !blocked_parents.is_empty() {
             let Some((id, key)) = self.oldest_undurable(|id, node| {
                 node.location.memory.is_some()
                     && !node.location.durable
                     && blocked_parents.contains(&node.key)
-                    && !self.writeback.contains(&(id, node.key))
+                    && !attempted_blocked.contains(&(id, node.key))
                     && self.writable_ancestor(id, node.key, false).is_some()
             }) else {
                 break;
             };
-            self.request_writeback(id, key);
-            started += 1;
+            attempted_blocked.push((id, key));
+            if self.write_ancestor(id, key, "dependency") == WriteAttempt::Started {
+                started += 1;
+            }
         }
         while started < idle && !self.nvme_under_pressure() {
+            let nvme_headroom = self.config.nvme.saturating_sub(self.charge_total());
             let Some((id, key)) = self.oldest_undurable(|id, node| {
-                node.location.memory.is_some()
-                    && !node.location.durable
-                    && !self.writeback.contains(&(id, node.key))
-                    && self.writable_ancestor(id, node.key, false).is_some()
+                if node.location.memory.is_none()
+                    || node.location.durable
+                    || self.writeback.contains(&(id, node.key))
+                {
+                    return false;
+                }
+                let Some(ancestor) = self.writable_ancestor(id, node.key, false) else {
+                    return false;
+                };
+                let ancestor_node = &self.namespaces[&id].tree[&ancestor];
+                let need = ancestor_node
+                    .location
+                    .header
+                    .length(ancestor_node.row)
+                    .saturating_sub(ancestor_node.location.nvme_bytes);
+                ancestor_node.location.promoted || need <= nvme_headroom
             }) else {
                 break;
             };
@@ -3336,12 +3362,80 @@ impl Store {
         result
     }
 
+    /// Collect durable, unpinned, non-busy parents whose children are all
+    /// evictable unpromoted RAM leaves, sorted so `.last_mut()` drains one
+    /// coldest target parent at a time (matching `oldest_for_eviction` priority)
+    /// and each parent's child list pops oldest leaves first.
+    fn collect_unanchorable_durable_parents(
+        &self,
+        attached: &HashSet<NamespaceId>,
+    ) -> Vec<(NamespaceId, Key, Vec<Key>)> {
+        let mut by_parent: HashMap<(NamespaceId, Key), Vec<Key>> = HashMap::new();
+        for (&id, namespace) in &self.namespaces {
+            // `namespace.unpromoted` is ordered by `(accessed, Key)`, so reversing
+            // each parent's collected list makes `.pop()` yield oldest leaves first.
+            for &(_, key) in &namespace.unpromoted {
+                let Some(node) = namespace.tree.node(&key) else {
+                    continue;
+                };
+                if node.location.durable
+                    || node.location.promoted
+                    || node.children() != 0
+                    || node.pinned()
+                    || node.location.disk_busy()
+                    || node.location.reading()
+                {
+                    continue;
+                }
+                let Some(parent_key) = node.parent else {
+                    continue;
+                };
+                let Some(parent) = namespace.tree.node(&parent_key) else {
+                    continue;
+                };
+                if parent.location.durable
+                    && !parent.pinned()
+                    && !parent.location.disk_busy()
+                    && !parent.location.reading()
+                {
+                    by_parent.entry((id, parent_key)).or_default().push(key);
+                }
+            }
+        }
+        let mut ranked: Vec<_> = by_parent
+            .into_iter()
+            .filter_map(|((id, parent_key), mut children)| {
+                let parent = self.namespaces.get(&id)?.tree.node(&parent_key)?;
+                if children.len() as u32 != parent.children() {
+                    return None;
+                }
+                children.reverse();
+                let rank = (
+                    attached.contains(&id),
+                    parent.location.promoted,
+                    parent.accessed(),
+                    parent.key.consumed_tokens,
+                );
+                Some((rank, id, parent_key, children))
+            })
+            .collect();
+        // Sort descending by eviction rank so `.last_mut()` / `.pop()` drains the
+        // single coldest unanchorable parent completely before touching another.
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        ranked
+            .into_iter()
+            .map(|(_, id, parent_key, children)| (id, parent_key, children))
+            .collect()
+    }
+
     fn make_room_evict(&mut self, bytes: u64) -> bool {
         if self.config.root.is_none() {
             return true;
         }
         let mut compact = true;
         let mut row_children: Option<HashMap<(NamespaceId, Key), u32>> = None;
+        let mut unanchorable_parents: Option<Vec<(NamespaceId, Key, Vec<Key>)>> = None;
+        let mut durable_evicted_since_scan = false;
         let attached = self.attached_namespaces();
         while self.charge_total().saturating_add(bytes) > self.config.nvme {
             let counts = row_children.get_or_insert_with(|| {
@@ -3370,60 +3464,62 @@ impl Store {
                                 && counts.get(&(id, node.key)).is_some_and(|&n| n > 0)))
                 })
                 .or_else(|| {
-                    // Only evict an unpromoted RAM leaf when its removal can actually
-                    // unanchor a durable, unpinned, non-busy parent whose children are
-                    // all evictable unpromoted RAM leaves.
-                    let mut unpromoted_children: HashMap<(NamespaceId, Key), u32> = HashMap::new();
-                    for (&id, namespace) in &self.namespaces {
-                        for &(_, key) in &namespace.unpromoted {
-                            let Some(node) = namespace.tree.node(&key) else {
-                                continue;
-                            };
-                            if node.location.durable
-                                || node.location.promoted
-                                || node.children() != 0
-                                || node.pinned()
-                                || node.location.disk_busy()
-                                || node.location.reading()
-                            {
-                                continue;
-                            }
-                            let Some(parent_key) = node.parent else {
-                                continue;
-                            };
-                            let Some(parent) = namespace.tree.node(&parent_key) else {
-                                continue;
-                            };
-                            if parent.location.durable
-                                && !parent.pinned()
-                                && !parent.location.disk_busy()
-                                && !parent.location.reading()
-                            {
-                                *unpromoted_children.entry((id, parent_key)).or_default() += 1;
+                    // Only evict unpromoted RAM leaves under one coldest unanchorable
+                    // durable parent at a time, avoiding cross-parent collateral RAM loss
+                    // and O(k * N) full-namespace rescans.
+                    loop {
+                        if unanchorable_parents
+                            .as_ref()
+                            .is_some_and(|parents| parents.is_empty())
+                            && durable_evicted_since_scan
+                        {
+                            unanchorable_parents = None;
+                        }
+                        let parents = unanchorable_parents.get_or_insert_with(|| {
+                            durable_evicted_since_scan = false;
+                            self.collect_unanchorable_durable_parents(&attached)
+                        });
+                        let (id, parent_key, children) = parents.last_mut()?;
+                        let id = *id;
+                        let parent_key = *parent_key;
+                        let parent_valid = self
+                            .namespaces
+                            .get(&id)
+                            .and_then(|ns| ns.tree.node(&parent_key))
+                            .is_some_and(|parent| {
+                                parent.location.durable
+                                    && parent.children() > 0
+                                    && !parent.pinned()
+                                    && !parent.location.disk_busy()
+                                    && !parent.location.reading()
+                            });
+                        if !parent_valid {
+                            parents.pop();
+                            continue;
+                        }
+                        while let Some(child_key) = children.pop() {
+                            let child_valid = self
+                                .namespaces
+                                .get(&id)
+                                .and_then(|ns| ns.tree.node(&child_key))
+                                .is_some_and(|node| {
+                                    !node.location.durable
+                                        && !node.location.promoted
+                                        && node.children() == 0
+                                        && !node.pinned()
+                                        && !node.location.disk_busy()
+                                        && !node.location.reading()
+                                        && node.parent == Some(parent_key)
+                                });
+                            if child_valid {
+                                if children.is_empty() {
+                                    parents.pop();
+                                }
+                                return Some((id, child_key));
                             }
                         }
+                        parents.pop();
                     }
-                    if unpromoted_children.is_empty() {
-                        return None;
-                    }
-                    let unanchorable: HashSet<(NamespaceId, Key)> = unpromoted_children
-                        .into_iter()
-                        .filter_map(|((id, parent_key), count)| {
-                            let parent = self.namespaces.get(&id)?.tree.node(&parent_key)?;
-                            (count == parent.children()).then_some((id, parent_key))
-                        })
-                        .collect();
-                    if unanchorable.is_empty() {
-                        return None;
-                    }
-                    self.oldest_for_eviction(&attached, |id, node| {
-                        !node.location.durable
-                            && !node.location.promoted
-                            && node.children() == 0
-                            && node
-                                .parent
-                                .is_some_and(|parent| unanchorable.contains(&(id, parent)))
-                    })
                 });
             let Some((id, key)) = candidate else {
                 // If NVMe budget is saturated with dirty promoted records (including dirty
@@ -3445,6 +3541,7 @@ impl Store {
                 return false;
             };
             let node = &self.namespaces[&id].tree[&key];
+            let was_durable = node.location.durable;
             let row_parent = node
                 .parent
                 .filter(|_| node.row && node.location.durable);
@@ -3453,6 +3550,9 @@ impl Store {
                 let removed = self.evict_accounted(id, key);
                 if removed == 0 {
                     return false;
+                }
+                if was_durable || removed > 1 {
+                    durable_evicted_since_scan = true;
                 }
                 self.metrics.evictions += removed;
             } else {
@@ -15001,6 +15101,301 @@ mod tests {
         assert!(store2.namespaces[&id2].tree[&promoted_dirty].location.durable);
         assert!(!store2.namespaces[&id2].tree[&unpromoted_leaf].location.durable);
         store2.assert_nvme_charged_invariant();
+    }
+
+    #[test]
+    fn blocked_unpromoted_parent_flushes_as_dependency_at_full_nvme() {
+        let value = descriptor();
+        // Each 1-page + 1-row endpoint has 8 KiB payload -> 8 KiB arena extent (in a 16 KiB
+        // arena, 2 extents fit, or with 2 pages + 1 row = 12 KiB -> 16 KiB buddy extent, so
+        // only 1 record fits in a 16 KiB arena).
+        let sample = crate::record::new_header(&value, page_key(2), None, [0; 16], 2).unwrap();
+        let rec_len = sample.length(true);
+        let mut store = RootTestStore::open("blocked-parent-full-nvme", 16 << 10, |config, _| {
+            config.nvme = 2 * rec_len;
+        });
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Fill `--nvme` to 100% with two durable promoted records, releasing their RAM copies.
+        let d1 = Key { consumed_tokens: 128, digest: [0x81; 16] };
+        let d2 = Key { consumed_tokens: 128, digest: [0x82; 16] };
+        for (i, k) in [d1, d2].into_iter().enumerate() {
+            commit_endpoint_put(&mut store, id, i as u64 + 1, k, None, 2, 2);
+            store.reused(id, k);
+            store.request_writeback(id, k);
+            finish_jobs(&mut store);
+            store.release_arena(id, k);
+        }
+        assert_eq!(store.charge_total(), 2 * rec_len);
+        assert!(store.nvme_under_pressure());
+
+        // Turn 1: store an unpromoted DRAM parent `p` that fills the entire 16 KiB arena.
+        let p = Key { consumed_tokens: 128, digest: [0x83; 16] };
+        commit_endpoint_put(&mut store, id, 3, p, None, 2, 2);
+        assert!(!store.namespaces[&id].tree[&p].location.promoted);
+        assert!(!store.namespaces[&id].tree[&p].location.durable);
+        assert_eq!(store.namespaces[&id].tree[&p].location.nvme_bytes, 0);
+
+        // Turn 2: extend `p` with child `c` whose arena allocation cannot coexist with `p`.
+        // Loop 2 must flush `p` as a dependency (evicting cold durable NVMe `d1`) and park `c`
+        // in `writeback_waiters` rather than rejecting `c` with `Reason::Budget`.
+        let c = Key { consumed_tokens: 256, digest: [0x84; 16] };
+        let mut req = root_put_request(id, c, 4, CaptureRole::Endpoint);
+        req.published_parent = Some(p);
+        req.published_tail_pages = 2;
+        let mut rx = submit_and_dispatch(&mut store, 1, 4, req);
+        store.flush_outboxes();
+        assert!(
+            rx.try_recv().is_err(),
+            "Turn-2 child extending blocked unpromoted parent must wait for writeback, not fail Budget"
+        );
+        assert_eq!(store.writeback_waiters.len(), 1);
+        assert!(
+            store
+                .jobs
+                .values()
+                .any(|j| matches!(j, Job::Write { key, reason: "dependency", .. } if *key == p)),
+            "blocked unpromoted parent must start writing with dependency reason"
+        );
+        assert!(
+            store.namespaces[&id].tree.node(&d1).is_none(),
+            "coldest durable NVMe record must be evicted to make room for blocked multi-turn parent"
+        );
+
+        // Completing `p`'s writeback wakes `c`, releases `p`'s clean arena extent, and admits `c`.
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&p].location.durable);
+        store.dispatch();
+        store.flush_outboxes();
+        let PutAnswer::Accept(_) = rx.try_recv().unwrap().unwrap() else {
+            panic!("expected Turn-2 child Put to be accepted after blocked parent became durable");
+        };
+        assert!(store.namespaces[&id].tree[&p].location.memory.is_none());
+        store.assert_nvme_charged_invariant();
+    }
+
+    #[test]
+    fn oversized_unpromoted_leaf_below_80_percent_sheds_and_does_not_starve_smaller_leaves() {
+        let value = descriptor();
+        // 1-page + 1-row record (16 KiB logical, 8 KiB buddy extent) vs
+        // 6-page + 1-row record (36 KiB logical, 32 KiB buddy extent).
+        let small_hdr = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let small_len = small_hdr.length(true);
+        let big_hdr = crate::record::new_header(&value, page_key(6), None, [0; 16], 6).unwrap();
+        let big_len = big_hdr.length(true);
+        assert!(big_len > small_len);
+
+        // Set `--nvme` so 5 durable small records sit at < 80% (~76%), leaving remaining
+        // headroom strictly smaller than `big_len` but larger than `small_len`.
+        let durable_bytes = 5 * small_len;
+        let nvme_limit = durable_bytes + small_len + (big_len - small_len) / 2;
+        assert!(durable_bytes * 5 < nvme_limit * 4, "must start below 80% NVMe");
+        assert!(durable_bytes + big_len > nvme_limit, "big leaf must exceed free headroom");
+        assert!(durable_bytes + small_len <= nvme_limit, "small leaf must fit free headroom");
+
+        // Part 1: arena holds exactly two 32 KiB extents (64 KiB). Two oversized unpromoted
+        // leaves fill the arena while NVMe is < 80%; a new arena put must shed one ephemerally
+        // instead of wedging with `Reason::Budget`.
+        let mut store = RootTestStore::open("oversized-unpromoted-shed", 64 << 10, |config, _| {
+            config.nvme = nvme_limit;
+        });
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        for i in 0..5u64 {
+            let k = Key { consumed_tokens: 64, digest: [0x91 + i as u8; 16] };
+            commit_endpoint_put(&mut store, id, i + 1, k, None, 1, 1);
+            store.request_writeback(id, k);
+            finish_jobs(&mut store);
+            store.release_arena(id, k);
+        }
+        assert!(!store.nvme_under_pressure());
+
+        let u_big1 = Key { consumed_tokens: 6 * 64, digest: [0xa1; 16] };
+        let u_big2 = Key { consumed_tokens: 6 * 64, digest: [0xa2; 16] };
+        let u_big3 = Key { consumed_tokens: 6 * 64, digest: [0xa3; 16] };
+        commit_endpoint_put(&mut store, id, 10, u_big1, None, 6, 6);
+        commit_endpoint_put(&mut store, id, 11, u_big2, None, 6, 6);
+        commit_endpoint_put(&mut store, id, 12, u_big3, None, 6, 6);
+        assert!(
+            store.namespaces[&id].tree.node(&u_big1).is_none(),
+            "oldest oversized unpromoted leaf must shed ephemerally instead of wedging the arena"
+        );
+        assert!(store.namespaces[&id].tree.node(&u_big3).is_some());
+        store.assert_nvme_charged_invariant();
+
+        // Part 2: Loop 3 must skip an older oversized unpromoted leaf and flush a newer
+        // smaller unpromoted leaf that fits free NVMe headroom.
+        let mut store2 =
+            RootTestStore::open("loop3-no-spin-starvation", 128 << 10, |config, _| {
+                config.nvme = nvme_limit;
+            });
+        store2.hello(1, 0, None, value.clone()).unwrap();
+        let id2 = store2.sessions[&1].namespace;
+        for i in 0..5u64 {
+            let k = Key { consumed_tokens: 64, digest: [0xb1 + i as u8; 16] };
+            commit_endpoint_put(&mut store2, id2, i + 1, k, None, 1, 1);
+            store2.request_writeback(id2, k);
+            finish_jobs(&mut store2);
+            store2.release_arena(id2, k);
+        }
+        let old_big = Key { consumed_tokens: 6 * 64, digest: [0xb8; 16] };
+        let new_small = Key { consumed_tokens: 64, digest: [0xb9; 16] };
+        commit_endpoint_put(&mut store2, id2, 20, old_big, None, 6, 6);
+        commit_endpoint_put(&mut store2, id2, 21, new_small, None, 1, 1);
+        assert!(!store2.nvme_under_pressure());
+
+        store2.start_dirty_writebacks();
+        assert!(
+            store2
+                .jobs
+                .values()
+                .any(|j| matches!(j, Job::Write { key, .. } if *key == new_small)),
+            "newer smaller unpromoted leaf fitting NVMe headroom must not be starved by older oversized leaf"
+        );
+        assert!(
+            !store2
+                .jobs
+                .values()
+                .any(|j| matches!(j, Job::Write { key, .. } if *key == old_big)),
+            "oversized unpromoted leaf must not start writing"
+        );
+        finish_jobs(&mut store2);
+        store2.assert_nvme_charged_invariant();
+
+        // Part 3: `nvme_under_pressure()` must include `put_staging_held()` so an in-flight
+        // streamed put holding staging near `--nvme` triggers RAM shedding of unpromoted leaves.
+        // Arena is 8 KiB, staging is 256 KiB; a 3-page (16 KiB payload) record streams to NVMe
+        // and reserves a 32 KiB staging hold (two 16 KiB windows).
+        let streamed_hdr =
+            crate::record::new_header(&value, page_key(3), None, [0; 16], 3).unwrap();
+        let streamed_len = streamed_hdr.length(true);
+        let mut store3 =
+            RootTestStore::open("pressure-counts-staging-hold", 8 << 10, |config, _| {
+                // Streamed reservation (~24 KiB) + 32 KiB staging hold = 56 KiB.
+                // Set `--nvme = 64 KiB`: nvme_charged (~24 KiB = 37.5% < 80%), while
+                // charge_total (~56 KiB = 87.5% >= 80%).
+                config.nvme = 64 << 10;
+            });
+        store3.hello(1, 0, None, value).unwrap();
+        let id3 = store3.sessions[&1].namespace;
+
+        let u_ram = Key { consumed_tokens: 64, digest: [0xc1; 16] };
+        commit_endpoint_put(&mut store3, id3, 1, u_ram, None, 1, 1);
+        assert!(!store3.nvme_under_pressure());
+
+        let streamed_key = Key { consumed_tokens: 3 * 64, digest: [0xc2; 16] };
+        let req = root_put_request(id3, streamed_key, 3, CaptureRole::Endpoint);
+        let mut rx = submit_and_dispatch(&mut store3, 1, 2, req);
+        store3.flush_outboxes();
+        let PutAnswer::Accept(_) = rx.try_recv().unwrap().unwrap() else {
+            panic!("expected streamed put to be accepted");
+        };
+        assert_eq!(store3.nvme_charged, streamed_len);
+        assert!(store3.put_staging_held() > 0);
+        assert!(
+            store3.nvme_charged * 5 < store3.config.nvme * 4,
+            "nvme_charged alone must stay below 80%"
+        );
+        assert!(
+            store3.charge_total() * 5 >= store3.config.nvme * 4,
+            "charge_total including staging_hold must reach >= 80%"
+        );
+        assert!(
+            store3.nvme_under_pressure(),
+            "nvme_under_pressure must meter charge_total() including put_staging_held()"
+        );
+        // Because `nvme_under_pressure()` is true, a second 8 KiB arena put must shed `u_ram`
+        // in RAM rather than wedging the arena.
+        let u_ram2 = Key { consumed_tokens: 64, digest: [0xc3; 16] };
+        commit_endpoint_put(&mut store3, id3, 3, u_ram2, None, 1, 1);
+        assert!(store3.namespaces[&id3].tree.node(&u_ram).is_none());
+        assert!(store3.namespaces[&id3].tree.node(&u_ram2).is_some());
+        store3.assert_nvme_charged_invariant();
+    }
+
+    #[test]
+    fn make_room_evict_fallback_drains_one_unanchorable_parent_at_a_time_and_rescans_grandparent() {
+        let value = descriptor();
+        let sample = crate::record::new_header(&value, page_key(1), None, [0; 16], 1).unwrap();
+        let one_len = sample.length(true);
+        let mut store =
+            RootTestStore::open("fallback-one-parent-at-a-time", 512 << 10, |config, _| {
+                config.nvme = 16 * one_len;
+            });
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Part 1: Two unanchorable durable parents P1 (older) and P2 (newer), each with two
+        // unpromoted RAM leaves whose access timestamps interleave: u1a < u2a < u1b < u2b.
+        // Evicting one durable record must drain only P1's leaves and P1, preserving BOTH u2a
+        // and u2b under P2.
+        let p1 = Key { consumed_tokens: 64, digest: [0xd1; 16] };
+        let p2 = Key { consumed_tokens: 64, digest: [0xd2; 16] };
+        for (i, k) in [p1, p2].into_iter().enumerate() {
+            commit_endpoint_put(&mut store, id, i as u64 + 1, k, None, 1, 1);
+            store.request_writeback(id, k);
+            finish_jobs(&mut store);
+            store.release_arena(id, k);
+        }
+        let u1a = Key { consumed_tokens: 128, digest: [0xd3; 16] };
+        let u2a = Key { consumed_tokens: 128, digest: [0xd4; 16] };
+        let u1b = Key { consumed_tokens: 128, digest: [0xd5; 16] };
+        let u2b = Key { consumed_tokens: 128, digest: [0xd6; 16] };
+        commit_endpoint_put(&mut store, id, 10, u1a, Some(p1), 2, 1);
+        commit_endpoint_put(&mut store, id, 11, u2a, Some(p2), 2, 1);
+        commit_endpoint_put(&mut store, id, 12, u1b, Some(p1), 2, 1);
+        commit_endpoint_put(&mut store, id, 13, u2b, Some(p2), 2, 1);
+        // Make P2 newer than P1 so P1 is strictly the coldest unanchorable durable parent.
+        store.touch_ancestors(id, u2b);
+        assert!(
+            store.namespaces[&id].tree[&p1].accessed()
+                < store.namespaces[&id].tree[&p2].accessed()
+        );
+
+        let before = store.charge_total();
+        store.config.nvme = before - one_len;
+        assert!(store.make_room_evict(0));
+        assert!(store.namespaces[&id].tree.node(&p1).is_none());
+        assert!(store.namespaces[&id].tree.node(&u1a).is_none());
+        assert!(store.namespaces[&id].tree.node(&u1b).is_none());
+        assert!(
+            store.namespaces[&id].tree.node(&p2).is_some()
+                && store.namespaces[&id].tree.node(&u2a).is_some()
+                && store.namespaces[&id].tree.node(&u2b).is_some(),
+            "draining P1 must not touch unrelated unpromoted leaves under P2"
+        );
+        store.assert_nvme_charged_invariant();
+
+        // Part 2: Grandparent rescan — GP -> {P_mid, u_sib}, P_mid -> {u_leaf}.
+        // Initially only P_mid is unanchorable; once u_leaf and P_mid are evicted, GP becomes
+        // unanchorable and a single `make_room_evict` call must rescan and evict u_sib + GP.
+        store.config.nvme = 16 * one_len;
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&p2).unwrap();
+        let gp = Key { consumed_tokens: 64, digest: [0xe1; 16] };
+        let p_mid = Key { consumed_tokens: 128, digest: [0xe2; 16] };
+        let u_leaf = Key { consumed_tokens: 192, digest: [0xe3; 16] };
+        let u_sib = Key { consumed_tokens: 128, digest: [0xe4; 16] };
+        commit_endpoint_put(&mut store, id, 20, gp, None, 1, 1);
+        commit_endpoint_put(&mut store, id, 21, p_mid, Some(gp), 2, 1);
+        store.request_writeback(id, gp);
+        finish_jobs(&mut store);
+        store.request_writeback(id, p_mid);
+        finish_jobs(&mut store);
+        store.release_arena(id, gp);
+        store.release_arena(id, p_mid);
+        commit_endpoint_put(&mut store, id, 22, u_leaf, Some(p_mid), 3, 1);
+        commit_endpoint_put(&mut store, id, 23, u_sib, Some(gp), 2, 1);
+
+        let before = store.charge_total();
+        store.config.nvme = before - 2 * one_len;
+        assert!(store.make_room_evict(0));
+        assert!(store.namespaces[&id].tree.node(&u_leaf).is_none());
+        assert!(store.namespaces[&id].tree.node(&p_mid).is_none());
+        assert!(store.namespaces[&id].tree.node(&u_sib).is_none());
+        assert!(store.namespaces[&id].tree.node(&gp).is_none());
+        assert!(store.namespaces[&id].tree.node(&p2).is_some());
+        store.assert_nvme_charged_invariant();
     }
 
     #[test]

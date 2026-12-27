@@ -449,18 +449,44 @@ impl HostPin for FilePin {
             Error::caused_by(format!("{what} {}", path.display()), e)
         };
         if self.spans[span_index].open.is_none() {
-            if matches!(self.packed_reader, PackedDirectState::Uninit) {
-                let staging_cap = self.packed_staging_capacity();
-                self.packed_reader = match DirectReader::with_capacity(staging_cap) {
-                    Ok(reader) => PackedDirectState::Ready(Box::new(reader)),
-                    // Fall back to buffered I/O + release_page_cache if ring or staging setup
-                    // fails (for example under OS fd or memlock limits), matching ReadAhead.
-                    Err(_) => PackedDirectState::Unavailable,
-                };
-            }
+            let staging_cap = matches!(self.packed_reader, PackedDirectState::Uninit)
+                .then(|| self.packed_staging_capacity());
+            let any_open_direct = self
+                .spans
+                .iter()
+                .any(|span| matches!(span.open, Some(OpenSpan::PackedDirect(_))));
             let direct = match &mut self.packed_reader {
-                PackedDirectState::Ready(reader) => reader.open(&path)?,
-                PackedDirectState::Uninit | PackedDirectState::Unavailable => None,
+                PackedDirectState::Unavailable => None,
+                PackedDirectState::Uninit => match DirectReader::open_direct_file(&path)? {
+                    Some(raw_file) => {
+                        match DirectReader::with_capacity(staging_cap.expect("computed for Uninit"))
+                        {
+                            Ok(mut reader) => {
+                                let bound = reader.bind(raw_file)?;
+                                self.packed_reader = PackedDirectState::Ready(Box::new(reader));
+                                Some(bound)
+                            }
+                            // Fall back to buffered I/O + release_page_cache if ring or staging
+                            // setup fails (for example under OS fd or memlock limits), matching
+                            // ReadAhead.
+                            Err(_) => {
+                                self.packed_reader = PackedDirectState::Unavailable;
+                                None
+                            }
+                        }
+                    }
+                    None => {
+                        self.packed_reader = PackedDirectState::Unavailable;
+                        None
+                    }
+                },
+                PackedDirectState::Ready(reader) => {
+                    let opened = reader.open(&path)?;
+                    if opened.is_none() && !any_open_direct {
+                        self.packed_reader = PackedDirectState::Unavailable;
+                    }
+                    opened
+                }
             };
             self.spans[span_index].open = Some(match direct {
                 Some(file) => OpenSpan::PackedDirect(file),
@@ -1208,13 +1234,24 @@ mod tests {
         let reader_ptr = match &pin.packed_reader {
             PackedDirectState::Ready(reader) => {
                 assert!(
+                    direct_supported,
+                    "DirectReader must not be allocated when O_DIRECT is unsupported"
+                );
+                assert!(
                     reader.staging_capacity() < 4 << 20,
                     "small packed chain must size staging proportionally, got {}",
                     reader.staging_capacity()
                 );
                 Some((&**reader) as *const DirectReader)
             }
-            _ => None,
+            PackedDirectState::Unavailable => {
+                assert!(
+                    !direct_supported,
+                    "expected PackedDirectState::Ready on direct-capable filesystem"
+                );
+                None
+            }
+            PackedDirectState::Uninit => panic!("packed_reader must be initialized after read"),
         };
         let mut dst = vec![0u8; second_payload.len() + 16];
         let got = pin

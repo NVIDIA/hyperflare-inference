@@ -117,10 +117,11 @@ outside `--memory` accounting.
   promote on reuse (`Get` hit) or child extension. When NVMe has headroom (`< 80%` of `--nvme`,
   measured from exact logical disk lengths of disk-backed, writeback, streamed, and promoted
   records—excluding unpromoted RAM-only records and DRAM buddy slack), DRAM overflow flushes
-  normally to NVMe (promoted records first, then unpromoted) so first-turn sessions survive short
-  DRAM turnover; once NVMe reaches `>= 80%` capacity, unpromoted zero-hit leaves shed directly in
-  RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached namespaces and
-  unpromoted records before promoted ones. Size `--memory` to retain active turn-to-turn prefixes
+  normally to NVMe (promoted records first, then unpromoted records that fit free NVMe headroom)
+  so first-turn sessions survive short DRAM turnover; once NVMe reaches `>= 80%` capacity (or
+  when an unpromoted leaf exceeds remaining free NVMe headroom), unpromoted zero-hit leaves shed
+  directly in RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached namespaces
+  and unpromoted records before promoted ones. Size `--memory` to retain active turn-to-turn prefixes
   under peak load so multi-turn sessions promote before arena eviction under NVMe pressure.
 - **GPU export staging floor.** A GPU export reserves staging for the entire export as one
   power-of-two block before pinning the source (`NO_WINDOWS` if unavailable); host-tier exports

@@ -652,9 +652,11 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   hashing helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound
   polling runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep
   on `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
-  cache from normal record writes and v4 packed reads (with explicit page-cache
-  release on buffered fallback); all queues and slab pools are fixed and
-  bounded at startup. Manager write-back workers, load-adaptive NVMe admission
+  cache from normal record writes and host-tier/export v4 packed reads
+  (`ReadPackedWindow`, `Open`+`ReadPacked`, and `FilePin::read_packed`, with
+  explicit page-cache release on buffered fallback; pool rank-record v4 reads in
+  `selene/src/pool/records.rs` remain buffered); all queues and slab pools are
+  fixed and bounded at startup. Manager write-back workers, load-adaptive NVMe admission
   (absorbing DRAM overflow below 80% of `--nvme` and shedding unpromoted
   zero-hit leaves in RAM at `>= 80%`), `--memory` sizing guidance, and 270 s
   shutdown budgeting are specified in
