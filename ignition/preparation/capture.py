@@ -17,7 +17,15 @@ import torch
 
 from ignition.progress import graph_catalog, phase
 
-from .aot import _CACHING_ALLOCATOR_SMALL_SIZE, BindingMismatch, ForwardCache, allocation_order
+from .aot import (
+    _CACHING_ALLOCATOR_SMALL_SIZE,
+    BindingMismatch,
+    DeferredCompositeForward,
+    ForwardCache,
+    _capture_stage_template_cache,
+    _retire_composite_after_capture,
+    allocation_order,
+)
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .host_memory import release_unused
@@ -1297,17 +1305,24 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             ordered_names = _capture_order(names, compiled, coordinator)
             prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
             pool_primed = not prime_sizes
-            with phase(progress, label, total=len(names)) as stage:
-                for name in ordered_names:
+            stage_cache = None if retain_forwards else _capture_stage_template_cache(ordered_names, compiled)
+            stage_scope = nullcontext(None) if stage_cache is None else stage_cache
+            with stage_scope, phase(progress, label, total=len(names)) as stage:
+                for step, name in enumerate(ordered_names):
                     function = compiled.get(name, functions[name])
                     if hasattr(function, "materialize_for_capture"):
+                        materialize_kwargs = (
+                            {"template_cache": stage_cache, "step": step}
+                            if stage_cache is not None and isinstance(function, DeferredCompositeForward)
+                            else {}
+                        )
                         if before_run is not None:
                             warm.wait_stream(stream)
                             with torch.cuda.stream(warm):
-                                function = function.materialize_for_capture()
+                                function = function.materialize_for_capture(**materialize_kwargs)
                             stream.wait_stream(warm)
                         else:
-                            function = function.materialize_for_capture()
+                            function = function.materialize_for_capture(**materialize_kwargs)
                     if coordinator is not None:
                         coordinator.barrier(f"capture {name}", coordinator.ranks)
                     started = monotonic()
@@ -1395,7 +1410,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                         raise
                     if name in compiled and not retain_forwards:
-                        function.retire_after_capture()
+                        _retire_composite_after_capture(function, stage_cache=stage_cache, step=step)
                         compiled[name] = function
                         retired = True
                     stage.update(advance=1)
