@@ -28,7 +28,7 @@ use tonic::{
 use super::{
     metrics::{HandoffFallbackReason, HandoffRestoreOutcome, Metrics},
     prefill_grpc::{
-        MIN_HANDOFF_GRPC_MESSAGE_BYTES, encode_image_encoding,
+        MIN_HANDOFF_GRPC_MESSAGE_BYTES, encode_image_encoding, format_hex,
         proto::{
             ConditioningEventProto, EncodedImageInputProto, GetPrefillScopeRequest, Position3D,
             PrefillHandoffRequest, PrefillHandoffResponse, TokenRange,
@@ -138,16 +138,6 @@ pub(crate) fn handoff_pipeline_budget(max_active: usize) -> usize {
     active.saturating_add(headroom)
 }
 
-fn format_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn has_unsupported_media(prompt: &Prompt) -> bool {
     prompt.data.audio_reference.is_some()
         || prompt
@@ -187,7 +177,7 @@ fn build_handoff_request(
     prompt: &Prompt,
     expected_scope_id: [u8; 32],
     cache_salt: String,
-    handoff_lease_ms: u32,
+    handoff_lease_ms: Option<u32>,
     ephemeral: bool,
 ) -> Result<PrefillHandoffRequest> {
     let mut images = Vec::with_capacity(prompt.conditioned_inputs.len());
@@ -537,20 +527,28 @@ impl PrefillPool {
     async fn send_handoff(
         &self,
         request: PrefillHandoffRequest,
+        rebuild_for_retry: impl FnOnce() -> Result<PrefillHandoffRequest>,
         metrics: &Metrics,
     ) -> std::result::Result<PrefillHandoffResponse, String> {
         let started = Instant::now();
         let first_idx = self.select_backend(None);
-        let retry_request = (self.backends.len() > 1).then(|| request.clone());
         match self.call_backend(first_idx, request).await {
             Ok(resp) => {
                 metrics.handoff_rpc(started.elapsed());
                 Ok(resp)
             }
             Err(first_err) => {
-                if let Some(retry_req) = retry_request
-                    && is_retryable_handoff_status(&first_err)
-                {
+                if self.backends.len() > 1 && is_retryable_handoff_status(&first_err) {
+                    let retry_req = match rebuild_for_retry() {
+                        Ok(req) => req,
+                        Err(err) => {
+                            metrics.handoff_rpc(started.elapsed());
+                            return Err(format!(
+                                "{} ({first_err}); retry build failed ({err})",
+                                self.backends[first_idx].url
+                            ));
+                        }
+                    };
                     let second_idx = self.select_backend(Some(first_idx));
                     match self.call_backend(second_idx, retry_req).await {
                         Ok(resp) => {
@@ -639,6 +637,7 @@ impl PrefillPool {
             if has_unsupported_media(&prompts[lead_idx]) {
                 for _ in &group {
                     metrics.handoff_fallback(HandoffFallbackReason::UnsupportedMedia);
+                    metrics.handoff_restore(HandoffRestoreOutcome::Fallback);
                 }
                 continue;
             }
@@ -682,8 +681,8 @@ impl PrefillPool {
             let request = build_handoff_request(
                 &prompts[lead_idx],
                 self.local_scope_id,
-                wire_cache_salt,
-                self.lease_ms,
+                wire_cache_salt.clone(),
+                Some(self.lease_ms),
                 ephemeral,
             )?;
 
@@ -695,7 +694,22 @@ impl PrefillPool {
             })?;
 
             let expected_tokens = prompts[lead_idx].tokens.len() as u64;
-            match self.send_handoff(request, metrics).await {
+            match self
+                .send_handoff(
+                    request,
+                    || {
+                        build_handoff_request(
+                            &prompts[lead_idx],
+                            self.local_scope_id,
+                            wire_cache_salt.clone(),
+                            Some(self.lease_ms),
+                            ephemeral,
+                        )
+                    },
+                    metrics,
+                )
+                .await
+            {
                 Ok(resp) => {
                     if let Some(key) = self.verify_response(&resp, expected_tokens) {
                         let handoff = PrefixHandoff {
@@ -754,17 +768,20 @@ impl PrefillPool {
         }
         if has_unsupported_media(prompt) {
             metrics.handoff_fallback(HandoffFallbackReason::UnsupportedMedia);
+            metrics.handoff_restore(HandoffRestoreOutcome::Fallback);
             return Ok(None);
         }
         let wire_cache_salt = prompt
             .effective_cache_salt()
             .map(std::borrow::Cow::into_owned)
             .unwrap_or_default();
+        // Prefill-only continuation anchors are not paired with an immediate Decode
+        // claim, so store them as ordinary unleased cache entries (`Some(0)`).
         let request = build_handoff_request(
             prompt,
             self.local_scope_id,
-            wire_cache_salt,
-            self.lease_ms,
+            wire_cache_salt.clone(),
+            Some(0),
             false,
         )?;
         let _permit = self.slots.clone().acquire_owned().await.map_err(|_| {
@@ -774,7 +791,22 @@ impl PrefillPool {
             )
         })?;
         let expected_tokens = prompt.tokens.len() as u64;
-        match self.send_handoff(request, metrics).await {
+        match self
+            .send_handoff(
+                request,
+                || {
+                    build_handoff_request(
+                        prompt,
+                        self.local_scope_id,
+                        wire_cache_salt.clone(),
+                        Some(0),
+                        false,
+                    )
+                },
+                metrics,
+            )
+            .await
+        {
             Ok(resp) => {
                 if self.verify_response(&resp, expected_tokens).is_some() {
                     Ok(Some(resp.reused_prompt_tokens))

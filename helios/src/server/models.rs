@@ -510,16 +510,6 @@ async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [&catalog.card]}))
 }
 
-fn format_hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
     let mut entry = catalog.model_info.clone();
     if let Some(provider) = catalog.scope_provider.clone()
@@ -532,8 +522,8 @@ async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
                 "selene": {
                     "attached": scope.selene_attached,
                     "ready": scope.selene_ready,
-                    "scope_id": scope.selene_scope_id.as_ref().map(|id| format_hex_bytes(id)),
-                    "offload_identity": scope.offload_identity.as_ref().map(|id| format_hex_bytes(id)),
+                    "scope_id": scope.selene_scope_id.as_ref().map(|id| super::prefill_grpc::format_hex(id)),
+                    "offload_identity": scope.offload_identity.as_ref().map(|id| super::prefill_grpc::format_hex(id)),
                     "compression": super::prefill_grpc::compression_label(scope.compression),
                 }
             }),

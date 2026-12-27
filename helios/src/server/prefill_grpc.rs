@@ -46,6 +46,16 @@ pub(super) fn compression_label(compression: KvCompression) -> &'static str {
     }
 }
 
+pub(super) fn format_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub(super) fn service(state: Arc<HttpState>) -> PrefillServiceServer<PrefillGrpc> {
     let max_bytes = state.max_body_bytes.max(MIN_HANDOFF_GRPC_MESSAGE_BYTES);
     PrefillServiceServer::new(PrefillGrpc { state })
@@ -374,11 +384,10 @@ impl PrefillService for PrefillGrpc {
             core_parameters.insert(name, value);
         }
         let prederived_cache_salt = (!req.cache_salt.is_empty()).then_some(req.cache_salt);
-        let lease_ms = if req.handoff_lease_ms == 0 {
-            flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS
-        } else {
-            req.handoff_lease_ms
-                .min(flare_selene::shared::MAX_HANDOFF_LEASE_MS)
+        let lease_ms = match req.handoff_lease_ms {
+            None => flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            Some(0) if req.ephemeral => flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            Some(ms) => ms.min(flare_selene::shared::MAX_HANDOFF_LEASE_MS),
         };
 
         let prompt = Prompt {

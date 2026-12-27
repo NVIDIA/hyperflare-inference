@@ -77,7 +77,7 @@ message PrefillHandoffRequest {
   repeated EncodedImageInputProto images = 8;
   map<string, float> core_parameters = 9;
   string cache_salt = 10;        // already derived/escaped (includes ephemeral_salt if no-store)
-  uint32 handoff_lease_ms = 11;
+  optional uint32 handoff_lease_ms = 11; // omitted: server default; 0: unleased (non-ephemeral only)
   bool ephemeral = 12;
   optional int32 language_index = 13;
 }

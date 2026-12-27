@@ -488,3 +488,62 @@ async fn claiming_child_chain_preserves_ancestor_handoff_lease() {
     assert_eq!(got_anc, ancestor_payload);
     host.wait(|h| h.gauge("handoff_leases_active") == 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_claim_immediately_releases_non_ephemeral_handoff_lease() {
+    let mut host = Host::dram_only(2 << 20);
+    host.run();
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let mut writer = open(&mut pool, "prefill").await;
+    let mut reader = open(&mut pool, "decode").await;
+
+    let k = key(2048); // 32 pages + row -> 256 KiB buddy block.
+    match put::put(
+        &mut writer,
+        &descriptor(),
+        1,
+        k,
+        None,
+        PutOptions {
+            handoff_lease_ms: 15_000,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    {
+        Outcome::Stored { .. } => {}
+        other => panic!("leased put failed: {other:?}"),
+    }
+    host.wait(|h| h.gauge("handoff_leases_active") == 1 && h.gauge("handoff_leases_bytes") > 0);
+
+    reader
+        .claim(v2::Claim {
+            claim_id: 1,
+            source: Some(v2::SourceRef {
+                instance_id: Vec::new(),
+                session_incarnation: 0,
+            }),
+            tier: v2::Tier::Dram as i32,
+            key: Some(key_to(k)),
+            begin_tokens: 0,
+            want_row: true,
+            mode: v2::CopyMode::SharedWindows as i32,
+            deadline_ms: 0,
+            consume_ephemeral: false,
+        })
+        .await;
+    let _granted = reader.claim_granted(1).await;
+    reader
+        .copy_result(1, v2::CopyOutcome::CopyAbandoned)
+        .await;
+    let terminal = reader.claim_terminal(1).await;
+    assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
+    reader.fence(1, v2::FenceOutcome::Drained).await;
+
+    // Aborting a granted handoff claim must immediately release the handoff lease
+    // while keeping the non-ephemeral record cached as an ordinary unleased entry.
+    host.wait(|h| h.gauge("handoff_leases_active") == 0 && h.gauge("handoff_leases_bytes") == 0);
+    assert!(host.gauge("memory_allocated_bytes") > 0);
+}

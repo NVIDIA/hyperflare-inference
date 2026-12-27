@@ -384,6 +384,7 @@ pub struct Put {
     /// Window occupying each hold slot, and the write draining it.
     hold_slots: [Option<HoldSlot>; 2],
     handoff_lease_ms: u32,
+    handoff_lease_bytes: u64,
     ephemeral: bool,
     events: tokio::sync::mpsc::Sender<Result<PutAnswer>>,
     outbox: VecDeque<Result<PutAnswer>>,
@@ -713,7 +714,10 @@ pub struct Store {
     writeback: HashSet<(NamespaceId, Key)>,
     pending_former_tips: HashSet<(NamespaceId, Key)>,
     pending_invalidated: HashSet<(NamespaceId, Key)>,
-    handoff_leased: HashSet<(NamespaceId, Key)>,
+    handoff_leased: HashMap<(NamespaceId, Key), u64>,
+    handoff_leased_bytes: u64,
+    inflight_handoff_lease_bytes: u64,
+    next_handoff_lease_deadline: Option<Instant>,
     ephemeral_records: HashSet<(NamespaceId, Key)>,
     handoff_gets: HashMap<(u64, u64), (NamespaceId, Key, bool)>,
     retired_records: Vec<(NamespaceId, Key, Location)>,
@@ -1042,7 +1046,10 @@ impl Store {
             writeback: HashSet::new(),
             pending_former_tips: HashSet::new(),
             pending_invalidated: HashSet::new(),
-            handoff_leased: HashSet::new(),
+            handoff_leased: HashMap::new(),
+            handoff_leased_bytes: 0,
+            inflight_handoff_lease_bytes: 0,
+            next_handoff_lease_deadline: None,
             ephemeral_records: HashSet::new(),
             handoff_gets: HashMap::new(),
             retired_records: Vec::new(),
@@ -1348,7 +1355,7 @@ impl Store {
                 .any(|(id, _)| *id == namespace)
             || self
                 .handoff_leased
-                .iter()
+                .keys()
                 .any(|(id, _)| *id == namespace)
             || self
                 .ephemeral_records
@@ -1534,7 +1541,7 @@ impl Store {
             namespace.unpromoted.remove(&(node.accessed(), node.key));
             self.writeback.remove(&(id, node.key));
             self.nvme_charged = self.nvme_charged.saturating_sub(node.location.nvme_bytes);
-            self.handoff_leased.remove(&(id, node.key));
+            self.untrack_handoff_lease(id, node.key);
             self.ephemeral_records.remove(&(id, node.key));
             if let Some(disk) = &node.location.disk {
                 disk.retire();
@@ -2196,37 +2203,57 @@ impl Store {
         self.charge_total().saturating_mul(5) >= self.config.nvme.saturating_mul(4)
     }
 
+    fn track_handoff_lease(
+        &mut self,
+        id: NamespaceId,
+        key: Key,
+        bytes: u64,
+        deadline: Instant,
+    ) {
+        if let Some(prev) = self.handoff_leased.insert((id, key), bytes) {
+            self.handoff_leased_bytes = self.handoff_leased_bytes.saturating_sub(prev);
+        }
+        self.handoff_leased_bytes = self.handoff_leased_bytes.saturating_add(bytes);
+        self.next_handoff_lease_deadline = Some(
+            self.next_handoff_lease_deadline
+                .map_or(deadline, |existing| existing.min(deadline)),
+        );
+    }
+
+    fn untrack_handoff_lease(&mut self, id: NamespaceId, key: Key) -> bool {
+        if let Some(prev) = self.handoff_leased.remove(&(id, key)) {
+            self.handoff_leased_bytes = self.handoff_leased_bytes.saturating_sub(prev);
+            if self.handoff_leased.is_empty() {
+                self.next_handoff_lease_deadline = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn leased_arena_stats(&self, now: Instant) -> (u64, u64) {
+        if self.handoff_leased.is_empty() {
+            return (0, 0);
+        }
+        if self
+            .next_handoff_lease_deadline
+            .is_some_and(|next| now < next)
+        {
+            return (self.handoff_leased.len() as u64, self.handoff_leased_bytes);
+        }
         let mut count = 0u64;
         let mut bytes = 0u64;
-        for &(id, key) in &self.handoff_leased {
+        for (&(id, key), &charged) in &self.handoff_leased {
             let Some(node) = self.namespaces.get(&id).and_then(|ns| ns.tree.node(&key)) else {
                 continue;
             };
             if node.location.memory.is_some() && node.location.handoff_leased(now) {
                 count += 1;
-                bytes = bytes.saturating_add(node.location.bytes);
+                bytes = bytes.saturating_add(charged);
             }
         }
         (count, bytes)
-    }
-
-    fn inflight_handoff_lease_bytes(&self) -> u64 {
-        let mut bytes = 0u64;
-        for session in self.sessions.values() {
-            for open in session.ops.values() {
-                if let Operation::Put(put) = &open.operation
-                    && !put.finished
-                    && !put.terminal
-                    && put.handoff_lease_ms > 0
-                    && let Some(memory) = &put.memory
-                {
-                    let lease_bytes = (memory.capacity() as u64).max(put.header.length(put.row));
-                    bytes = bytes.saturating_add(lease_bytes);
-                }
-            }
-        }
-        bytes
     }
 
     fn can_grant_handoff_lease(&self, now: Instant, add_bytes: u64) -> bool {
@@ -2235,12 +2262,11 @@ impl Store {
             return false;
         }
         let (_, leased_bytes) = self.leased_arena_stats(now);
-        let inflight_bytes = self.inflight_handoff_lease_bytes();
         // Reserve 20% of the DRAM arena for ordinary best-effort cache churn and
         // unleased puts while allowing active handoff leases up to 80%.
         let limit = cap.saturating_mul(8) / 10;
         leased_bytes
-            .saturating_add(inflight_bytes)
+            .saturating_add(self.inflight_handoff_lease_bytes)
             .saturating_add(add_bytes)
             <= limit
     }
@@ -2275,19 +2301,24 @@ impl Store {
             return false;
         }
         let deadline = now + Duration::from_millis(u64::from(lease_ms));
-        if let Some(node) = self
+        let tracked = if let Some(node) = self
             .namespaces
             .get_mut(&id)
             .and_then(|ns| ns.tree.node_mut(&key))
         {
-            node.location.handoff_lease_until = Some(
-                node.location
-                    .handoff_lease_until
-                    .map_or(deadline, |existing| existing.max(deadline)),
-            );
+            let final_deadline = node
+                .location
+                .handoff_lease_until
+                .map_or(deadline, |existing| existing.max(deadline));
+            node.location.handoff_lease_until = Some(final_deadline);
             node.location.handoff_lease_count =
                 node.location.handoff_lease_count.saturating_add(1);
-            self.handoff_leased.insert((id, key));
+            Some((node.location.bytes, final_deadline))
+        } else {
+            None
+        };
+        if let Some((bytes, final_deadline)) = tracked {
+            self.track_handoff_lease(id, key, bytes, final_deadline);
             true
         } else {
             false
@@ -2300,7 +2331,7 @@ impl Store {
             .get_mut(&id)
             .and_then(|ns| ns.tree.node_mut(&key))
         else {
-            return self.handoff_leased.remove(&(id, key));
+            return self.untrack_handoff_lease(id, key);
         };
         if node.location.handoff_lease_count > 1 {
             node.location.handoff_lease_count -= 1;
@@ -2308,37 +2339,43 @@ impl Store {
         }
         node.location.handoff_lease_count = 0;
         let had = node.location.handoff_lease_until.take().is_some();
-        let removed = self.handoff_leased.remove(&(id, key));
+        let removed = self.untrack_handoff_lease(id, key);
         removed || had
     }
 
     fn expire_handoff_leases(&mut self, now: Instant) -> bool {
-        if self.handoff_leased.is_empty() {
+        if self.handoff_leased.is_empty()
+            || self
+                .next_handoff_lease_deadline
+                .is_some_and(|next| now < next)
+        {
             return false;
         }
-        let expired: Vec<(NamespaceId, Key)> = self
-            .handoff_leased
-            .iter()
-            .copied()
-            .filter(|&(id, key)| {
-                self.namespaces
-                    .get(&id)
-                    .and_then(|ns| ns.tree.node(&key))
-                    .is_none_or(|node| {
-                        node.location.memory.is_none()
-                            || node
-                                .location
-                                .handoff_lease_until
-                                .is_none_or(|until| now >= until)
-                    })
-            })
-            .collect();
+        let mut expired = Vec::new();
+        let mut next_deadline: Option<Instant> = None;
+        for &(id, key) in self.handoff_leased.keys() {
+            match self
+                .namespaces
+                .get(&id)
+                .and_then(|ns| ns.tree.node(&key))
+                .filter(|node| node.location.memory.is_some())
+                .and_then(|node| node.location.handoff_lease_until)
+            {
+                Some(until) if now < until => {
+                    next_deadline = Some(next_deadline.map_or(until, |d| d.min(until)));
+                }
+                _ => {
+                    expired.push((id, key));
+                }
+            }
+        }
+        self.next_handoff_lease_deadline = next_deadline;
         if expired.is_empty() {
             return false;
         }
         let mut changed = false;
         for (id, key) in expired {
-            self.handoff_leased.remove(&(id, key));
+            self.untrack_handoff_lease(id, key);
             let Some((had_expired, is_live_ephemeral)) = self
                 .namespaces
                 .get_mut(&id)
@@ -3222,9 +3259,11 @@ impl Store {
                             row = request.row;
                             let lease_bytes =
                                 (record_mem.capacity() as u64).max(root_header.length(row));
-                            if lease_ms > 0
-                                && !self.can_grant_handoff_lease(Instant::now(), lease_bytes)
-                            {
+                            let now = Instant::now();
+                            if lease_ms > 0 {
+                                self.expire_handoff_leases(now);
+                            }
+                            if lease_ms > 0 && !self.can_grant_handoff_lease(now, lease_bytes) {
                                 drop(record_mem);
                                 self.metrics.retry_budget += 1;
                                 self.reject_put(&pending.events, proto::Reason::Budget as u8);
@@ -3353,6 +3392,16 @@ impl Store {
         self.reserved_peak = self
             .reserved_peak
             .max(self.charge_total().saturating_add(held_now));
+        let handoff_lease_bytes = if lease_ms > 0 {
+            memory
+                .as_ref()
+                .map_or(0, |mem| (mem.capacity() as u64).max(header.length(row)))
+        } else {
+            0
+        };
+        self.inflight_handoff_lease_bytes = self
+            .inflight_handoff_lease_bytes
+            .saturating_add(handoff_lease_bytes);
         let first =
             parent.map_or(0, |parent| parent.consumed_tokens / descriptor.page_tokens) as u32;
         let pages = vec![None; header.tail_pages as usize];
@@ -3390,6 +3439,7 @@ impl Store {
             hold_unit: requirement.unit as usize,
             hold_slots: [None, None],
             handoff_lease_ms: lease_ms,
+            handoff_lease_bytes,
             ephemeral: request.ephemeral,
             events: pending.events,
             outbox: VecDeque::new(),
@@ -3662,7 +3712,7 @@ impl Store {
     }
 
     fn release_arena(&mut self, id: NamespaceId, key: Key) {
-        self.handoff_leased.remove(&(id, key));
+        self.untrack_handoff_lease(id, key);
         let namespace = self.namespaces.get_mut(&id).unwrap();
         namespace.resident.remove(&key);
         let node = &mut namespace.tree[&key];
@@ -4119,15 +4169,22 @@ impl Store {
         error: io::Error,
     ) {
         self.metrics.puts_error += 1;
-        if let Some((put, _)) = put_mut(&mut self.sessions, connection, transfer) {
-            put.terminal = true;
-            // Ownership is ending; never submit unsent chunks afterwards.
-            put.blocked.clear();
-            put.outbox.push_back(Ok(PutAnswer::Refused(Refused::new(
-                reason,
-                error.to_string(),
-            ))));
-        }
+        let released_lease_bytes =
+            if let Some((put, _)) = put_mut(&mut self.sessions, connection, transfer) {
+                put.terminal = true;
+                // Ownership is ending; never submit unsent chunks afterwards.
+                put.blocked.clear();
+                put.outbox.push_back(Ok(PutAnswer::Refused(Refused::new(
+                    reason,
+                    error.to_string(),
+                ))));
+                std::mem::take(&mut put.handoff_lease_bytes)
+            } else {
+                0
+            };
+        self.inflight_handoff_lease_bytes = self
+            .inflight_handoff_lease_bytes
+            .saturating_sub(released_lease_bytes);
     }
 
     fn send_get_meta(&mut self, connection: u64, transfer: u64) -> bool {
@@ -4370,7 +4427,7 @@ impl Store {
 
     fn fail_get(&mut self, connection: u64, transfer: u64, reason: u8, error: io::Error) {
         self.metrics.gets_error += 1;
-        self.release_handoff_get_claim(connection, transfer);
+        self.settle_handoff_get(connection, transfer);
         if let Some((get, _)) = get_mut(&mut self.sessions, connection, transfer) {
             get.terminal = true;
             get.cancelled = true;
@@ -4816,6 +4873,7 @@ impl Store {
             let key = header.key;
             let already_terminal = put.terminal;
             let handoff_lease_ms = put.handoff_lease_ms;
+            let inflight_lease_bytes = std::mem::take(&mut put.handoff_lease_bytes);
             let ephemeral = put.ephemeral;
             put.terminal = true;
             (
@@ -4829,6 +4887,7 @@ impl Store {
                 already_terminal,
                 record_bytes,
                 handoff_lease_ms,
+                inflight_lease_bytes,
                 ephemeral,
             )
         };
@@ -4843,8 +4902,12 @@ impl Store {
             already_terminal,
             record_bytes,
             handoff_lease_ms,
+            inflight_lease_bytes,
             ephemeral,
         ) = prepared;
+        self.inflight_handoff_lease_bytes = self
+            .inflight_handoff_lease_bytes
+            .saturating_sub(inflight_lease_bytes);
         let replace = matches!(target, PublishTarget::Replace);
         if disk.is_some() {
             let action = self
@@ -4856,7 +4919,7 @@ impl Store {
             action.1 += record_bytes;
         }
         let now = Instant::now();
-        let mut has_dram_lease = handoff_lease_ms > 0 && memory.is_some();
+        let has_dram_lease = handoff_lease_ms > 0 && memory.is_some();
         let location = Location {
             header: header.clone(),
             memory,
@@ -4878,6 +4941,7 @@ impl Store {
             handoff_claiming: 0,
         };
         let mut rescan = false;
+        let mut final_lease_until = location.handoff_lease_until;
         let inserted = {
             let namespace = self.namespaces.get_mut(&id).unwrap();
             let inserted = if replace {
@@ -4906,7 +4970,7 @@ impl Store {
                     new_location.handoff_lease_count = new_location
                         .handoff_lease_count
                         .saturating_add(node.location.handoff_lease_count);
-                    has_dram_lease = true;
+                    final_lease_until = new_location.handoff_lease_until;
                 }
                 new_location.nvme_bytes = new_location.desired_nvme_bytes(row);
                 let old = std::mem::replace(&mut node.location, new_location);
@@ -4991,10 +5055,10 @@ impl Store {
             self.touch_ancestors(id, key);
         }
         self.note_reserved();
-        if has_dram_lease {
-            self.handoff_leased.insert((id, key));
+        if let Some(deadline) = final_lease_until {
+            self.track_handoff_lease(id, key, bytes, deadline);
         } else if replace {
-            self.handoff_leased.remove(&(id, key));
+            self.untrack_handoff_lease(id, key);
         }
         if ephemeral {
             self.ephemeral_records.insert((id, key));
@@ -5577,20 +5641,7 @@ impl Store {
         }
     }
 
-    fn release_handoff_get_claim(&mut self, connection: u64, transfer: u64) {
-        if let Some((namespace, endpoint, _)) = self.handoff_gets.remove(&(connection, transfer)) {
-            if let Some(node) = self
-                .namespaces
-                .get_mut(&namespace)
-                .and_then(|ns| ns.tree.node_mut(&endpoint))
-            {
-                node.location.handoff_claiming = node.location.handoff_claiming.saturating_sub(1);
-            }
-            self.prune_invalidated();
-        }
-    }
-
-    fn complete_get(&mut self, connection: u64, transfer: u64) {
+    fn settle_handoff_get(&mut self, connection: u64, transfer: u64) {
         if let Some((namespace, endpoint, consume_ephemeral)) =
             self.handoff_gets.remove(&(connection, transfer))
         {
@@ -5628,6 +5679,10 @@ impl Store {
                 self.wake_writeback_waiters(false);
             }
         }
+    }
+
+    fn complete_get(&mut self, connection: u64, transfer: u64) {
+        self.settle_handoff_get(connection, transfer);
         self.cancel(connection, transfer);
     }
 
@@ -5645,7 +5700,7 @@ impl Store {
     // ----------------------------------------------------------- Cancel, close
 
     fn cancel(&mut self, connection: u64, transfer: u64) {
-        self.release_handoff_get_claim(connection, transfer);
+        self.settle_handoff_get(connection, transfer);
         // A Begin that has not reached dispatch yet must be withdrawn too.
         let mut removed_pending = false;
         let mut removed_writeback_waiter = false;
@@ -5701,6 +5756,7 @@ impl Store {
         else {
             return;
         };
+        let mut released_inflight_lease = 0u64;
         match &mut open.operation {
             Operation::Put(put) => {
                 if put.committed {
@@ -5713,6 +5769,7 @@ impl Store {
                 put.terminal = true;
                 put.blocked.clear();
                 put.outbox.clear();
+                released_inflight_lease = std::mem::take(&mut put.handoff_lease_bytes);
             }
             Operation::Get(get) => {
                 if !get.terminal {
@@ -5723,6 +5780,9 @@ impl Store {
                 get.outbox.clear();
             }
         }
+        self.inflight_handoff_lease_bytes = self
+            .inflight_handoff_lease_bytes
+            .saturating_sub(released_inflight_lease);
     }
 
     fn connection_closed(&mut self, connection: u64) {
@@ -5757,7 +5817,7 @@ impl Store {
             .filter_map(|&(conn, transfer)| (conn == connection).then_some(transfer))
             .collect();
         for transfer in leftover_handoff_gets {
-            self.release_handoff_get_claim(connection, transfer);
+            self.settle_handoff_get(connection, transfer);
         }
         let Some(session) = self.sessions.get_mut(&connection) else {
             return;
@@ -5830,8 +5890,13 @@ impl Store {
         }
         let removed_any = !remove.is_empty();
         for (connection, transfer) in remove {
-            if let Some(session) = self.sessions.get_mut(&connection) {
-                session.ops.remove(&transfer);
+            if let Some(session) = self.sessions.get_mut(&connection)
+                && let Some(open) = session.ops.remove(&transfer)
+                && let Operation::Put(put) = open.operation
+            {
+                self.inflight_handoff_lease_bytes = self
+                    .inflight_handoff_lease_bytes
+                    .saturating_sub(put.handoff_lease_bytes);
             }
         }
         let mut drained_namespaces = Vec::new();
@@ -6155,9 +6220,13 @@ impl Store {
                 std::mem::take(&mut put.pins),
                 put.header.key,
                 put.reservation,
+                std::mem::take(&mut put.handoff_lease_bytes),
             )
         };
-        let (id, pins, key, reservation) = released;
+        let (id, pins, key, reservation, released_lease_bytes) = released;
+        self.inflight_handoff_lease_bytes = self
+            .inflight_handoff_lease_bytes
+            .saturating_sub(released_lease_bytes);
         let namespace = self.namespaces.get_mut(&id).unwrap();
         for pin in &pins {
             let _ = namespace.tree.unpin(pin);

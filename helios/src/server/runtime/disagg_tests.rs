@@ -229,19 +229,22 @@ impl RuntimeExecutor for DisaggExecutor {
             GraphKind::Snapshot => {
                 let slots = read_i32("row_slot_ids");
                 let gens = read_i64("row_generations");
-                let slot = slots[0] as usize;
-                let (_, consumed, generated, budget) = self.slots[slot];
-                records[slot] = CompletionRecord {
-                    generation: gens[0],
-                    submission_sequence: fence.0 as i64,
-                    consumed_tokens: consumed,
-                    generated_tokens: generated,
-                    token_id: -1,
-                    status: if budget > 0 && generated < budget { 1 } else { 2 },
-                    error_code: 0,
-                    reserved: 0,
-                    vector: None,
-                };
+                let live = read_i32("live_rows").first().copied().unwrap_or(1) as usize;
+                for row in 0..live.min(slots.len()) {
+                    let slot = slots[row] as usize;
+                    let (_, consumed, generated, budget) = self.slots[slot];
+                    records[slot] = CompletionRecord {
+                        generation: gens[row],
+                        submission_sequence: fence.0 as i64,
+                        consumed_tokens: consumed,
+                        generated_tokens: generated,
+                        token_id: -1,
+                        status: if budget > 0 && generated < budget { 1 } else { 2 },
+                        error_code: 0,
+                        reserved: 0,
+                        vector: None,
+                    };
+                }
             }
             _ => {}
         }
@@ -1440,4 +1443,424 @@ async fn disagg_fault_injection_fallback_strict_and_multi_prefill_retry() {
     decode_fallback.stop().await;
     decode_strict.stop().await;
     prefill2.stop().await;
+}
+
+fn make_raw_prompt(
+    tokens: Vec<u32>,
+    max_new_tokens: u32,
+    prefix_handoff: Option<PrefixHandoff>,
+) -> Prompt {
+    let positions = (0..tokens.len() as i64).map(|p| [p, p, p]).collect();
+    Prompt {
+        tokens,
+        message_boundaries: Vec::new(),
+        data: crate::model::PromptData {
+            positions,
+            ..Default::default()
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning: Vec::new(),
+        sampling: crate::model::SamplingParameters::default(),
+        core_parameters: crate::model::CoreParameters::new(),
+        max_new_tokens,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: false,
+        cache_salt: None,
+        cache_write_policy: PrefixCacheWritePolicy::default(),
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: false,
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff,
+        prederived_cache_salt: None,
+    }
+}
+
+fn selene_metric_value(metrics: &str, name: &str) -> u64 {
+    metrics
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix(name)?;
+            rest.strip_prefix(' ')?.trim().parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+}
+
+async fn drain_generation(mut generation: Generation) {
+    while let Some(event) = generation.events.recv().await {
+        match event {
+            GenerationEvent::Finished { .. } => return,
+            GenerationEvent::Error(err) | GenerationEvent::AdmissionRejected(err) => {
+                panic!("generation failed: {err}")
+            }
+            _ => {}
+        }
+    }
+    panic!("generation stream closed before Finished");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disagg_prefill_only_anchor_uses_unleased_put() {
+    let mut manager = selene_manager::testing::Manager::new();
+    let metrics_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = metrics_probe.local_addr().unwrap();
+    drop(metrics_probe);
+    manager.config.metrics = Some(metrics_addr);
+    manager.run();
+    let shared_offload = [0x55u8; 32];
+
+    let prefill = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 1,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        &[],
+        HandoffPolicy::Fallback,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let decode = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 2,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        std::slice::from_ref(&prefill.url),
+        HandoffPolicy::Strict,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let channel = Endpoint::from_shared(decode.url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut grpc = ContinuationServiceClient::new(channel);
+    let created = grpc
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![ConversationMessage {
+                role: Role::User as i32,
+                parts: vec![MessagePart {
+                    part: Some(message_part::Part::Text(
+                        "unleased prefill-only continuation anchor ".repeat(4),
+                    )),
+                }],
+                ..Default::default()
+            }],
+            prefill: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(created.consumed_tokens > 0);
+    assert_eq!(decode.counters.prefill(), 0);
+    assert_eq!(decode.counters.restore(), 0);
+
+    let (_, selene_metrics) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+    assert!(
+        selene_metric_value(&selene_metrics, "selene_puts_total{outcome=\"ok\"}") >= 1,
+        "{selene_metrics}"
+    );
+    assert_eq!(
+        selene_metric_value(&selene_metrics, "selene_handoff_leases_active"),
+        0,
+        "prefill-only anchor must not hold a handoff lease:\n{selene_metrics}"
+    );
+    assert_eq!(
+        selene_metric_value(&selene_metrics, "selene_handoff_leases_bytes"),
+        0,
+        "{selene_metrics}"
+    );
+
+    decode.stop().await;
+    prefill.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disagg_concurrent_handoff_waiters_increment_selene_lease_refcount() {
+    let mut manager = selene_manager::testing::Manager::new();
+    let metrics_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = metrics_probe.local_addr().unwrap();
+    drop(metrics_probe);
+    manager.config.metrics = Some(metrics_addr);
+    manager.run();
+    let shared_offload = [0x66u8; 32];
+
+    let prefill = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 1,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        &[],
+        HandoffPolicy::Fallback,
+        None,
+    )
+    .await
+    .unwrap();
+    let decode1 = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 2,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        &[],
+        HandoffPolicy::Strict,
+        None,
+    )
+    .await
+    .unwrap();
+    let decode2 = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 3,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        &[],
+        HandoffPolicy::Strict,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let tokens: Vec<u32> = (0..140).map(|i| 10 + (i % 40)).collect();
+    let w1 = prefill
+        .model
+        .prefill_handoff(
+            make_raw_prompt(tokens.clone(), 0, None),
+            HandoffPut {
+                lease_ms: 15_000,
+                ephemeral: false,
+            },
+        )
+        .unwrap();
+    let w2 = prefill
+        .model
+        .prefill_handoff(
+            make_raw_prompt(tokens.clone(), 0, None),
+            HandoffPut {
+                lease_ms: 15_000,
+                ephemeral: false,
+            },
+        )
+        .unwrap();
+    let (r1, r2) = tokio::join!(w1.wait(), w2.wait());
+    let stored1 = r1.unwrap();
+    let stored2 = r2.unwrap();
+    assert_eq!(stored1.key, stored2.key);
+    assert_eq!(stored1.scope_id, stored2.scope_id);
+
+    let (_, m0) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(selene_metric_value(&m0, "selene_handoff_leases_active"), 1, "{m0}");
+
+    let handoff = PrefixHandoff {
+        key: stored1.key,
+        scope_id: stored1.scope_id,
+        ephemeral: false,
+        ephemeral_salt: None,
+        strict: true,
+    };
+
+    // First consumer claims: lease refcount drops 2 -> 1 so the lease stays active.
+    let gen1 = decode1
+        .model
+        .generate(make_raw_prompt(tokens.clone(), 2, Some(handoff.clone())))
+        .unwrap();
+    drain_generation(gen1).await;
+    assert_eq!(decode1.counters.prefill(), 0);
+    assert!(decode1.counters.restore() >= 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, m1) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(
+        selene_metric_value(&m1, "selene_handoff_leases_active"),
+        1,
+        "first claim must leave lease active for second concurrent consumer:\n{m1}"
+    );
+
+    // Second consumer claims: final refcount drops 1 -> 0.
+    let gen2 = decode2
+        .model
+        .generate(make_raw_prompt(tokens, 2, Some(handoff)))
+        .unwrap();
+    drain_generation(gen2).await;
+    assert_eq!(decode2.counters.prefill(), 0);
+    assert!(decode2.counters.restore() >= 1);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, m2) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+        if selene_metric_value(&m2, "selene_handoff_leases_active") == 0
+            && selene_metric_value(&m2, "selene_handoff_leases_bytes") == 0
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lease did not release after second claim:\n{m2}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    decode2.stop().await;
+    decode1.stop().await;
+    prefill.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disagg_handoff_budget_cap_defers_and_retries_until_decode_claims() {
+    // 128 KiB DRAM arena -> 80% handoff lease cap is 102_400 bytes.
+    // Each 520-token prompt (8 pages + 1 row = 36 KiB payload) allocates a 64 KiB buddy block,
+    // so the 1st leased handoff fits (64 KiB <= 102.4 KiB) while the 2nd hits Reason::Budget
+    // (128 KiB > 102.4 KiB), defers via HandoffDeferred, and succeeds once Decode claims #1.
+    let mut manager = selene_manager::testing::Manager::new();
+    let metrics_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = metrics_probe.local_addr().unwrap();
+    drop(metrics_probe);
+    manager.config.memory = 128 * 1024;
+    manager.config.metrics = Some(metrics_addr);
+    manager.run();
+    let shared_offload = [0x77u8; 32];
+
+    let prefill = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 1,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        &[],
+        HandoffPolicy::Fallback,
+        None,
+    )
+    .await
+    .unwrap();
+    let decode = spawn_disagg_node(
+        NodeOptions {
+            socket: Some(manager.config.socket.clone()),
+            gpu_byte: 2,
+            offload_identity: shared_offload,
+            compression: crate::offload::KvCompression::Off,
+            api_key: None,
+        },
+        &[],
+        HandoffPolicy::Strict,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let tokens_a: Vec<u32> = (0..520).map(|i| 10 + (i % 30)).collect();
+    let tokens_b: Vec<u32> = (0..520).map(|i| 50 + (i % 30)).collect();
+
+    let stored_a = prefill
+        .model
+        .prefill_handoff(
+            make_raw_prompt(tokens_a.clone(), 0, None),
+            HandoffPut {
+                lease_ms: 15_000,
+                ephemeral: false,
+            },
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    let (_, m1) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(selene_metric_value(&m1, "selene_handoff_leases_active"), 1, "{m1}");
+    assert!(
+        selene_metric_value(&m1, "selene_handoff_leases_bytes") >= 65_536,
+        "{m1}"
+    );
+
+    // Second leased handoff overflows the 80% cap and must defer/retry rather than failing.
+    let prefill_model = Arc::clone(&prefill.model);
+    let task_b = tokio::spawn(async move {
+        prefill_model
+            .prefill_handoff(
+                make_raw_prompt(tokens_b, 0, None),
+                HandoffPut {
+                    lease_ms: 15_000,
+                    ephemeral: false,
+                },
+            )
+            .unwrap()
+            .wait()
+            .await
+    });
+
+    let budget_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, m_budget) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+        if selene_metric_value(&m_budget, "selene_puts_total{outcome=\"budget\"}") >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < budget_deadline,
+            "expected Selene Budget refusal under 80% lease cap:\n{m_budget}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !task_b.is_finished(),
+        "overflowing handoff put must stay deferred/retrying rather than failing on Budget"
+    );
+
+    // Decode claims prompt A, releasing its lease so prompt B's retry succeeds.
+    let gen_a = decode
+        .model
+        .generate(make_raw_prompt(
+            tokens_a,
+            2,
+            Some(PrefixHandoff {
+                key: stored_a.key,
+                scope_id: stored_a.scope_id,
+                ephemeral: false,
+                ephemeral_salt: None,
+                strict: true,
+            }),
+        ))
+        .unwrap();
+    drain_generation(gen_a).await;
+    assert_eq!(decode.counters.prefill(), 0);
+    assert!(decode.counters.restore() >= 1);
+
+    let stored_b = tokio::time::timeout(Duration::from_secs(5), task_b)
+        .await
+        .expect("retrying handoff put timed out after lease freed")
+        .expect("task_b panicked")
+        .expect("retrying handoff put failed after lease freed");
+    assert_eq!(stored_b.key.consumed_tokens, 520);
+
+    let (_, m2) = http_request(metrics_addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(selene_metric_value(&m2, "selene_handoff_leases_active"), 1, "{m2}");
+    let budget_refusals = selene_metric_value(&m2, "selene_puts_total{outcome=\"budget\"}");
+    assert!(
+        (1..=25).contains(&budget_refusals),
+        "expected bounded backoff retries under 80% lease cap, got {budget_refusals}:\n{m2}"
+    );
+
+    decode.stop().await;
+    prefill.stop().await;
 }

@@ -554,7 +554,7 @@ async fn ephemeral_put_cannot_replace_live_non_ephemeral_interior_node() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn aborted_claim_before_copied_does_not_consume_ephemeral_record() {
+async fn aborted_claim_releases_lease_and_consumes_ephemeral_record() {
     let mut host = Host::dram_only(4 << 20);
     host.run();
     let mut pool = Pool::connect(&host.config.socket).await;
@@ -563,7 +563,7 @@ async fn aborted_claim_before_copied_does_not_consume_ephemeral_record() {
     let mut reader2 = open(&mut pool, "decode-2").await;
 
     let eph = key(64); // 1 page + row (fits in <= 2 windows)
-    let payload = match put::put(
+    match put::put(
         &mut writer,
         &descriptor(),
         1,
@@ -579,11 +579,12 @@ async fn aborted_claim_before_copied_does_not_consume_ephemeral_record() {
     )
     .await
     {
-        Outcome::Stored { payload, .. } => payload,
+        Outcome::Stored { .. } => {}
         other => panic!("ephemeral put failed: {other:?}"),
-    };
+    }
+    host.wait(|h| h.gauge("ephemeral_records") == 1 && h.gauge("handoff_leases_active") == 1);
 
-    // Reader 1 claims and receives ClaimGranted, then reports CopyError before COPIED.
+    // Reader 1 claims and receives ClaimGranted, then aborts before COPIED.
     reader1
         .claim(v2::Claim {
             claim_id: 1,
@@ -608,13 +609,35 @@ async fn aborted_claim_before_copied_does_not_consume_ephemeral_record() {
     assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
     reader1.fence(1, v2::FenceOutcome::Drained).await;
 
-    // Ephemeral record must NOT have been consumed or destroyed by the failed claim.
-    assert_eq!(host.gauge("ephemeral_consumed_total"), 0);
-    assert_eq!(host.gauge("ephemeral_records"), 1);
+    // Abnormal claim termination must immediately release the handoff lease and
+    // consume/delete the no-store ephemeral record so it neither leaks lease
+    // capacity nor stays re-claimable in /dev/shm until TTL expiry.
+    host.wait(|h| {
+        h.gauge("ephemeral_consumed_total") == 1
+            && h.gauge("ephemeral_records") == 0
+            && h.gauge("handoff_leases_active") == 0
+            && h.gauge("handoff_leases_bytes") == 0
+            && h.gauge("memory_allocated_bytes") == 0
+    });
 
-    // Reader 2 can still claim and consume it once.
-    let got = claim_manager_record(&mut reader2, 2, eph, true).await;
-    assert_eq!(got, payload);
-    host.wait(|h| h.gauge("ephemeral_records") == 0);
-    assert_eq!(host.gauge("ephemeral_consumed_total"), 1);
+    // Reader 2 cannot re-claim the aborted ephemeral record.
+    reader2
+        .claim(v2::Claim {
+            claim_id: 2,
+            source: Some(v2::SourceRef {
+                instance_id: Vec::new(),
+                session_incarnation: 0,
+            }),
+            tier: v2::Tier::Dram as i32,
+            key: Some(key_to(eph)),
+            begin_tokens: 0,
+            want_row: true,
+            mode: v2::CopyMode::SharedWindows as i32,
+            deadline_ms: 0,
+            consume_ephemeral: true,
+        })
+        .await;
+    let second = reader2.claim_terminal(2).await;
+    assert_eq!(second.state, v2::ClaimState::Failed as i32);
+    assert_eq!(second.reason, v2::ClaimReason::UnknownSource as i32);
 }

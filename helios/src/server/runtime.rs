@@ -3342,7 +3342,7 @@ struct Worker<'a> {
     store_pooled: bool,
     store_in_flight: bool,
     pending_handoff_puts: VecDeque<PendingHandoffPut>,
-    active_handoff_puts: HashMap<crate::cache::CheckpointId, Vec<PendingHandoffPut>>,
+    active_handoff_puts: HashMap<crate::cache::CheckpointId, PendingHandoffPut>,
     /// Reference-counted ephemeral salts (`Cache-Control: no-store` handoffs) so
     /// transient GPU checkpoints are evicted immediately when the last choice
     /// sharing a salt finishes or cancels.
@@ -7600,13 +7600,13 @@ impl<'a> Worker<'a> {
                 StoreEvent::HandoffStored {
                     checkpoint, result, ..
                 } => {
-                    let handoff_waiters = self.active_handoff_puts.remove(&checkpoint);
-                    let all_ephemeral = handoff_waiters
+                    let handoff_waiter = self.active_handoff_puts.remove(&checkpoint);
+                    let is_ephemeral = handoff_waiter
                         .as_ref()
-                        .is_some_and(|w| !w.is_empty() && w.iter().all(|e| e.options.ephemeral));
+                        .is_some_and(|w| w.options.ephemeral);
                     match &result {
                         Ok(bytes) => {
-                            if !all_ephemeral {
+                            if !is_ephemeral {
                                 self.scheduler.mark_checkpoint_host_resident(
                                     checkpoint,
                                     Some(estimate_restore_ns(*bytes)),
@@ -7626,75 +7626,71 @@ impl<'a> Worker<'a> {
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
-                    if let Some(waiters) = handoff_waiters {
+                    if let Some(waiter) = handoff_waiter {
                         let scope_id = store.pool_scope_id();
-                        if result.is_ok() && waiters.iter().any(|w| !w.options.ephemeral) {
+                        if result.is_ok() && !waiter.options.ephemeral {
                             self.scheduler.mark_offered_publication(checkpoint);
                         }
-                        for waiter in waiters {
-                            self.metrics.handoff_store_wait(waiter.started.elapsed());
-                            match (&result, scope_id) {
-                                (Ok(bytes), Some(scope_id)) => {
-                                    self.metrics.handoff_prefill(true, waiter.options.ephemeral);
-                                    let _ = waiter.reply.send(Ok(HandoffStored {
-                                        key: waiter.key,
-                                        scope_id,
-                                        reused_prompt_tokens: waiter.reused_prompt_tokens,
-                                        stored_bytes: *bytes,
-                                    }));
-                                }
-                                (Ok(_), None) => {
-                                    self.metrics.handoff_prefill(false, waiter.options.ephemeral);
-                                    let _ = waiter.reply.send(Err(Error::admission(
-                                        AdmissionError::Unavailable,
-                                        "shared Selene pool scope_id unavailable",
-                                    )));
-                                }
-                                (Err(error), _) => {
-                                    self.metrics.handoff_prefill(false, waiter.options.ephemeral);
-                                    let _ = waiter.reply.send(Err(Error::admission(
-                                        AdmissionError::Unavailable,
-                                        format!("Selene handoff store failed: {error}"),
-                                    )));
-                                }
+                        self.metrics.handoff_store_wait(waiter.started.elapsed());
+                        match (&result, scope_id) {
+                            (Ok(bytes), Some(scope_id)) => {
+                                self.metrics.handoff_prefill(true, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Ok(HandoffStored {
+                                    key: waiter.key,
+                                    scope_id,
+                                    reused_prompt_tokens: waiter.reused_prompt_tokens,
+                                    stored_bytes: *bytes,
+                                }));
                             }
-                            if waiter.options.ephemeral {
-                                let _ = self.scheduler.evict_prefix_branch(
-                                    &[waiter.history],
-                                    waiter.retained_parent_tokens,
-                                );
+                            (Ok(_), None) => {
+                                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Err(Error::admission(
+                                    AdmissionError::Unavailable,
+                                    "shared Selene pool scope_id unavailable",
+                                )));
                             }
+                            (Err(error), _) => {
+                                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Err(Error::admission(
+                                    AdmissionError::Unavailable,
+                                    format!("Selene handoff store failed: {error}"),
+                                )));
+                            }
+                        }
+                        if waiter.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[waiter.history],
+                                waiter.retained_parent_tokens,
+                            );
                         }
                     }
                 }
                 StoreEvent::HandoffDeferred { checkpoint, reason } => {
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
-                    if let Some(waiters) = self.active_handoff_puts.remove(&checkpoint) {
-                        for mut waiter in waiters {
-                            if !self.draining_for_sleep
-                                && !waiter.cancelled.load(Ordering::Acquire)
-                                && !waiter.reply.is_closed()
-                                && self.scheduler.pin_checkpoint(waiter.checkpoint).is_ok()
-                            {
-                                waiter.schedule_retry(reason, std::time::Instant::now());
-                                self.pending_handoff_puts.push_back(waiter);
+                    if let Some(mut waiter) = self.active_handoff_puts.remove(&checkpoint) {
+                        if !self.draining_for_sleep
+                            && !waiter.cancelled.load(Ordering::Acquire)
+                            && !waiter.reply.is_closed()
+                            && self.scheduler.pin_checkpoint(waiter.checkpoint).is_ok()
+                        {
+                            waiter.schedule_retry(reason, std::time::Instant::now());
+                            self.pending_handoff_puts.push_back(waiter);
+                        } else {
+                            self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                            let msg = if self.draining_for_sleep {
+                                "server is entering sleep before handoff put completed"
                             } else {
-                                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
-                                let msg = if self.draining_for_sleep {
-                                    "server is entering sleep before handoff put completed"
-                                } else {
-                                    "prefill handoff deferred and checkpoint evicted"
-                                };
-                                let _ = waiter
-                                    .reply
-                                    .send(Err(Error::admission(AdmissionError::Unavailable, msg)));
-                                if waiter.options.ephemeral {
-                                    let _ = self.scheduler.evict_prefix_branch(
-                                        &[waiter.history],
-                                        waiter.retained_parent_tokens,
-                                    );
-                                }
+                                "prefill handoff deferred and checkpoint evicted"
+                            };
+                            let _ = waiter
+                                .reply
+                                .send(Err(Error::admission(AdmissionError::Unavailable, msg)));
+                            if waiter.options.ephemeral {
+                                let _ = self.scheduler.evict_prefix_branch(
+                                    &[waiter.history],
+                                    waiter.retained_parent_tokens,
+                                );
                             }
                         }
                     }
@@ -7888,21 +7884,19 @@ impl<'a> Worker<'a> {
                     progress = true;
                     continue;
                 }
-                if let Some(active_waiters) = self.active_handoff_puts.get_mut(&entry.checkpoint) {
-                    if !entry.options.ephemeral
-                        && active_waiters.iter().all(|w| !w.options.ephemeral)
-                    {
-                        // Piggyback onto the identical in-flight non-ephemeral handoff put.
-                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
-                        active_waiters.push(entry);
-                        progress = true;
-                    } else {
-                        remaining.push_back(entry);
-                    }
+                if self.active_handoff_puts.contains_key(&entry.checkpoint) {
+                    // Serialize handoff puts per checkpoint so each consumer issues its own
+                    // `PutBegin` (hitting `Present` with zero D2H copy) and increments
+                    // Selene's handoff lease reference count.
+                    remaining.push_back(entry);
                     continue;
                 }
                 let backoff_due = entry.retry_at.is_some_and(|at| now >= at);
-                if entry.retry_reason.is_some() && !retry && !backoff_due {
+                // `Budget` refusals advance `store_progress` on our own rejected put;
+                // respect exponential backoff rather than spinning against the 80% cap.
+                let retry_on_progress =
+                    retry && entry.retry_reason != Some(flare_selene::StoreReason::Budget);
+                if entry.retry_reason.is_some() && !retry_on_progress && !backoff_due {
                     if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
                         self.scheduler.unpin_checkpoint(entry.checkpoint)?;
                         self.metrics.handoff_prefill(false, entry.options.ephemeral);
@@ -7954,10 +7948,7 @@ impl<'a> Worker<'a> {
                 // `entry` already holds one checkpoint pin from `enqueue_handoff_put`.
                 match store.store_handoff(&publication, entry.options) {
                     Ok(StoreOutcome::Queued) => {
-                        self.active_handoff_puts
-                            .entry(entry.checkpoint)
-                            .or_default()
-                            .push(entry);
+                        self.active_handoff_puts.insert(entry.checkpoint, entry);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
@@ -8571,11 +8562,9 @@ impl<'a> Worker<'a> {
             self.metrics.handoff_prefill(false, entry.options.ephemeral);
             let _ = entry.reply.send(Err(error.clone()));
         }
-        for (_, waiters) in self.active_handoff_puts.drain() {
-            for waiter in waiters {
-                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
-                let _ = waiter.reply.send(Err(error.clone()));
-            }
+        for (_, waiter) in self.active_handoff_puts.drain() {
+            self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+            let _ = waiter.reply.send(Err(error.clone()));
         }
         self.ephemeral_branches.clear();
         if let Some(omni) = self.omni.as_mut() {
