@@ -3058,10 +3058,11 @@ struct Worker<'a> {
     next_fanout_group: u64,
     kv_migration: Option<InFlightKvMigration>,
     /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
-    /// pinned, in use, or excluded, or no unaliased free host page). Pins, completed fences,
-    /// free pages, and published checkpoints change only through worker-loop progress, admin
-    /// commands, or sleep transitions, which clear it; while it stays set, the spin-wait on
-    /// in-flight frames skips rescanning the prefix tree.
+    /// pinned, in use, or excluded, or no unaliased free host page and no strictly colder
+    /// host leaf to evict). Pins, completed fences, free pages, and published checkpoints
+    /// change only through worker-loop progress, admin commands, or sleep transitions, which
+    /// clear it; while it stays set, the spin-wait on in-flight frames skips rescanning the
+    /// prefix tree.
     proactive_demotion_exhausted: bool,
 }
 
@@ -9590,7 +9591,7 @@ mod tests {
             world: 2,
             gpu_uuid: [2; 16],
         };
-        let records = vec![offer0.encode(), offer1.encode()];
+        let records = vec![offer0.encode().unwrap(), offer1.encode().unwrap()];
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let peer_records = records.clone();
         let peer_peers_handle = std::thread::spawn(move || {
