@@ -1511,10 +1511,7 @@ enum AdminCommand {
     },
     Wake(mpsc::SyncSender<Result<WakeReport>>),
     HasReadyPrefix {
-        tokens: Vec<u32>,
-        conditioning: Vec<ConditioningEvent>,
-        core_parameters: crate::model::CoreParameters,
-        cache_salt: Option<String>,
+        key: crate::cache::PrefixKey,
         reply: mpsc::SyncSender<Result<bool>>,
     },
     PoolScopeInfo(mpsc::SyncSender<Result<PoolScopeInfo>>),
@@ -2790,20 +2787,43 @@ impl ModelRuntime {
         self.admin_request(AdminCommand::Wake)
     }
     /// Read-only check whether `prompt` already has its exact full prefix resident
-    /// in this runtime's local GPU cache.
+    /// in this runtime's local GPU cache. Hashes `PrefixHistory` on the caller
+    /// thread so the synchronous `Worker` loop performs an O(1) key lookup.
     pub fn has_ready_prefix(&self, prompt: &Prompt) -> bool {
-        if !self.healthy() || self.sleep_status().is_sleeping {
+        if !self.healthy() || self.sleep_status().is_sleeping || prompt.tokens.is_empty() {
             return false;
         }
-        let cache_salt = prompt.effective_cache_salt().map(|s| s.into_owned());
-        self.admin_request(|reply| AdminCommand::HasReadyPrefix {
-            tokens: prompt.tokens.clone(),
-            conditioning: prompt.conditioning.clone(),
-            core_parameters: prompt.core_parameters.clone(),
-            cache_salt,
-            reply,
-        })
-        .unwrap_or(false)
+        let parameters = &self.config.contract.core_parameters;
+        if prompt.core_parameters.len() != parameters.len()
+            || parameters
+                .iter()
+                .any(|parameter| !prompt.core_parameters.contains_key(parameter.name.as_str()))
+        {
+            return false;
+        }
+        let cache_salt = prompt.effective_cache_salt();
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                prompt.core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+            self.config.identity,
+            parameter_values,
+            cache_salt.as_deref(),
+        );
+        if history
+            .append(&prompt.tokens, &prompt.conditioning)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(key) = history.key_at(prompt.tokens.len() as u64) else {
+            return false;
+        };
+        self.admin_request(|reply| AdminCommand::HasReadyPrefix { key, reply })
+            .unwrap_or(false)
     }
     /// Returns the runtime's model identity, offload identity, and shared Selene
     /// pool scope status.
@@ -3885,22 +3905,11 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
-            AdminCommand::HasReadyPrefix {
-                tokens,
-                conditioning,
-                core_parameters,
-                cache_salt,
-                reply,
-            } => {
+            AdminCommand::HasReadyPrefix { key, reply } => {
                 let ready = if self.sleeping_level().is_some() {
                     false
                 } else {
-                    self.scheduler.has_ready_full_prefix(
-                        &tokens,
-                        &conditioning,
-                        &core_parameters,
-                        cache_salt.as_deref(),
-                    )
+                    self.scheduler.has_ready_prefix_key(&key)
                 };
                 let _ = reply.send(Ok(ready));
                 Ok(())
@@ -4157,6 +4166,8 @@ impl<'a> Worker<'a> {
                 if !progress
                     && stats.outbound_in_flight == 0
                     && !self.scheduler.has_pending_publications()
+                    && self.pending_handoff_puts.is_empty()
+                    && self.active_handoff_puts.is_empty()
                     && !stats.disk_write_backoff
                 {
                     break;
@@ -4402,7 +4413,6 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
-            || !self.pending_handoff_puts.is_empty()
             || !self.active_handoff_puts.is_empty()
             || self.preparing_image.is_some()
             || self.scheduler.stats().inbound_waiting > 0
@@ -4413,6 +4423,18 @@ impl<'a> Worker<'a> {
             return std::time::Duration::from_micros(50);
         }
         let now = std::time::Instant::now();
+        if !self.pending_handoff_puts.is_empty() {
+            let next_retry = self
+                .pending_handoff_puts
+                .iter()
+                .map(|w| w.retry_at.unwrap_or(now))
+                .min()
+                .unwrap_or(now);
+            return next_retry.saturating_duration_since(now).clamp(
+                std::time::Duration::from_micros(50),
+                std::time::Duration::from_millis(1),
+            );
+        }
         if self
             .pending
             .iter()
@@ -7132,7 +7154,8 @@ impl<'a> Worker<'a> {
             ) {
                 Ok(grammar) => reclaimed_grammar = Some(grammar),
                 Err(error) => {
-                    let active = self.clear_active_slot(slot).unwrap();
+                    let mut active = self.clear_active_slot(slot).unwrap();
+                    self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
                     active.incoming.fail(error);
                     return Ok(());
                 }
@@ -7151,6 +7174,11 @@ impl<'a> Worker<'a> {
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
+        // Once a request has already restored its initial prompt from Selene and
+        // is parked for preemption or a one-shot grammar mask, clear the one-shot
+        // handoff descriptor so re-admission does not re-claim a consumed/expired
+        // Selene key (preserving `ephemeral_branch_salt` for final cleanup).
+        incoming.prompt.prefix_handoff = None;
         incoming.one_shot_mask = one_shot_mask;
         incoming.readmitted = true;
         // A request parked before committing any token has not started output
@@ -7201,13 +7229,17 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        cancel_stopped(
+        let released_salts = cancel_stopped(
             stopped,
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
-        )
+        )?;
+        for salt in released_salts {
+            self.release_ephemeral_branch(salt);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -7531,6 +7563,43 @@ impl<'a> Worker<'a> {
                 StoreEvent::Stored {
                     checkpoint, result, ..
                 } => {
+                    match &result {
+                        Ok(bytes) => {
+                            self.scheduler.mark_checkpoint_host_resident(
+                                checkpoint,
+                                Some(estimate_restore_ns(*bytes)),
+                            );
+                        }
+                        Err(error) => {
+                            if !super::dashboard::is_visible() {
+                                eprintln!(
+                                    "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                    checkpoint.value()
+                                );
+                            }
+                        }
+                    }
+                    self.metrics.host_retry_abandoned[5]
+                        .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
+                    self.scheduler.unpin_checkpoint(checkpoint)?;
+                    released = true;
+                }
+                StoreEvent::Deferred { checkpoint, reason } => {
+                    self.scheduler.unpin_checkpoint(checkpoint)?;
+                    released = true;
+                    if let Some((_, existing)) = self
+                        .deferred_stores
+                        .iter_mut()
+                        .find(|(id, _)| *id == checkpoint)
+                    {
+                        *existing = reason;
+                    } else {
+                        self.deferred_stores.push((checkpoint, reason));
+                    }
+                }
+                StoreEvent::HandoffStored {
+                    checkpoint, result, ..
+                } => {
                     let handoff_waiters = self.active_handoff_puts.remove(&checkpoint);
                     let all_ephemeral = handoff_waiters
                         .as_ref()
@@ -7598,12 +7667,13 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
-                StoreEvent::Deferred { checkpoint, reason } => {
+                StoreEvent::HandoffDeferred { checkpoint, reason } => {
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
                     if let Some(waiters) = self.active_handoff_puts.remove(&checkpoint) {
                         for mut waiter in waiters {
-                            if !waiter.cancelled.load(Ordering::Acquire)
+                            if !self.draining_for_sleep
+                                && !waiter.cancelled.load(Ordering::Acquire)
                                 && !waiter.reply.is_closed()
                                 && self.scheduler.pin_checkpoint(waiter.checkpoint).is_ok()
                             {
@@ -7611,10 +7681,14 @@ impl<'a> Worker<'a> {
                                 self.pending_handoff_puts.push_back(waiter);
                             } else {
                                 self.metrics.handoff_prefill(false, waiter.options.ephemeral);
-                                let _ = waiter.reply.send(Err(Error::admission(
-                                    AdmissionError::Unavailable,
-                                    "prefill handoff deferred and checkpoint evicted",
-                                )));
+                                let msg = if self.draining_for_sleep {
+                                    "server is entering sleep before handoff put completed"
+                                } else {
+                                    "prefill handoff deferred and checkpoint evicted"
+                                };
+                                let _ = waiter
+                                    .reply
+                                    .send(Err(Error::admission(AdmissionError::Unavailable, msg)));
                                 if waiter.options.ephemeral {
                                     let _ = self.scheduler.evict_prefix_branch(
                                         &[waiter.history],
@@ -7623,14 +7697,6 @@ impl<'a> Worker<'a> {
                                 }
                             }
                         }
-                    } else if let Some((_, existing)) = self
-                        .deferred_stores
-                        .iter_mut()
-                        .find(|(id, _)| *id == checkpoint)
-                    {
-                        *existing = reason;
-                    } else {
-                        self.deferred_stores.push((checkpoint, reason));
                     }
                 }
                 StoreEvent::Fetched { key, result } => {
@@ -8406,7 +8472,8 @@ impl<'a> Worker<'a> {
             ) {
                 Ok(grammar) => reclaimed_grammar = Some(grammar),
                 Err(error) => {
-                    let active = self.clear_active_slot(slot).unwrap();
+                    let mut active = self.clear_active_slot(slot).unwrap();
+                    self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
                     active.incoming.fail(error);
                     return;
                 }
@@ -8972,8 +9039,6 @@ fn admit_with_host_store(
                         "prefill handoff scope or prefix key does not match Decode runtime",
                     ));
                 }
-                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ScopeMismatch);
-                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
                 let handle = scheduler
                     .admit_planned_with_checkpoint_accounting(
                         spec,
@@ -8982,6 +9047,8 @@ fn admit_with_host_store(
                         accounting.clone(),
                     )?
                     .handle;
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ScopeMismatch);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
                 return Ok(HostAdmission::Admitted(handle, None));
             }
             let Some(hit) = store.direct_manager_hit(
@@ -8997,8 +9064,6 @@ fn admit_with_host_store(
                         "shared Selene pool is unavailable for strict prefill handoff",
                     ));
                 }
-                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
-                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
                 let handle = scheduler
                     .admit_planned_with_checkpoint_accounting(
                         spec,
@@ -9007,6 +9072,8 @@ fn admit_with_host_store(
                         accounting.clone(),
                     )?
                     .handle;
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
                 return Ok(HostAdmission::Admitted(handle, None));
             };
             if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
@@ -9020,8 +9087,6 @@ fn admit_with_host_store(
                         "shared Selene pool cannot fetch strict prefill handoff",
                     ));
                 }
-                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
-                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
                 let handle = scheduler
                     .admit_planned_with_checkpoint_accounting(
                         spec,
@@ -9030,6 +9095,8 @@ fn admit_with_host_store(
                         accounting.clone(),
                     )?
                     .handle;
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
                 return Ok(HostAdmission::Admitted(handle, None));
             }
             let inbound = crate::scheduler::InboundRequest {
@@ -9311,16 +9378,24 @@ fn cancel_stopped(
     active: &mut [Option<Active<'_>>],
     admissions: &mut [Option<crate::model::Admission>],
     preparing_image: &mut Option<RequestHandle>,
-) -> Result<()> {
+) -> Result<Vec<Option<String>>> {
+    let mut released_salts = Vec::new();
     for (index, &handle) in stopped.iter().enumerate() {
         // Several tokens from one completion can encounter the same poisoned grammar.
         if stopped[..index].contains(&handle) {
             continue;
         }
         scheduler.cancel(handle)?;
-        clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
+        if let Some(mut removed) =
+            clear_active_entry(active, admissions, preparing_image, handle.slot as usize)
+        {
+            let salt = removed.incoming.ephemeral_branch_salt.take();
+            if salt.is_some() {
+                released_salts.push(salt);
+            }
+        }
     }
-    Ok(())
+    Ok(released_salts)
 }
 
 fn validate_sampling_admissions(

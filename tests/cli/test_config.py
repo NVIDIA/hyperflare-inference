@@ -611,3 +611,17 @@ def test_debug_serve_forwards_allowed_origins_without_leaking_into_export_option
     assert "allowed_origins" not in export_opts
     debug_opts = _debug_serve_options(with_origins, model, plan)
     assert debug_opts["allowed_origins"] == ["http://localhost:3000", "http://open_webui:3000"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://127.0.0.1:8001",
+        "http://:8001",
+        "http://bad host:8001",
+        "http://[fe80::1%eth0]:8001",
+    ],
+)
+def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
+    with pytest.raises(UsageError):
+        load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')

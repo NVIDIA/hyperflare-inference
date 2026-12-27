@@ -3629,6 +3629,12 @@ impl RequestScheduler {
             .is_some_and(|ticket| ticket.ephemeral)
     }
 
+    /// Read-only O(1) check whether `key` already has a GPU-ready checkpoint in
+    /// the local prefix cache.
+    pub fn has_ready_prefix_key(&self, key: &PrefixKey) -> bool {
+        self.cache.ready_by_prefix(key).is_some()
+    }
+
     /// Read-only check whether the exact full prompt endpoint already has a
     /// GPU-ready checkpoint in the local prefix cache.
     pub fn has_ready_full_prefix(
@@ -4049,6 +4055,12 @@ impl RequestScheduler {
             .ok_or("no inbound restore is in flight for the supplied prefix key")?;
         self.bump_prefix_topology();
         if !success {
+            return self.fail_ticket(ticket);
+        }
+        // If all waiters on an ephemeral handoff restore cancelled or failed
+        // admission before `StoreEvent::Fetched` arrived, reclaim the pages and
+        // snapshot without publishing an unowned checkpoint into the GPU cache.
+        if ticket.ephemeral && ticket.waiters.is_empty() {
             return self.fail_ticket(ticket);
         }
         // A concurrent deeper split on `ticket.split_child` transfers shallower

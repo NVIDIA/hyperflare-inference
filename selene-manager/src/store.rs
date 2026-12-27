@@ -105,6 +105,9 @@ pub struct Location {
     /// Set once an ephemeral record has been consumed or expired so it leaves
     /// the catalog immediately and is evicted once all external holds drop.
     pub handoff_consumed: bool,
+    /// Active manager-backed `Get` claims referencing this ephemeral endpoint
+    /// between `GetBegin` and terminal `Claim` completion/cancellation.
+    pub handoff_claiming: u32,
 }
 
 /// Outcome of attempting to start a disk writeback for an undurable record.
@@ -712,6 +715,7 @@ pub struct Store {
     pending_invalidated: HashSet<(NamespaceId, Key)>,
     handoff_leased: HashSet<(NamespaceId, Key)>,
     ephemeral_records: HashSet<(NamespaceId, Key)>,
+    handoff_gets: HashMap<(u64, u64), (NamespaceId, Key, bool)>,
     retired_records: Vec<(NamespaceId, Key, Location)>,
     pending_puts: HashMap<u64, VecDeque<PendingPut>>,
     writeback_waiters: VecDeque<WritebackWaiter>,
@@ -1040,6 +1044,7 @@ impl Store {
             pending_invalidated: HashSet::new(),
             handoff_leased: HashSet::new(),
             ephemeral_records: HashSet::new(),
+            handoff_gets: HashMap::new(),
             retired_records: Vec::new(),
             pending_puts: HashMap::new(),
             writeback_waiters: VecDeque::new(),
@@ -1098,6 +1103,7 @@ impl Store {
                             handoff_lease_count: 0,
                             handoff_ephemeral: false,
                             handoff_consumed: false,
+                            handoff_claiming: 0,
                         },
                     ) {
                         observer.fail_phase("namespace index failed");
@@ -1499,6 +1505,7 @@ impl Store {
                     && !node.pinned()
                     && !node.location.disk_busy()
                     && !node.location.reading()
+                    && node.location.handoff_claiming == 0
             });
         if !eligible {
             return 0;
@@ -1510,6 +1517,7 @@ impl Store {
                 .remove(&key, |node| {
                     node.location.disk_busy()
                         || node.location.reading()
+                        || node.location.handoff_claiming > 0
                         || node.location.handoff_leased(now)
                         || keep_keys.contains(&node.key)
                 })
@@ -1886,10 +1894,10 @@ impl Store {
             .map_or(0, |queue| queue.len());
         if open + queued >= OPEN_GETS {
             self.metrics.gets_error += 1;
-            let _ = events.try_send(Ok(GetAnswer::Refused(Refused {
-                reason: proto::Reason::Invalid as u8,
-                detail: "open Get limit".into(),
-            })));
+            let _ = events.try_send(Ok(GetAnswer::Refused(Refused::new(
+                proto::Reason::Invalid as u8,
+                "open Get limit",
+            ))));
             return;
         }
         let queue = self.pending_gets.entry(connection).or_default();
@@ -1994,10 +2002,7 @@ impl Store {
         reason: u8,
         detail: &str,
     ) {
-        let _ = events.try_send(Ok(PutAnswer::Refused(Refused {
-            reason,
-            detail: detail.to_string(),
-        })));
+        let _ = events.try_send(Ok(PutAnswer::Refused(Refused::new(reason, detail))));
     }
 
     /// A transfer id is unusable while any operation, queued request or drain with that
@@ -2135,6 +2140,11 @@ impl Store {
     fn try_resolve_present(&mut self, id: NamespaceId, pending: &mut PendingPut) -> bool {
         if !self.sessions.contains_key(&pending.connection) {
             return true;
+        }
+        // Handoff and ephemeral puts must re-enter `begin_put` so DRAM lease
+        // ref-counts, deadlines, and the 80% arena lease cap are enforced.
+        if pending.request.handoff_lease_ms > 0 || pending.request.ephemeral {
+            return false;
         }
         let present = self.namespaces.get(&id).is_some_and(|namespace| {
             namespace.tree.node(&pending.request.key).is_some_and(|node| {
@@ -2827,7 +2837,21 @@ impl Store {
             .metrics
             .put_inflight_wait_max
             .max(pending.longest_inflight_wait);
-        self.reject_put(&pending.events, proto::Reason::Present as u8);
+        let present_entry = self
+            .namespaces
+            .get(&pending.request.namespace)
+            .and_then(|ns| {
+                ns.tree
+                    .node(&pending.request.key)
+                    .filter(|node| !node.location.is_dead())
+                    .map(|_| Self::entry(ns, pending.request.key))
+            });
+        let reason = proto::Reason::Present as u8;
+        let _ = pending.events.try_send(Ok(PutAnswer::Refused(Refused {
+            reason,
+            detail: format!("reason {reason}"),
+            present_entry,
+        })));
     }
 
     fn begin_put(&mut self, mut pending: PendingPut) {
@@ -2899,6 +2923,19 @@ impl Store {
         let role = coverage.role;
         let wire_role = coverage.wire_role;
         let present = coverage.present;
+        if !present
+            && request.ephemeral
+            && initial_old
+                .as_ref()
+                .is_some_and(|node| !node.location.handoff_ephemeral && !node.location.is_dead())
+        {
+            self.reject_put_detail(
+                &pending.events,
+                proto::Reason::Invalid as u8,
+                "ephemeral put cannot replace a live non-ephemeral record",
+            );
+            return;
+        }
         if !present
             && initial_old.as_ref().is_some_and(|node| {
                 node.pinned()
@@ -3055,11 +3092,22 @@ impl Store {
             0,
         );
         let selected = self.put_requirement_for_grants(&child_header, &child_grants, arena_bytes, row);
-        // Without a root (or for ephemeral DRAM-only puts) there is no disk to stream
-        // to, so a record whose chunks cannot fit the arena can never be stored.
-        if (rootless || request.ephemeral) && selected.streaming {
+        // Without a root, for ephemeral DRAM-only puts, or for DRAM-leased
+        // handoff puts, a record whose chunks cannot fit in the arena cannot
+        // hold DRAM eviction protection.
+        if (rootless || request.ephemeral || lease_ms > 0) && selected.streaming {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
+            return;
+        }
+        if replacement
+            && selected.streaming
+            && initial_old
+                .as_ref()
+                .is_some_and(|node| node.location.handoff_leased(Instant::now()))
+        {
+            self.metrics.retry_budget += 1;
+            self.reject_put(&pending.events, proto::Reason::Budget as u8);
             return;
         }
         if lease_ms > 0 && !selected.streaming {
@@ -3144,6 +3192,25 @@ impl Store {
                         DEFAULT_MAX_WINDOW,
                         0,
                     );
+                    if lease_ms > 0 {
+                        let now = Instant::now();
+                        self.expire_handoff_leases(now);
+                        let root_selected = self.put_requirement_for_grants(
+                            &root_header,
+                            &root_grants,
+                            arena_bytes,
+                            request.row,
+                        );
+                        let root_lease_bytes =
+                            root_selected.allocation.max(root_header.length(request.row));
+                        if root_selected.streaming
+                            || !self.can_grant_handoff_lease(now, root_lease_bytes)
+                        {
+                            self.metrics.retry_budget += 1;
+                            self.reject_put(&pending.events, proto::Reason::Budget as u8);
+                            return;
+                        }
+                    }
                     match self.rootless_fallback(
                         &root_header,
                         &root_grants,
@@ -4056,10 +4123,10 @@ impl Store {
             put.terminal = true;
             // Ownership is ending; never submit unsent chunks afterwards.
             put.blocked.clear();
-            put.outbox.push_back(Ok(PutAnswer::Refused(Refused {
+            put.outbox.push_back(Ok(PutAnswer::Refused(Refused::new(
                 reason,
-                detail: error.to_string(),
-            })));
+                error.to_string(),
+            ))));
         }
     }
 
@@ -4303,13 +4370,14 @@ impl Store {
 
     fn fail_get(&mut self, connection: u64, transfer: u64, reason: u8, error: io::Error) {
         self.metrics.gets_error += 1;
+        self.release_handoff_get_claim(connection, transfer);
         if let Some((get, _)) = get_mut(&mut self.sessions, connection, transfer) {
             get.terminal = true;
             get.cancelled = true;
-            get.outbox.push_back(Ok(GetAnswer::Refused(Refused {
+            get.outbox.push_back(Ok(GetAnswer::Refused(Refused::new(
                 reason,
-                detail: error.to_string(),
-            })));
+                error.to_string(),
+            ))));
         }
     }
 
@@ -4788,7 +4856,7 @@ impl Store {
             action.1 += record_bytes;
         }
         let now = Instant::now();
-        let has_dram_lease = handoff_lease_ms > 0 && memory.is_some();
+        let mut has_dram_lease = handoff_lease_ms > 0 && memory.is_some();
         let location = Location {
             header: header.clone(),
             memory,
@@ -4807,6 +4875,7 @@ impl Store {
             handoff_lease_count: u32::from(has_dram_lease),
             handoff_ephemeral: ephemeral,
             handoff_consumed: false,
+            handoff_claiming: 0,
         };
         let mut rescan = false;
         let inserted = {
@@ -4825,6 +4894,19 @@ impl Store {
                 let mut new_location = location;
                 if node.location.promoted || node.children() > 0 {
                     new_location.promoted = true;
+                }
+                if node.location.handoff_leased(now) && new_location.memory.is_some() {
+                    new_location.handoff_lease_until = match (
+                        new_location.handoff_lease_until,
+                        node.location.handoff_lease_until,
+                    ) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    new_location.handoff_lease_count = new_location
+                        .handoff_lease_count
+                        .saturating_add(node.location.handoff_lease_count);
+                    has_dram_lease = true;
                 }
                 new_location.nvme_bytes = new_location.desired_nvme_bytes(row);
                 let old = std::mem::replace(&mut node.location, new_location);
@@ -4885,6 +4967,10 @@ impl Store {
             );
             return;
         }
+        let stored_entry = self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&key).map(|_| Self::entry(ns, key)));
         if let Some((put, _)) = put_mut(&mut self.sessions, connection, transfer)
             && !put.finished
         {
@@ -4893,6 +4979,7 @@ impl Store {
             if !already_terminal {
                 put.outbox.push_back(Ok(PutAnswer::Stored {
                     bytes: record_bytes,
+                    entry: stored_entry,
                 }));
             }
         }
@@ -4906,6 +4993,8 @@ impl Store {
         self.note_reserved();
         if has_dram_lease {
             self.handoff_leased.insert((id, key));
+        } else if replace {
+            self.handoff_leased.remove(&(id, key));
         }
         if ephemeral {
             self.ephemeral_records.insert((id, key));
@@ -5028,10 +5117,10 @@ impl Store {
             Ok(value) => value,
             Err(error) => {
                 self.metrics.gets_error += 1;
-                let _ = events.try_send(Ok(GetAnswer::Refused(Refused {
-                    reason: proto::Reason::Invalid as u8,
-                    detail: error.to_string(),
-                })));
+                let _ = events.try_send(Ok(GetAnswer::Refused(Refused::new(
+                    proto::Reason::Invalid as u8,
+                    error.to_string(),
+                ))));
                 return;
             }
         };
@@ -5052,10 +5141,10 @@ impl Store {
         });
         if unservable {
             self.metrics.gets_error += 1;
-            let _ = events.try_send(Ok(GetAnswer::Refused(Refused {
-                reason: proto::Reason::Budget as u8,
-                detail: "staging budget".into(),
-            })));
+            let _ = events.try_send(Ok(GetAnswer::Refused(Refused::new(
+                proto::Reason::Budget as u8,
+                "staging budget",
+            ))));
             return;
         }
         let pages: Vec<Key> = request.keys.clone();
@@ -5063,24 +5152,39 @@ impl Store {
             let namespace = self.namespaces.get_mut(&id).unwrap();
             for key in &pages {
                 if namespace.tree.pin(key).is_err() {
-                    let _ = events.try_send(Ok(GetAnswer::Refused(Refused {
-                        reason: proto::Reason::Invalid as u8,
-                        detail: "pin".into(),
-                    })));
+                    let _ = events.try_send(Ok(GetAnswer::Refused(Refused::new(
+                        proto::Reason::Invalid as u8,
+                        "pin",
+                    ))));
                     return;
                 }
             }
         }
-        if let Some(key) = pages.last() {
-            let is_ephemeral = self
+        if let Some(&key) = pages.last() {
+            let (is_ephemeral, track_handoff) = self
                 .namespaces
-                .get(&id)
-                .and_then(|ns| ns.tree.node(key))
-                .is_some_and(|node| node.location.handoff_ephemeral);
+                .get_mut(&id)
+                .and_then(|ns| ns.tree.node_mut(&key))
+                .map_or((false, false), |node| {
+                    let eph = node.location.handoff_ephemeral;
+                    if eph {
+                        node.location.handoff_claiming =
+                            node.location.handoff_claiming.saturating_add(1);
+                    }
+                    (
+                        eph,
+                        eph || node.location.handoff_lease_count > 0
+                            || node.location.handoff_lease_until.is_some(),
+                    )
+                });
+            if track_handoff {
+                self.handoff_gets
+                    .insert((connection, transfer), (id, key, request.consume_ephemeral));
+            }
             if is_ephemeral {
-                self.promote_ancestors(id, *key, false);
+                self.promote_ancestors(id, key, false);
             } else {
-                self.reused(id, *key);
+                self.reused(id, key);
             }
         }
         let get = Get {
@@ -5160,6 +5264,7 @@ impl Store {
                     || !request.consume_ephemeral
                     || node.pinned()
                     || node.location.reading()
+                    || node.location.handoff_claiming > 0
                 {
                     return Err(invalid("ephemeral Get not permitted"));
                 }
@@ -5468,15 +5573,40 @@ impl Store {
                 (get.namespace, std::mem::take(&mut get.pins))
             };
             self.metrics.gets_ok += 1;
-            let mut released_handoff = false;
-            for &key in &pins {
-                if self.release_handoff_lease(namespace, key) {
-                    released_handoff = true;
-                }
+            self.release_pins(namespace, pins);
+        }
+    }
+
+    fn release_handoff_get_claim(&mut self, connection: u64, transfer: u64) {
+        if let Some((namespace, endpoint, _)) = self.handoff_gets.remove(&(connection, transfer)) {
+            if let Some(node) = self
+                .namespaces
+                .get_mut(&namespace)
+                .and_then(|ns| ns.tree.node_mut(&endpoint))
+            {
+                node.location.handoff_claiming = node.location.handoff_claiming.saturating_sub(1);
+            }
+            self.prune_invalidated();
+        }
+    }
+
+    fn complete_get(&mut self, connection: u64, transfer: u64) {
+        if let Some((namespace, endpoint, consume_ephemeral)) =
+            self.handoff_gets.remove(&(connection, transfer))
+        {
+            if let Some(node) = self
+                .namespaces
+                .get_mut(&namespace)
+                .and_then(|ns| ns.tree.node_mut(&endpoint))
+            {
+                node.location.handoff_claiming = node.location.handoff_claiming.saturating_sub(1);
+            }
+            let mut released_handoff = self.release_handoff_lease(namespace, endpoint);
+            if consume_ephemeral {
                 let consumed_ephemeral = self
                     .namespaces
                     .get_mut(&namespace)
-                    .and_then(|ns| ns.tree.node_mut(&key))
+                    .and_then(|ns| ns.tree.node_mut(&endpoint))
                     .is_some_and(|node| {
                         if node.location.handoff_ephemeral && !node.location.handoff_consumed {
                             node.location.handoff_consumed = true;
@@ -5487,17 +5617,18 @@ impl Store {
                     });
                 if consumed_ephemeral {
                     released_handoff = true;
-                    self.ephemeral_records.remove(&(namespace, key));
+                    self.ephemeral_records.remove(&(namespace, endpoint));
                     self.metrics.ephemeral_consumed += 1;
-                    self.delta(namespace, CatalogKind::Removed, key);
-                    self.pending_invalidated.insert((namespace, key));
+                    self.delta(namespace, CatalogKind::Removed, endpoint);
+                    self.pending_invalidated.insert((namespace, endpoint));
                 }
             }
-            self.release_pins(namespace, pins);
+            self.prune_invalidated();
             if released_handoff {
                 self.wake_writeback_waiters(false);
             }
         }
+        self.cancel(connection, transfer);
     }
 
     fn release_pins(&mut self, id: NamespaceId, pins: VecDeque<Key>) {
@@ -5514,6 +5645,7 @@ impl Store {
     // ----------------------------------------------------------- Cancel, close
 
     fn cancel(&mut self, connection: u64, transfer: u64) {
+        self.release_handoff_get_claim(connection, transfer);
         // A Begin that has not reached dispatch yet must be withdrawn too.
         let mut removed_pending = false;
         let mut removed_writeback_waiter = false;
@@ -5618,6 +5750,14 @@ impl Store {
         self.put_order.retain(|id| *id != connection);
         if removed_wb {
             self.wake_writeback_waiters(false);
+        }
+        let leftover_handoff_gets: Vec<u64> = self
+            .handoff_gets
+            .keys()
+            .filter_map(|&(conn, transfer)| (conn == connection).then_some(transfer))
+            .collect();
+        for transfer in leftover_handoff_gets {
+            self.release_handoff_get_claim(connection, transfer);
         }
         let Some(session) = self.sessions.get_mut(&connection) else {
             return;
@@ -7135,12 +7275,26 @@ pub use flare_selene::shared::PUT_UNLINKED;
 pub struct Refused {
     pub reason: u8,
     pub detail: String,
+    pub present_entry: Option<EntryData>,
+}
+
+impl Refused {
+    fn new(reason: u8, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
+            present_entry: None,
+        }
+    }
 }
 
 pub enum PutAnswer {
     Accept(PutAccept),
     Grant(WindowGrant),
-    Stored { bytes: u64 },
+    Stored {
+        bytes: u64,
+        entry: Option<EntryData>,
+    },
     Refused(Refused),
 }
 
@@ -7256,6 +7410,10 @@ pub enum StoreCommand {
         connection: u64,
         transfer: u64,
         reply: Reply<Result<()>>,
+    },
+    CompleteGet {
+        connection: u64,
+        transfer: u64,
     },
     Cancel {
         connection: u64,
@@ -7600,10 +7758,10 @@ impl Store {
                     // a Get for a namespace the session has not registered is a
                     // terminal operation refusal.
                     let _ = reply.send(Ok(()));
-                    let _ = events.try_send(Ok(GetAnswer::Refused(Refused {
-                        reason: proto::Reason::Invalid as u8,
-                        detail: "Get namespace is not registered".into(),
-                    })));
+                    let _ = events.try_send(Ok(GetAnswer::Refused(Refused::new(
+                        proto::Reason::Invalid as u8,
+                        "Get namespace is not registered",
+                    ))));
                     return;
                 }
                 if self.transfer_in_use(connection, transfer) {
@@ -7643,6 +7801,12 @@ impl Store {
                         Operation::Get(get) => get.requested += 1,
                     });
                 let _ = reply.send(result);
+            }
+            StoreCommand::CompleteGet {
+                connection,
+                transfer,
+            } => {
+                self.complete_get(connection, transfer);
             }
             StoreCommand::Cancel {
                 connection,
@@ -7733,7 +7897,12 @@ fn put_offer_coverage(
     {
         let covers_role = node.location.header.capture_role() == role;
         let handoff = request.ephemeral || request.handoff_lease_ms > 0;
-        coverage.present = (node.location.memory.is_some() || node.location.disk.is_some())
+        let has_backing = if handoff {
+            node.location.memory.is_some()
+        } else {
+            node.location.memory.is_some() || node.location.disk.is_some()
+        };
+        coverage.present = has_backing
             && (!request.row
                 || (node.row && (covers_role || handoff))
                 || (!handoff && !node.row && !coverage.needs_row(namespace, request, node.parent)));
@@ -8263,6 +8432,7 @@ mod tests {
                 handoff_lease_count: 0,
                 handoff_ephemeral: false,
                 handoff_consumed: false,
+                handoff_claiming: 0,
             },
         ));
 
@@ -8431,6 +8601,7 @@ mod tests {
                     handoff_lease_count: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
+                    handoff_claiming: 0,
                 },
             )
             .unwrap();
@@ -9306,6 +9477,7 @@ mod tests {
                     handoff_lease_count: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
+                    handoff_claiming: 0,
                 },
             )
             .unwrap();
@@ -9340,6 +9512,7 @@ mod tests {
                 handoff_lease_count: 0,
                 handoff_ephemeral: false,
                 handoff_consumed: false,
+                handoff_claiming: 0,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, parent, [0; 16], 1, true, true, location)
@@ -10138,6 +10311,7 @@ mod tests {
                     handoff_lease_count: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
+                    handoff_claiming: 0,
                 },
             )
             .unwrap();
@@ -10193,6 +10367,7 @@ mod tests {
                 handoff_lease_count: 0,
                 handoff_ephemeral: false,
                 handoff_consumed: false,
+                handoff_claiming: 0,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, above, [0; 16], tail as usize, true, true, location)
@@ -10453,6 +10628,7 @@ mod tests {
                     handoff_lease_count: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
+                    handoff_claiming: 0,
                 },
             )
             .unwrap();
@@ -10690,6 +10866,7 @@ mod tests {
                         handoff_lease_count: 0,
                         handoff_ephemeral: false,
                         handoff_consumed: false,
+                        handoff_claiming: 0,
                     },
                 )
                 .unwrap();
@@ -12716,6 +12893,7 @@ mod tests {
             handoff_lease_count: 0,
             handoff_ephemeral: false,
             handoff_consumed: false,
+            handoff_claiming: 0,
         }
     }
 
@@ -15273,6 +15451,7 @@ mod tests {
                         handoff_lease_count: 0,
                         handoff_ephemeral: false,
                         handoff_consumed: false,
+                        handoff_claiming: 0,
                     },
                 )
                 .unwrap();

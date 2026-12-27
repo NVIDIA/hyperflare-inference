@@ -23194,11 +23194,11 @@ fn prefill_handoff_awaits_stored_tracks_ancestors_and_evicts_ephemeral() {
     let (pub1, opts1) = fake_store(&mut worker).handoff_puts[0].clone();
     assert_eq!(opts1, flare_selene::HandoffPutOptions { lease_ms: 15_000, ephemeral: false });
     assert_eq!(pins(&worker, pub1.id), 1);
-    assert!(reply1_rx.try_recv().is_err(), "reply must wait for StoreEvent::Stored");
+    assert!(reply1_rx.try_recv().is_err(), "reply must wait for StoreEvent::HandoffStored");
 
     fake_store(&mut worker)
         .events
-        .push_back(flare_selene::StoreEvent::Stored {
+        .push_back(flare_selene::StoreEvent::HandoffStored {
             checkpoint: pub1.id,
             key: pub1.key,
             result: Ok(4096),
@@ -23243,7 +23243,7 @@ fn prefill_handoff_awaits_stored_tracks_ancestors_and_evicts_ephemeral() {
     assert_eq!(pub2.ancestors, vec![pub1.key]);
     fake_store(&mut worker)
         .events
-        .push_back(flare_selene::StoreEvent::Stored {
+        .push_back(flare_selene::StoreEvent::HandoffStored {
             checkpoint: pub2.id,
             key: pub2.key,
             result: Ok(4096),
@@ -23287,7 +23287,7 @@ fn prefill_handoff_awaits_stored_tracks_ancestors_and_evicts_ephemeral() {
     assert_eq!(worker.scheduler.stats().cached_checkpoints, checkpoints_before + 1);
     fake_store(&mut worker)
         .events
-        .push_back(flare_selene::StoreEvent::Stored {
+        .push_back(flare_selene::StoreEvent::HandoffStored {
             checkpoint: pub3.id,
             key: pub3.key,
             result: Ok(4096),
@@ -23297,7 +23297,7 @@ fn prefill_handoff_awaits_stored_tracks_ancestors_and_evicts_ephemeral() {
     assert_eq!(
         worker.scheduler.stats().cached_checkpoints,
         checkpoints_before,
-        "ephemeral handoff checkpoint must be evicted immediately after StoreEvent::Stored"
+        "ephemeral handoff checkpoint must be evicted immediately after StoreEvent::HandoffStored"
     );
 }
 

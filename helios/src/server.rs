@@ -181,7 +181,7 @@ pub struct ServerConfig {
     pub prefill_servers: Vec<String>,
     /// Decode-side fallback behavior when a disaggregated Prefill RPC or Selene claim fails.
     pub prefill_handoff_policy: HandoffPolicy,
-    /// Bounded Selene DRAM handoff lease requested by Decode (milliseconds; 0 uses default 15_000).
+    /// Bounded Selene DRAM handoff lease requested by Decode (milliseconds; 0 uses default 30_000).
     pub prefill_handoff_lease_ms: u32,
     /// Optional bearer token sent to `--prefill-server` endpoints when Prefill requires an API key.
     pub prefill_api_key: Option<String>,

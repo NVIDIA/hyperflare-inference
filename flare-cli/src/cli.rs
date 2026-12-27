@@ -1450,9 +1450,16 @@ pub struct Run {
         long = "prefill-server",
         value_name = "URL",
         value_parser = prefill_server_url,
+        conflicts_with = "no_prefill_server",
         help_heading = "Serving options"
     )]
     pub prefill_server: Vec<String>,
+
+    /// Disable disaggregated prefill delegation even when [server].prefill_servers is
+    /// configured in config.toml (for example, when launching a Prefill or standalone
+    /// instance on the same host).
+    #[arg(long, help_heading = "Serving options")]
+    pub no_prefill_server: bool,
 
     /// Decode-side policy when a disaggregated Prefill handoff RPC or Selene claim fails:
     /// fallback (run local prefill) or strict (return HTTP 503) [default: fallback].
@@ -1868,20 +1875,8 @@ fn served_model_name(value: &str) -> Result<String, String> {
 }
 
 fn prefill_server_url(value: &str) -> Result<String, String> {
-    let trimmed = value.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| {
-            format!("invalid --prefill-server URL {trimmed:?}; expected http://HOST:PORT or https://HOST:PORT")
-        })?;
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() {
-        return Err(format!(
-            "invalid --prefill-server URL {trimmed:?}; missing host"
-        ));
-    }
-    Ok(trimmed.to_owned())
+    flare::configuration::validate_prefill_server_url(value)
+        .map_err(|error| format!("invalid --prefill-server URL: {error}"))
 }
 
 fn parse_prefill_handoff_policy(
@@ -1969,6 +1964,7 @@ impl Run {
             prestaged: false,
             api_key_file: None,
             prefill_server: Vec::new(),
+            no_prefill_server: false,
             prefill_handoff_policy: None,
             prefill_api_key_file: None,
             allow_origin: Vec::new(),
@@ -2015,7 +2011,7 @@ impl Run {
         }
         if self.rank.is_some() || !self.hosts.is_empty() || self.rendezvous.is_some() {
             return Err(
-                "--prefill-server is currently supported only for single-host serving (not multi-host --rank / --hosts)"
+                "--prefill-server supports single-host serving only (not multi-host --rank / --hosts)"
                     .into(),
             );
         }
@@ -4981,10 +4977,70 @@ mod cache_cli_tests {
         };
         assert!(orphan_policy.validate_disaggregated().is_err());
 
-        // Invalid URL scheme is rejected at parse time.
+        // Invalid URLs (bad scheme, missing host, whitespace) are rejected at parse time.
+        for bad in [
+            "ftp://127.0.0.1:8001",
+            "http://:8001",
+            "http://bad host:99999",
+            "http://[::1",
+        ] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "model", "--prefill-server", bad]).is_err(),
+                "expected invalid URL {bad:?} to fail parsing"
+            );
+        }
+
+        // Orphan --prefill-api-key-file without --prefill-server is rejected.
+        let Command::Run(orphan_key) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-api-key-file",
+            "/tmp/prefill.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(orphan_key.validate_disaggregated().is_err());
+
+        // Multi-host flags (--rank, --hosts, --rendezvous) are rejected with --prefill-server.
+        for extra in [
+            vec!["--rank", "0"],
+            vec!["--hosts", "10.0.0.2"],
+            vec!["--rendezvous", "10.0.0.1:29630"],
+        ] {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model",
+                "--prefix-cache-pool",
+                "unix:/run/selene/pool.sock",
+                "--prefill-server",
+                "http://127.0.0.1:8001",
+            ];
+            argv.extend(extra.iter().copied());
+            let Command::Run(multi) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected run command");
+            };
+            assert!(
+                multi.validate_disaggregated().is_err(),
+                "expected multi-host args {extra:?} to be rejected"
+            );
+        }
+
+        // --no-prefill-server conflicts with --prefill-server.
         assert!(
-            Cli::try_parse_from(["flare", "run", "model", "--prefill-server", "ftp://127.0.0.1:8001"])
-                .is_err()
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model",
+                "--prefill-server",
+                "http://127.0.0.1:8001",
+                "--no-prefill-server",
+            ])
+            .is_err()
         );
     }
 }

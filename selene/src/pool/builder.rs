@@ -143,13 +143,10 @@ impl PoolBuilder<'_> {
             None => error,
         };
         let address = pool_address(&options.address)?;
-        // Cap active UDS claims per client so granted claims * WINDOW_CREDITS stays
+        // Cap active claims per client so granted claims * WINDOW_CREDITS stays
         // within the per-rank copier QUEUE_DEPTH (16) and never starves tail claims past
         // Selene's progress timeout under CopyEngineGate contention.
-        let claim_slots = match address {
-            super::PoolAddress::Unix(_) => 4,
-            super::PoolAddress::Tcp(_) | super::PoolAddress::TcpPlaintext(_) => 4,
-        };
+        let claim_slots = 4;
         let config = PoolConfig {
             address,
             ca: options.ca.clone(),

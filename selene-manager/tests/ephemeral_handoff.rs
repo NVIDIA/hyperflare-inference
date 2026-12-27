@@ -405,3 +405,216 @@ async fn ephemeral_child_never_becomes_parent_and_preserves_shared_trunk_row() {
     assert!(granted.row);
     assert_eq!(granted.total_pages, 16);
 }
+
+async fn claim_manager_record(
+    reader: &mut Session,
+    claim_id: u64,
+    endpoint: Key,
+    consume_ephemeral: bool,
+) -> Vec<u8> {
+    reader
+        .claim(v2::Claim {
+            claim_id,
+            source: Some(v2::SourceRef {
+                instance_id: Vec::new(),
+                session_incarnation: 0,
+            }),
+            tier: v2::Tier::Dram as i32,
+            key: Some(key_to(endpoint)),
+            begin_tokens: 0,
+            want_row: true,
+            mode: v2::CopyMode::SharedWindows as i32,
+            deadline_ms: 0,
+            consume_ephemeral,
+        })
+        .await;
+    let granted = reader.claim_granted(claim_id).await;
+    let mut got = Vec::new();
+    let mut pages_seen = 0u64;
+    let mut saw_row = !granted.row;
+    while pages_seen < granted.total_pages || !saw_row {
+        let ready = reader.window_ready(claim_id).await;
+        let window = ready.window.unwrap();
+        let data = reader.shm.as_ref().unwrap().read(&window);
+        if ready.has_row {
+            saw_row = true;
+        }
+        got.extend_from_slice(&data);
+        pages_seen += u64::from(window.page_count);
+        reader.released(claim_id, window.index).await;
+    }
+    reader.barrier().await;
+    reader.copy_result(claim_id, v2::CopyOutcome::CopyOk).await;
+    let terminal = reader.claim_terminal(claim_id).await;
+    assert_eq!(terminal.state, v2::ClaimState::Copied as i32);
+    reader.fence(claim_id, v2::FenceOutcome::Drained).await;
+    got
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_put_cannot_replace_live_non_ephemeral_interior_node() {
+    let mut host = Host::dram_only(4 << 20);
+    host.run();
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let mut writer = open(&mut pool, "prefill").await;
+    let mut reader = open(&mut pool, "decode").await;
+
+    let grandparent = key(512); // 8 pages (root)
+    let parent = key(1024); // 16 pages (non-root Endpoint -> pruned to page-only)
+    let child = key(2048); // 32 pages (Endpoint child)
+
+    // Publish root -> Endpoint parent -> Endpoint child, so `prune_former_tip`
+    // strips parent's row leaving a live non-ephemeral page-only interior node.
+    assert!(matches!(
+        put::put(
+            &mut writer,
+            &descriptor(),
+            1,
+            grandparent,
+            None,
+            PutOptions {
+                role: flare_selene::CaptureRole::Endpoint,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await,
+        Outcome::Stored { .. }
+    ));
+    assert!(matches!(
+        put::put(
+            &mut writer,
+            &descriptor(),
+            2,
+            parent,
+            Some(grandparent),
+            PutOptions {
+                role: flare_selene::CaptureRole::Endpoint,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await,
+        Outcome::Stored { .. }
+    ));
+    let child_payload = match put::put(
+        &mut writer,
+        &descriptor(),
+        3,
+        child,
+        Some(parent),
+        PutOptions {
+            role: flare_selene::CaptureRole::Endpoint,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    {
+        Outcome::Stored { payload, .. } => payload,
+        other => panic!("child put failed: {other:?}"),
+    };
+
+    // An ephemeral put targeting the live non-ephemeral page-only interior parent
+    // must be rejected as Invalid rather than overwriting the interior node in place.
+    writer
+        .send(c::M::PutBegin(v2::PutBegin {
+            put_id: 4,
+            key: Some(key_to(parent)),
+            chain_pages: 16,
+            row: true,
+            has_published_parent: true,
+            published_parent: Some(key_to(grandparent)),
+            ancestor_keys: vec![key_to(grandparent)],
+            bucket: support::BUCKET.to_vec(),
+            published_tail_pages: 8,
+            mode: v2::CopyMode::SharedWindows as i32,
+            handoff_lease_ms: 10_000,
+            ephemeral: true,
+            ..Default::default()
+        }))
+        .await;
+    let refused = writer
+        .take_within(Duration::from_secs(5), &mut |m| match m {
+            v2::server_message::M::PutRefused(r) if r.put_id == 4 => Some(r.clone()),
+            _ => None,
+        })
+        .await
+        .expect("PutRefused");
+    assert_eq!(refused.reason, v2::Reason::Invalid as i32);
+
+    // Non-ephemeral descendant child remains fully intact and claimable across the
+    // full [grandparent, parent, child] chain.
+    let got = claim_manager_record(&mut reader, 1, child, false).await;
+    assert_eq!(got.len(), 33 * PAGE_BYTES as usize);
+    assert!(got.ends_with(&child_payload));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_claim_before_copied_does_not_consume_ephemeral_record() {
+    let mut host = Host::dram_only(4 << 20);
+    host.run();
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let mut writer = open(&mut pool, "prefill").await;
+    let mut reader1 = open(&mut pool, "decode-1").await;
+    let mut reader2 = open(&mut pool, "decode-2").await;
+
+    let eph = key(64); // 1 page + row (fits in <= 2 windows)
+    let payload = match put::put(
+        &mut writer,
+        &descriptor(),
+        1,
+        eph,
+        None,
+        PutOptions {
+            handoff_lease_ms: 15_000,
+            ephemeral: true,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    {
+        Outcome::Stored { payload, .. } => payload,
+        other => panic!("ephemeral put failed: {other:?}"),
+    };
+
+    // Reader 1 claims and receives ClaimGranted, then reports CopyError before COPIED.
+    reader1
+        .claim(v2::Claim {
+            claim_id: 1,
+            source: Some(v2::SourceRef {
+                instance_id: Vec::new(),
+                session_incarnation: 0,
+            }),
+            tier: v2::Tier::Dram as i32,
+            key: Some(key_to(eph)),
+            begin_tokens: 0,
+            want_row: true,
+            mode: v2::CopyMode::SharedWindows as i32,
+            deadline_ms: 0,
+            consume_ephemeral: true,
+        })
+        .await;
+    let _granted = reader1.claim_granted(1).await;
+    reader1
+        .copy_result(1, v2::CopyOutcome::CopyAbandoned)
+        .await;
+    let terminal = reader1.claim_terminal(1).await;
+    assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
+    reader1.fence(1, v2::FenceOutcome::Drained).await;
+
+    // Ephemeral record must NOT have been consumed or destroyed by the failed claim.
+    assert_eq!(host.gauge("ephemeral_consumed_total"), 0);
+    assert_eq!(host.gauge("ephemeral_records"), 1);
+
+    // Reader 2 can still claim and consume it once.
+    let got = claim_manager_record(&mut reader2, 2, eph, true).await;
+    assert_eq!(got, payload);
+    host.wait(|h| h.gauge("ephemeral_records") == 0);
+    assert_eq!(host.gauge("ephemeral_consumed_total"), 1);
+}

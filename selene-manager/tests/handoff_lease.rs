@@ -88,7 +88,7 @@ async fn claim_manager_record(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_lease_protects_record_under_eviction_pressure_until_claimed() {
     // 1 MiB arena: each 32-page + row record uses a 256 KiB buddy block, so the
-    // arena holds at most 4 records and the 50% lease cap allows 2 leased records.
+    // arena holds at most 4 records and the 80% lease cap allows 3 leased records.
     let mut host = Host::dram_only(1 << 20);
     host.run();
     let mut pool = Pool::connect(&host.config.socket).await;
@@ -424,4 +424,67 @@ async fn packed_put_with_handoff_lease_is_rejected_as_invalid() {
         .await
         .expect("PutRefused");
     assert_eq!(refused.reason, v2::Reason::Invalid as i32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claiming_child_chain_preserves_ancestor_handoff_lease() {
+    let mut host = Host::dram_only(4 << 20);
+    host.run();
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let mut writer = open(&mut pool, "prefill").await;
+    let mut reader = open(&mut pool, "decode").await;
+
+    let ancestor = key(1024); // 16 pages
+    let child = key(2048); // 32 pages
+
+    // Put leased Anchor ancestor (so pruning does not strip its row when child attaches).
+    let ancestor_payload = match put::put(
+        &mut writer,
+        &descriptor(),
+        1,
+        ancestor,
+        None,
+        PutOptions {
+            role: flare_selene::CaptureRole::Anchor,
+            handoff_lease_ms: 15_000,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    {
+        Outcome::Stored { payload, .. } => payload,
+        other => panic!("ancestor leased put failed: {other:?}"),
+    };
+    // Put leased child extending ancestor.
+    match put::put(
+        &mut writer,
+        &descriptor(),
+        2,
+        child,
+        Some(ancestor),
+        PutOptions {
+            handoff_lease_ms: 15_000,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    {
+        Outcome::Stored { .. } => {}
+        other => panic!("child leased put failed: {other:?}"),
+    }
+    assert_eq!(host.gauge("handoff_leases_active"), 2);
+
+    // Claiming child from begin_tokens = 0 reads [ancestor, child] but must release
+    // ONLY child's lease, leaving ancestor's handoff lease active.
+    let (_g_child, _got_child) = claim_manager_record(&mut reader, 1, child, 0, false).await;
+    host.wait(|h| h.gauge("handoff_leases_active") == 1);
+
+    // Now claim ancestor directly and verify its lease releases cleanly to 0.
+    let (_g_anc, got_anc) = claim_manager_record(&mut reader, 2, ancestor, 0, false).await;
+    assert_eq!(got_anc, ancestor_payload);
+    host.wait(|h| h.gauge("handoff_leases_active") == 0);
 }

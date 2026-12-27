@@ -2293,7 +2293,7 @@ fn store_handoff_and_direct_manager_hit_enforce_invariants() {
         assert!(matches!(pool.puts[0].1.source, PutSource::Gpu { .. }));
     }
 
-    // Complete direct put and verify StoreEvent::Stored fires.
+    // Complete direct put and verify StoreEvent::HandoffStored fires.
     rig.pool.lock().unwrap().events.push(PoolEvent::Put {
         id: 1,
         outcome: PutOutcome::Stored {
@@ -2305,7 +2305,34 @@ fn store_handoff_and_direct_manager_hit_enforce_invariants() {
     let events = rig.poll();
     assert!(matches!(
         events.as_slice(),
-        [StoreEvent::Stored { key, result: Ok(20_480), .. }] if *key == k_full
+        [StoreEvent::HandoffStored { key, result: Ok(20_480), .. }] if *key == k_full
+    ));
+
+    // Retriable Budget refusal on a handoff put emits StoreEvent::HandoffDeferred so
+    // Helios Prefill backs off and retries rather than aborting immediately.
+    assert_eq!(
+        rig.store
+            .store_handoff(
+                &cp_ephemeral,
+                HandoffPutOptions {
+                    lease_ms: 15_000,
+                    ephemeral: false,
+                },
+            )
+            .unwrap(),
+        StoreOutcome::Queued
+    );
+    rig.pool.lock().unwrap().events.push(PoolEvent::Put {
+        id: 2,
+        outcome: PutOutcome::Refused(PutRefusal::Budget),
+    });
+    let events = rig.poll();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::HandoffDeferred {
+            checkpoint,
+            reason: StoreReason::Budget
+        }] if *checkpoint == cp_ephemeral.id
     ));
 
     // Direct manager hit works for both 0-page row-only and full/delta ranges without Lookup.
@@ -2359,5 +2386,10 @@ fn store_handoff_and_direct_manager_hit_enforce_invariants() {
         rig.store
             .store_handoff(&cp_ephemeral, HandoffPutOptions::default())
             .is_err()
+    );
+    assert!(
+        rig.store
+            .direct_manager_hit(history.clone(), k_full, 0, false)
+            .is_none()
     );
 }

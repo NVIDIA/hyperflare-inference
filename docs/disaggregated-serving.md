@@ -38,8 +38,13 @@ CUDA_VISIBLE_DEVICES=1 flare run <CORE> --port 8000 \
 
 Equivalent `config.toml` keys live under `[server]` (`prefill_servers`,
 `prefill_handoff_policy`, `prefill_api_key_file`) and `[prefix_cache]`
-(`pool`). Omitting `--prefill-server` preserves single-instance zero-argument
-`flare run <CORE>` behavior without overhead.
+(`pool`). Because same-host Prefill and Decode processes share the default
+`~/.config/flare/config.toml`, place `[server] prefill_servers` in a
+Decode-specific `--config` file or pass `--no-prefill-server` on Prefill and
+standalone runs. `[server] prefill_handoff_policy` and `prefill_api_key_file`
+apply only when disaggregated prefill delegation is active, so omitting
+`--prefill-server` preserves single-instance zero-argument `flare run <CORE>`
+behavior without overhead.
 
 ## Request flow and protocol coverage
 
@@ -94,15 +99,17 @@ While Decode awaits `PrefillHandoff`, it holds no GPU scheduler slots, no KV
 pages, no `ModelRuntime` capacity permits, and no `frontend_slots` permits;
 active Decode generations plus in-flight handoffs are coupled by a pipeline
 semaphore (`max_active + clamp(max_active / 8, 4, 16)`) so saturated Decode
-slots apply backpressure before over-prefilling Selene DRAM, while
-`prefill_handoff_slots` (`max(64, 4 * max_active)`) bounds standalone
-prefill-only RPCs.
+slots apply backpressure before over-prefilling Selene DRAM, while an internal
+RPC concurrency semaphore (`PrefillPool::slots`, sized `max(64, 4 * max_active)`)
+bounds total concurrent `PrefillHandoff` RPCs across both generation delegation
+and standalone prefill-only anchoring.
 
 ### Local execution exceptions
 
 Decode skips remote prefill delegation and executes locally for:
 
-- `prompt_logprobs` / `echo + logprobs` scoring requests.
+- `prompt_logprobs` / `echo + logprobs` scoring requests and `/v1/systemone` /
+  `/v1/decisions` decision endpoints.
 - Non-encoded media inputs (`VideoClip`/`VideoChunk`, pre-decoded RGB images,
   and `/v1/audio/speech` voice-cloning `audio_reference`), incrementing
   `flare_handoff_fallback_total{reason="unsupported_media"}`. Standard encoded
@@ -180,33 +187,40 @@ Monitor disaggregated health via:
   WebSocket `/v1/responses`, Anthropic Messages, `ContinuationService`,
   `Cache-Control: no-store`, `ephemeral_prefix_cache`, `fallback`/`strict`
   policies, and `N = 2` Prefill retry, plus CLI/configuration tests.
-- **Verified on live 8-GPU SM120 hardware (TP4 P + TP4 D):** Verified with
+- **Verified on live 8-GPU SM120 hardware (TP4 P + TP4 D, prior to dispatcher
+  hardening and rebase onto `8b41e5f59`):** Verified with
   `DeepSeek-V4.1-Flash-1214-8108c1f4-raw` (`gb202-tp4`, 4x RTX PRO 6000
   Blackwell SM120 for Prefill on GPUs 4–7 and 4x SM120 for Decode on GPUs 0–3,
-  centralized `selene --memory 16G --staging 2G` over UDS/SHM,
+  centralized `flare selene --memory 16G --staging 2G` over UDS/SHM,
   `--prefill-handoff-policy strict`, `--embedding-table-storage disk
   --embedding-table-cache-size 16G`). Across 24 live requests totaling
-  `143,574` prompt tokens — covering `< 128`-token row-only, ~3.3K, 25.3K
-  needle-in-a-haystack, multi-turn Chat, `n = 2`, `/v1/completions`,
-  `/v1/responses` (`previous_response_id`), WebSocket `/v1/responses`,
-  Anthropic `/v1/messages`, vision PNG (`/v1/chat/completions`),
-  `Cache-Control: no-store`, local GPU hit bypass, and 4 concurrent ~25.3K
-  prefill bursts during active streaming decode — Decode reported
-  `flare_prefill_tokens_total = 0`, `flare_handoff_restore_total{outcome="hit"} = 22`,
-  `gpu_resident = 2`, `fallback = 0`, `strict_failed = 0`, and Selene reported
-  `571.8 MiB` pages + `255.7 MiB` rows transferred with
-  `selene_handoff_leases_active = 0`, `selene_ephemeral_records = 0`,
-  `selene_ephemeral_consumed_total = 2`, and `selene_pool_quarantined_bytes = 0`.
-  During 4 concurrent ~25.3K prefill bursts, streaming decode ran at
-  `360.0 tok/s` with `p95 = 10.28 ms`, `p99 = 11.51 ms`, `max = 12.72 ms` ITL
-  (vs. `427.5 tok/s`, `p95 = 6.36 ms`, `max = 6.64 ms` quiet decode). Graceful
-  `SIGTERM` shutdown drained Decode (`10.6 s`), Prefill (`13.5 s`), and Selene
-  to exit code `0` with `selene_pool_quarantined_bytes = 0`.
-- **Remaining live GPU qualification:** Colocated A/B greedy token parity and
-  ITL baseline comparison, live `ContinuationService` gRPC over GPUs, and
-  TP1/TP2 deployments remain tracked in [TODO.txt](TODO.txt).
-- **Unsupported configurations rejected at CLI validation:** Compressed pool handoff
-  (`--lossless-kv-compression cpu|gpu`), multi-host `--rank` / `--hosts`
-  disaggregated serving, cross-host RDMA `Put`, and multi-Decode (`M > 1`)
-  front-end routing or Orbit `[[disagg_group]]` orchestration
-  ([TODO.txt](TODO.txt)).
+  `143,574` prompt tokens — covering `< 128`-token row-only, 3,300-token,
+  25,300-token needle-in-a-haystack, multi-turn Chat, `n = 2`,
+  `/v1/completions`, `/v1/responses` (`previous_response_id`), WebSocket
+  `/v1/responses`, Anthropic `/v1/messages`, vision PNG
+  (`/v1/chat/completions`), `Cache-Control: no-store`, local GPU hit bypass,
+  and 4 concurrent 25,300-token prefill bursts during active streaming decode —
+  Decode reported `flare_prefill_tokens_total = 0`,
+  `flare_handoff_restore_total{outcome="hit"} = 22`, `gpu_resident = 2`,
+  `fallback = 0`, `strict_failed = 0`, and `flare selene` reported `571.8 MiB`
+  pages + `255.7 MiB` rows transferred with `selene_handoff_leases_active = 0`,
+  `selene_ephemeral_records = 0`, `selene_ephemeral_consumed_total = 2`, and
+  `selene_pool_quarantined_bytes = 0`. During 4 concurrent 25,300-token prefill
+  bursts, streaming decode ran at `360.0 tok/s` with `p95 = 10.28 ms`,
+  `p99 = 11.51 ms`, `max = 12.72 ms` ITL (vs. `427.5 tok/s`, `p95 = 6.36 ms`,
+  `max = 6.64 ms` quiet decode). Graceful `SIGTERM` shutdown drained Decode
+  (`10.6 s`), Prefill (`13.5 s`), and `flare selene` to exit code `0` with
+  `selene_pool_quarantined_bytes = 0`. Heavy-load live re-verification after
+  the Selene dispatcher hardening and rebase remains to be run.
+- **Remaining live GPU qualification:** Heavy-load 8-GPU re-verification of the
+  hardened dispatcher, colocated A/B greedy token parity and ITL baseline
+  comparison, live `ContinuationService` gRPC over GPUs, and TP1/TP2 deployments
+  remain tracked in [TODO.txt](TODO.txt).
+- **Explicitly rejected configurations:** Compressed pool handoff
+  (`--lossless-kv-compression cpu|gpu`) and multi-host serving (`--rank`,
+  `--hosts`, `--rendezvous`, or multi-host cores) are rejected during CLI and
+  core validation; diffusion-only cores reject `prefill_servers` at server
+  bootstrap.
+- **Unimplemented scope (not implemented):** Cross-host RDMA `Put`, multi-Decode
+  (`M > 1`) front-end routing, and Orbit disaggregated-group supervision
+  (`designed, not implemented`; tracked in [TODO.txt](TODO.txt)).

@@ -9273,3 +9273,33 @@ fn ephemeral_inbound_permits_no_store_and_suppresses_publication() {
     assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Restore);
     s.cancel(admitted.handle).unwrap();
 }
+
+#[test]
+fn cancelled_ephemeral_inbound_does_not_publish_orphaned_checkpoint() {
+    let mut s = scheduler(2, 16, 4);
+    let tokens: Vec<u32> = (1..=64).collect();
+    let mut req = spec(tokens.len(), 2);
+    req.prompt = tokens;
+    req.cache_write_policy = crate::cache::PrefixCacheWritePolicy::NoStore;
+
+    let plan = s.plan_admission(&req).unwrap();
+    let key = plan.history.key_at(64).unwrap();
+    let ephemeral = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: true,
+    };
+    let admitted = s.admit_planned(req, plan, Some(ephemeral)).unwrap();
+    assert!(admitted.ticket.is_some());
+
+    // Cancel the sole waiter while the inbound transfer is still in flight, then
+    // deliver StoreEvent::Fetched(Ok). Must reclaim pages/snapshot without
+    // publishing an unowned checkpoint into the GPU prefix cache.
+    s.cancel(admitted.handle).unwrap();
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+    assert_eq!(s.cache.stats().published_checkpoints, 0);
+    assert_eq!(s.cache.stats().pending_checkpoints, 0);
+    assert!(!s.has_ready_prefix_key(&key));
+}

@@ -1291,16 +1291,18 @@ HTTP/2 `tonic` router and Bearer authentication middleware as
 - `GetPrefillScope` returns `model_id`, 32-byte `model_identity`, 32-byte
   `offload_identity`, 16-byte `layout_fingerprint`, Selene attachment and
   readiness flags, 32-byte `selene_scope_id`, `compression` (`off`, `cpu`, or
-  `gpu`), and `is_sleeping`. The same read-only Selene scope fields are also
-  reported under `data[0].flare.selene` in `GET /v1/model/info`.
+  `gpu`), and `is_sleeping`. Read-only Selene scope metadata (`attached`,
+  `ready`, hex `scope_id` or `null`, hex `offload_identity` or `null`, and
+  `compression`) is also reported under `data[0].flare.selene` in
+  `GET /v1/model/info`.
 - `PrefillHandoff` accepts prepared token IDs, `PromptData`, conditioning
   events, optional encoded vision images, core parameters, derived `cache_salt`,
   `handoff_lease_ms`, and `ephemeral`; runs zero-decode `prefill_only`; pushes
   the prompt-end checkpoint to the shared Selene pool; and returns once Selene
   confirms `Stored` or `Present`.
 
-Decode instances configured with `--prefill-server` and Prefill instances emit
-the following Prometheus series on `GET /metrics`:
+Helios text-serving instances emit the following Prometheus series on
+`GET /metrics`:
 
 - `flare_handoff_prefill_total{outcome="ok|error",ephemeral="true|false"}`
 - `flare_handoff_store_wait_seconds` (histogram)

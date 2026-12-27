@@ -303,7 +303,7 @@ fn pooled_store_handoff_and_direct_manager_hit_roundtrip_end_to_end() {
         let mut events = Vec::new();
         prefill.poll(&mut events).unwrap();
         for ev in events {
-            if let StoreEvent::Stored { key, result, .. } = ev
+            if let StoreEvent::HandoffStored { key, result, .. } = ev
                 && key == k128
             {
                 assert!(result.is_ok(), "store_handoff failed: {result:?}");
@@ -312,7 +312,7 @@ fn pooled_store_handoff_and_direct_manager_hit_roundtrip_end_to_end() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(stored, "prefill store_handoff did not emit Stored");
+    assert!(stored, "prefill store_handoff did not emit HandoffStored");
 
     // Decode performs direct_manager_hit (bypassing Lookup) with consume_ephemeral = true.
     let hit = decode
@@ -380,7 +380,7 @@ fn pooled_store_handoff_and_direct_manager_hit_roundtrip_end_to_end() {
         let mut events = Vec::new();
         prefill.poll(&mut events).unwrap();
         for ev in events {
-            if let StoreEvent::Stored { key, result, .. } = ev
+            if let StoreEvent::HandoffStored { key, result, .. } = ev
                 && key == k12
             {
                 assert!(result.is_ok(), "short store_handoff failed: {result:?}");

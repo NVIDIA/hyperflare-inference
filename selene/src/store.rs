@@ -184,6 +184,18 @@ pub enum StoreEvent {
         checkpoint: CheckpointId,
         reason: StoreReason,
     },
+    /// The direct pool handoff put for a disaggregated prefill checkpoint finished.
+    HandoffStored {
+        checkpoint: CheckpointId,
+        key: PrefixKey,
+        result: Result<u64>,
+    },
+    /// A direct pool handoff put encountered transient manager backpressure and
+    /// may be retried after backoff without failing the handoff RPC.
+    HandoffDeferred {
+        checkpoint: CheckpointId,
+        reason: StoreReason,
+    },
     /// The copy-in for an inbound ticket finished; the worker reports it to the scheduler.
     Fetched { key: PrefixKey, result: Result<u64> },
     /// A manager asked this instance to export a GPU checkpoint. The worker
@@ -472,11 +484,10 @@ pub trait HostStore {
     /// lease (and optionally as a volatile consume-once ephemeral record).
     fn store_handoff(
         &mut self,
-        checkpoint: &PublishedCheckpoint,
-        options: HandoffPutOptions,
+        _checkpoint: &PublishedCheckpoint,
+        _options: HandoffPutOptions,
     ) -> Result<StoreOutcome> {
-        let _ = options;
-        self.store(checkpoint)
+        Err(crate::Error::new("handoff puts require a pooled store"))
     }
     /// Build a direct `SourceId::Manager` restore hit for `[resident, key.consumed_tokens]`
     /// without a prior `LookupTicket`, cryptographically verifying every granted

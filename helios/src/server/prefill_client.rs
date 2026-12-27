@@ -125,6 +125,7 @@ pub(crate) struct PrefillPool {
     pipeline: Arc<Semaphore>,
     max_active: usize,
     max_message_bytes: usize,
+    rpc_timeout: Duration,
 }
 
 pub(crate) fn handoff_slot_budget(max_active: usize) -> usize {
@@ -355,8 +356,16 @@ impl PrefillPool {
         })?;
         let max_message_bytes = max_body_bytes.max(MIN_HANDOFF_GRPC_MESSAGE_BYTES);
 
-        let mut backends = Vec::with_capacity(urls.len());
+        let mut unique_urls = Vec::with_capacity(urls.len());
+        let mut seen_urls = std::collections::HashSet::with_capacity(urls.len());
         for url in urls {
+            let trimmed = url.trim();
+            if seen_urls.insert(trimmed.to_owned()) {
+                unique_urls.push(trimmed.to_owned());
+            }
+        }
+        let mut backends = Vec::with_capacity(unique_urls.len());
+        for url in &unique_urls {
             let endpoint = Endpoint::from_shared(url.clone())
                 .map_err(|e| {
                     Error::admission(
@@ -375,10 +384,20 @@ impl PrefillPool {
 
             let remote_deadline = Instant::now() + STARTUP_SCOPE_WAIT;
             let remote = loop {
+                let remaining = remote_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        format!(
+                            "timed out waiting for --prefill-server {url} Selene pool session readiness"
+                        ),
+                    ));
+                }
                 let mut client = PrefillServiceClient::new(channel.clone())
                     .max_decoding_message_size(max_message_bytes)
                     .max_encoding_message_size(max_message_bytes);
                 let mut req = Request::new(GetPrefillScopeRequest {});
+                req.set_timeout(remaining.max(Duration::from_millis(100)));
                 if let Some(auth) = &auth_header {
                     req.metadata_mut().insert("authorization", auth.clone());
                 }
@@ -471,6 +490,8 @@ impl PrefillPool {
         let max_active = model.config().limits.max_active.max(1);
         let slot_count = handoff_slot_budget(max_active);
         let pipeline_count = handoff_pipeline_budget(max_active);
+        let rpc_timeout = Duration::from_millis(u64::from(effective_lease_ms).saturating_mul(4))
+            .max(Duration::from_secs(120));
         Ok(Self {
             backends,
             local_scope_id,
@@ -481,6 +502,7 @@ impl PrefillPool {
             pipeline: Arc::new(Semaphore::new(pipeline_count)),
             max_active,
             max_message_bytes,
+            rpc_timeout,
         })
     }
 
@@ -505,6 +527,7 @@ impl PrefillPool {
             .max_decoding_message_size(self.max_message_bytes)
             .max_encoding_message_size(self.max_message_bytes);
         let mut req = Request::new(request);
+        req.set_timeout(self.rpc_timeout);
         if let Some(auth) = &self.auth_header {
             req.metadata_mut().insert("authorization", auth.clone());
         }

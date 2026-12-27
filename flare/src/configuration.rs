@@ -136,6 +136,27 @@ pub struct Updates {
     pub auto: Option<bool>,
 }
 
+/// Validates a disaggregated `--prefill-server` / `[server].prefill_servers` URL
+/// using the same `http`/`https` + host rules across `flare` and `flare-cli`.
+pub fn validate_prefill_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("entry {trimmed:?} is not a valid URL"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|error| format!("entry {trimmed:?} is not a valid URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!(
+            "entry {trimmed:?} must be an http:// or https:// URL with a host"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl Configuration {
     pub fn load(path: &Path, required: bool) -> Result<Self, Failure> {
         let text = match fs::read_to_string(path) {
@@ -344,17 +365,11 @@ impl Configuration {
     pub fn prefill_servers(&self) -> Result<Vec<String>, Failure> {
         let mut servers = Vec::with_capacity(self.server.prefill_servers.len());
         for raw in &self.server.prefill_servers {
-            let trimmed = raw.trim();
-            let parsed = url::Url::parse(trimmed).map_err(|error| {
-                format!("server.prefill_servers entry {trimmed:?} is not a valid URL: {error}")
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return Err(format!(
-                    "server.prefill_servers entry {trimmed:?} must be an http:// or https:// URL with a host"
-                )
-                .into());
+            let url = validate_prefill_server_url(raw)
+                .map_err(|error| format!("server.prefill_servers: {error}"))?;
+            if !servers.contains(&url) {
+                servers.push(url);
             }
-            servers.push(trimmed.to_owned());
         }
         Ok(servers)
     }

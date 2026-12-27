@@ -819,6 +819,32 @@ async fn run_prefill_anchor(
     Err(map_error_to_status(&generation.failure()))
 }
 
+async fn evict_superseded_flush(
+    model: &Arc<runtime::ModelRuntime>,
+    core_parameters: &crate::model::CoreParameters,
+    cache_salt: Option<&str>,
+    prev_tokens: &[u32],
+    prev_conditioning: &[crate::cache::ConditioningEvent],
+    next_tokens: &[u32],
+) {
+    let shared = common_prefix_len(prev_tokens, next_tokens) as u64;
+    if let Ok(history) = build_continuation_prefix_history(
+        model,
+        core_parameters,
+        cache_salt,
+        prev_tokens,
+        &[],
+        prev_conditioning,
+    ) && history.token_count() > shared
+    {
+        let model = Arc::clone(model);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = model.evict_prefix_branch(vec![history], shared);
+        })
+        .await;
+    }
+}
+
 #[tonic::async_trait]
 impl ContinuationService for ContinuationsGrpc {
     async fn get_capabilities(
@@ -1199,26 +1225,6 @@ impl ContinuationService for ContinuationsGrpc {
         let mut abort_cleanup = header
             .ephemeral_prefix_cache
             .then(|| BranchAbortCleanup::new(Arc::clone(model), append_retain_up_to));
-        let evict_superseded_flush = |prev_tokens: &[u32],
-                                      prev_conditioning: &[crate::cache::ConditioningEvent],
-                                      next_tokens: &[u32]| {
-            let shared = common_prefix_len(prev_tokens, next_tokens) as u64;
-            if let Ok(history) = build_continuation_prefix_history(
-                model,
-                &core_parameters,
-                cache_salt.as_deref(),
-                prev_tokens,
-                &[],
-                prev_conditioning,
-            ) && history.token_count() > shared
-            {
-                let model = Arc::clone(model);
-                tokio::task::spawn_blocking(move || {
-                    model.evict_prefix_branch_detached(vec![history], shared);
-                });
-            }
-        };
-
         while let Some(item) = stream.next().await {
             let item = item?;
             match item.payload {
@@ -1250,10 +1256,14 @@ impl ContinuationService for ContinuationsGrpc {
                         .await?;
                         if header.ephemeral_prefix_cache && prefilled_once {
                             evict_superseded_flush(
+                                model,
+                                &core_parameters,
+                                cache_salt.as_deref(),
                                 &last_prompt_tokens,
                                 &last_conditioning,
                                 &outcome.prompt_tokens,
-                            );
+                            )
+                            .await;
                         }
                         last_prompt_tokens = outcome.prompt_tokens;
                         last_conditioning = outcome.conditioning;
@@ -1294,10 +1304,14 @@ impl ContinuationService for ContinuationsGrpc {
             .await?;
             if header.ephemeral_prefix_cache && prefilled_once {
                 evict_superseded_flush(
+                    model,
+                    &core_parameters,
+                    cache_salt.as_deref(),
                     &last_prompt_tokens,
                     &last_conditioning,
                     &outcome.prompt_tokens,
-                );
+                )
+                .await;
             }
             last_prompt_tokens = outcome.prompt_tokens;
             last_conditioning = outcome.conditioning;

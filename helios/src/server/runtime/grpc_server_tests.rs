@@ -2997,6 +2997,14 @@ async fn grpc_ephemeral_branch_evicts_vram_up_to_parent_on_delete_and_abort() {
         .continuation
         .unwrap()
         .continuation_id;
+    assert!(
+        captured_evictions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(evicted, _, _)| evicted >= 1),
+        "superseded ephemeral Append flush must complete eviction before Append returns"
+    );
 
     // Advancing W1 -> W2 deletes W1 with evict_prefix_cache=true stopping at W2, which
     // keeps W1's shared prefix intact for W2 while immediately evicting W1's diverged

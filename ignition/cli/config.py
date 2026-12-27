@@ -491,6 +491,10 @@ class Configuration:
                     if type(entry) is not str:
                         raise UsageError(f"{path}: prefill_servers in [{section}] must contain strings")
                     trimmed = entry.strip()
+                    if not trimmed or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL"
+                        )
                     try:
                         parsed = urlsplit(trimmed)
                         _ = parsed.port
@@ -498,9 +502,14 @@ class Configuration:
                         raise UsageError(
                             f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: {error}"
                         ) from error
-                    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                    host = parsed.hostname
+                    if parsed.scheme.lower() not in ("http", "https") or not host:
                         raise UsageError(
                             f"{path}: prefill_servers in [{section}] entry {trimmed!r} must be an http:// or https:// URL with a host"
+                        )
+                    if "%" in host:
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: zone IDs are not supported"
                         )
             if key == "prefill_handoff_policy" and value.strip().lower() not in ("", "fallback", "strict"):
                 raise UsageError(

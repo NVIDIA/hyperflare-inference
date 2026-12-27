@@ -146,10 +146,22 @@ fn decode_image_input(
             "encoded image dimensions must be positive",
         ));
     }
+    if proto_img.grid_t == 0 || proto_img.grid_h == 0 || proto_img.grid_w == 0 {
+        return Err(Status::invalid_argument(
+            "encoded image grid dimensions must be positive",
+        ));
+    }
     if proto_img.encoded_bytes.is_empty() {
         return Err(Status::invalid_argument(
             "encoded image payload must not be empty",
         ));
+    }
+    let max_encoded = processor.limits().max_encoded_bytes;
+    if proto_img.encoded_bytes.len() > max_encoded {
+        return Err(Status::invalid_argument(format!(
+            "encoded image payload ({} bytes) exceeds max_encoded_bytes ({max_encoded})",
+            proto_img.encoded_bytes.len()
+        )));
     }
     let encoding = decode_image_encoding(proto_img.encoding)?;
     let width = proto_img.width as usize;
@@ -227,23 +239,30 @@ impl PrefillService for PrefillGrpc {
         &self,
         request: Request<PrefillHandoffRequest>,
     ) -> std::result::Result<Response<PrefillHandoffResponse>, Status> {
-        let _activity = ActivityTouchGuard::new(&self.state);
-        if !*self
-            .state
-            .accepting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            return Err(Status::unavailable("prefill server admission is paused"));
-        }
         let (model, _) = self
             .state
             .text_runtime()
             .map_err(|e| map_error_to_status(&e))?;
+        let model = Arc::clone(model);
+        let _ingress = super::admit_generation_with_wake(&self.state)
+            .await
+            .map_err(|(code, msg)| match code {
+                axum::http::StatusCode::TOO_MANY_REQUESTS => Status::resource_exhausted(msg),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE => Status::unavailable(msg),
+                axum::http::StatusCode::CONFLICT => Status::aborted(msg),
+                axum::http::StatusCode::BAD_REQUEST => Status::invalid_argument(msg),
+                _ => Status::internal(msg),
+            })?;
+        let _activity = ActivityTouchGuard::new(&self.state);
         if !model.healthy() {
             return Err(Status::unavailable("prepared model runtime is unavailable"));
         }
         let req = request.into_inner();
+        if req.cache_salt.len() > 4096 {
+            return Err(Status::invalid_argument(
+                "cache_salt exceeds maximum length (4096 bytes)",
+            ));
+        }
         let expected_scope_id: [u8; 32] = req.expected_scope_id.try_into().map_err(|_| {
             Status::invalid_argument("expected_scope_id must be exactly 32 bytes")
         })?;
@@ -258,7 +277,7 @@ impl PrefillService for PrefillGrpc {
             )));
         }
 
-        let scope_model = Arc::clone(model);
+        let scope_model = Arc::clone(&model);
         let scope = tokio::task::spawn_blocking(move || scope_model.pool_scope_info())
             .await
             .map_err(|e| Status::internal(format!("scope query task failed: {e}")))?

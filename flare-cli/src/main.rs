@@ -528,6 +528,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
+            if !args.prefill_server.is_empty() {
+                return Err(
+                    "--prefill-server supports single-host serving only (multi-host cores are not supported)"
+                        .into(),
+                );
+            }
             if args.hosts.is_empty() && args.rank.is_none() && args.rendezvous.is_none() {
                 if let Some((cluster_name, rank_order, peer_hosts)) =
                     auto_orbit_cluster_for_world(world)?
