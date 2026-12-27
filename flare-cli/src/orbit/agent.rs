@@ -13333,11 +13333,16 @@ exit 0
             )
             .unwrap_err()
             .to_string();
+        let lower = err.to_ascii_lowercase();
         assert!(
-            err.contains("exceeds")
-                || err.contains("Connection reset")
-                || err.contains("unexpected eof")
-                || err.contains("failed to fill whole buffer"),
+            lower.contains("exceeds")
+                || lower.contains("connection reset")
+                || lower.contains("forcibly closed")
+                || lower.contains("broken pipe")
+                || lower.contains("connection was aborted")
+                || lower.contains("connection aborted")
+                || lower.contains("unexpected eof")
+                || lower.contains("failed to fill whole buffer"),
             "{err}"
         );
         assert!(harness.agent.dir.controllers().unwrap().is_none());

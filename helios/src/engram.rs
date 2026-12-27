@@ -2199,7 +2199,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
             warm.clear();
         }
 
-        let ready_idx = held
+        let mut ready_idx = held
             .iter()
             .enumerate()
             .filter(|(_, job)| job.requests.is_ready(stop))
@@ -2209,13 +2209,10 @@ fn run_multi_lane_worker<S: StagingSlot>(
         // Coalesce sibling TP ranks of the same sequence into one
         // `DiskReader::gather` (`io_uring` submission), scatter to all ranks,
         // signal all ranks simultaneously, and commit misses post-signal.
-        if ready_idx.is_some() && disk_batch && !stop.load(Ordering::Acquire) {
-            let target_seq = held
-                .iter()
-                .filter(|job| job.requests.is_ready(stop))
-                .map(|job| job.sequence)
-                .min()
-                .unwrap();
+        if let Some(first_ready_idx) =
+            ready_idx.filter(|_| disk_batch && !stop.load(Ordering::Acquire))
+        {
+            let target_seq = held[first_ready_idx].sequence;
             if ENGRAM_DISK_COALESCE_US > 0 {
                 let ready_count = held
                     .iter()
@@ -2410,16 +2407,18 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 continue;
             }
             // Fall back to single-job path (e.g. 1 ready lane or giant prefill
-            // exceeding reader.max_batch_rows()): restore jobs into `held`.
+            // exceeding reader.max_batch_rows()): restore jobs into `held` and
+            // refresh `ready_idx` for the reordered slice. Do not re-scan when
+            // the coalescing block was skipped so newly published flags enter
+            // coalescing on the next iteration instead of bypassing it.
             held.extend(batch_jobs.drain(..));
+            ready_idx = held
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.requests.is_ready(stop))
+                .min_by_key(|(_, job)| (job.sequence, job.lane))
+                .map(|(idx, _)| idx);
         }
-
-        let ready_idx = held
-            .iter()
-            .enumerate()
-            .filter(|(_, job)| job.requests.is_ready(stop))
-            .min_by_key(|(_, job)| (job.sequence, job.lane))
-            .map(|(idx, _)| idx);
 
         let action = if let Some(idx) = ready_idx {
             Some(Ok(held.swap_remove(idx)))

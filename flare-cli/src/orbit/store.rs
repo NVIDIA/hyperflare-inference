@@ -731,11 +731,19 @@ mod tests {
             controllers: Some(signed_set(&a, u64::MAX - 1, &[&a, &b])),
             ..Orbit::default()
         };
+        let reserved = Orbit {
+            controllers: Some(signed_set(&a, u64::MAX, &[&a])),
+            ..Orbit::default()
+        };
         orbit.save(&path).unwrap();
         let mut client = crate::agent_client::Client::new(a, orbit.clone(), path.clone());
         let error = client.controllers_remove(&b.public().to_hex()).unwrap_err();
+        assert_eq!(error.to_string(), "controller set revision exhausted");
+        assert_eq!(Orbit::load(&path).unwrap(), orbit);
+
+        let save_error = reserved.save(&path).unwrap_err();
         assert_eq!(
-            error.to_string(),
+            save_error.to_string(),
             "controller set revision must be less than u64::MAX"
         );
         assert_eq!(Orbit::load(&path).unwrap(), orbit);
