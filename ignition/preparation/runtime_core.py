@@ -636,7 +636,9 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             extra_modules[queued_upload_module_name(capability)] = str(
                 compile_cubin(_QUEUED_UPLOAD_SOURCE, capability, kernel_cache, "queued_upload")
             )
-    server = None if bundle_only else {**prepared.server_config, **options}
+    from .model import merge_server_options
+
+    server = None if bundle_only else merge_server_options(prepared.server_config, options)
     if server is not None and "sampling_defaults" in server and server["sampling_defaults"] is None:
         server = {key: value for key, value in server.items() if key != "sampling_defaults"}
     model_contract = prepared.server_config.get("model_contract")

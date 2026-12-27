@@ -825,6 +825,9 @@ pub(super) fn max_sequence_pages(context: NonZeroU64, page_tokens: usize) -> Res
 }
 
 pub(super) fn execution_row_count(active: u64, width: u64) -> Result<u64> {
+    if width == 0 {
+        return Ok(0);
+    }
     active
         .checked_mul(width)
         .and_then(|rows| rows.checked_add(1))
@@ -3474,13 +3477,20 @@ pub(super) fn capacities(
             .iter()
             .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
     });
+    let has_state_rows = cores.iter().any(|core| {
+        core.allocations
+            .iter()
+            .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0))
+    });
     if !has_kv_planes && page_tokens == 0 {
-        if cores.len() != available.len()
-            || cores.is_empty()
-            || !(1..=64).contains(&active)
-            || width == 0
-        {
+        if cores.len() != available.len() || cores.is_empty() || !(1..=64).contains(&active) {
             return Err(invalid("invalid cache planning geometry"));
+        }
+        if width == 0 {
+            if has_state_rows {
+                return Err(invalid("invalid cache planning geometry"));
+            }
+            return Ok((0, 0, 0));
         }
         let execution = execution_row_count(active, width)?;
         for (rank, (core, &budget)) in cores.iter().zip(available).enumerate() {
@@ -3745,6 +3755,15 @@ impl NativeModel {
             .into_iter()
             .max()
             .unwrap_or(1);
+        let stateless = zero_kv && contract.is_encode_only();
+        if stateless && width != 0 {
+            return Err(invalid(
+                "stateless encode core cannot declare continuation state rows per request",
+            ));
+        }
+        if !stateless && width == 0 {
+            return Err(invalid("invalid cache planning geometry"));
+        }
         let mut observations = self
             .ranks
             .iter()
@@ -4097,7 +4116,7 @@ impl NativeModel {
             let minimum = cores
                 .iter()
                 .map(|core| {
-                    row_backing_bytes(core, 1 + active as u64 * width)?
+                    row_backing_bytes(core, execution_rows)?
                         .checked_add(bytes(core, 1, serving_pages)?)
                         .and_then(|n| n.checked_add(min_device_pool_bytes(core).ok()?))
                         .ok_or_else(|| invalid("minimum cache footprint overflow"))
@@ -4184,7 +4203,6 @@ impl NativeModel {
             0
         };
         let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
-            let execution_rows = 1 + active as u64 * width;
             let mut reserve_vec = Vec::with_capacity(cores.len());
             for core in cores.iter() {
                 let req = row_backing_bytes(core, execution_rows)?
@@ -4447,7 +4465,6 @@ impl NativeModel {
             })?
         };
         let desired_l0_kv_reserve = if !device_pool_names.is_empty() {
-            let execution_rows = 1 + active as u64 * width;
             let mut reserve_vec = Vec::with_capacity(cores.len());
             for core in cores.iter() {
                 let req = row_backing_bytes(core, execution_rows)?
@@ -4459,7 +4476,7 @@ impl NativeModel {
         } else {
             Vec::new()
         };
-        let execution = 1 + active as u64 * width;
+        let execution = execution_rows;
         // Bound GPU page-table VRAM by the maximum number of owner ranks whose spillable KV
         // planes and continuation-row aliases map into any single destination GPU.
         let host_pt_budget = incoming_host_pt_budget(&self.ranks, cores, execution);
@@ -4777,7 +4794,9 @@ impl NativeModel {
         } else {
             None
         };
-        if zero_kv {
+        if stateless {
+            summary.push_str(" · stateless (no KV cache or state rows)");
+        } else if zero_kv {
             summary.push_str(&format!(" · {rows} state rows"));
         } else if local_device_pages < pages {
             summary.push_str(&format!(
@@ -4805,7 +4824,9 @@ impl NativeModel {
             eprintln!("{warning}");
         }
         let capacity_publication = unsafe {
-            if zero_kv {
+            if stateless {
+                self.finalize_stateless_capacity(cores)?
+            } else if zero_kv {
                 self.allocate_state_rows_capacity(cores, progress, rows)?
             } else {
                 self.allocate_cache_capacity(
@@ -4831,6 +4852,39 @@ impl NativeModel {
             async_transfer_host_caps,
             capacity_publication,
         }))
+    }
+
+    /// Finalize a stateless `GraphOperation::ENCODE` core with zero continuation rows, zero KV
+    /// pages, and no `memory_capacity` publication.
+    fn finalize_stateless_capacity(
+        &mut self,
+        cores: &mut [Core],
+    ) -> Result<PendingCapacityPublication> {
+        for core in cores.iter() {
+            if core.allocations.iter().any(|a| {
+                a.sizing
+                    .as_ref()
+                    .is_some_and(|s| s.capacity == 0 || s.capacity == 1)
+            }) {
+                return Err(invalid(
+                    "stateless encode core cannot declare continuation-row or KV page allocations",
+                ));
+            }
+        }
+        for (rank, core) in self.ranks.iter_mut().zip(cores.iter_mut()) {
+            rank.cache = None;
+            rank.execution = core.execution.clone();
+            for allocation in &mut core.allocations {
+                allocation.sizing = None;
+            }
+        }
+        self.server_config["state_rows"] = 0u64.into();
+        self.server_config["snapshots"] = 0u64.into();
+        self.server_config["pages"] = 0u64.into();
+        Ok(PendingCapacityPublication {
+            targets: Vec::new(),
+            values: [0, 0],
+        })
     }
 
     /// Allocate only `Capacity::STATE_ROWS` storage for zero-KV models, leaving
@@ -10678,5 +10732,48 @@ Threads:\t48
                 && err.contains("but only 12.00 GiB per rank are available"),
             "unexpected refusal message: {err}"
         );
+    }
+
+    #[test]
+    fn capacities_and_estimate_accept_stateless_encode_and_reject_mismatched_geometry() {
+        let mut stateless = core(0, 0, 0);
+        stateless.allocations.clear();
+        assert_eq!(
+            capacities(std::slice::from_ref(&stateless), &[16 << 30], 4, 0, 0, None, |_, _| Some(0))
+                .unwrap(),
+            (0, 0, 0)
+        );
+        let mut report = CacheEstimate::default();
+        let pages = estimate_post_pool_vram_kv_pages(
+            std::slice::from_ref(&stateless),
+            &[16 << 30],
+            &[24 << 30],
+            &[false],
+            4,
+            0,
+            0,
+            0,
+            0,
+            None,
+            32 << 30,
+            64 << 30,
+            &LoadOptions::default(),
+            Some(&mut report),
+        )
+        .unwrap();
+        assert_eq!(pages, 0);
+        assert_eq!(report.execution_rows, 0);
+        assert_eq!(report.snapshot_rows, 0);
+        assert_eq!(report.ranks.len(), 1);
+        assert_eq!(report.ranks[0].state_bytes, 0);
+        assert_eq!(report.ranks[0].kv_bytes, 0);
+
+        // A zero-KV core with positive width (diffusion) must still require a state-row allocation.
+        assert!(capacities(&[stateless], &[16 << 30], 4, 1, 0, None, |_, _| Some(0)).is_err());
+
+        // A zero-width request must reject a core that declares a state-row allocation.
+        let mut with_rows = core(4 << 20, 0, 0);
+        with_rows.allocations.retain(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0));
+        assert!(capacities(&[with_rows], &[16 << 30], 4, 0, 0, None, |_, _| Some(0)).is_err());
     }
 }

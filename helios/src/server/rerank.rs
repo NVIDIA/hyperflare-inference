@@ -99,6 +99,15 @@ fn decode_request(state: &HttpState, root: &Value) -> Result<DecodedRerankReques
             "documents array must not be empty",
         ));
     }
+    if raw_docs.len() > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "documents array exceeds maximum of {} documents per request",
+                super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST
+            ),
+        ));
+    }
     let mut documents = Vec::with_capacity(raw_docs.len());
     for doc in raw_docs {
         match doc {
@@ -302,10 +311,31 @@ pub(super) async fn create(
         let refs: Vec<&str> = doc_texts.iter().map(String::as_str).collect();
         let doc_token_lists = frontend.encode_ordinary_batch(&refs)?;
         let mut items = Vec::with_capacity(doc_token_lists.len());
+        let mut total_tokens = 0usize;
         for doc_ids in doc_token_lists {
-            let mut tokens = Vec::with_capacity(
-                shared_prefix.len() + doc_ids.len() + encode_frontend.pair_suffix_tokens.len(),
-            );
+            let item_len = shared_prefix
+                .len()
+                .checked_add(doc_ids.len())
+                .and_then(|n| n.checked_add(encode_frontend.pair_suffix_tokens.len()))
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "rerank pair token count overflow",
+                    )
+                })?;
+            total_tokens = total_tokens
+                .checked_add(item_len)
+                .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "total materialized rerank tokens exceed maximum of {} per request",
+                            super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                        ),
+                    )
+                })?;
+            let mut tokens = Vec::with_capacity(item_len);
             tokens.extend_from_slice(&shared_prefix);
             tokens.extend_from_slice(&doc_ids);
             tokens.extend_from_slice(&encode_frontend.pair_suffix_tokens);

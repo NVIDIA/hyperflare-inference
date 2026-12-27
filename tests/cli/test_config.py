@@ -598,3 +598,107 @@ def test_debug_serve_forwards_allowed_origins_without_leaking_into_export_option
     assert "allowed_origins" not in export_opts
     debug_opts = _debug_serve_options(with_origins, model, plan)
     assert debug_opts["allowed_origins"] == ["http://localhost:3000", "http://open_webui:3000"]
+
+
+def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode():
+    from types import SimpleNamespace
+    import pytest
+
+    from ignition.cli.serve import _diagnostic_options, _serve_prepared
+    from ignition.errors import PreparationError
+    from ignition.preparation.model import merge_server_options
+
+    class _FakeTensor:
+        def __init__(self, values):
+            self._values = list(values)
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return list(self._values)
+
+    # merge_server_options preserves prepared max_body_bytes, clamps to 256 MiB, and ignores bool.
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 4 << 20})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": True})["max_body_bytes"] == 32 << 20
+
+    base_options = {"model_id": "demo", "max_body_bytes": 4 << 20}
+
+    # Text core: caps pages and snapshots to retained backing.
+    text_model = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 64,
+            "state_rows": 16,
+            "snapshots": 10,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([10, 32])},
+    )
+    limited_text = _diagnostic_options(text_model, base_options)
+    assert limited_text["pages"] == 32
+    assert limited_text["snapshots"] == 7
+
+    # Diffusion core (pages=0, state_rows>0): enforces state-row backing and emits zero pages/snapshots.
+    diffusion_ok = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 0,
+            "state_rows": 4,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([4, 0])},
+    )
+    limited_diff = _diagnostic_options(diffusion_ok, base_options)
+    assert limited_diff["pages"] == 0
+    assert limited_diff["snapshots"] == 0
+
+    diffusion_short = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 0,
+            "state_rows": 4,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([2, 0])},
+    )
+    with pytest.raises(PreparationError, match="diagnostic backing"):
+        _diagnostic_options(diffusion_short, base_options)
+
+    # Stateless encode core (pages=0, state_rows=0): requires no memory_capacity buffer and emits zero pages/snapshots.
+    started_options = []
+
+    class _FakeServer:
+        address = "127.0.0.1:0"
+
+        def wait(self, _ms):
+            raise KeyboardInterrupt
+
+    class _FakePreparedEncode:
+        max_active = 4
+        memory_report = {"ranks": []}
+        server_config = {
+            "pages": 0,
+            "state_rows": 0,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 0}]},
+        }
+        buffers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start_server(self, *, bind, options):
+            started_options.append((bind, dict(options)))
+            return _FakeServer()
+
+    code = _serve_prepared(_FakePreparedEncode(), "127.0.0.1:0", base_options)
+    assert code == 0
+    assert started_options == [("127.0.0.1:0", {**base_options, "pages": 0, "snapshots": 0})]

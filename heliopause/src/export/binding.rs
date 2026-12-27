@@ -1554,10 +1554,10 @@ pub(crate) fn serving_metadata(
     let mode = contract
         .model_contract
         .as_ref()
-        .map_or(
-            helios_core::core::schema::ContractMode::Text,
-            helios_core::core::schema::contract_mode,
-        );
+        .map(helios_core::core::schema::validate_contract_mode)
+        .transpose()
+        .map_err(|error| super::invalid(error.to_string()))?
+        .unwrap_or(helios_core::core::schema::ContractMode::Text);
     let has_diffusion = matches!(
         mode,
         helios_core::core::schema::ContractMode::DiffusionOnly
@@ -2836,6 +2836,52 @@ mod asset_tests {
         let mut enc_with_rate = base_encode_server();
         enc_with_rate["model_contract"]["graphs"][0]["outputs"][0]["rate_hz"] = serde_json::json!(16000);
         assert!(super::serving_metadata(&mut Default::default(), &enc_with_rate).is_err());
+
+        // Reject mixed Text+ENCODE, Diffusion+ENCODE, and non-ENCODE graphs with EMBEDDING_F32.
+        let mut mixed_text_encode = base_encode_server();
+        mixed_text_encode["sampling_defaults"] = serde_json::json!({
+            "seed": 0, "temperature": 0.0, "top_k": 1, "top_p": 1.0, "min_p": 0.0,
+            "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0
+        });
+        mixed_text_encode["model_contract"]["graphs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "graph": "decode_b1",
+                "kind": "DECODE",
+                "inputs": [],
+                "outputs": [{ "buffer": "completion_records", "kind": "TEXT_TOKENS", "rate_hz": 0, "default_variant": false }],
+                "state": [],
+                "state_rows_per_request": 1,
+                "embedding_tables": [],
+                "tuned_bindings": []
+            }));
+        assert!(super::serving_metadata(&mut Default::default(), &mixed_text_encode).is_err());
+
+        let mut mixed_diff_encode = base_diffusion_server();
+        mixed_diff_encode["model_contract"]["graphs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "graph": "encode_b1_t64_p64",
+                "kind": "ENCODE",
+                "inputs": [],
+                "outputs": [{ "buffer": "embedding_out", "kind": "EMBEDDING_F32", "rate_hz": 0, "default_variant": true }],
+                "state": [],
+                "state_rows_per_request": 0,
+                "embedding_tables": [],
+                "tuned_bindings": []
+            }));
+        let diff_encode_err = super::serving_metadata(&mut Default::default(), &mixed_diff_encode)
+            .unwrap_err()
+            .to_string();
+        assert!(diff_encode_err.contains("encode"), "{diff_encode_err}");
+
+        let mut non_encode_emb = base_diffusion_server();
+        non_encode_emb["model_contract"]["graphs"][2]["outputs"] = serde_json::json!([
+            { "buffer": "embedding_out", "kind": "EMBEDDING_F32", "rate_hz": 0, "default_variant": true }
+        ]);
+        assert!(super::serving_metadata(&mut Default::default(), &non_encode_emb).is_err());
 
         let mut bad_telemetry_default = base_diffusion_server();
         bad_telemetry_default["model_contract"]["graphs"][2]["outputs"] = serde_json::json!([

@@ -29,7 +29,10 @@ confidence/prefix allocation, verification, and commit as one quantum),
 `DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
 alongside autoregressive steps via `RequestScheduler::plan_unified`,
 `DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
-[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)),
+and stateless single-pass `ENCODE` graphs (executed through `EncodeRuntime` and
+`EncodeCatalog` outside the continuation-state scheduler; see
+[helios/model-contract.md](../helios/model-contract.md#stateless-encoder-graphs-graphoperationencode)).
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 

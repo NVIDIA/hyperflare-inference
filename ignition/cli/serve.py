@@ -66,14 +66,9 @@ def _server_options(configuration, model, plan) -> dict:
         "reserve_bytes": plan.reserve_bytes,
         "api_key": configuration.get("server.api_key").value,
         "queue_capacity": 4 * plan.concurrency, "frontend_workers": plan.concurrency,
-        "max_body_bytes": max(
-            model.server_config.get("max_body_bytes", 0)
-            if isinstance(model.server_config.get("max_body_bytes"), int)
-            else 0,
-            min(
-                _MAX_BODY_BYTES,
-                plan.max_images * recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
-            ),
+        "max_body_bytes": min(
+            _MAX_BODY_BYTES,
+            plan.max_images * recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
         ),
         "context_hint": "context is limited by the checkpoint and available cache capacity",
         "capacity_hint": "--max-concurrency sets the request limit; a lower [memory] reserve leaves more KV pages",
@@ -1370,7 +1365,16 @@ def _diagnostic_options(prepared, options):
 
     model = getattr(prepared, "model", prepared)
     if model.server_config.get("pages", 0) == 0:
-        return dict(options)
+        if model.server_config.get("state_rows", 0) == 0:
+            return {**options, "pages": 0, "snapshots": 0}
+        rows, _pages = model.buffers["memory_capacity"].cpu().tolist()
+        graphs = model.server_config["model_contract"]["graphs"]
+        execution_rows = request_capacity(model.max_active) * max(
+            graph["state_rows_per_request"] for graph in graphs
+        )
+        if rows <= execution_rows:
+            raise PreparationError("diagnostic backing cannot hold the prepared request concurrency")
+        return {**options, "pages": 0, "snapshots": 0}
     rows, pages = model.buffers["memory_capacity"].cpu().tolist()
     graphs = model.server_config["model_contract"]["graphs"]
     execution_rows = request_capacity(model.max_active) * max(graph["state_rows_per_request"] for graph in graphs)

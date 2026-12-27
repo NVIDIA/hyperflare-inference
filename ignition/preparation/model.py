@@ -15,6 +15,27 @@ import torch
 
 from .execution import PreparedExecution
 
+_MAX_BODY_BYTES = 256 << 20
+
+
+def merge_server_options(server_config: Mapping, options: Mapping | None) -> dict:
+    """Merge CLI/serving options onto a prepared model's server_config.
+
+    Preserves the larger valid integer ``max_body_bytes`` between the prepared
+    contract (for example, the 32 MiB default for stateless encode cores) and
+    CLI-derived options, clamped to the 256 MiB wire ceiling.
+    """
+    merged = {**server_config, **(options or {})}
+    base_max = server_config.get("max_body_bytes")
+    override_max = None if options is None else options.get("max_body_bytes")
+    valid_base = base_max if type(base_max) is int else None
+    valid_override = override_max if type(override_max) is int else None
+    if valid_base is not None and valid_override is not None:
+        merged["max_body_bytes"] = min(_MAX_BODY_BYTES, max(valid_base, valid_override))
+    elif valid_base is not None and override_max is not None:
+        merged["max_body_bytes"] = min(_MAX_BODY_BYTES, valid_base)
+    return merged
+
 
 def _materialize_server_assets(assets: Mapping, directory: Path) -> dict:
     """Resolve frontend asset paths and stage inline text assets for Bootstrap::load.
@@ -171,7 +192,7 @@ class PreparedModel(PreparedExecution):
                 if peers is not None:
                     raise RuntimeError("tensor-parallel embedding tables must be shared before native handoff")
                 self.prepare_embedding_tables()
-            config = {**self.server_config, **(options or {}), "bind": bind,
+            config = {**merge_server_options(self.server_config, options), "bind": bind,
                       "template_defaults": {} if template_defaults is None else template_defaults}
             manifest = self.manifest()
             with TemporaryDirectory(prefix="flare-debug-assets-") as asset_dir:

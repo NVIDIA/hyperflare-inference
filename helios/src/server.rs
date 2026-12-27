@@ -36,6 +36,7 @@ mod audio;
 mod tokenize;
 mod videos;
 mod websocket;
+mod zero_kv_sleep;
 #[cfg(feature = "runtime-core")]
 mod session;
 #[cfg(feature = "runtime-core")]

@@ -207,8 +207,15 @@ impl DeploymentCapabilities {
         let architecture = [deployment.architecture[0], deployment.architecture[1]];
         let contract = deployment.contract.as_ref();
         let model_contract = contract.and_then(|c| c.model_contract.as_ref());
-        let zero_kv =
-            model_contract.is_some_and(crate::core::schema::is_zero_kv_contract);
+        let mode = model_contract
+            .map(crate::core::schema::validate_contract_mode)
+            .transpose()?
+            .unwrap_or(crate::core::schema::ContractMode::Text);
+        let zero_kv = matches!(
+            mode,
+            crate::core::schema::ContractMode::DiffusionOnly
+                | crate::core::schema::ContractMode::Encode
+        );
         let raw_page_tokens = contract.map_or(0, |c| c.page_tokens);
         let page_tokens = if zero_kv && raw_page_tokens == 0 {
             0
@@ -286,24 +293,34 @@ impl DeploymentCapabilities {
                 None => graph.kind != rwire::GraphOperation::Speculative as i32,
             }
         };
-        let spec_state_rows_per_request = model_graphs
-            .iter()
-            .filter_map(|g| {
-                let exec = graph_in_execution(g)?;
-                is_spec_graph(g, exec).then_some(g.state_rows_per_request)
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let plain_state_rows_per_request = model_graphs
-            .iter()
-            .filter_map(|g| {
-                let exec = graph_in_execution(g)?;
-                is_plain_graph(g, exec).then_some(g.state_rows_per_request)
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let encode_only =
+            model_contract.is_some_and(crate::core::schema::is_encode_contract);
+        let spec_state_rows_per_request = if encode_only {
+            0
+        } else {
+            model_graphs
+                .iter()
+                .filter_map(|g| {
+                    let exec = graph_in_execution(g)?;
+                    is_spec_graph(g, exec).then_some(g.state_rows_per_request)
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        };
+        let plain_state_rows_per_request = if encode_only {
+            0
+        } else {
+            model_graphs
+                .iter()
+                .filter_map(|g| {
+                    let exec = graph_in_execution(g)?;
+                    is_plain_graph(g, exec).then_some(g.state_rows_per_request)
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        };
         let page_tables = model_contract
             .and_then(|m| m.cache.as_ref())
             .map(|c| c.page_tables.as_slice())
@@ -505,6 +522,11 @@ impl DeploymentCapabilities {
                             });
                         }
                         Ok(rwire::Capacity::StateRows) => {
+                            if encode_only {
+                                return Err(invalid(
+                                    "stateless encode core cannot declare a continuation-row allocation",
+                                ));
+                            }
                             if seen_state_rows {
                                 return Err(invalid(
                                     "rank declares more than one continuation-row allocation",
@@ -1171,8 +1193,7 @@ impl DeploymentCapabilities {
             self.spec_state_rows_per_request
         } else {
             self.plain_state_rows_per_request
-        }
-        .max(1);
+        };
         let draft_page_offset = if speculating {
             self.spec_draft_page_offset
         } else {
@@ -6727,5 +6748,124 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, Feasibility::Feasible);
+    }
+
+    #[test]
+    fn stateless_encode_deployment_capabilities_and_plan_estimate_succeed() {
+        use crate::runtime_core::RankNeeds;
+        let encode_model = rwire::ModelContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 250_002,
+            graphs: vec![rwire::GraphContract {
+                graph: "encode_b8_t512_p4096".into(),
+                kind: rwire::GraphOperation::Encode as i32,
+                inputs: vec![rwire::ValueBinding {
+                    buffer: "token_ids".into(),
+                    source: rwire::ValueSource::PromptToken as i32,
+                    indexing: rwire::InputIndexing::PackedToken as i32,
+                    ..Default::default()
+                }],
+                outputs: vec![rwire::OutputBinding {
+                    buffer: "embedding_out".into(),
+                    kind: rwire::OutputKind::EmbeddingF32 as i32,
+                    rate_hz: 0,
+                    default_variant: true,
+                }],
+                state_rows_per_request: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let serving_contract = rwire::ServingContract {
+            model_id: "BAAI/bge-m3".into(),
+            max_sequence_tokens: 8192,
+            prefill_chunk_size: 0,
+            pages: 0,
+            state_rows: 0,
+            snapshots: 0,
+            page_tokens: 0,
+            max_active: Some(8),
+            model_contract: Some(encode_model),
+            ..Default::default()
+        };
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "encode-resident".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(serving_contract.clone()),
+            ..Default::default()
+        };
+        let rank_body = pwire::RankBody {
+            rank: 0,
+            allocations: vec![pwire::Allocation {
+                name: "weights".into(),
+                nbytes: 2 * GIB,
+                alignment: 4096,
+                memory: rwire::Memory::Device as i32,
+                ..Default::default()
+            }],
+            execution: Some(rwire::Execution {
+                max_active: 8,
+                graphs: vec![rwire::ExecutionGraph {
+                    name: "encode_b8_t512_p4096".into(),
+                    kind: "encode".into(),
+                    batch_capacity: 8,
+                    token_capacity: 512,
+                    packed_token_capacity: 4096,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cap = DeploymentCapabilities::from_bodies(0, "sm120", &deployment, &[rank_body])
+            .expect("stateless encode deployment capabilities must parse");
+        assert_eq!(cap.page_tokens, 0);
+        assert_eq!(cap.logical_page_tokens, 0);
+        assert_eq!(cap.plain_state_rows_per_request, 0);
+        assert_eq!(cap.spec_state_rows_per_request, 0);
+
+        let mut rank_core = crate::runtime_core::memory::tests::core(0, 0, 0);
+        rank_core.allocations.clear();
+        rank_core.execution = Some(rwire::Execution {
+            max_active: 8,
+            graphs: vec![rwire::ExecutionGraph {
+                name: "encode_b8_t512_p4096".into(),
+                kind: "encode".into(),
+                batch_capacity: 8,
+                token_capacity: 512,
+                packed_token_capacity: 4096,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let profile = plan::ServingProfile {
+            contract: &serving_contract,
+            candidates: &[],
+            ranks: vec![RankNeeds {
+                architecture: cap.architecture,
+                device_bytes: cap.ranks[0].fixed_device_bytes,
+            }],
+            deployment: Some(cap.clone()),
+            cores: &[rank_core],
+            embedding_groups: Vec::new(),
+        };
+        let estimate = profile
+            .estimate(&[discrete_gpu(24, 32)], ram(64 * GIB, 64 * GIB), &LoadOptions::default())
+            .expect("flare plan estimate must succeed on stateless encode core")
+            .expect("payload deployment produces a serving estimate");
+        assert_eq!(estimate.concurrency, 8);
+        assert_eq!(estimate.device_kv_pages, 0);
+        assert_eq!(estimate.host_kv_pages, 0);
+        assert_eq!(estimate.cache.execution_rows, 0);
+        assert_eq!(estimate.cache.snapshot_rows, 0);
+        assert_eq!(estimate.cache.ranks[0].state_bytes, 0);
+        assert_eq!(estimate.cache.ranks[0].kv_bytes, 0);
+
+        // Zero-KV capabilities still reject KV-only flags.
+        let mut with_kv_limit = LoadOptions::default();
+        with_kv_limit.kv_cache_limit = KvCacheLimit::Context;
+        assert!(cap.check_requested_capabilities(&with_kv_limit).is_err());
     }
 }

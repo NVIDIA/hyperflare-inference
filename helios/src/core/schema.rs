@@ -437,37 +437,78 @@ pub enum ContractMode {
     Encode,
 }
 
-/// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
-pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
+/// Validate graph-operation modality and output-kind compatibility on a protobuf `ModelContract`.
+///
+/// Rejects contracts that mix `GraphOperation::Encode` with any non-encode graph operation,
+/// non-encode graphs declaring `EMBEDDING_F32` / `SCORE_F32` outputs, and `ENCODE` graphs
+/// declaring non-encode outputs.
+pub fn validate_contract_mode(
+    model: &crate::runtime_core::wire::ModelContract,
+) -> Result<ContractMode> {
+    use crate::runtime_core::wire::{GraphOperation, OutputKind};
+
     let mut has_diffusion = false;
     let mut has_text = false;
     let mut has_encode = false;
+    let mut has_non_encode = false;
     for graph in &model.graphs {
-        match crate::runtime_core::wire::GraphOperation::try_from(graph.kind) {
-            Ok(
-                crate::runtime_core::wire::GraphOperation::DiffusionEncode
-                | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
-                | crate::runtime_core::wire::GraphOperation::DiffusionDecode,
+        let op = GraphOperation::try_from(graph.kind).ok();
+        let is_encode_graph = op == Some(GraphOperation::Encode);
+        if is_encode_graph {
+            has_encode = true;
+        } else {
+            has_non_encode = true;
+        }
+        match op {
+            Some(
+                GraphOperation::DiffusionEncode
+                | GraphOperation::DiffusionDenoise
+                | GraphOperation::DiffusionDecode,
             ) => has_diffusion = true,
-            Ok(
-                crate::runtime_core::wire::GraphOperation::Prefill
-                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
-                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
-                | crate::runtime_core::wire::GraphOperation::Resume
-                | crate::runtime_core::wire::GraphOperation::Decode
-                | crate::runtime_core::wire::GraphOperation::Speculative
-                | crate::runtime_core::wire::GraphOperation::Mixed,
+            Some(
+                GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Resume
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed,
             ) => has_text = true,
-            Ok(crate::runtime_core::wire::GraphOperation::Encode) => has_encode = true,
             _ => {}
         }
+        for output in &graph.outputs {
+            let is_encode_output = matches!(
+                OutputKind::try_from(output.kind),
+                Ok(OutputKind::EmbeddingF32 | OutputKind::ScoreF32)
+            );
+            if is_encode_output && !is_encode_graph {
+                return Err(invalid(
+                    "EMBEDDING_F32 and SCORE_F32 outputs are only valid on GraphOperation::ENCODE graphs",
+                ));
+            }
+            if !is_encode_output && is_encode_graph {
+                return Err(invalid(
+                    "GraphOperation::ENCODE graphs only support EMBEDDING_F32 and SCORE_F32 outputs",
+                ));
+            }
+        }
     }
-    match (has_text, has_diffusion, has_encode) {
+    if has_encode && has_non_encode {
+        return Err(invalid(
+            "stateless encode graphs cannot be mixed with other graph operations",
+        ));
+    }
+    Ok(match (has_text, has_diffusion, has_encode) {
         (false, true, false) => ContractMode::DiffusionOnly,
         (true, true, false) => ContractMode::Omni,
         (false, false, true) => ContractMode::Encode,
         _ => ContractMode::Text,
-    }
+    })
+}
+
+/// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
+pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
+    validate_contract_mode(model).unwrap_or(ContractMode::Text)
 }
 
 /// Classify a deployment body's serving modality from its embedded `ModelContract`.
@@ -516,10 +557,15 @@ pub fn validate_deployment(
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
     }
-    if !matches!(
-        deployment_contract_mode(body),
-        ContractMode::DiffusionOnly | ContractMode::Encode
-    ) && core.sampling_defaults.is_none()
+    let mode = body
+        .contract
+        .as_ref()
+        .and_then(|contract| contract.model_contract.as_ref())
+        .map(validate_contract_mode)
+        .transpose()?
+        .unwrap_or(ContractMode::Text);
+    if !matches!(mode, ContractMode::DiffusionOnly | ContractMode::Encode)
+        && core.sampling_defaults.is_none()
     {
         return Err(invalid("core has no sampling defaults"));
     }

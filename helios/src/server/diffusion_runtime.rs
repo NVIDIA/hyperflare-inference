@@ -1545,114 +1545,48 @@ impl DiffusionExecutor for RankExecutor {
     }
 }
 
-const SLEEP_PHASE_MASK: u64 = 0b11;
-const SLEEP_PHASE_AWAKE: u64 = 0;
-const SLEEP_PHASE_TRANSITIONING: u64 = 1;
-const SLEEP_PHASE_SLEEPING: u64 = 2;
+use super::zero_kv_sleep::{
+    AdmissionGate, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand, ZeroKvSleepExecutor,
+    ZeroKvSleepHandles, check_transfer_health_with_phase, collect_async_transfer_health,
+    require_sleep_controller,
+};
+#[cfg(test)]
+use super::zero_kv_sleep::{SLEEP_PHASE_SLEEPING, SLEEP_PHASE_TRANSITIONING, set_sleep_phase};
 
-/// Advance the versioned `(generation << 2) | phase` word atomically so readers cannot
-/// suffer ABA across a complete sleep -> wake cycle.
-fn set_sleep_phase(word: &AtomicU64, target: u64) {
-    let masked = target & SLEEP_PHASE_MASK;
-    let mut prev = word.load(Ordering::Acquire);
-    loop {
-        let next_gen = (prev >> 2).wrapping_add(1);
-        let next = (next_gen << 2) | masked;
-        match word.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(actual) => prev = actual,
-        }
+type DiffusionAdmissionGate = AdmissionGate<Vec<IncomingDiffusion>>;
+type DiffusionAdminCommand = ZeroKvAdminCommand;
+
+struct DiffusionSleepAdapter<'a, E>(&'a mut E);
+
+impl<E: DiffusionExecutor> ZeroKvSleepExecutor for DiffusionSleepAdapter<'_, E> {
+    fn has_async_transfers(&self) -> bool {
+        self.0.has_async_transfers()
     }
-}
-
-fn require_sleep_controller(
-    slot: &OnceLock<Arc<dyn SleepController>>,
-) -> Result<Arc<dyn SleepController>> {
-    slot.get().cloned().ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Feature,
-            "VMM GPU sleep is not configured for this runtime",
-        )
-    })
-}
-
-/// Evaluate transfer health coherently against the versioned sleep phase word.
-/// If a strict awake check fails while a sleep/wake transition advances the phase
-/// generation, retry against the updated phase rather than reporting a spurious outage.
-fn check_transfer_health_with_phase(
-    phase_word: &AtomicU64,
-    mut check_strict: impl FnMut() -> bool,
-    mut check_fatal_only: impl FnMut() -> bool,
-) -> bool {
-    loop {
-        let before = phase_word.load(Ordering::Acquire);
-        if (before & SLEEP_PHASE_MASK) != SLEEP_PHASE_AWAKE {
-            return check_fatal_only();
-        }
-        if check_strict() {
-            return true;
-        }
-        let after = phase_word.load(Ordering::Acquire);
-        if after == before {
-            return false;
-        }
+    fn synchronize_idle(&self) -> Result<()> {
+        self.0.synchronize_idle()
     }
-}
-
-/// Serializes request enqueueing with the sleep-drain cutoff so every accepted request
-/// is guaranteed to be visible in `receiver` before drain begins, and no new request can
-/// slip past the cutoff while draining or sleeping.
-struct DiffusionAdmissionGate {
-    accepting: bool,
-    sender: mpsc::SyncSender<Vec<IncomingDiffusion>>,
-}
-
-/// Enters `SLEEP_PHASE_TRANSITIONING` and fails closed (staying in `Transitioning`) if
-/// dropped on a fatal error or panic without an explicit `commit` or `rollback`.
-struct PhaseTransitionGuard<'a> {
-    phase: &'a AtomicU64,
-    rollback_to: u64,
-}
-
-impl<'a> PhaseTransitionGuard<'a> {
-    fn enter(phase: &'a AtomicU64, rollback_to: u64) -> Self {
-        set_sleep_phase(phase, SLEEP_PHASE_TRANSITIONING);
-        Self { phase, rollback_to }
+    fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        self.0.validate_peers_sleep(level)
     }
-
-    fn commit(self, target: u64) {
-        set_sleep_phase(self.phase, target);
+    fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<Option<SleepOutcome>> {
+        self.0.sleep_peers(level, timeout)
     }
-
-    fn rollback(self) {
-        set_sleep_phase(self.phase, self.rollback_to);
+    fn downgrade_peers(&mut self, timeout: Duration) -> Result<Option<SleepOutcome>> {
+        self.0.downgrade_peers(timeout)
     }
-}
-
-/// Pauses direct request admission and fails closed (staying paused) if dropped on a
-/// fatal error or panic without an explicit `reopen()` after a recoverable rejection.
-struct AdmissionPauseGuard {
-    gate: Arc<Mutex<DiffusionAdmissionGate>>,
-}
-
-impl AdmissionPauseGuard {
-    fn pause(gate: Arc<Mutex<DiffusionAdmissionGate>>) -> Self {
-        gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = false;
-        Self { gate }
-    }
-
-    fn reopen(self) {
-        self.gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = true;
-    }
-}
-
-enum DiffusionAdminCommand {
-    Sleep {
-        level: SleepLevel,
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
         timeout: Duration,
-        reply: mpsc::SyncSender<Result<super::runtime::SleepReport>>,
-    },
-    Wake(mpsc::SyncSender<Result<super::runtime::WakeReport>>),
+    ) -> Result<Option<WakeOutcome>> {
+        self.0.wake_peers(current_level, timeout)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        self.0.coordinates_wake_tuning()
+    }
+    fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        self.0.replay_wake_tuning(timeout)
+    }
 }
 
 struct DiffusionWorker {
@@ -1732,10 +1666,6 @@ impl DiffusionWorker {
         status
             .level
             .and_then(|level| SleepLevel::from_u8(level).ok())
-    }
-
-    fn set_sleep_status(&self, status: SleepStatus) {
-        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
     fn update_metrics(&self) {
@@ -1971,32 +1901,14 @@ impl DiffusionWorker {
         Ok(true)
     }
 
-    fn finish_admin_reply<T: Clone>(
-        &self,
-        reply: mpsc::SyncSender<Result<T>>,
-        outcome: std::thread::Result<Result<T>>,
-    ) -> Result<()> {
-        let result = match outcome {
-            Ok(result) => result,
-            Err(_) => Err(Error::execution(
-                ExecutionError::Worker,
-                "native diffusion worker panicked during admin command",
-            )),
-        };
-        let fatal = result
-            .as_ref()
-            .err()
-            .is_some_and(|error| !matches!(error, Error::Admission(_)));
-        // Clear worker health BEFORE sending or dropping a fatal reply so HTTP handlers
-        // and direct callers never observe stale healthy=true after a partial transition.
-        if fatal {
-            self.healthy.store(false, Ordering::Release);
-        }
-        let _ = reply.send(result.clone());
-        if fatal {
-            result.map(|_| ())
-        } else {
-            Ok(())
+    fn sleep_handles(&self) -> ZeroKvSleepHandles<Vec<IncomingDiffusion>> {
+        ZeroKvSleepHandles {
+            admission_gate: self.admission_gate.clone(),
+            sleep_controller: self.sleep_controller.clone(),
+            sleep_state: self.sleep_state.clone(),
+            sleep_phase: self.sleep_phase.clone(),
+            metrics: self.metrics.clone(),
+            healthy: self.healthy.clone(),
         }
     }
 
@@ -2005,311 +1917,88 @@ impl DiffusionWorker {
         executor: &mut E,
         command: DiffusionAdminCommand,
     ) -> Result<()> {
-        match command {
-            DiffusionAdminCommand::Sleep {
-                level,
-                timeout,
-                reply,
-            } => {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.handle_sleep(executor, level, timeout)
-                }));
-                self.finish_admin_reply(reply, outcome)
-            }
-            DiffusionAdminCommand::Wake(reply) => {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.handle_wake(executor)
-                }));
-                self.finish_admin_reply(reply, outcome)
-            }
-        }
+        let handles = self.sleep_handles();
+        let mut adapter = DiffusionSleepAdapter(executor);
+        handles.handle_admin_command(&mut adapter, command, "diffusion", |exec, timeout| {
+            self.drain_for_sleep(exec.0, timeout)
+        })
     }
 
-    fn commit_sleep_outcome(
-        &self,
-        level: SleepLevel,
-        local: SleepOutcome,
-        peer: Option<SleepOutcome>,
-        transition: PhaseTransitionGuard<'_>,
-    ) -> super::runtime::SleepReport {
-        let reclaimed_bytes = local
-            .reclaimed_bytes
-            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
-        let kept_mapped_bytes = local
-            .kept_mapped_bytes
-            .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
-        let host_backup_bytes = local
-            .host_backup_bytes
-            .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
-        self.set_sleep_status(SleepStatus {
-            is_sleeping: true,
-            level: Some(level.as_u8()),
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-        });
-        transition.commit(SLEEP_PHASE_SLEEPING);
-        super::runtime::SleepReport {
-            level: level.as_u8(),
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-            evicted_checkpoints: 0,
-            evicted_pages: 0,
-        }
-    }
-
-    fn handle_sleep<E: DiffusionExecutor>(
+    fn drain_for_sleep<E: DiffusionExecutor>(
         &mut self,
         executor: &mut E,
-        level: SleepLevel,
         timeout: Duration,
-    ) -> Result<super::runtime::SleepReport> {
-        let controller = require_sleep_controller(&self.sleep_controller)?;
-        if let Some(current) = self.sleeping_level() {
-            if current == level {
-                let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
-                return Ok(super::runtime::SleepReport {
-                    level: level.as_u8(),
-                    reclaimed_bytes: status.reclaimed_bytes,
-                    kept_mapped_bytes: status.kept_mapped_bytes,
-                    host_backup_bytes: status.host_backup_bytes,
-                    evicted_checkpoints: 0,
-                    evicted_pages: 0,
-                });
-            }
-            if current == SleepLevel::Level2 && level == SleepLevel::Level1 {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "server is already sleeping at level 2; wake before sleeping at level 1",
-                ));
-            }
-            // Level 1 -> Level 2 downgrade while already sleeping.
-            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
-                ));
-            }
-            controller.validate(level)?;
-            executor.validate_peers_sleep(level)?;
-            let transition =
-                PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
-            let local = match controller.sleep(level) {
-                Ok(local) => local,
-                Err(err) => {
-                    if matches!(err, Error::Admission(_)) {
-                        transition.rollback();
-                    }
-                    return Err(err);
-                }
-            };
-            let peer = match executor.downgrade_peers(timeout) {
-                Ok(peer) => peer,
-                Err(err) => {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "multi-rank level-1 -> level-2 downgrade failed on peers after rank 0 committed: {err}"
-                        ),
-                    ));
-                }
-            };
-            return Ok(self.commit_sleep_outcome(level, local, peer, transition));
-        }
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+    ) -> Result<()> {
+        let started = Instant::now();
+        if self.drain_incoming().is_break() {
             return Err(Error::admission(
-                AdmissionError::Invalid,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                AdmissionError::Unavailable,
+                "prepared diffusion runtime is stopping",
             ));
         }
-        controller.validate(level)?;
-        let started = Instant::now();
-        // Close direct request admission atomically with the enqueue lock before draining so
-        // every request accepted before cutoff completes and no new work can enter during drain.
-        // Admission stays closed by default on fatal errors or panics and reopens only on an
-        // explicit recoverable rejection or successful rollback.
-        let admission_pause = AdmissionPauseGuard::pause(self.admission_gate.clone());
-        let drain_result: Result<()> = (|| {
-            if self.drain_incoming().is_break() {
+        self.reap_cancelled();
+        // Drain all queued/active diffusion requests, image preprocessing, and in-flight frames
+        // before touching VMM mappings. AsyncTransfer checks stay strict while frames run.
+        while !self.waiting.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.scheduler.has_active_or_queued()
+            || self.preparing_image.is_some()
+            || executor.outstanding() > 0
+        {
+            if self.stop.load(Ordering::Acquire) {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "prepared diffusion runtime is stopping",
                 ));
             }
-            self.reap_cancelled();
-            // Drain all queued/active diffusion requests, image preprocessing, and in-flight frames
-            // before touching VMM mappings. AsyncTransfer checks stay strict while frames run.
-            while !self.waiting.is_empty()
-                || self.active.iter().any(Option::is_some)
-                || self.scheduler.has_active_or_queued()
-                || self.preparing_image.is_some()
-                || executor.outstanding() > 0
-            {
-                if self.stop.load(Ordering::Acquire) {
-                    return Err(Error::admission(
-                        AdmissionError::Unavailable,
-                        "prepared diffusion runtime is stopping",
-                    ));
-                }
-                if started.elapsed() >= timeout {
-                    return Err(Error::admission(
-                        AdmissionError::Conflict,
-                        "timed out waiting for active requests to drain before sleep",
-                    ));
-                }
-                self.check_async_transfers()?;
-                let mut progressed = self.complete_image_preparation()?;
-                let ControlFlow::Continue(received) = self.drain_incoming() else {
-                    return Err(Error::admission(
-                        AdmissionError::Unavailable,
-                        "prepared diffusion runtime is stopping",
-                    ));
-                };
-                progressed |= received;
-                progressed |= self.reap_cancelled();
-                progressed |= self.poll_completions(executor)?;
-                let now_ns = super::observation::monotonic_ns();
-                progressed |= self.admit_waiting(now_ns)?;
-                progressed |= self.start_image_preparation()?;
-                progressed |= self.submit_ready(executor)?;
-                self.update_metrics();
-                if !progressed {
-                    if executor.outstanding() > 0 {
-                        if !executor.park() {
-                            std::hint::spin_loop();
-                        }
-                        thread::yield_now();
-                    } else {
-                        let remaining = timeout.saturating_sub(started.elapsed());
-                        if !remaining.is_zero() {
-                            thread::sleep(Duration::from_millis(1).min(remaining));
-                        }
-                    }
-                }
-            }
-            self.update_metrics();
-            if self
-                .image_preparation
-                .as_ref()
-                .is_some_and(super::runtime::ImagePreparation::has_undrained_work)
-            {
-                return Err(Error::execution(
-                    ExecutionError::Drain,
-                    "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+            if started.elapsed() >= timeout {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "timed out waiting for active requests to drain before sleep",
                 ));
             }
-            executor.validate_peers_sleep(level)?;
-            executor.synchronize_idle()?;
-            Ok(())
-        })();
-        if let Err(err) = drain_result {
-            if matches!(err, Error::Admission(_)) {
-                admission_pause.reopen();
-            }
-            return Err(err);
-        }
-        let transition = PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_AWAKE);
-        let peer = match executor.sleep_peers(level, timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    transition.rollback();
-                    admission_pause.reopen();
-                }
-                return Err(err);
-            }
-        };
-        let local = match controller.sleep(level) {
-            Ok(local) => local,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    if peer.is_some() {
-                        if executor.has_async_transfers() {
-                            return Err(Error::execution(
-                                ExecutionError::Worker,
-                                format!(
-                                    "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
-                                ),
-                            ));
-                        }
-                        if let Err(wake_err) = executor.wake_peers(level, Duration::from_secs(600)) {
-                            return Err(Error::execution(
-                                ExecutionError::Worker,
-                                format!(
-                                    "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                                ),
-                            ));
-                        }
+            self.check_async_transfers()?;
+            let mut progressed = self.complete_image_preparation()?;
+            let ControlFlow::Continue(received) = self.drain_incoming() else {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared diffusion runtime is stopping",
+                ));
+            };
+            progressed |= received;
+            progressed |= self.reap_cancelled();
+            progressed |= self.poll_completions(executor)?;
+            let now_ns = super::observation::monotonic_ns();
+            progressed |= self.admit_waiting(now_ns)?;
+            progressed |= self.start_image_preparation()?;
+            progressed |= self.submit_ready(executor)?;
+            self.update_metrics();
+            if !progressed {
+                if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        std::hint::spin_loop();
                     }
-                    transition.rollback();
-                    admission_pause.reopen();
+                    thread::yield_now();
+                } else {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if !remaining.is_zero() {
+                        thread::sleep(Duration::from_millis(1).min(remaining));
+                    }
                 }
-                return Err(err);
             }
-        };
-        Ok(self.commit_sleep_outcome(level, local, peer, transition))
-    }
-
-    fn handle_wake<E: DiffusionExecutor>(
-        &mut self,
-        executor: &mut E,
-    ) -> Result<super::runtime::WakeReport> {
-        let controller = require_sleep_controller(&self.sleep_controller)?;
-        let Some(current_level) = self.sleeping_level() else {
-            return Ok(super::runtime::WakeReport { restored_bytes: 0 });
-        };
-        super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+        }
+        self.update_metrics();
+        if self
+            .image_preparation
+            .as_ref()
+            .is_some_and(super::runtime::ImagePreparation::has_undrained_work)
+        {
             return Err(Error::execution(
-                ExecutionError::State,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ExecutionError::Drain,
+                "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
             ));
         }
-        let wake_timeout = Duration::from_secs(600);
-        let wake_started = Instant::now();
-        let transition =
-            PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
-        let peer = match executor.wake_peers(current_level, wake_timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    transition.rollback();
-                }
-                return Err(err);
-            }
-        };
-        let local = match controller.wake() {
-            Ok(local) => local,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    if peer.is_some()
-                        && let Err(resleep_err) = executor.sleep_peers(current_level, wake_timeout)
-                    {
-                        return Err(Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "wake rollback failed to re-sleep already-awake peers after rank 0 rejected ({err}): {resleep_err}"
-                            ),
-                        ));
-                    }
-                    transition.rollback();
-                }
-                return Err(err);
-            }
-        };
-        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
-        executor.replay_wake_tuning(remaining_wake)?;
-        let restored_bytes = local
-            .restored_bytes
-            .saturating_add(peer.map_or(0, |p| p.restored_bytes));
-        self.set_sleep_status(SleepStatus::default());
-        transition.commit(SLEEP_PHASE_AWAKE);
-        self.admission_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .accepting = true;
-        Ok(super::runtime::WakeReport { restored_bytes })
+        Ok(())
     }
 
     fn sleep_step<E: DiffusionExecutor>(&mut self, executor: &mut E) -> Result<ControlFlow<()>> {
@@ -2434,24 +2123,6 @@ pub struct DiffusionRuntime {
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
-}
-
-fn collect_async_transfer_health(
-    manifest: &ExecutionManifest,
-    peers: Option<&RankPeers>,
-) -> Vec<crate::execution::AsyncTransferHealth> {
-    let mut checks = Vec::new();
-    if let Some(health) = &manifest.async_transfers {
-        checks.push(health.clone());
-    }
-    if let Some(RankPeers::Threads(peer_manifests)) = peers {
-        for peer in peer_manifests {
-            if let Some(health) = &peer.async_transfers {
-                checks.push(health.clone());
-            }
-        }
-    }
-    checks
 }
 
 struct PreparedDiffusionStartup {

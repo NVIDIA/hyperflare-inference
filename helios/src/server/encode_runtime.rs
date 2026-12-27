@@ -67,6 +67,7 @@ pub struct EncodeResponse {
 }
 
 /// Async handle for an in-flight encode request. Dropping it marks remaining items cancelled.
+#[derive(Debug)]
 pub struct EncodeTicket {
     rx: oneshot::Receiver<Result<EncodeResponse>>,
     _capacity: Option<OwnedSemaphorePermit>,
@@ -260,6 +261,23 @@ impl EncodeCatalog {
         self.any_binds_shared_prefix
     }
 
+    /// Select the index of the smallest prepared bucket covering `(item_count, total_tokens, max_item_len)`.
+    pub fn select_bucket_index(
+        &self,
+        item_count: usize,
+        total_tokens: usize,
+        max_item_len: usize,
+    ) -> Option<usize> {
+        if item_count == 0 || total_tokens == 0 || max_item_len == 0 {
+            return None;
+        }
+        self.buckets.iter().position(|bucket| {
+            bucket.effective_batch_capacity >= item_count
+                && bucket.packed_token_capacity >= total_tokens
+                && bucket.token_capacity >= max_item_len
+        })
+    }
+
     /// Select the smallest prepared bucket covering `(item_count, total_tokens, max_item_len)`.
     pub fn select_bucket(
         &self,
@@ -267,14 +285,8 @@ impl EncodeCatalog {
         total_tokens: usize,
         max_item_len: usize,
     ) -> Option<&EncodeBucket> {
-        if item_count == 0 || total_tokens == 0 || max_item_len == 0 {
-            return None;
-        }
-        self.buckets.iter().find(|bucket| {
-            bucket.effective_batch_capacity >= item_count
-                && bucket.packed_token_capacity >= total_tokens
-                && bucket.token_capacity >= max_item_len
-        })
+        self.select_bucket_index(item_count, total_tokens, max_item_len)
+            .map(|idx| &self.buckets[idx])
     }
 }
 
@@ -590,8 +602,8 @@ impl EncodeInputs {
         Ok(())
     }
 
-    pub(crate) fn uploads(&self) -> Vec<Upload<'_>> {
-        self.staging.uploads()
+    pub(crate) fn with_uploads<R>(&self, f: impl FnOnce(&[Upload<'_>]) -> R) -> R {
+        self.staging.with_uploads(f)
     }
 }
 
@@ -796,54 +808,19 @@ impl EncodeExecutor for RankExecutor {
     }
 }
 
-const SLEEP_PHASE_MASK: u64 = 0b11;
-const SLEEP_PHASE_AWAKE: u64 = 0;
-const SLEEP_PHASE_TRANSITIONING: u64 = 1;
-const SLEEP_PHASE_SLEEPING: u64 = 2;
+use super::zero_kv_sleep::{
+    AdmissionGate, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand, ZeroKvSleepExecutor,
+    ZeroKvSleepHandles, collect_async_transfer_health, require_sleep_controller,
+};
 
-fn set_sleep_phase(word: &AtomicU64, target: u64) {
-    let masked = target & SLEEP_PHASE_MASK;
-    let mut prev = word.load(Ordering::Acquire);
-    loop {
-        let next_gen = (prev >> 2).wrapping_add(1);
-        let next = (next_gen << 2) | masked;
-        match word.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(actual) => prev = actual,
-        }
-    }
-}
+/// Upper bound on items admitted in one stateless encode request (`/v1/embeddings` or `/v1/rerank`).
+pub(crate) const MAX_ENCODE_ITEMS_PER_REQUEST: usize = 4096;
 
-fn require_sleep_controller(
-    slot: &OnceLock<Arc<dyn SleepController>>,
-) -> Result<Arc<dyn SleepController>> {
-    slot.get().cloned().ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Feature,
-            "VMM GPU sleep is not configured for this runtime",
-        )
-    })
-}
+/// Upper bound on total float32 output elements (`items * dim`) allocated for one request (256 MiB).
+pub(crate) const MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST: usize = 64 * 1024 * 1024;
 
-fn check_transfer_health_with_phase(
-    phase_word: &AtomicU64,
-    mut check_strict: impl FnMut() -> bool,
-    mut check_fatal_only: impl FnMut() -> bool,
-) -> bool {
-    loop {
-        let before = phase_word.load(Ordering::Acquire);
-        if (before & SLEEP_PHASE_MASK) != SLEEP_PHASE_AWAKE {
-            return check_fatal_only();
-        }
-        if check_strict() {
-            return true;
-        }
-        let after = phase_word.load(Ordering::Acquire);
-        if after == before {
-            return false;
-        }
-    }
-}
+/// Upper bound on total materialized input tokens across all items of one request (64 MiB of `u32`).
+pub(crate) const MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST: usize = 16 * 1024 * 1024;
 
 struct IncomingEncode {
     request: EncodeRequest,
@@ -857,53 +834,40 @@ impl IncomingEncode {
     }
 }
 
-struct EncodeAdmissionGate {
-    accepting: bool,
-    sender: mpsc::SyncSender<IncomingEncode>,
-}
+type EncodeAdmissionGate = AdmissionGate<IncomingEncode>;
+type EncodeAdminCommand = ZeroKvAdminCommand;
 
-struct PhaseTransitionGuard<'a> {
-    phase: &'a AtomicU64,
-    rollback_to: u64,
-}
+struct EncodeSleepAdapter<'a, E>(&'a mut E);
 
-impl<'a> PhaseTransitionGuard<'a> {
-    fn enter(phase: &'a AtomicU64, rollback_to: u64) -> Self {
-        set_sleep_phase(phase, SLEEP_PHASE_TRANSITIONING);
-        Self { phase, rollback_to }
+impl<E: EncodeExecutor> ZeroKvSleepExecutor for EncodeSleepAdapter<'_, E> {
+    fn has_async_transfers(&self) -> bool {
+        self.0.has_async_transfers()
     }
-
-    fn commit(self, target: u64) {
-        set_sleep_phase(self.phase, target);
+    fn synchronize_idle(&self) -> Result<()> {
+        self.0.synchronize_idle()
     }
-
-    fn rollback(self) {
-        set_sleep_phase(self.phase, self.rollback_to);
+    fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        self.0.validate_peers_sleep(level)
     }
-}
-
-struct AdmissionPauseGuard {
-    gate: Arc<Mutex<EncodeAdmissionGate>>,
-}
-
-impl AdmissionPauseGuard {
-    fn pause(gate: Arc<Mutex<EncodeAdmissionGate>>) -> Self {
-        gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = false;
-        Self { gate }
+    fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<Option<SleepOutcome>> {
+        self.0.sleep_peers(level, timeout)
     }
-
-    fn reopen(self) {
-        self.gate.lock().unwrap_or_else(|e| e.into_inner()).accepting = true;
+    fn downgrade_peers(&mut self, timeout: Duration) -> Result<Option<SleepOutcome>> {
+        self.0.downgrade_peers(timeout)
     }
-}
-
-enum EncodeAdminCommand {
-    Sleep {
-        level: SleepLevel,
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
         timeout: Duration,
-        reply: mpsc::SyncSender<Result<super::runtime::SleepReport>>,
-    },
-    Wake(mpsc::SyncSender<Result<super::runtime::WakeReport>>),
+    ) -> Result<Option<WakeOutcome>> {
+        self.0.wake_peers(current_level, timeout)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        self.0.coordinates_wake_tuning()
+    }
+    fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        self.0.replay_wake_tuning(timeout)
+    }
 }
 
 struct ActiveEncodeRequest {
@@ -943,6 +907,7 @@ struct DispatchedLane {
 struct InFlightEncode {
     fence: Fence,
     graph_index: usize,
+    bucket_index: usize,
     lanes: Vec<DispatchedLane>,
 }
 
@@ -956,18 +921,16 @@ struct EncodeWorker {
     catalog: EncodeCatalog,
     inputs: EncodeInputs,
     receiver: mpsc::Receiver<IncomingEncode>,
-    admission_gate: Arc<Mutex<EncodeAdmissionGate>>,
     admin_rx: mpsc::Receiver<EncodeAdminCommand>,
     stop: Arc<AtomicBool>,
-    metrics: Arc<super::metrics::Metrics>,
-    sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
-    sleep_state: Arc<Mutex<SleepStatus>>,
-    sleep_phase: Arc<AtomicU64>,
+    sleep_handles: ZeroKvSleepHandles<IncomingEncode>,
     next_request_id: u64,
     next_generation: u64,
     active_requests: BTreeMap<u64, ActiveEncodeRequest>,
     pending_items: VecDeque<PendingEncodeItem>,
     in_flight: Option<InFlightEncode>,
+    batch_items_scratch: Vec<PendingEncodeItem>,
+    lanes_scratch: Vec<DispatchedLane>,
 }
 
 impl EncodeWorker {
@@ -976,77 +939,52 @@ impl EncodeWorker {
         catalog: EncodeCatalog,
         inputs: EncodeInputs,
         receiver: mpsc::Receiver<IncomingEncode>,
-        admission_gate: Arc<Mutex<EncodeAdmissionGate>>,
         admin_rx: mpsc::Receiver<EncodeAdminCommand>,
         stop: Arc<AtomicBool>,
-        metrics: Arc<super::metrics::Metrics>,
-        sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
-        sleep_state: Arc<Mutex<SleepStatus>>,
-        sleep_phase: Arc<AtomicU64>,
+        sleep_handles: ZeroKvSleepHandles<IncomingEncode>,
     ) -> Self {
+        let max_batch = catalog.max_batch();
         Self {
             catalog,
             inputs,
             receiver,
-            admission_gate,
             admin_rx,
             stop,
-            metrics,
-            sleep_controller,
-            sleep_state,
-            sleep_phase,
+            sleep_handles,
             next_request_id: 1,
             next_generation: 1,
             active_requests: BTreeMap::new(),
             pending_items: VecDeque::new(),
             in_flight: None,
+            batch_items_scratch: Vec::with_capacity(max_batch),
+            lanes_scratch: Vec::with_capacity(max_batch),
         }
     }
 
     fn sleeping_level(&self) -> Option<SleepLevel> {
-        let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
-        if !status.is_sleeping {
-            return None;
-        }
-        status
-            .level
-            .and_then(|level| SleepLevel::from_u8(level).ok())
-    }
-
-    fn set_sleep_status(&self, status: SleepStatus) {
-        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        self.sleep_handles.sleeping_level()
     }
 
     fn update_metrics(&self) {
         let active = self.in_flight.as_ref().map_or(0, |f| f.lanes.len());
         let free = self.catalog.max_batch().saturating_sub(active);
-        self.metrics.diffusion_scheduler(active, free, 0);
-        self.metrics
+        self.sleep_handles.metrics.diffusion_scheduler(active, free, 0);
+        self.sleep_handles
+            .metrics
             .pending
             .store(self.pending_items.len() as u64, Ordering::Relaxed);
     }
 
     fn check_async_transfers(&self) -> Result<()> {
-        for health in &self.metrics.async_transfer_health {
-            health.check()?;
-        }
-        #[cfg(feature = "runtime-core")]
-        if let Some(channels) = self.metrics.async_transfers.get() {
-            for channel in channels {
-                crate::async_transfer::validate_channel_health(
-                    channel.name(),
-                    channel.rank(),
-                    channel.state(),
-                    channel.fatal_error(),
-                )?;
-            }
-        }
-        Ok(())
+        self.sleep_handles.check_async_transfers()
     }
 
     fn enqueue_incoming(&mut self, incoming: IncomingEncode) {
         if incoming.is_cancelled() {
-            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            self.sleep_handles
+                .metrics
+                .cancelled
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         let dim = match incoming.request.output {
@@ -1058,20 +996,40 @@ impl EncodeWorker {
                 AdmissionError::Feature,
                 "requested encode output is not provided by this model core",
             )));
-            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+            self.sleep_handles
+                .metrics
+                .failed
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         let item_count = incoming.request.items.len();
+        let Some(total_floats) = item_count
+            .checked_mul(dim)
+            .filter(|&n| item_count <= MAX_ENCODE_ITEMS_PER_REQUEST && n <= MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST)
+        else {
+            let _ = incoming.response.send(Err(Error::admission(
+                AdmissionError::Invalid,
+                "encode request exceeds maximum output element budget",
+            )));
+            self.sleep_handles
+                .metrics
+                .failed
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+        self.sleep_handles
+            .metrics
+            .admitted
+            .fetch_add(1, Ordering::Relaxed);
         self.active_requests.insert(
             request_id,
             ActiveEncodeRequest {
                 output: incoming.request.output,
                 dim,
                 core_parameters: incoming.request.core_parameters,
-                values: vec![0.0f32; item_count * dim],
+                values: vec![0.0f32; total_floats],
                 remaining: item_count,
                 response: Some(incoming.response),
                 cancelled: incoming.cancelled,
@@ -1104,17 +1062,43 @@ impl EncodeWorker {
 
     fn reap_cancelled_pending(&mut self) -> bool {
         let mut changed = false;
-        while let Some(front) = self.pending_items.front() {
+        let mut any_cancelled = false;
+        for req in self.active_requests.values_mut() {
+            if req.is_cancelled() {
+                any_cancelled = true;
+                if !req.terminal_recorded {
+                    req.terminal_recorded = true;
+                    req.response.take();
+                    self.sleep_handles
+                        .metrics
+                        .cancelled
+                        .fetch_add(1, Ordering::Relaxed);
+                    changed = true;
+                }
+                // Release output storage immediately even if queued behind live requests.
+                if !req.values.is_empty() {
+                    req.values = Vec::new();
+                    changed = true;
+                }
+            }
+        }
+        if !any_cancelled {
+            return changed;
+        }
+        let mut remaining_pending = self.pending_items.len();
+        while remaining_pending > 0 {
+            remaining_pending -= 1;
+            let item = self.pending_items.pop_front().unwrap();
             let cancelled = self
                 .active_requests
-                .get(&front.request_id)
+                .get(&item.request_id)
                 .is_none_or(ActiveEncodeRequest::is_cancelled);
-            if !cancelled {
-                break;
+            if cancelled {
+                self.discard_cancelled_item(item.request_id);
+                changed = true;
+            } else {
+                self.pending_items.push_back(item);
             }
-            let item = self.pending_items.pop_front().unwrap();
-            self.discard_cancelled_item(item.request_id);
-            changed = true;
         }
         changed
     }
@@ -1124,7 +1108,13 @@ impl EncodeWorker {
             if !req.terminal_recorded {
                 req.terminal_recorded = true;
                 req.response.take();
-                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                self.sleep_handles
+                    .metrics
+                    .cancelled
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if !req.values.is_empty() {
+                req.values = Vec::new();
             }
             req.remaining = req.remaining.saturating_sub(1);
             req.remaining == 0
@@ -1144,8 +1134,6 @@ impl EncodeWorker {
             .in_flight
             .take()
             .ok_or("unexpected encode completion with no in-flight batch")?;
-        self.metrics
-            .replay_completed(super::observation::monotonic_ns(), completion.timing, 0);
         if completion.fence != in_flight.fence || completion.graph_index != in_flight.graph_index {
             return Err(Error::execution(
                 ExecutionError::Completion,
@@ -1155,10 +1143,9 @@ impl EncodeWorker {
         let bucket = self
             .catalog
             .buckets()
-            .iter()
-            .find(|b| b.graph_index == in_flight.graph_index)
-            .ok_or("encode completion references an unknown bucket")?
-            .clone();
+            .get(in_flight.bucket_index)
+            .filter(|b| b.graph_index == in_flight.graph_index)
+            .ok_or("encode completion references an unknown bucket")?;
 
         // Validate completion records for every active lane before reading float32 outputs.
         for (slot, lane) in in_flight.lanes.iter().enumerate() {
@@ -1226,12 +1213,13 @@ impl EncodeWorker {
         let emb_bytes = decode_output(EncodeOutputSelection::Embedding)?;
         let score_bytes = decode_output(EncodeOutputSelection::Score)?;
 
+        // Validate every active lane's readback dimensions and finiteness before mutating
+        // request state or publishing responses so a failed batch cannot half-commit.
         for (slot, lane) in in_flight.lanes.iter().enumerate() {
-            let Some(req) = self.active_requests.get_mut(&lane.request_id) else {
+            let Some(req) = self.active_requests.get(&lane.request_id) else {
                 continue;
             };
             if req.is_cancelled() {
-                self.discard_cancelled_item(lane.request_id);
                 continue;
             }
             let (bytes, dim) = match req.output {
@@ -1256,8 +1244,7 @@ impl EncodeWorker {
             }
             let row_bytes = dim * 4;
             let row_slice = &bytes[slot * row_bytes..(slot + 1) * row_bytes];
-            let dst = &mut req.values[lane.item_index * dim..(lane.item_index + 1) * dim];
-            for (dst_val, chunk) in dst.iter_mut().zip(row_slice.chunks_exact(4)) {
+            for chunk in row_slice.chunks_exact(4) {
                 let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 if !value.is_finite() {
                     return Err(Error::execution(
@@ -1265,7 +1252,30 @@ impl EncodeWorker {
                         "encode graph emitted a non-finite float32 output",
                     ));
                 }
-                *dst_val = value;
+            }
+        }
+
+        self.sleep_handles
+            .metrics
+            .replay_completed(super::observation::monotonic_ns(), completion.timing, 0);
+
+        for (slot, lane) in in_flight.lanes.iter().enumerate() {
+            let Some(req) = self.active_requests.get_mut(&lane.request_id) else {
+                continue;
+            };
+            if req.is_cancelled() {
+                self.discard_cancelled_item(lane.request_id);
+                continue;
+            }
+            let (bytes, dim) = match req.output {
+                EncodeOutputSelection::Embedding => emb_bytes.unwrap(),
+                EncodeOutputSelection::Score => score_bytes.unwrap(),
+            };
+            let row_bytes = dim * 4;
+            let row_slice = &bytes[slot * row_bytes..(slot + 1) * row_bytes];
+            let dst = &mut req.values[lane.item_index * dim..(lane.item_index + 1) * dim];
+            for (dst_val, chunk) in dst.iter_mut().zip(row_slice.chunks_exact(4)) {
+                *dst_val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
             req.remaining = req.remaining.saturating_sub(1);
             if req.remaining == 0 {
@@ -1276,9 +1286,16 @@ impl EncodeWorker {
                         dim: finished.dim,
                     }));
                 }
-                self.metrics.completed.fetch_add(1, Ordering::Relaxed);
+                self.sleep_handles
+                    .metrics
+                    .completed
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
+
+        let mut reusable_lanes = in_flight.lanes;
+        reusable_lanes.clear();
+        self.lanes_scratch = reusable_lanes;
         Ok(true)
     }
 
@@ -1290,11 +1307,14 @@ impl EncodeWorker {
         let Some(first) = self.pending_items.pop_front() else {
             return Ok(false);
         };
-        let first_params = match self.active_requests.get(&first.request_id) {
-            Some(req) => req.core_parameters.clone(),
+        let (first_output, first_params) = match self.active_requests.get(&first.request_id) {
+            Some(req) => (req.output, req.core_parameters.clone()),
             None => return Ok(true),
         };
-        let mut batch_items = vec![first];
+        let first_request_id = first.request_id;
+        let mut batch_items = std::mem::take(&mut self.batch_items_scratch);
+        batch_items.clear();
+        batch_items.push(first);
         let mut total_tokens = batch_items[0].tokens.len();
         let mut max_item_len = total_tokens;
         let mut shared_prefix_request = if batch_items[0].shared_prefix_len > 0 {
@@ -1315,14 +1335,16 @@ impl EncodeWorker {
                 self.discard_cancelled_item(stale.request_id);
                 continue;
             }
-            if !core_parameters_bit_equal(&first_params, &next_req.core_parameters) {
+            if next_req.output != first_output
+                || !core_parameters_bit_equal(&first_params, &next_req.core_parameters)
+            {
                 break;
             }
-            // Keep multi-item shared-prefix batches intact when graphs bind SHARED_PREFIX_LENGTH.
+            // Keep shared-prefix batches isolated by request when graphs bind SHARED_PREFIX_LENGTH
+            // so a 1-item tail or zero-prefix item never merges into a following rerank request.
             if self.catalog.any_binds_shared_prefix()
-                && let Some((req_id, _)) = shared_prefix_request
-                && next.request_id != req_id
-                && batch_items.len() >= 2
+                && next.request_id != first_request_id
+                && (shared_prefix_request.is_some() || next.shared_prefix_len > 0)
             {
                 break;
             }
@@ -1334,7 +1356,7 @@ impl EncodeWorker {
             let next_max = max_item_len.max(next.tokens.len());
             if self
                 .catalog
-                .select_bucket(next_count, next_total, next_max)
+                .select_bucket_index(next_count, next_total, next_max)
                 .is_none()
             {
                 break;
@@ -1353,23 +1375,26 @@ impl EncodeWorker {
             batch_items.push(item);
         }
 
-        let bucket = self
+        let bucket_index = self
             .catalog
-            .select_bucket(batch_items.len(), total_tokens, max_item_len)
-            .ok_or("encode item exceeds all prepared bucket capacities")?
-            .clone();
-        if !executor.can_submit_step(bucket.graph_index, true, true) {
+            .select_bucket_index(batch_items.len(), total_tokens, max_item_len)
+            .ok_or("encode item exceeds all prepared bucket capacities")?;
+        let graph_index = self.catalog.buckets()[bucket_index].graph_index;
+        if !executor.can_submit_step(graph_index, true, true) {
             // Put items back in original order if executor cannot accept yet.
-            for item in batch_items.into_iter().rev() {
+            for item in batch_items.drain(..).rev() {
                 self.pending_items.push_front(item);
             }
+            self.batch_items_scratch = batch_items;
             return Ok(false);
         }
         let shared_prefix_len = shared_prefix_request
             .map(|(_, len)| len.min(batch_items.iter().map(|i| i.tokens.len()).min().unwrap_or(0)))
             .unwrap_or(0);
 
-        let mut dispatched = Vec::with_capacity(batch_items.len());
+        let mut dispatched = std::mem::take(&mut self.lanes_scratch);
+        dispatched.clear();
+        dispatched.reserve(batch_items.len());
         let mut packed_lanes = Vec::with_capacity(batch_items.len());
         for item in &batch_items {
             let generation = self.next_generation;
@@ -1385,22 +1410,24 @@ impl EncodeWorker {
             });
         }
 
-        self.inputs.pack(
-            bucket.graph_index,
-            &packed_lanes,
-            shared_prefix_len,
-            &first_params,
-        )?;
+        self.inputs
+            .pack(graph_index, &packed_lanes, shared_prefix_len, &first_params)?;
+        drop(packed_lanes);
+        batch_items.clear();
+        self.batch_items_scratch = batch_items;
+
         let fence = executor.next_fence()?;
-        let uploads = self.inputs.uploads();
-        let submitted = executor.submit_step(bucket.graph_index, &uploads, true, true)?;
+        let submitted = self
+            .inputs
+            .with_uploads(|uploads| executor.submit_step(graph_index, uploads, true, true))?;
         if submitted != Some(fence) {
             return Err("executor refused a reserved encode submission".into());
         }
-        self.metrics.launched(GraphKind::Encode);
+        self.sleep_handles.metrics.launched(GraphKind::Encode);
         self.in_flight = Some(InFlightEncode {
             fence,
-            graph_index: bucket.graph_index,
+            graph_index,
+            bucket_index,
             lanes: dispatched,
         });
         Ok(true)
@@ -1409,296 +1436,138 @@ impl EncodeWorker {
     fn drain_for_sleep<E: EncodeExecutor>(
         &mut self,
         executor: &mut E,
-        deadline: Instant,
-    ) -> Result<bool> {
-        loop {
-            let _ = self.drain_incoming();
-            self.reap_cancelled_pending();
-            let progressed = self.poll_completion(executor)?;
-            if self.in_flight.is_none()
-                && self.pending_items.is_empty()
-                && self.active_requests.is_empty()
-                && executor.outstanding() == 0
-            {
-                self.update_metrics();
-                return Ok(true);
-            }
-            let dispatched = self.dispatch_next(executor)?;
-            self.update_metrics();
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            if !progressed && !dispatched {
-                thread::sleep(Duration::from_micros(50));
-            }
-        }
-    }
-
-    fn commit_sleep_outcome(
-        &self,
-        level: SleepLevel,
-        local: SleepOutcome,
-        peer: Option<SleepOutcome>,
-        transition: PhaseTransitionGuard<'_>,
-    ) -> super::runtime::SleepReport {
-        let reclaimed_bytes = local
-            .reclaimed_bytes
-            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
-        let kept_mapped_bytes = local
-            .kept_mapped_bytes
-            .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
-        let host_backup_bytes = local
-            .host_backup_bytes
-            .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
-        self.set_sleep_status(SleepStatus {
-            is_sleeping: true,
-            level: Some(level.as_u8()),
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-        });
-        transition.commit(SLEEP_PHASE_SLEEPING);
-        super::runtime::SleepReport {
-            level: level.as_u8(),
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-            evicted_checkpoints: 0,
-            evicted_pages: 0,
-        }
-    }
-
-    fn handle_sleep<E: EncodeExecutor>(
-        &mut self,
-        executor: &mut E,
-        level: SleepLevel,
         timeout: Duration,
-    ) -> Result<super::runtime::SleepReport> {
-        let controller = require_sleep_controller(&self.sleep_controller)?;
-        if let Some(current_level) = self.sleeping_level() {
-            if current_level == level {
-                let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
-                return Ok(super::runtime::SleepReport {
-                    level: level.as_u8(),
-                    reclaimed_bytes: status.reclaimed_bytes,
-                    kept_mapped_bytes: status.kept_mapped_bytes,
-                    host_backup_bytes: status.host_backup_bytes,
-                    evicted_checkpoints: 0,
-                    evicted_pages: 0,
-                });
-            }
-            if current_level == SleepLevel::Level2 && level == SleepLevel::Level1 {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "server is already sleeping at level 2; wake before sleeping at level 1",
-                ));
-            }
-            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
-                ));
-            }
-            controller.validate(level)?;
-            executor.validate_peers_sleep(level)?;
-            let transition =
-                PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
-            let local = match controller.sleep(level) {
-                Ok(local) => local,
-                Err(err) => {
-                    if matches!(err, Error::Admission(_)) {
-                        transition.rollback();
-                    }
-                    return Err(err);
-                }
-            };
-            let peer = match executor.downgrade_peers(timeout) {
-                Ok(peer) => peer,
-                Err(err) => {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "multi-rank level-1 -> level-2 downgrade failed on peers after rank 0 committed: {err}"
-                        ),
-                    ));
-                }
-            };
-            return Ok(self.commit_sleep_outcome(level, local, peer, transition));
-        }
-
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+    ) -> Result<()> {
+        let started = Instant::now();
+        if self.drain_incoming().is_break() {
             return Err(Error::admission(
-                AdmissionError::Invalid,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                AdmissionError::Unavailable,
+                "prepared encode runtime is stopping",
             ));
         }
-        controller.validate(level)?;
-        let admission_pause = AdmissionPauseGuard::pause(self.admission_gate.clone());
-        let deadline = Instant::now() + timeout;
-        let drain_result = (|| -> Result<()> {
-            if !self.drain_for_sleep(executor, deadline)? {
+        self.reap_cancelled_pending();
+        while self.in_flight.is_some()
+            || !self.pending_items.is_empty()
+            || !self.active_requests.is_empty()
+            || executor.outstanding() > 0
+        {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared encode runtime is stopping",
+                ));
+            }
+            if started.elapsed() >= timeout {
                 return Err(Error::admission(
                     AdmissionError::Conflict,
                     "timed out waiting for in-flight encode requests to drain before sleep",
                 ));
             }
-            executor.validate_peers_sleep(level)?;
-            executor.synchronize_idle()?;
-            Ok(())
-        })();
-        if let Err(err) = drain_result {
-            if matches!(err, Error::Admission(_)) {
-                admission_pause.reopen();
+            if executor.has_async_transfers() {
+                self.check_async_transfers()?;
             }
-            return Err(err);
-        }
-
-        let transition = PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_AWAKE);
-        let peer = match executor.sleep_peers(level, timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    transition.rollback();
-                    admission_pause.reopen();
-                }
-                return Err(err);
-            }
-        };
-        let local = match controller.sleep(level) {
-            Ok(local) => local,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    if peer.is_some() {
-                        if executor.has_async_transfers() {
-                            return Err(Error::execution(
-                                ExecutionError::Worker,
-                                format!(
-                                    "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
-                                ),
-                            ));
-                        }
-                        if let Err(wake_err) = executor.wake_peers(level, Duration::from_secs(600))
-                        {
-                            return Err(Error::execution(
-                                ExecutionError::Worker,
-                                format!(
-                                    "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                                ),
-                            ));
-                        }
+            let ControlFlow::Continue(received) = self.drain_incoming() else {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prepared encode runtime is stopping",
+                ));
+            };
+            let reaped = self.reap_cancelled_pending();
+            let completed = self.poll_completion(executor)?;
+            let dispatched = self.dispatch_next(executor)?;
+            self.update_metrics();
+            if !received && !reaped && !completed && !dispatched {
+                if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        thread::sleep(Duration::from_micros(25));
                     }
-                    transition.rollback();
-                    admission_pause.reopen();
+                } else {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if !remaining.is_zero() {
+                        thread::sleep(Duration::from_millis(1).min(remaining));
+                    }
                 }
-                return Err(err);
             }
-        };
-        Ok(self.commit_sleep_outcome(level, local, peer, transition))
+        }
+        self.update_metrics();
+        Ok(())
     }
 
-    fn handle_wake<E: EncodeExecutor>(
+    fn handle_admin_command<E: EncodeExecutor>(
         &mut self,
         executor: &mut E,
-    ) -> Result<super::runtime::WakeReport> {
-        let controller = require_sleep_controller(&self.sleep_controller)?;
-        let Some(current_level) = self.sleeping_level() else {
-            return Ok(super::runtime::WakeReport { restored_bytes: 0 });
-        };
-        super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
-        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
-            return Err(Error::execution(
-                ExecutionError::State,
-                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
-            ));
-        }
-        let wake_timeout = Duration::from_secs(600);
-        let wake_started = Instant::now();
-        let transition =
-            PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
-        let peer = match executor.wake_peers(current_level, wake_timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    transition.rollback();
-                }
-                return Err(err);
+        command: EncodeAdminCommand,
+    ) -> Result<()> {
+        let handles = self.sleep_handles.clone();
+        let mut adapter = EncodeSleepAdapter(executor);
+        handles.handle_admin_command(&mut adapter, command, "encode", |exec, timeout| {
+            self.drain_for_sleep(exec.0, timeout)
+        })
+    }
+
+    fn poll_admin_command<E: EncodeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        let command = match self.admin_rx.try_recv() {
+            Ok(command) => command,
+            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+                return Ok(false);
             }
         };
-        let local = match controller.wake() {
-            Ok(local) => local,
-            Err(err) => {
-                if matches!(err, Error::Admission(_)) {
-                    if peer.is_some()
-                        && let Err(resleep_err) = executor.sleep_peers(current_level, wake_timeout)
-                    {
-                        return Err(Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "wake rollback failed to re-sleep already-awake peers after rank 0 rejected ({err}): {resleep_err}"
-                            ),
-                        ));
+        self.handle_admin_command(executor, command)?;
+        Ok(true)
+    }
+
+    fn sleep_step<E: EncodeExecutor>(&mut self, executor: &mut E) -> Result<ControlFlow<()>> {
+        super::runtime::check_async_transfers_fatal_only(&self.sleep_handles.metrics)?;
+        // Reject any stray requests queued concurrently while sleeping.
+        loop {
+            match self.receiver.try_recv() {
+                Ok(incoming) => {
+                    if incoming.is_cancelled() {
+                        self.sleep_handles
+                            .metrics
+                            .cancelled
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let _ = incoming.response.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "server is sleeping",
+                        )));
+                        self.sleep_handles
+                            .metrics
+                            .failed
+                            .fetch_add(1, Ordering::Relaxed);
                     }
-                    transition.rollback();
                 }
-                return Err(err);
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(ControlFlow::Break(())),
             }
-        };
-        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
-        executor.replay_wake_tuning(remaining_wake)?;
-        let restored_bytes = local
-            .restored_bytes
-            .saturating_add(peer.map_or(0, |p| p.restored_bytes));
-        self.set_sleep_status(SleepStatus::default());
-        transition.commit(SLEEP_PHASE_AWAKE);
-        self.admission_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .accepting = true;
-        Ok(super::runtime::WakeReport { restored_bytes })
+        }
+        match self.admin_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(command) => {
+                self.handle_admin_command(executor, command)?;
+                Ok(ControlFlow::Continue(()))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(ControlFlow::Continue(())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(ControlFlow::Break(())),
+        }
     }
 
     fn run<E: EncodeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         let mut disconnected = false;
         while !self.stop.load(Ordering::Acquire) {
-            if let Ok(command) = self.admin_rx.try_recv() {
-                match command {
-                    EncodeAdminCommand::Sleep {
-                        level,
-                        timeout,
-                        reply,
-                    } => {
-                        let result = self.handle_sleep(executor, level, timeout);
-                        let fatal = result
-                            .as_ref()
-                            .err()
-                            .is_some_and(|e| !matches!(e, Error::Admission(_)));
-                        let err_clone = result.as_ref().err().cloned();
-                        let _ = reply.send(result);
-                        if fatal && let Some(error) = err_clone {
-                            return Err(error);
-                        }
-                    }
-                    EncodeAdminCommand::Wake(reply) => {
-                        let result = self.handle_wake(executor);
-                        let fatal = result
-                            .as_ref()
-                            .err()
-                            .is_some_and(|e| !matches!(e, Error::Admission(_)));
-                        let err_clone = result.as_ref().err().cloned();
-                        let _ = reply.send(result);
-                        if fatal && let Some(error) = err_clone {
-                            return Err(error);
-                        }
-                    }
-                }
-                continue;
-            }
             if self.sleeping_level().is_some() {
-                thread::sleep(Duration::from_millis(5));
+                if self.sleep_step(executor)?.is_break() {
+                    break;
+                }
                 continue;
             }
             if executor.has_async_transfers() {
                 self.check_async_transfers()?;
+            }
+            if self.poll_admin_command(executor)?
+                && (self.sleeping_level().is_some() || self.stop.load(Ordering::Acquire))
+            {
+                continue;
             }
             let received = match self.drain_incoming() {
                 ControlFlow::Continue(received) => received,
@@ -1720,28 +1589,29 @@ impl EncodeWorker {
             {
                 break;
             }
-            if !received && !reaped && !completed && !dispatched {
-                if self.in_flight.is_none() && self.pending_items.is_empty() {
-                    if executor.park() {
-                        match self.receiver.recv_timeout(Duration::from_millis(5)) {
-                            Ok(incoming) => self.enqueue_incoming(incoming),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                disconnected = true;
-                            }
-                        }
-                    } else {
-                        thread::sleep(Duration::from_micros(200));
-                    }
-                } else {
+            if received || reaped || completed || dispatched {
+                continue;
+            }
+            if executor.outstanding() > 0 {
+                if !executor.park() {
                     thread::sleep(Duration::from_micros(25));
                 }
+            } else if self.in_flight.is_none() && self.pending_items.is_empty() {
+                match self.receiver.recv_timeout(Duration::from_millis(5)) {
+                    Ok(incoming) => self.enqueue_incoming(incoming),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        disconnected = true;
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_micros(25));
             }
         }
 
         // Drain any in-flight launch before shutdown so GPU buffers are never unmapped in use.
         while self.in_flight.is_some() || executor.outstanding() > 0 {
-            if !self.poll_completion(executor)? {
+            if !self.poll_completion(executor)? && !executor.park() {
                 thread::sleep(Duration::from_micros(50));
             }
         }
@@ -1752,7 +1622,10 @@ impl EncodeWorker {
         while let Ok(incoming) = self.receiver.try_recv() {
             if !incoming.is_cancelled() {
                 let _ = incoming.response.send(Err(error.clone()));
-                self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                self.sleep_handles
+                    .metrics
+                    .failed
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
         self.pending_items.clear();
@@ -1762,28 +1635,13 @@ impl EncodeWorker {
                 if let Some(tx) = req.response {
                     let _ = tx.send(Err(error.clone()));
                 }
-                self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                self.sleep_handles
+                    .metrics
+                    .failed
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }
-}
-
-fn collect_async_transfer_health(
-    manifest: &ExecutionManifest,
-    peers: Option<&RankPeers>,
-) -> Vec<crate::execution::AsyncTransferHealth> {
-    let mut checks = Vec::new();
-    if let Some(health) = &manifest.async_transfers {
-        checks.push(health.clone());
-    }
-    if let Some(RankPeers::Threads(peer_manifests)) = peers {
-        for peer in peer_manifests {
-            if let Some(health) = &peer.async_transfers {
-                checks.push(health.clone());
-            }
-        }
-    }
-    checks
 }
 
 struct PreparedEncodeStartup {
@@ -1950,17 +1808,21 @@ impl EncodeRuntime {
                 worker_health.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));
 
+                let worker_sleep_handles = ZeroKvSleepHandles {
+                    admission_gate: worker_admission_gate,
+                    sleep_controller: worker_sleep_controller,
+                    sleep_state: worker_sleep_state,
+                    sleep_phase: worker_sleep_phase,
+                    metrics: worker_metrics,
+                    healthy: worker_health.clone(),
+                };
                 let mut worker = EncodeWorker::new(
                     worker_catalog,
                     inputs,
                     receiver,
-                    worker_admission_gate,
                     admin_rx,
                     worker_stop,
-                    worker_metrics,
-                    worker_sleep_controller,
-                    worker_sleep_state,
-                    worker_sleep_phase,
+                    worker_sleep_handles,
                 );
                 let run_result = worker.run(&mut executor);
                 worker_health.store(false, Ordering::Release);
@@ -2068,35 +1930,18 @@ impl EncodeRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        if !self.healthy.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) {
             return false;
         }
-        check_transfer_health_with_phase(
-            &self.sleep_phase,
-            || {
-                let rank_ok = self
-                    .metrics
-                    .async_transfer_health
-                    .iter()
-                    .all(|health| health.check().is_ok());
-                #[cfg(feature = "runtime-core")]
-                let runtime_ok = self.metrics.async_transfers.get().is_none_or(|channels| {
-                    channels.iter().all(|channel| {
-                        crate::async_transfer::validate_channel_health(
-                            channel.name(),
-                            channel.rank(),
-                            channel.state(),
-                            channel.fatal_error(),
-                        )
-                        .is_ok()
-                    })
-                });
-                #[cfg(not(feature = "runtime-core"))]
-                let runtime_ok = true;
-                rank_ok && runtime_ok
-            },
-            || super::runtime::check_async_transfers_fatal_only(&self.metrics).is_ok(),
-        )
+        ZeroKvSleepHandles {
+            admission_gate: self.admission_gate.clone(),
+            sleep_controller: self.sleep_controller.clone(),
+            sleep_state: self.sleep_state.clone(),
+            sleep_phase: self.sleep_phase.clone(),
+            metrics: self.metrics.clone(),
+            healthy: self.healthy.clone(),
+        }
+        .is_healthy()
     }
 
     pub fn submit(&self, request: EncodeRequest) -> Result<EncodeTicket> {
@@ -2112,16 +1957,41 @@ impl EncodeRuntime {
                 "encode request must contain at least one item",
             ));
         }
-        if match request.output {
-            EncodeOutputSelection::Embedding => self.catalog.embedding_dim().is_none(),
-            EncodeOutputSelection::Score => self.catalog.score_dim().is_none(),
-        } {
+        if request.items.len() > MAX_ENCODE_ITEMS_PER_REQUEST {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "encode request exceeds maximum of {MAX_ENCODE_ITEMS_PER_REQUEST} items per request"
+                ),
+            ));
+        }
+        let dim = match request.output {
+            EncodeOutputSelection::Embedding => self.catalog.embedding_dim(),
+            EncodeOutputSelection::Score => self.catalog.score_dim(),
+        };
+        let Some(dim) = dim else {
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "requested encode output is not provided by this model core",
             ));
+        };
+        if request
+            .items
+            .len()
+            .checked_mul(dim)
+            .is_none_or(|n| n > MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST)
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "encode request output ({} x {dim} floats) exceeds maximum of {MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST} floats per request",
+                    request.items.len()
+                ),
+            ));
         }
         let max_item_tokens = self.catalog.max_item_tokens();
+        let mut total_tokens = 0usize;
+        let first_item = &request.items[0];
         for item in &request.items {
             if item.tokens.is_empty() {
                 return Err(Error::admission(
@@ -2132,7 +2002,7 @@ impl EncodeRuntime {
             if item.tokens.len() > max_item_tokens
                 || self
                     .catalog
-                    .select_bucket(1, item.tokens.len(), item.tokens.len())
+                    .select_bucket_index(1, item.tokens.len(), item.tokens.len())
                     .is_none()
             {
                 return Err(Error::admission(
@@ -2144,10 +2014,37 @@ impl EncodeRuntime {
                     ),
                 ));
             }
+            total_tokens = total_tokens
+                .checked_add(item.tokens.len())
+                .filter(|&sum| sum <= MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "total input tokens exceed maximum of {MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST} per request"
+                        ),
+                    )
+                })?;
             if item.shared_prefix_len > item.tokens.len() {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
                     "shared prefix length exceeds input token length",
+                ));
+            }
+            if item.shared_prefix_len > 0 {
+                let common = item.shared_prefix_len.min(first_item.shared_prefix_len);
+                if common != item.shared_prefix_len
+                    || first_item.tokens.get(..common) != item.tokens.get(..common)
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "shared prefix tokens must match across all items in an encode request",
+                    ));
+                }
+            } else if first_item.shared_prefix_len > 0 {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "shared prefix tokens must match across all items in an encode request",
                 ));
             }
         }
@@ -2222,25 +2119,57 @@ impl EncodeRuntime {
     }
 
     pub fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
+        let controller = require_sleep_controller(&self.sleep_controller)?;
         if !self.healthy() {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared encode runtime is unavailable",
             ));
         }
-        let controller = require_sleep_controller(&self.sleep_controller)?;
+        let current = self.sleep_status();
+        if current.is_sleeping && current.level == Some(2) && level == SleepLevel::Level1 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "server is already sleeping at level 2; wake before sleeping at level 1",
+            ));
+        }
         controller.validate(level)
     }
 
     pub fn validate_wake(&self) -> Result<()> {
+        let _ = require_sleep_controller(&self.sleep_controller)?;
         if !self.healthy() {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared encode runtime is unavailable",
             ));
         }
-        let _ = require_sleep_controller(&self.sleep_controller)?;
         Ok(())
+    }
+
+    fn admin_request<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<Result<T>>) -> EncodeAdminCommand,
+    ) -> Result<T> {
+        if !self.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared encode runtime is unavailable",
+            ));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.admin_tx.send(build(reply_tx)).map_err(|_| {
+            Error::admission(
+                AdmissionError::Unavailable,
+                "prepared encode runtime is unavailable",
+            )
+        })?;
+        reply_rx.recv().map_err(|_| {
+            Error::admission(
+                AdmissionError::Unavailable,
+                "prepared encode runtime exited before completing admin command",
+            )
+        })?
     }
 
     pub fn sleep(
@@ -2248,43 +2177,17 @@ impl EncodeRuntime {
         level: SleepLevel,
         timeout: Duration,
     ) -> Result<super::runtime::SleepReport> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.admin_tx
-            .send(EncodeAdminCommand::Sleep {
-                level,
-                timeout,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                Error::admission(
-                    AdmissionError::Unavailable,
-                    "prepared encode runtime is unavailable",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            Error::admission(
-                AdmissionError::Unavailable,
-                "prepared encode runtime exited during sleep",
-            )
-        })?
+        let _ = require_sleep_controller(&self.sleep_controller)?;
+        self.admin_request(|reply| EncodeAdminCommand::Sleep {
+            level,
+            timeout,
+            reply,
+        })
     }
 
     pub fn wake_up(&self) -> Result<super::runtime::WakeReport> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.admin_tx
-            .send(EncodeAdminCommand::Wake(reply_tx))
-            .map_err(|_| {
-                Error::admission(
-                    AdmissionError::Unavailable,
-                    "prepared encode runtime is unavailable",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            Error::admission(
-                AdmissionError::Unavailable,
-                "prepared encode runtime exited during wake",
-            )
-        })?
+        let _ = require_sleep_controller(&self.sleep_controller)?;
+        self.admin_request(EncodeAdminCommand::Wake)
     }
 
     pub fn request_stop(&self) {
@@ -2373,6 +2276,13 @@ pub(crate) mod tests {
         output_dim: usize,
         fail_next: Arc<AtomicBool>,
         emit_nan: Arc<AtomicBool>,
+        nan_lane: Arc<Mutex<Option<usize>>>,
+        hold_poll: Arc<AtomicBool>,
+        park_calls: Arc<std::sync::atomic::AtomicUsize>,
+        peer_sleep_calls: Arc<std::sync::atomic::AtomicUsize>,
+        peer_wake_calls: Arc<std::sync::atomic::AtomicUsize>,
+        peer_downgrade_calls: Arc<std::sync::atomic::AtomicUsize>,
+        has_peers: bool,
     }
 
     impl FakeEncodeExecutor {
@@ -2394,6 +2304,13 @@ pub(crate) mod tests {
                     output_dim,
                     fail_next: fail_next.clone(),
                     emit_nan: emit_nan.clone(),
+                    nan_lane: Arc::new(Mutex::new(None)),
+                    hold_poll: Arc::new(AtomicBool::new(false)),
+                    park_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    peer_sleep_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    peer_wake_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    peer_downgrade_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    has_peers: false,
                 },
                 launches,
                 fail_next,
@@ -2490,31 +2407,41 @@ pub(crate) mod tests {
                 }
             }
 
-            let out_name = &desc.output_bindings[0].buffer_name;
-            let mut out_bytes = Vec::with_capacity(desc.batch_capacity * self.output_dim * 4);
             let emit_nan = self.emit_nan.swap(false, Ordering::AcqRel);
-            let mut cursor = 0usize;
-            for row in 0..desc.batch_capacity {
-                if row < live_rows {
-                    let len = query_lengths[row] as usize;
-                    let slice = &token_ids[cursor..cursor + len];
-                    cursor += len;
-                    let sum: i64 = slice.iter().map(|&t| i64::from(t)).sum();
-                    for d in 0..self.output_dim {
-                        let val = if emit_nan {
-                            f32::NAN
-                        } else if self.output_mode == OutputKind::ScoreF32 {
-                            (sum as f32) / 100.0
-                        } else {
-                            (sum as f32) + (d as f32) * 0.25
-                        };
-                        out_bytes.extend_from_slice(&val.to_le_bytes());
-                    }
-                } else {
-                    for _ in 0..self.output_dim {
-                        out_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+            let nan_lane = self.nan_lane.lock().unwrap().take();
+            let mut outputs = Vec::with_capacity(desc.output_bindings.len());
+            for binding in &desc.output_bindings {
+                let mut out_bytes = Vec::with_capacity(desc.batch_capacity * self.output_dim * 4);
+                let mut cursor = 0usize;
+                for row in 0..desc.batch_capacity {
+                    if row < live_rows {
+                        let len = query_lengths[row] as usize;
+                        let slice = &token_ids[cursor..cursor + len];
+                        cursor += len;
+                        let sum: i64 = slice.iter().map(|&t| i64::from(t)).sum();
+                        let row_nan = emit_nan || nan_lane == Some(row);
+                        for d in 0..self.output_dim {
+                            let val = if row_nan {
+                                f32::NAN
+                            } else if self.output_mode == OutputKind::ScoreF32 {
+                                (sum as f32) / 100.0
+                            } else {
+                                (sum as f32) + (d as f32) * 0.25
+                            };
+                            out_bytes.extend_from_slice(&val.to_le_bytes());
+                        }
+                    } else {
+                        for _ in 0..self.output_dim {
+                            out_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                        }
                     }
                 }
+                outputs.push(BufferReadback {
+                    buffer_name: binding.buffer_name.clone(),
+                    dtype: Dtype::Float32,
+                    shape: vec![desc.batch_capacity, self.output_dim],
+                    bytes: out_bytes,
+                });
             }
 
             self.pending.push_back(FrameCompletion {
@@ -2526,23 +2453,22 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 proposal_confidence: None,
                 speculative_survival: None,
-                outputs: vec![BufferReadback {
-                    buffer_name: out_name.clone(),
-                    dtype: Dtype::Float32,
-                    shape: vec![desc.batch_capacity, self.output_dim],
-                    bytes: out_bytes,
-                }],
+                outputs,
                 video_outputs: Vec::new(),
             });
             Ok(Some(fence))
         }
 
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            if self.hold_poll.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             Ok(self.pending.pop_front())
         }
 
         fn park(&self) -> bool {
-            true
+            self.park_calls.fetch_add(1, Ordering::Relaxed);
+            false
         }
 
         fn outstanding(&self) -> usize {
@@ -2561,16 +2487,43 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn sleep_peers(&mut self, _level: SleepLevel, _timeout: Duration) -> Result<Option<SleepOutcome>> {
-            Ok(None)
+        fn sleep_peers(&mut self, level: SleepLevel, _timeout: Duration) -> Result<Option<SleepOutcome>> {
+            if self.has_peers {
+                self.peer_sleep_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 1024,
+                    kept_mapped_bytes: 256,
+                    host_backup_bytes: 128,
+                }))
+            } else {
+                Ok(None)
+            }
         }
 
         fn downgrade_peers(&mut self, _timeout: Duration) -> Result<Option<SleepOutcome>> {
-            Ok(None)
+            if self.has_peers {
+                self.peer_downgrade_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(SleepOutcome {
+                    level: SleepLevel::Level2.as_u8(),
+                    reclaimed_bytes: 2048,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                }))
+            } else {
+                Ok(None)
+            }
         }
 
         fn wake_peers(&mut self, _level: SleepLevel, _timeout: Duration) -> Result<Option<WakeOutcome>> {
-            Ok(None)
+            if self.has_peers {
+                self.peer_wake_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(WakeOutcome {
+                    restored_bytes: 1024,
+                }))
+            } else {
+                Ok(None)
+            }
         }
 
         fn close(&mut self) -> Shutdown {
@@ -3015,5 +2968,502 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("non-finite"), "{err}");
         let shutdown = runtime.close();
         assert!(shutdown.drained);
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_isolates_shared_prefix_tail_and_zero_prefix_batches() {
+        let (config, manifest) = encode_fixture(
+            &[(4, 16, 64)],
+            OutputKind::ScoreF32,
+            1,
+            true,
+            None,
+        );
+        let (exec, launches, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::ScoreF32, 1);
+        let hold = exec.hold_poll.clone();
+        hold.store(true, Ordering::Release);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 16, move || Ok(exec)).unwrap();
+
+        // Request A has 5 items (4 + 1 tail) with shared_prefix_len = 3.
+        let req_a = runtime
+            .submit(EncodeRequest {
+                items: (0..5)
+                    .map(|i| EncodeItem {
+                        tokens: vec![1, 2, 3, 10 + i],
+                        shared_prefix_len: 3,
+                    })
+                    .collect(),
+                output: EncodeOutputSelection::Score,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        // Wait for A's first 4-item batch to launch and park in-flight so A's 1-item tail
+        // stays queued ahead of B and C.
+        for _ in 0..200 {
+            if launches.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(launches.lock().unwrap().len(), 1);
+
+        // Request B has 3 items with shared_prefix_len = 2 (different query).
+        let req_b = runtime
+            .submit(EncodeRequest {
+                items: (0..3)
+                    .map(|i| EncodeItem {
+                        tokens: vec![7, 8, 20 + i],
+                        shared_prefix_len: 2,
+                    })
+                    .collect(),
+                output: EncodeOutputSelection::Score,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        // Request C has 1 item with shared_prefix_len = 0, followed by D with shared_prefix_len = 2.
+        let req_c = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem {
+                    tokens: vec![99],
+                    shared_prefix_len: 0,
+                }],
+                output: EncodeOutputSelection::Score,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        let req_d = runtime
+            .submit(EncodeRequest {
+                items: (0..2)
+                    .map(|i| EncodeItem {
+                        tokens: vec![4, 5, 30 + i],
+                        shared_prefix_len: 2,
+                    })
+                    .collect(),
+                output: EncodeOutputSelection::Score,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+
+        hold.store(false, Ordering::Release);
+        let (ra, rb, rc, rd) = tokio::join!(req_a.wait(), req_b.wait(), req_c.wait(), req_d.wait());
+        assert_eq!(ra.unwrap().values.len(), 5);
+        assert_eq!(rb.unwrap().values.len(), 3);
+        assert_eq!(rc.unwrap().values.len(), 1);
+        assert_eq!(rd.unwrap().values.len(), 2);
+
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 5, "expected 5 isolated launches: {:#?}", recorded.iter().map(|l| (l.live_rows, l.shared_prefix_length)).collect::<Vec<_>>());
+        assert_eq!((recorded[0].live_rows, recorded[0].shared_prefix_length), (4, 3));
+        assert_eq!((recorded[1].live_rows, recorded[1].shared_prefix_length), (1, 3));
+        assert_eq!((recorded[2].live_rows, recorded[2].shared_prefix_length), (3, 2));
+        assert_eq!((recorded[3].live_rows, recorded[3].shared_prefix_length), (1, 0));
+        assert_eq!((recorded[4].live_rows, recorded[4].shared_prefix_length), (2, 2));
+        assert!(runtime.close().drained);
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_reaps_cancelled_request_out_of_order_and_validates_submit_bounds() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, launches, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let hold = exec.hold_poll.clone();
+        let park_calls = exec.park_calls.clone();
+        hold.store(true, Ordering::Release);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 16, move || Ok(exec)).unwrap();
+
+        // While idle, park() must not be called.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(park_calls.load(Ordering::Relaxed), 0);
+
+        // Submit validation: reject > MAX_ENCODE_ITEMS_PER_REQUEST and mismatched shared prefix.
+        let too_many: Vec<_> = (0..=MAX_ENCODE_ITEMS_PER_REQUEST)
+            .map(|_| EncodeItem {
+                tokens: vec![1],
+                shared_prefix_len: 0,
+            })
+            .collect();
+        let err = runtime
+            .submit(EncodeRequest {
+                items: too_many,
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+
+        let err = runtime
+            .submit(EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![1, 2, 3], shared_prefix_len: 2 },
+                    EncodeItem { tokens: vec![1, 9, 4], shared_prefix_len: 2 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("shared prefix tokens must match"), "{err}");
+
+        // Hold request A in flight, queue B (live) and C (cancelled behind B).
+        let req_a = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        for _ in 0..200 {
+            if launches.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // In-flight wait calls executor.park().
+        assert!(park_calls.load(Ordering::Relaxed) > 0);
+
+        let req_b = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![3, 4], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        let req_c = runtime
+            .submit(EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![5, 6], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![7, 8], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![9, 10], shared_prefix_len: 0 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        // Cancel C while A is still in flight and B is ahead of C in pending_items.
+        drop(req_c);
+        for _ in 0..200 {
+            if runtime.metrics().cancelled.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+
+        hold.store(false, Ordering::Release);
+        assert_eq!(req_a.wait().await.unwrap().values[0], 3.0);
+        assert_eq!(req_b.wait().await.unwrap().values[0], 7.0);
+
+        // Cancelled C must never have been launched.
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].live_rows, 1);
+        assert_eq!(recorded[1].live_rows, 1);
+        assert!(runtime.close().drained);
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_fails_batch_atomically_when_later_lane_is_non_finite() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, launches, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let hold = exec.hold_poll.clone();
+        let nan_lane = exec.nan_lane.clone();
+        hold.store(true, Ordering::Release);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 16, move || Ok(exec)).unwrap();
+
+        // Prime one in-flight launch so the next two requests coalesce into a single 2-lane batch.
+        let primer = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![1], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        for _ in 0..200 {
+            if launches.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        *nan_lane.lock().unwrap() = Some(1);
+        let req0 = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![2], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        let req1 = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![3], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        hold.store(false, Ordering::Release);
+        assert!(primer.wait().await.is_ok());
+        // Lane 0 must NOT receive Ok(...) when lane 1 in the same launch emits NaN.
+        let r0 = req0.wait().await;
+        let r1 = req1.wait().await;
+        assert!(r0.is_err(), "lane 0 must fail atomically with lane 1, got {r0:?}");
+        assert!(r1.is_err(), "lane 1 must fail on NaN, got {r1:?}");
+        assert!(!runtime.healthy());
+        assert!(runtime.close().drained);
+    }
+
+    struct FakeEncodeSleepController {
+        fail_sleep_admission: AtomicBool,
+        fail_sleep_fatal: AtomicBool,
+        fail_wake_admission: AtomicBool,
+    }
+
+    impl FakeEncodeSleepController {
+        fn new() -> Self {
+            Self {
+                fail_sleep_admission: AtomicBool::new(false),
+                fail_sleep_fatal: AtomicBool::new(false),
+                fail_wake_admission: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl SleepController for FakeEncodeSleepController {
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn default_sleep_level(&self) -> SleepLevel {
+            SleepLevel::Level1
+        }
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if self.fail_sleep_fatal.swap(false, Ordering::AcqRel) {
+                return Err(Error::execution(ExecutionError::Worker, "fatal VMM sleep failure"));
+            }
+            if self.fail_sleep_admission.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(AdmissionError::Conflict, "simulated sleep rejection"));
+            }
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: if level == SleepLevel::Level2 { 4096 } else { 2048 },
+                kept_mapped_bytes: 512,
+                host_backup_bytes: 256,
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            if self.fail_wake_admission.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(AdmissionError::Conflict, "simulated wake rejection"));
+            }
+            Ok(WakeOutcome { restored_bytes: 2048 })
+        }
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_sleep_wake_downgrade_rollback_and_fail_closed() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (mut exec, launches, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        exec.has_peers = true;
+        let hold = exec.hold_poll.clone();
+        let peer_sleep_calls = exec.peer_sleep_calls.clone();
+        let peer_wake_calls = exec.peer_wake_calls.clone();
+        let peer_downgrade_calls = exec.peer_downgrade_calls.clone();
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 16, move || Ok(exec)).unwrap();
+        let controller = Arc::new(FakeEncodeSleepController::new());
+        runtime.attach_sleep_controller(controller.clone());
+
+        // 1. Drain timeout reopens admission so requests continue working.
+        hold.store(true, Ordering::Release);
+        let in_flight = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        for _ in 0..200 {
+            if launches.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let timeout_err = runtime
+            .sleep(SleepLevel::Level1, Duration::from_millis(15))
+            .unwrap_err();
+        assert!(matches!(timeout_err, Error::Admission(AdmissionError::Conflict(_))), "{timeout_err}");
+        assert!(!runtime.sleep_or_transitioning());
+        assert!(runtime.healthy());
+        hold.store(false, Ordering::Release);
+        assert!(in_flight.wait().await.is_ok());
+
+        // 2. Recoverable rank-0 sleep rejection rolls back peers and reopens admission.
+        controller.fail_sleep_admission.store(true, Ordering::Release);
+        let rej = runtime
+            .sleep(SleepLevel::Level1, Duration::from_secs(1))
+            .unwrap_err();
+        assert!(matches!(rej, Error::Admission(AdmissionError::Conflict(_))), "{rej}");
+        assert_eq!(peer_sleep_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(peer_wake_calls.load(Ordering::Relaxed), 1);
+        assert!(!runtime.sleep_or_transitioning());
+        assert!(runtime.healthy());
+
+        // 3. Successful Level 1 sleep -> rejects submit while sleeping -> Level 1->2 downgrade ->
+        // rejects Level 2->1 -> recoverable wake rejection keeps sleeping -> wake succeeds.
+        let rep1 = runtime.sleep(SleepLevel::Level1, Duration::from_secs(1)).unwrap();
+        assert_eq!(rep1.level, 1);
+        assert!(runtime.sleep_status().is_sleeping);
+        assert!(runtime.sleep_or_transitioning());
+        let while_sleeping = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![5], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap_err();
+        assert!(while_sleeping.to_string().contains("sleeping"), "{while_sleeping}");
+
+        let rep2 = runtime.sleep(SleepLevel::Level2, Duration::from_secs(1)).unwrap();
+        assert_eq!(rep2.level, 2);
+        assert_eq!(peer_downgrade_calls.load(Ordering::Relaxed), 1);
+        assert!(runtime.validate_sleep(SleepLevel::Level1).is_err());
+
+        controller.fail_wake_admission.store(true, Ordering::Release);
+        let wake_rej = runtime.wake_up().unwrap_err();
+        assert!(matches!(wake_rej, Error::Admission(AdmissionError::Conflict(_))), "{wake_rej}");
+        assert!(runtime.sleep_status().is_sleeping);
+        assert!(runtime.healthy());
+
+        let wake_ok = runtime.wake_up().unwrap();
+        assert!(wake_ok.restored_bytes > 0);
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert!(!runtime.sleep_or_transitioning());
+        let after_wake = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![9, 10], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(after_wake.values[0], 19.0);
+
+        // 4. Fatal sleep error fails closed: clears healthy BEFORE returning and leaves admission closed.
+        controller.fail_sleep_fatal.store(true, Ordering::Release);
+        let fatal = runtime
+            .sleep(SleepLevel::Level1, Duration::from_secs(1))
+            .unwrap_err();
+        assert!(matches!(fatal, Error::Execution(_)), "{fatal}");
+        assert!(!runtime.healthy());
+        assert!(runtime.sleep_or_transitioning());
+        assert!(runtime.close().drained);
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_isolates_embedding_and_score_requests_on_dual_output_core() {
+        let (mut config, mut manifest) = encode_fixture(
+            &[(4, 16, 64)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        // Add a second SCORE_F32 output binding to the same encode graph (dual-output core).
+        let score_buf = "score_out_0".to_string();
+        let next_device = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(256)
+            + 256;
+        manifest.buffers.push(BufferDescriptor {
+            name: score_buf.clone(),
+            dtype: Dtype::Float32,
+            shape: vec![4, 4],
+            strides: vec![4, 1],
+            nbytes: 4 * 4 * 4,
+            address: next_device,
+        });
+        manifest.graphs[0].output_bindings.push(OutputReadback {
+            buffer_name: score_buf.clone(),
+            rank_zero_only: false,
+        });
+        config.contract.graphs[0].outputs.push(OutputBinding {
+            buffer: score_buf,
+            kind: OutputKind::ScoreF32,
+            rate_hz: 0,
+            default_variant: false,
+        });
+
+        let (exec, launches, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let hold = exec.hold_poll.clone();
+        hold.store(true, Ordering::Release);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 16, move || Ok(exec)).unwrap();
+
+        let primer = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![1], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        for _ in 0..200 {
+            if launches.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let emb_req = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![2], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        let score_req = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![3], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Score,
+                core_parameters: Default::default(),
+            })
+            .unwrap();
+        hold.store(false, Ordering::Release);
+        assert!(primer.wait().await.is_ok());
+        assert!(emb_req.wait().await.is_ok());
+        assert!(score_req.wait().await.is_ok());
+
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "Embedding and Score requests must launch separately");
+        assert_eq!(recorded[1].live_rows, 1);
+        assert_eq!(recorded[2].live_rows, 1);
+        assert!(runtime.close().drained);
     }
 }

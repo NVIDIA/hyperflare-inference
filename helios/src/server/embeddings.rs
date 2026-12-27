@@ -94,6 +94,15 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
             }
             match &items[0] {
                 Value::String(_) => {
+                    if items.len() > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!(
+                                "input array exceeds maximum of {} items per request",
+                                super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST
+                            ),
+                        ));
+                    }
                     let mut out = Vec::with_capacity(items.len());
                     for entry in items {
                         let Some(s) = entry.as_str() else {
@@ -108,6 +117,15 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
                 }
                 Value::Number(_) => Ok(EmbeddingInput::TokenLists(vec![decode_token_list(value)?])),
                 Value::Array(_) => {
+                    if items.len() > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!(
+                                "input array exceeds maximum of {} items per request",
+                                super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST
+                            ),
+                        ));
+                    }
                     let mut out = Vec::with_capacity(items.len());
                     for entry in items {
                         out.push(decode_token_list(entry)?);
@@ -203,6 +221,25 @@ fn decode_request(
         .get("input")
         .ok_or_else(|| Error::admission(AdmissionError::Invalid, "missing required field 'input'"))?;
     let input = decode_input(raw_input)?;
+    let item_count = match &input {
+        EmbeddingInput::Strings(s) => s.len(),
+        EmbeddingInput::TokenLists(t) => t.len(),
+    };
+    let output_floats = item_count.checked_mul(embedding_dim).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "requested embedding batch exceeds maximum output element budget",
+        )
+    })?;
+    if output_floats > super::encode_runtime::MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "requested embedding output ({item_count} x {embedding_dim} floats) exceeds maximum of {} floats per request",
+                super::encode_runtime::MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST
+            ),
+        ));
+    }
     let encoding_format = match object.get("encoding_format").filter(|v| !v.is_null()) {
         None => EncodingFormat::Float,
         Some(Value::String(s)) if s == "float" => EncodingFormat::Float,
@@ -256,9 +293,8 @@ pub(crate) fn matryoshka_project(vector: &[f32], target_dim: usize) -> Vec<f32> 
     let norm_sq: f64 = out.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
     let norm = norm_sq.sqrt();
     if norm > 0.0 && norm.is_finite() {
-        let inv = (1.0 / norm) as f32;
         for v in &mut out {
-            *v *= inv;
+            *v = (f64::from(*v) / norm) as f32;
         }
     }
     out
@@ -750,5 +786,14 @@ mod tests {
         assert_eq!(status, 400);
         r_serving.abort();
         r_runtime.close();
+    }
+
+    #[test]
+    fn matryoshka_project_handles_subnormal_prefix_without_inf_or_nan() {
+        let projected = matryoshka_project(&[1e-40_f32, 0.0_f32, 1.0_f32], 2);
+        assert_eq!(projected.len(), 2);
+        assert!(projected.iter().all(|v| v.is_finite()), "{projected:?}");
+        assert!((projected[0] - 1.0).abs() < 1e-6, "{projected:?}");
+        assert_eq!(projected[1], 0.0);
     }
 }
