@@ -1121,7 +1121,10 @@ impl Server {
             allowed_origins,
             videos: video_store,
             voice_store,
-            responses: Arc::new(responses::ResponseStore::default()),
+            responses: Arc::new(
+                responses::ResponseStore::try_default()
+                    .map_err(|message| StartFailure::from(Error::from(message)))?,
+            ),
             continuations,
             served_names: config.served_names.clone(),
             thinking_token_budget: config.thinking_token_budget,

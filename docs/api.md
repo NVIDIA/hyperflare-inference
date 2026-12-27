@@ -833,9 +833,47 @@ Output items keep stable IDs across SSE and WebSocket events
 echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
 optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
-empty summary; opaque encrypted-only histories are rejected. Plaintext
+empty summary; opaque encrypted-only reasoning histories are rejected. Plaintext
 `agent_message` input items decode as user turns; `agent_message` items carrying
 `encrypted_content` are rejected.
+
+### Remote compaction (`compaction_trigger` and `compaction`)
+
+`POST /v1/responses` (buffered JSON and SSE) and WebSocket `response.create`
+support Codex Remote Compaction V2 through a single terminal
+`{"type": "compaction_trigger"}` input item. Duplicate or non-terminal
+triggers, `generate: false`, `continue_final_message`, and
+`add_generation_prompt: false` are rejected with HTTP 400 (`status: 400`
+WebSocket error event).
+
+On a compaction pass, Helios preserves `instructions`, `tools`,
+`parallel_tool_calls`, `reasoning`, `text.format`, `cache_salt`,
+`core_parameters`, and verified `RenderedPrefix` handles while appending a
+server-owned summarization user turn so GPU and Selene prefix caches hit the
+preceding history (`usage.input_tokens_details.cached_tokens`). Declared tool
+schemas and `text.format` schemas still validate at admission, while summary
+generation runs unconstrained by task output schemas or forced tool choices. A
+completed compaction response emits exactly one
+`{"id": "cmp_<hex>", "type": "compaction", "encrypted_content": "flare-compaction-v1:..."}`
+output item (and no normal assistant message, reasoning, or tool-call output
+items) over the standard `response.output_item.added`,
+`response.output_item.done`, and `response.completed` (or `response.incomplete`
+on `max_output_tokens`) lifecycle. Completing without summary text fails the
+response.
+
+`encrypted_content` carries a versioned (`flare-compaction-v1:`) JSON envelope
+authenticated with a process-local HMAC-SHA256 key. Replayed
+`{"type": "compaction", "encrypted_content": "..."}` input items verify and
+decode into model-visible context across stateless (`store: false`) requests;
+foreign opaque payloads and unknown envelope versions fail closed with HTTP 400
+(`unsupported_feature`), and malformed, tampered, or cross-process local
+envelopes fail closed with HTTP 400 (`invalid_request_error`). For `store: true`
+entries and WebSocket connection-local state, a completed compaction turn
+replaces the retained conversation with the compacted summary context and clears
+the pre-compaction `RenderedPrefix` so subsequent `previous_response_id`
+continuations tokenize identically to stateless `compaction` replay. Standalone
+`POST /v1/responses/compact` and threshold-driven `context_management`
+compaction on `/v1/responses` are not supported.
 
 ## Reasoning, sampling, and usage
 

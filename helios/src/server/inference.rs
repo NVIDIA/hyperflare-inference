@@ -172,6 +172,9 @@ pub struct Options {
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,
     pub ignore_eos: bool,
+    /// True on Responses `compaction_trigger` passes: preserves request controls
+    /// during prompt rendering and validation while generating an unconstrained summary.
+    pub compaction: bool,
     pub cache_salt: Option<String>,
     pub cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     pub template: Map<String, Value>,

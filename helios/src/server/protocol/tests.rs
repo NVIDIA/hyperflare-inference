@@ -5080,3 +5080,322 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }
+
+#[test]
+fn compaction_trigger_decode_validation_and_replay_authentication() {
+    use crate::server::{
+        inference::{Constraint, Effort, Role},
+        responses::{CompactionCodec, compacted_context_message},
+    };
+
+    let codec = CompactionCodec::from_seed([0x42; 32]);
+    let other_codec = CompactionCodec::from_seed([0x99; 32]);
+
+    // Single terminal compaction_trigger succeeds and preserves prior items + controls.
+    let decoded = decode_with_compaction(
+        Protocol::Responses,
+        json!({
+            "instructions": "Be precise.",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+            "parallel_tool_calls": false,
+            "reasoning": {"effort": "high"},
+            "text": {"format": {"type": "json_object"}},
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect calculator.py"},
+                {"type": "compaction_trigger"}
+            ]
+        }),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(decoded.compaction);
+    assert!(decoded.request.options.compaction);
+    assert_eq!(decoded.instructions.as_deref(), Some("Be precise."));
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert!(!decoded.request.parallel_tool_calls);
+    assert_eq!(decoded.request.options.effort, Some(Effort::High));
+    assert_eq!(
+        decoded.request.options.constraint,
+        Some(Constraint::JsonObject)
+    );
+    let Input::Conversation(messages) = &decoded.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, Role::System);
+    assert_eq!(messages[1].role, Role::User);
+
+    // Single trigger with previous_response_id succeeds with empty delta before the trigger.
+    let chained = decode_with_compaction(
+        Protocol::Responses,
+        json!({
+            "previous_response_id": "resp-0123456789abcdef0123456789abcdef",
+            "input": [{"type": "compaction_trigger"}]
+        }),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(chained.compaction);
+    assert_eq!(
+        chained.previous_response_id.as_deref(),
+        Some("resp-0123456789abcdef0123456789abcdef")
+    );
+    let Input::Conversation(delta_msgs) = &chained.request.input else {
+        panic!("expected conversation input");
+    };
+    assert!(delta_msgs.is_empty());
+
+    // Duplicate and non-terminal triggers, generate=false, and continuation overrides fail.
+    for invalid in [
+        json!({"input": [{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "after"}]}),
+        json!({"input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}, {"type": "compaction_trigger"}]}),
+        json!({"input": [{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "mid"}, {"type": "compaction_trigger"}]}),
+        json!({"generate": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": true, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+    ] {
+        assert!(
+            decode_with_compaction(Protocol::Responses, invalid.clone(), false, Some(&codec))
+                .is_err(),
+            "expected invalid compaction request to fail: {invalid}"
+        );
+    }
+
+    // Valid server-authenticated compaction replay decodes into compacted_context_message.
+    let summary = "Fixed add() in calculator.py; unittest passes.";
+    let sealed = codec.seal(summary);
+    let replayed = decode_with_compaction(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "Original goal"},
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": sealed},
+                {"type": "message", "role": "user", "content": "Continue"}
+            ]
+        }),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(!replayed.compaction);
+    let Input::Conversation(replayed_msgs) = &replayed.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(replayed_msgs.len(), 3);
+    assert_eq!(replayed_msgs[1], compacted_context_message(summary.into()));
+
+    // Missing codec, foreign opaque payloads, tampered envelopes, and other-server envelopes fail closed.
+    let foreign_err = decode_with_compaction(
+        Protocol::Responses,
+        json!({"input": [{"type": "compaction", "encrypted_content": "gAAAAABoForeignOpaque"}]}),
+        false,
+        Some(&codec),
+    )
+    .err()
+    .expect("foreign compaction payload must fail");
+    assert!(matches!(
+        foreign_err,
+        crate::Error::Admission(crate::AdmissionError::Feature(_))
+    ));
+    assert!(
+        decode(
+            Protocol::Responses,
+            json!({"input": [{"type": "compaction", "encrypted_content": sealed}]}),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        decode_with_compaction(
+            Protocol::Responses,
+            json!({"input": [{"type": "compaction", "encrypted_content": other_codec.seal(summary)}]}),
+            false,
+            Some(&codec),
+        )
+        .is_err()
+    );
+    assert!(
+        decode_with_compaction(
+            Protocol::Responses,
+            json!({"input": [{"type": "compaction"}]}),
+            false,
+            Some(&codec),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn compaction_encoder_emits_single_compaction_item_and_preserves_lifecycle() {
+    use crate::server::{inference::Tool, responses::CompactionCodec};
+    use std::sync::Arc;
+
+    let codec = Arc::new(CompactionCodec::from_seed([0x77; 32]));
+    let tool = Tool {
+        name: "lookup".into(),
+        namespace: None,
+        namespace_description: None,
+        description: "Look up state.".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+        raw_parameters: None,
+        declared_parameters: true,
+        defer_loading: false,
+        strict: false,
+        custom: false,
+        grammar: None,
+    };
+    let mut encoder = Encoder::new(
+        Protocol::Responses,
+        "resp-0123456789abcdef0123456789abcdef".into(),
+        "test-model".into(),
+        123,
+        1,
+        vec![PromptUsage {
+            tokens: 200,
+            image_tokens: 0,
+        }],
+        vec![tool],
+        ToolChoice::Required,
+        false,
+        true,
+        json!({"session": "s1"}),
+    );
+    encoder.set_store(true);
+    encoder.set_previous_response_id(Some("resp-prev".into()));
+    encoder.set_text_format(Some(json!({"type": "json_object"})));
+    encoder.set_compaction(codec.clone());
+
+    let started = encoder.start();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].data["type"], "response.created");
+    assert_eq!(started[0].data["sequence_number"], 0);
+    assert_eq!(started[0].data["response"]["output"], json!([]));
+    assert_eq!(started[1].data["type"], "response.in_progress");
+    assert_eq!(started[1].data["sequence_number"], 1);
+
+    // Reasoning, text, and stray tool calls emit zero intermediate frames during compaction.
+    let mid = encoder
+        .apply(
+            0,
+            vec![
+                Event::Reasoning("internal thought".into()),
+                Event::Content("  Goal: ship remote compaction.\nNext: run tests.  ".into()),
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_1".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    assert!(mid.is_empty(), "compaction must suppress assistant deltas: {mid:?}");
+
+    encoder.report_reasoning_tokens(0, 5);
+    encoder.report_timings(
+        0,
+        request_timings(Some(1_000_000), Some(11_000_000), Some(21_000_000), 0, 0),
+    );
+    let finished = encoder.finish(0, Termination::Eos, 24, 160, None).unwrap();
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished[0].data["type"], "response.output_item.added");
+    assert_eq!(finished[0].data["sequence_number"], 2);
+    assert_eq!(finished[0].data["output_index"], 0);
+    assert_eq!(finished[1].data["type"], "response.output_item.done");
+    assert_eq!(finished[1].data["sequence_number"], 3);
+    assert_eq!(finished[1].data["output_index"], 0);
+    assert_eq!(finished[2].data["type"], "response.completed");
+    assert_eq!(finished[2].data["sequence_number"], 4);
+    assert!(finished[2].data.get("timings").is_some());
+
+    let item = &finished[1].data["item"];
+    assert_eq!(item, &finished[0].data["item"]);
+    assert_eq!(item["id"], "cmp_0123456789abcdef0123456789abcdef");
+    assert_eq!(item["type"], "compaction");
+    let sealed = item["encrypted_content"].as_str().unwrap();
+    assert_eq!(
+        codec.open(sealed).unwrap(),
+        "Goal: ship remote compaction.\nNext: run tests."
+    );
+    assert_eq!(
+        encoder.compaction_summary(),
+        Some("Goal: ship remote compaction.\nNext: run tests.")
+    );
+
+    let resp = &finished[2].data["response"];
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(resp["output"], json!([item]));
+    assert_eq!(resp["usage"]["input_tokens"], 200);
+    assert_eq!(resp["usage"]["input_tokens_details"]["cached_tokens"], 160);
+    assert_eq!(resp["usage"]["output_tokens"], 24);
+    assert_eq!(resp["usage"]["output_tokens_details"]["reasoning_tokens"], 5);
+    assert_eq!(resp["store"], true);
+    assert_eq!(resp["previous_response_id"], "resp-prev");
+    assert_eq!(resp["parallel_tool_calls"], false);
+    assert_eq!(resp["text"]["format"], json!({"type": "json_object"}));
+
+    // Completing with only reasoning and no summary text must fail cleanly.
+    let mut empty_enc = Encoder::new(
+        Protocol::Responses,
+        "resp-empty".into(),
+        "test-model".into(),
+        123,
+        1,
+        vec![PromptUsage {
+            tokens: 10,
+            image_tokens: 0,
+        }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        json!({}),
+    );
+    empty_enc.set_compaction(codec.clone());
+    let _ = empty_enc.start();
+    assert!(empty_enc
+        .apply(0, vec![Event::Reasoning("thought only".into())])
+        .unwrap()
+        .is_empty());
+    assert!(empty_enc.finish(0, Termination::Eos, 4, 0, None).is_err());
+
+    // Output limit with only reasoning emits response.incomplete with no compaction item.
+    let mut truncated_enc = Encoder::new(
+        Protocol::Responses,
+        "resp-trunc".into(),
+        "test-model".into(),
+        123,
+        1,
+        vec![PromptUsage {
+            tokens: 10,
+            image_tokens: 0,
+        }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        json!({}),
+    );
+    truncated_enc.set_compaction(codec);
+    let _ = truncated_enc.start();
+    let _ = truncated_enc
+        .apply(0, vec![Event::Reasoning("cut off mid thought".into())])
+        .unwrap();
+    let trunc_frames = truncated_enc
+        .finish(0, Termination::OutputLimit, 8, 5, None)
+        .unwrap();
+    assert_eq!(trunc_frames.len(), 1);
+    assert_eq!(trunc_frames[0].data["type"], "response.incomplete");
+    assert_eq!(trunc_frames[0].data["response"]["output"], json!([]));
+    assert_eq!(
+        trunc_frames[0].data["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(truncated_enc.compaction_summary(), None);
+}

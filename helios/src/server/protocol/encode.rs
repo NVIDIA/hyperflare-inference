@@ -180,6 +180,9 @@ pub(crate) struct Encoder {
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
     store: bool,
+    compaction: Option<std::sync::Arc<crate::server::responses::CompactionCodec>>,
+    compaction_item: Option<Value>,
+    compaction_summary: Option<String>,
 }
 impl Encoder {
     pub fn new(
@@ -245,6 +248,9 @@ impl Encoder {
             incomplete_item: None,
             previous_response_id: None,
             store: false,
+            compaction: None,
+            compaction_item: None,
+            compaction_summary: None,
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
@@ -252,6 +258,18 @@ impl Encoder {
     }
     pub fn set_store(&mut self, store: bool) {
         self.store = store;
+    }
+    pub fn set_compaction(
+        &mut self,
+        codec: std::sync::Arc<crate::server::responses::CompactionCodec>,
+    ) {
+        self.compaction = Some(codec);
+    }
+    pub fn compaction_summary(&self) -> Option<&str> {
+        self.compaction_summary.as_deref()
+    }
+    fn is_compaction(&self) -> bool {
+        self.compaction.is_some()
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -624,6 +642,15 @@ impl Encoder {
         Ok(frames)
     }
     pub fn apply(&mut self, index: usize, events: Vec<Event>) -> Result<Vec<Frame>> {
+        if self.is_compaction() {
+            for event in events {
+                if matches!(event, Event::TokenLogprobs(_) | Event::ContentLogprobs(_)) {
+                    continue;
+                }
+                let _ = self.outputs[index].apply(event, &self.id)?;
+            }
+            return Ok(vec![]);
+        }
         let mut frames = vec![];
         let mut content_logprobs = Vec::new();
         for event in events {
@@ -792,6 +819,68 @@ impl Encoder {
             return Err(format!("incomplete strict tool call {name:?} at end of generation").into());
         }
         let stop = if tool_limit { None } else { stop };
+        if let Some(codec) = self.compaction.clone() {
+            let _ = self.outputs[index].finish(cause)?;
+            self.outputs[index].discard_abandoned();
+            let reason = if cause == Termination::OutputLimit {
+                "length"
+            } else {
+                "stop"
+            };
+            let summary: String = self.outputs[index]
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let trimmed = summary.trim();
+            if trimmed.is_empty() && reason != "length" {
+                return Err("compaction completed without producing summary text".into());
+            }
+            let mut frames = vec![];
+            if !trimmed.is_empty() {
+                let item = json!({
+                    "id": format!("cmp_{}", self.id.strip_prefix("resp-").unwrap_or(&self.id)),
+                    "type": "compaction",
+                    "encrypted_content": codec.seal(trimmed),
+                });
+                self.compaction_item = Some(item.clone());
+                self.compaction_summary = Some(trimmed.to_owned());
+                frames.push(self.named(
+                    "response.output_item.added",
+                    json!({"output_index": 0, "item": item.clone()}),
+                ));
+                frames.push(self.named(
+                    "response.output_item.done",
+                    json!({"output_index": 0, "item": item}),
+                ));
+            }
+            self.reasons[index] = Some(reason);
+            self.usage[index] = Usage {
+                generated,
+                cached,
+                reasoning: self.usage[index].reasoning,
+                cancelled,
+            };
+            self.stop = stop;
+            let response = self.response();
+            frames.push(self.named(
+                if reason == "length" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                },
+                json!({"response": response}),
+            ));
+            if let Some(timings) = self.timings_value()
+                && let Some(frame) = frames.last_mut()
+            {
+                frame.data["timings"] = timings;
+            }
+            return Ok(frames);
+        }
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
             if drops_unfinished_call(cause) {
@@ -1039,7 +1128,14 @@ impl Encoder {
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":self.store,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                let output_items: Vec<Value> = if self.is_compaction() {
+                    self.compaction_item.iter().cloned().collect()
+                } else {
+                    (0..self.outputs[0].blocks.len())
+                        .map(|i| self.item(i, complete))
+                        .collect()
+                };
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":output_items,"usage":if complete{self.usage_value()}else{Value::Null},"store":self.store,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

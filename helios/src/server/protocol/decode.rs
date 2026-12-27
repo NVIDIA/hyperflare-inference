@@ -349,7 +349,11 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+fn responses_messages(
+    body: &Value,
+    allow_empty_input: bool,
+    compaction: Option<&crate::server::responses::CompactionCodec>,
+) -> Result<(Option<String>, Vec<Message>, bool)> {
     let instructions = if present(body, "instructions") {
         Some(field(body, "instructions")?.to_owned())
     } else {
@@ -363,11 +367,28 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
     } else {
         array(body, "input")?.to_vec()
     };
-    for item in items {
+    let trigger_count = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("compaction_trigger"))
+        .count();
+    if trigger_count > 1 {
+        return Err("at most one compaction_trigger input item is allowed".into());
+    }
+    let item_count = items.len();
+    let mut compaction_triggered = false;
+    for (index, item) in items.into_iter().enumerate() {
         let kind = item
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
+        if kind == "compaction_trigger" {
+            if index + 1 != item_count {
+                return Err("compaction_trigger must be the final input item".into());
+            }
+            optional_id(&item, "id")?;
+            compaction_triggered = true;
+            continue;
+        }
         let (role, parts) = match kind {
             "message" => (
                 serde_json::from_value(item["role"].clone()).map_err(|_| "invalid input role")?,
@@ -457,6 +478,18 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
                 }
                 (Role::Assistant, parts)
             }
+            "compaction" => {
+                optional_id(&item, "id")?;
+                let encrypted = field(&item, "encrypted_content")?;
+                let Some(codec) = compaction else {
+                    return Err(unsupported(
+                        "compaction encrypted_content cannot be decoded without server authentication",
+                    ));
+                };
+                let summary = codec.open(encrypted)?;
+                let msg = crate::server::responses::compacted_context_message(summary);
+                (msg.role, msg.parts)
+            }
             _ => {
                 return Err(unsupported(format!(
                     "unsupported Responses input item {kind}"
@@ -474,7 +507,7 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
             });
         }
     }
-    Ok((instructions, messages))
+    Ok((instructions, messages, compaction_triggered))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -915,6 +948,15 @@ fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<Logpro
 }
 
 pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Decoded> {
+    decode_with_compaction(protocol, body, count, None)
+}
+
+pub(crate) fn decode_with_compaction(
+    protocol: Protocol,
+    body: Value,
+    count: bool,
+    compaction_codec: Option<&crate::server::responses::CompactionCodec>,
+) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
     reject(
         &body,
@@ -1067,6 +1109,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     }
     let mut checkpoint_hints = Vec::new();
     let mut instructions = None;
+    let mut compaction = false;
     let input = match protocol {
         Protocol::Chat => Input::Conversation(chat_messages(&body)?),
         Protocol::Messages => {
@@ -1080,8 +1123,26 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             Input::Conversation(messages)
         }
         Protocol::Responses => {
-            let (inst, mut messages) =
-                responses_messages(&body, previous_response_id.is_some())?;
+            let (inst, mut messages, triggered) =
+                responses_messages(&body, previous_response_id.is_some(), compaction_codec)?;
+            if triggered {
+                if !generate {
+                    return Err("compaction_trigger cannot be combined with generate=false".into());
+                }
+                let continues_assistant = options
+                    .template
+                    .get("continue_final_message")
+                    .is_some_and(|v| {
+                        v == &Value::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty())
+                    });
+                if continues_assistant
+                    || options.template.get("add_generation_prompt") == Some(&Value::Bool(false))
+                {
+                    return Err(
+                        "compaction_trigger requires a new assistant generation turn".into(),
+                    );
+                }
+            }
             if previous_response_id.is_none()
                 && let Some(ref text) = inst
             {
@@ -1095,12 +1156,14 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
                 );
             }
             instructions = inst;
+            compaction = triggered;
             Input::Conversation(messages)
         }
         Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
     };
     options.logprobs = logprobs;
     options.prompt_logprobs = prompt_logprobs;
+    options.compaction = compaction;
     let request = Request {
         input,
         checkpoint_hints,
@@ -1137,6 +1200,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         previous_response_id,
         store,
         generate,
+        compaction,
         instructions,
     })
 }
