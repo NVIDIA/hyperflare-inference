@@ -312,7 +312,7 @@ fn fetch_for_geometry(
     let candidate = answer
         .candidates
         .iter()
-        .find(|c| c.plan.source == part.source)
+        .find(|c| c.plan.source == part.source && c.plan.key == part.end)
         .unwrap()
         .clone();
     PoolFetch {
@@ -2491,6 +2491,40 @@ fn a_record_cascades_from_memory_to_the_disk_tier_to_the_manager_store() {
     flare_selene::HostStore::close(&mut store).unwrap();
     drop(store);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn restore_selects_matching_endpoint_among_multiple_root_bucket_records_on_same_source() {
+    let manager = Manager::start();
+    let mut putter = instance(&manager, 1);
+    let mut requester = instance(&manager, 2);
+    putter.ready();
+    requester.ready();
+
+    let first_history = salted(1);
+    let second_history = salted(2);
+    let (first_put, first_key) = put_request(&first_history, 2);
+    let (second_put, second_key) = put_request(&second_history, 2);
+    putter.client.put(first_put).unwrap();
+    putter.client.put(second_put).unwrap();
+    wait("both root-bucket records to be indexed on the manager", || {
+        let ticket = requester.client.begin_lookup(&first_history, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(ticket.state(), LookupState::Pending) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        matches!(
+            ticket.state(),
+            LookupState::Ready(answer)
+                if answer.candidates.iter().any(|c| c.plan.key == first_key)
+                    && answer.candidates.iter().any(|c| c.plan.key == second_key)
+        )
+    });
+
+    restore(&mut requester, &first_history, 2, &[100, 101]);
+    restore(&mut requester, &second_history, 2, &[200, 201]);
+    requester.client.close().unwrap();
+    putter.client.close().unwrap();
 }
 
 #[test]

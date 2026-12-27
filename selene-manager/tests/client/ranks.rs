@@ -470,7 +470,7 @@ fn fetch_for(
     let candidate = answer
         .candidates
         .iter()
-        .find(|c| c.plan.source == part.source)
+        .find(|c| c.plan.source == part.source && c.plan.key == part.end)
         .unwrap()
         .clone();
     PoolFetch {

@@ -403,7 +403,7 @@ fn mtls_authenticates_control_and_data_channels_and_fast_fails_unauthenticated_c
         let candidate = answer
             .candidates
             .iter()
-            .find(|c| c.plan.source == part.source)
+            .find(|c| c.plan.source == part.source && c.plan.key == part.end)
             .unwrap()
             .clone();
         reader
