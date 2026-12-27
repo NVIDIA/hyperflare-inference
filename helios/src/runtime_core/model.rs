@@ -771,10 +771,14 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-        let zero_kv = serving
-            .model_contract
-            .as_ref()
-            .is_some_and(crate::core::schema::is_zero_kv_contract);
+        let zero_kv = match serving.model_contract.as_ref() {
+            Some(model) => matches!(
+                crate::core::schema::validate_contract_mode(model)?,
+                crate::core::schema::ContractMode::DiffusionOnly
+                    | crate::core::schema::ContractMode::Encode
+            ),
+            None => false,
+        };
         let mut server_config = protobuf::serving_contract(
             serving,
             cores

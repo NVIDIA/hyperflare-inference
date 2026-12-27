@@ -205,53 +205,7 @@ impl<T> ZeroKvSleepHandles<T> {
     }
 
     pub(crate) fn check_async_transfers(&self) -> Result<()> {
-        for health in &self.metrics.async_transfer_health {
-            health.check()?;
-        }
-        #[cfg(feature = "runtime-core")]
-        if let Some(channels) = self.metrics.async_transfers.get() {
-            for channel in channels {
-                crate::async_transfer::validate_channel_health(
-                    channel.name(),
-                    channel.rank(),
-                    channel.state(),
-                    channel.fatal_error(),
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn is_healthy(&self) -> bool {
-        if !self.healthy.load(Ordering::Acquire) {
-            return false;
-        }
-        check_transfer_health_with_phase(
-            &self.sleep_phase,
-            || {
-                let rank_ok = self
-                    .metrics
-                    .async_transfer_health
-                    .iter()
-                    .all(|health| health.check().is_ok());
-                #[cfg(feature = "runtime-core")]
-                let runtime_ok = self.metrics.async_transfers.get().is_none_or(|channels| {
-                    channels.iter().all(|channel| {
-                        crate::async_transfer::validate_channel_health(
-                            channel.name(),
-                            channel.rank(),
-                            channel.state(),
-                            channel.fatal_error(),
-                        )
-                        .is_ok()
-                    })
-                });
-                #[cfg(not(feature = "runtime-core"))]
-                let runtime_ok = true;
-                rank_ok && runtime_ok
-            },
-            || super::runtime::check_async_transfers_fatal_only(&self.metrics).is_ok(),
-        )
+        super::runtime::check_async_transfers_health(&self.metrics)
     }
 
     fn commit_sleep_outcome(

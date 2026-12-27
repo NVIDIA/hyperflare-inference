@@ -1959,21 +1959,19 @@ impl Frontend {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        if texts.len() == 1 || self.encode_threads.max_threads() < 2 {
-            let mut results = Vec::with_capacity(texts.len());
-            for &text in texts {
-                results.push(self.encode_ordinary_fast(text)?);
-            }
-            return Ok(results);
-        }
-        let permit = self.encode_threads.acquire(texts.len());
-        let workers = permit.threads().min(texts.len());
+        let permit = if texts.len() >= 2 && self.encode_threads.max_threads() >= 2 {
+            Some(self.encode_threads.acquire(texts.len()))
+        } else {
+            None
+        };
+        let workers = permit
+            .as_ref()
+            .map_or(1, |permit| permit.threads().min(texts.len()));
         if workers < 2 {
-            let mut results = Vec::with_capacity(texts.len());
-            for &text in texts {
-                results.push(self.encode_ordinary_fast(text)?);
-            }
-            return Ok(results);
+            return texts
+                .iter()
+                .map(|&text| self.encode_ordinary_fast(text))
+                .collect();
         }
         let chunk_size = texts.len().div_ceil(workers);
         let tokenizer = &self.ordinary_tokenizer;

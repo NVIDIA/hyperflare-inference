@@ -410,6 +410,80 @@ impl EncodeInputs {
                             )
                             .into());
                         }
+                        let domain: Option<(i64, i64)> = match binding.source {
+                            PromptToken => {
+                                let max_tok = i64::try_from(config.contract.input_vocabulary - 1)
+                                    .map_err(|_| {
+                                        Error::from("encode input_vocabulary exceeds i64 range")
+                                    })?;
+                                Some((0, max_tok))
+                            }
+                            PromptPosition => {
+                                let max_pos =
+                                    i64::try_from(graph.token_capacity.saturating_sub(1))
+                                        .map_err(|_| {
+                                            Error::from("encode token_capacity exceeds i64 range")
+                                        })?;
+                                Some((0, max_pos))
+                            }
+                            QueryLength => {
+                                let max_len = i64::try_from(graph.token_capacity).map_err(|_| {
+                                    Error::from("encode token_capacity exceeds i64 range")
+                                })?;
+                                Some((1, max_len))
+                            }
+                            SharedPrefixLength => {
+                                let max_len = i64::try_from(graph.token_capacity).map_err(|_| {
+                                    Error::from("encode token_capacity exceeds i64 range")
+                                })?;
+                                Some((0, max_len))
+                            }
+                            LiveRows => {
+                                let max_rows =
+                                    i64::try_from(graph.batch_capacity).map_err(|_| {
+                                        Error::from("encode batch_capacity exceeds i64 range")
+                                    })?;
+                                Some((1, max_rows))
+                            }
+                            RequestSlot => {
+                                let max_slot =
+                                    i64::try_from(graph.batch_capacity.saturating_sub(1))
+                                        .map_err(|_| {
+                                            Error::from("encode batch_capacity exceeds i64 range")
+                                        })?;
+                                Some((0, max_slot))
+                            }
+                            Constant => Some((0, 0)),
+                            RequestGeneration | CoreParameter => None,
+                            _ => unreachable!(),
+                        };
+                        if let Some((min_val, max_val)) = domain {
+                            let min_adj =
+                                min_val.checked_add(binding.value_offset).ok_or_else(|| {
+                                    format!(
+                                        "encode input {} value domain overflows i64 with value_offset {}",
+                                        binding.buffer, binding.value_offset
+                                    )
+                                })?;
+                            let max_adj =
+                                max_val.checked_add(binding.value_offset).ok_or_else(|| {
+                                    format!(
+                                        "encode input {} value domain overflows i64 with value_offset {}",
+                                        binding.buffer, binding.value_offset
+                                    )
+                                })?;
+                            if buffer.dtype == Dtype::Int32
+                                && (i32::try_from(min_adj).is_err()
+                                    || i32::try_from(max_adj).is_err()
+                                    || i32::try_from(binding.padding).is_err())
+                            {
+                                return Err(format!(
+                                    "encode int32 input {} cannot represent full admitted domain [{min_adj}, {max_adj}] or padding {}",
+                                    binding.buffer, binding.padding
+                                )
+                                .into());
+                            }
+                        }
                         Ok(BoundEncodeInput {
                             binding: binding.clone(),
                             dtype: buffer.dtype,
@@ -810,7 +884,8 @@ impl EncodeExecutor for RankExecutor {
 
 use super::zero_kv_sleep::{
     AdmissionGate, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand, ZeroKvSleepExecutor,
-    ZeroKvSleepHandles, collect_async_transfer_health, require_sleep_controller,
+    ZeroKvSleepHandles, check_transfer_health_with_phase, collect_async_transfer_health,
+    require_sleep_controller,
 };
 
 /// Upper bound on items admitted in one stateless encode request (`/v1/embeddings` or `/v1/rerank`).
@@ -931,6 +1006,8 @@ struct EncodeWorker {
     in_flight: Option<InFlightEncode>,
     batch_items_scratch: Vec<PendingEncodeItem>,
     lanes_scratch: Vec<DispatchedLane>,
+    decoded_scratch: Vec<f32>,
+    decoded_lanes_scratch: Vec<Option<(usize, usize)>>,
 }
 
 impl EncodeWorker {
@@ -944,6 +1021,10 @@ impl EncodeWorker {
         sleep_handles: ZeroKvSleepHandles<IncomingEncode>,
     ) -> Self {
         let max_batch = catalog.max_batch();
+        let max_dim = catalog
+            .embedding_dim()
+            .unwrap_or(0)
+            .max(catalog.score_dim().unwrap_or(0));
         Self {
             catalog,
             inputs,
@@ -958,6 +1039,8 @@ impl EncodeWorker {
             in_flight: None,
             batch_items_scratch: Vec::with_capacity(max_batch),
             lanes_scratch: Vec::with_capacity(max_batch),
+            decoded_scratch: Vec::with_capacity(max_batch.saturating_mul(max_dim)),
+            decoded_lanes_scratch: Vec::with_capacity(max_batch),
         }
     }
 
@@ -1213,13 +1296,17 @@ impl EncodeWorker {
         let emb_bytes = decode_output(EncodeOutputSelection::Embedding)?;
         let score_bytes = decode_output(EncodeOutputSelection::Score)?;
 
-        // Validate every active lane's readback dimensions and finiteness before mutating
-        // request state or publishing responses so a failed batch cannot half-commit.
+        // Decode and validate every active lane's float32 readbacks once into reusable scratch
+        // before mutating request state or publishing responses so a failed batch cannot half-commit.
+        self.decoded_scratch.clear();
+        self.decoded_lanes_scratch.clear();
         for (slot, lane) in in_flight.lanes.iter().enumerate() {
             let Some(req) = self.active_requests.get(&lane.request_id) else {
+                self.decoded_lanes_scratch.push(None);
                 continue;
             };
             if req.is_cancelled() {
+                self.decoded_lanes_scratch.push(None);
                 continue;
             }
             let (bytes, dim) = match req.output {
@@ -1244,6 +1331,8 @@ impl EncodeWorker {
             }
             let row_bytes = dim * 4;
             let row_slice = &bytes[slot * row_bytes..(slot + 1) * row_bytes];
+            let start = self.decoded_scratch.len();
+            self.decoded_scratch.reserve(dim);
             for chunk in row_slice.chunks_exact(4) {
                 let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 if !value.is_finite() {
@@ -1252,7 +1341,9 @@ impl EncodeWorker {
                         "encode graph emitted a non-finite float32 output",
                     ));
                 }
+                self.decoded_scratch.push(value);
             }
+            self.decoded_lanes_scratch.push(Some((start, dim)));
         }
 
         self.sleep_handles
@@ -1260,6 +1351,12 @@ impl EncodeWorker {
             .replay_completed(super::observation::monotonic_ns(), completion.timing, 0);
 
         for (slot, lane) in in_flight.lanes.iter().enumerate() {
+            let Some((start, dim)) = self.decoded_lanes_scratch[slot] else {
+                if self.active_requests.contains_key(&lane.request_id) {
+                    self.discard_cancelled_item(lane.request_id);
+                }
+                continue;
+            };
             let Some(req) = self.active_requests.get_mut(&lane.request_id) else {
                 continue;
             };
@@ -1267,16 +1364,8 @@ impl EncodeWorker {
                 self.discard_cancelled_item(lane.request_id);
                 continue;
             }
-            let (bytes, dim) = match req.output {
-                EncodeOutputSelection::Embedding => emb_bytes.unwrap(),
-                EncodeOutputSelection::Score => score_bytes.unwrap(),
-            };
-            let row_bytes = dim * 4;
-            let row_slice = &bytes[slot * row_bytes..(slot + 1) * row_bytes];
             let dst = &mut req.values[lane.item_index * dim..(lane.item_index + 1) * dim];
-            for (dst_val, chunk) in dst.iter_mut().zip(row_slice.chunks_exact(4)) {
-                *dst_val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
+            dst.copy_from_slice(&self.decoded_scratch[start..start + dim]);
             req.remaining = req.remaining.saturating_sub(1);
             if req.remaining == 0 {
                 let finished = self.active_requests.remove(&lane.request_id).unwrap();
@@ -1463,9 +1552,7 @@ impl EncodeWorker {
                     "timed out waiting for in-flight encode requests to drain before sleep",
                 ));
             }
-            if executor.has_async_transfers() {
-                self.check_async_transfers()?;
-            }
+            self.check_async_transfers()?;
             let ControlFlow::Continue(received) = self.drain_incoming() else {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
@@ -1561,9 +1648,7 @@ impl EncodeWorker {
                 }
                 continue;
             }
-            if executor.has_async_transfers() {
-                self.check_async_transfers()?;
-            }
+            self.check_async_transfers()?;
             if self.poll_admin_command(executor)?
                 && (self.sleeping_level().is_some() || self.stop.load(Ordering::Acquire))
             {
@@ -1805,15 +1890,12 @@ impl EncodeRuntime {
                         };
                     }
                 };
-                worker_health.store(true, Ordering::Release);
-                let _ = ready_tx.send(Ok(()));
-
                 let worker_sleep_handles = ZeroKvSleepHandles {
                     admission_gate: worker_admission_gate,
                     sleep_controller: worker_sleep_controller,
                     sleep_state: worker_sleep_state,
                     sleep_phase: worker_sleep_phase,
-                    metrics: worker_metrics,
+                    metrics: worker_metrics.clone(),
                     healthy: worker_health.clone(),
                 };
                 let mut worker = EncodeWorker::new(
@@ -1824,21 +1906,37 @@ impl EncodeRuntime {
                     worker_stop,
                     worker_sleep_handles,
                 );
-                let run_result = worker.run(&mut executor);
+                worker.update_metrics();
+                worker_health.store(true, Ordering::Release);
+                let _ = ready_tx.send(Ok(()));
+
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker.run(&mut executor)
+                }));
                 worker_health.store(false, Ordering::Release);
-                if let Err(ref error) = run_result {
-                    worker.fail_all(error);
-                } else {
-                    worker.fail_all(&Error::admission(
+                let error = match run {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(_) => Some(Error::execution(
+                        ExecutionError::Worker,
+                        "native encode worker panicked",
+                    )),
+                };
+                let final_error = error.clone().unwrap_or_else(|| {
+                    Error::admission(
                         AdmissionError::Unavailable,
                         "encode runtime is shutting down",
-                    ));
-                }
+                    )
+                });
+                worker.fail_all(&final_error);
                 let mut shutdown = executor.close();
-                if let Err(error) = run_result
-                    && shutdown.error.is_none()
-                {
-                    shutdown.error = Some(error);
+                super::runtime::apply_sleep_undrained_shutdown(
+                    &mut shutdown,
+                    worker.sleep_handles.sleep_controller.get(),
+                );
+                worker_metrics.pending.store(0, Ordering::Relaxed);
+                if shutdown.error.is_none() {
+                    shutdown.error = error;
                 }
                 let (lock, condvar) = &*worker_finished;
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1930,18 +2028,14 @@ impl EncodeRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        if self.stop.load(Ordering::Acquire) {
+        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
             return false;
         }
-        ZeroKvSleepHandles {
-            admission_gate: self.admission_gate.clone(),
-            sleep_controller: self.sleep_controller.clone(),
-            sleep_state: self.sleep_state.clone(),
-            sleep_phase: self.sleep_phase.clone(),
-            metrics: self.metrics.clone(),
-            healthy: self.healthy.clone(),
-        }
-        .is_healthy()
+        check_transfer_health_with_phase(
+            self.sleep_phase.as_ref(),
+            || super::runtime::check_async_transfers_health(&self.metrics).is_ok(),
+            || super::runtime::check_async_transfers_fatal_only(&self.metrics).is_ok(),
+        )
     }
 
     pub fn submit(&self, request: EncodeRequest) -> Result<EncodeTicket> {
@@ -1990,6 +2084,7 @@ impl EncodeRuntime {
             ));
         }
         let max_item_tokens = self.catalog.max_item_tokens();
+        let input_vocab = self.config.contract.input_vocabulary;
         let mut total_tokens = 0usize;
         let first_item = &request.items[0];
         for item in &request.items {
@@ -1997,6 +2092,12 @@ impl EncodeRuntime {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
                     "encode input tokenized to zero tokens",
+                ));
+            }
+            if item.tokens.iter().any(|&tok| (tok as usize) >= input_vocab) {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "encode input token ID exceeds model input vocabulary",
                 ));
             }
             if item.tokens.len() > max_item_tokens
@@ -2278,6 +2379,7 @@ pub(crate) mod tests {
         emit_nan: Arc<AtomicBool>,
         nan_lane: Arc<Mutex<Option<usize>>>,
         hold_poll: Arc<AtomicBool>,
+        panic_on_submit: Arc<AtomicBool>,
         park_calls: Arc<std::sync::atomic::AtomicUsize>,
         peer_sleep_calls: Arc<std::sync::atomic::AtomicUsize>,
         peer_wake_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -2306,6 +2408,7 @@ pub(crate) mod tests {
                     emit_nan: emit_nan.clone(),
                     nan_lane: Arc::new(Mutex::new(None)),
                     hold_poll: Arc::new(AtomicBool::new(false)),
+                    panic_on_submit: Arc::new(AtomicBool::new(false)),
                     park_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     peer_sleep_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     peer_wake_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2349,6 +2452,9 @@ pub(crate) mod tests {
             _requires_empty_queue: bool,
             _blocks_following: bool,
         ) -> Result<Option<Fence>> {
+            if self.panic_on_submit.load(Ordering::Acquire) {
+                panic!("simulated encode worker panic");
+            }
             let fence = Fence(self.next_seq);
             self.next_seq += 1;
             let desc = &self.manifest.graphs[graph];
@@ -3230,6 +3336,7 @@ pub(crate) mod tests {
         fail_sleep_admission: AtomicBool,
         fail_sleep_fatal: AtomicBool,
         fail_wake_admission: AtomicBool,
+        undrained: AtomicBool,
     }
 
     impl FakeEncodeSleepController {
@@ -3238,6 +3345,7 @@ pub(crate) mod tests {
                 fail_sleep_admission: AtomicBool::new(false),
                 fail_sleep_fatal: AtomicBool::new(false),
                 fail_wake_admission: AtomicBool::new(false),
+                undrained: AtomicBool::new(false),
             }
         }
     }
@@ -3251,6 +3359,9 @@ pub(crate) mod tests {
         }
         fn validate(&self, _level: SleepLevel) -> Result<()> {
             Ok(())
+        }
+        fn has_undrained_work(&self) -> bool {
+            self.undrained.load(Ordering::Acquire)
         }
         fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
             if self.fail_sleep_fatal.swap(false, Ordering::AcqRel) {
@@ -3465,5 +3576,199 @@ pub(crate) mod tests {
         assert_eq!(recorded[1].live_rows, 1);
         assert_eq!(recorded[2].live_rows, 1);
         assert!(runtime.close().drained);
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_marks_undrained_when_sleep_controller_has_undrained_work() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 8, move || Ok(exec)).unwrap();
+        let controller = Arc::new(FakeEncodeSleepController::new());
+        runtime.attach_sleep_controller(controller.clone());
+
+        controller.undrained.store(true, Ordering::Release);
+        let shutdown = runtime.close();
+        assert!(!shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_panic_cleans_up_health_pending_waiters_and_shutdown() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        exec.panic_on_submit.store(true, Ordering::Release);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 8, move || Ok(exec)).unwrap();
+
+        let err = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("panicked"), "{err}");
+        assert!(runtime.wait(Duration::from_secs(2)));
+        assert!(!runtime.healthy());
+        assert_eq!(runtime.metrics().pending.load(Ordering::Relaxed), 0);
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("panicked")),
+            "unexpected shutdown error: {:?}",
+            shutdown.error
+        );
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_submit_rejects_out_of_vocab_tokens_without_killing_worker() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 8, move || Ok(exec)).unwrap();
+
+        // Out-of-vocab token <= i32::MAX and > i32::MAX must both fail admission cleanly.
+        for bad_token in [32_000u32, (i32::MAX as u32) + 1] {
+            let err = runtime
+                .submit(EncodeRequest {
+                    items: vec![EncodeItem {
+                        tokens: vec![1, bad_token],
+                        shared_prefix_len: 0,
+                    }],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+                "unexpected error for token {bad_token}: {err}"
+            );
+        }
+
+        // Worker remains healthy and continues serving valid requests.
+        assert!(runtime.healthy());
+        let ok = runtime
+            .submit(EncodeRequest {
+                items: vec![EncodeItem {
+                    tokens: vec![10, 20],
+                    shared_prefix_len: 0,
+                }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(ok.values[0], 30.0);
+        assert!(runtime.close().drained);
+    }
+
+    #[test]
+    fn encode_inputs_rejects_int32_bindings_exceeding_admitted_domain() {
+        // 1. input_vocabulary > i32::MAX + 1 with Int32 token_ids must fail EncodeInputs::new.
+        let (mut config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        config.contract.input_vocabulary = (i32::MAX as usize) + 2;
+        let err = EncodeInputs::new(&config, &manifest).err().unwrap();
+        assert!(err.to_string().contains("int32"), "{err}");
+
+        // Switching token_ids to Int64 makes input_vocabulary > i32::MAX + 1 representable.
+        let mut manifest_i64 = manifest.clone();
+        let token_buf = manifest_i64
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "token_ids")
+            .unwrap();
+        token_buf.dtype = Dtype::Int64;
+        token_buf.nbytes *= 2;
+        let token_nbytes = token_buf.nbytes;
+        manifest_i64.input_frame_bytes += token_nbytes;
+        for graph in &mut manifest_i64.graphs {
+            for ib in &mut graph.input_bindings {
+                if ib.buffer_name == "token_ids" {
+                    ib.nbytes = token_nbytes;
+                }
+            }
+        }
+        assert!(EncodeInputs::new(&config, &manifest_i64).is_ok());
+
+        // 2. value_offset pushing admitted tokens past i32::MAX must fail EncodeInputs::new.
+        let (mut offset_cfg, offset_manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        offset_cfg.contract.graphs[0]
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::PromptToken)
+            .unwrap()
+            .value_offset = i64::from(i32::MAX);
+        let err = EncodeInputs::new(&offset_cfg, &offset_manifest).err().unwrap();
+        assert!(err.to_string().contains("int32"), "{err}");
+
+        // 3. Out-of-i32 padding on an Int32 binding must fail EncodeInputs::new.
+        let (mut pad_cfg, pad_manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        pad_cfg.contract.graphs[0]
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::PromptToken)
+            .unwrap()
+            .padding = i64::from(i32::MAX) + 1;
+        let err = EncodeInputs::new(&pad_cfg, &pad_manifest).err().unwrap();
+        assert!(err.to_string().contains("int32"), "{err}");
+
+        // 4. PreparedContract::validate rejects state_rows_per_request == 1 on Encode graphs.
+        let (mut rows_cfg, rows_manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        rows_cfg.contract.graphs[0].state_rows_per_request = 1;
+        assert!(rows_cfg.contract.validate(&rows_manifest).is_err());
     }
 }

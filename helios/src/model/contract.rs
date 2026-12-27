@@ -1342,7 +1342,7 @@ impl PreparedContract {
                 if !graph.state.is_empty()
                     || graph.draft_cursor.is_some()
                     || graph.pending_token.is_some()
-                    || graph.state_rows_per_request > 1
+                    || graph.state_rows_per_request != 0
                 {
                     return Err(
                         "stateless encode graphs cannot declare continuation state or pending tokens"
