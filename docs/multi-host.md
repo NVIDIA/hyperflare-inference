@@ -316,6 +316,12 @@ Key preparation constraints:
   execution-relevant `B12X_*` settings and excludes host-local cache directories, worker
   counts, RDMA device and traffic class selectors, and logging flags so distinct hosts share identical relative keys
   (see [tensor-parallel compilation](preparation-development.md#tensor-parallel-compilation)).
+- **Cross-host CuTe object exchange:** Each host keeps a local `B12X_COMPILE_CACHE_DIR`.
+  When `CollectivePreparation` spans multiple hosts, it streams missing winning and cached
+  CuTe `.o` objects over the subgroup Gloo control group in bounded 16 MiB chunks between
+  ranks with matching `b12x.preparation.artifacts.cute_artifact_compatibility_key` digests,
+  verifying SHA-256 and native object headers before atomic publication and falling back to
+  local compilation when a peer is incompatible or an object is unavailable.
 
 ## RoCE ring and chain transport
 
