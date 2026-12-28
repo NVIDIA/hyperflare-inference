@@ -387,3 +387,46 @@ def test_lookup_rejects_head_bias_geometry_mismatch(monkeypatch, ids_heads, head
             42,
             99,
         )
+
+
+@pytest.mark.parametrize("ids_shape", [(32,), (4, 8, 1)])
+def test_lookup_rejects_non_2d_ids_for_exl3_ngram_4bit(monkeypatch, ids_shape):
+    monkeypatch.setattr(ngram_delivery, "wait_for_readiness", lambda *args: None)
+    monkeypatch.setattr(ngram_delivery, "plan_from_handle", lambda handle: handle)
+    monkeypatch.setattr(
+        ngram_delivery,
+        "require_prepared",
+        lambda plan, name, device: SimpleNamespace(
+            query=SimpleNamespace(quant_mode="exl3_ngram_4bit")
+        ),
+    )
+    source = torch.zeros((4, 128), dtype=torch.bfloat16)
+    weight = torch.zeros((32, 82), dtype=torch.uint8)
+    head_bias = torch.zeros((8, 160), dtype=torch.float16)
+    ids = torch.zeros(ids_shape, dtype=torch.int64)
+    count = torch.tensor([4], dtype=torch.int32)
+    out = torch.empty((4, 128), dtype=torch.bfloat16)
+    timings = torch.zeros((2, 3), dtype=torch.int64)
+    frame = torch.zeros((1,), dtype=torch.int32)
+    barrier_input = torch.zeros((1, 8), dtype=torch.bfloat16)
+    barrier_output = torch.empty_like(barrier_input)
+    with pytest.raises(
+        ValueError,
+        match=rf"requires a 2-D ids tensor, got shape {ids_shape}".replace("(", r"\(").replace(")", r"\)"),
+    ):
+        ngram_delivery._lookup(
+            source,
+            weight,
+            None,
+            head_bias,
+            ids,
+            count,
+            out,
+            timings,
+            frame,
+            barrier_input,
+            barrier_output,
+            0,
+            42,
+            99,
+        )

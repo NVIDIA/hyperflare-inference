@@ -150,6 +150,11 @@ fn single_plane_geometry(
     Ok((embedding_width, 0, row_bytes, None))
 }
 
+fn exl3_ngram_4bit_row_bytes(embedding_width: u32) -> Result<u32> {
+    crate::core::schema::exl3_ngram_4bit_row_bytes(embedding_width)
+        .ok_or_else(|| invalid("invalid n-gram encoding or embedding width"))
+}
+
 /// Row byte widths `(weight_row_bytes, scale_row_bytes)` for a payload or legacy Engram table
 /// encoding, matching [`decode_rank`]. Legacy pre-encoding tables (`Unspecified` with
 /// `embedding_width == 0`) use `Fp8E4m3E8m0` width 256.
@@ -178,9 +183,7 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
             Ok((u64::from(embedding_width), None))
         }
         wire::engram_table::Encoding::Exl3Ngram4bit => {
-            let row_bytes = crate::core::schema::exl3_ngram_4bit_row_bytes(embedding_width)
-                .ok_or_else(|| invalid("invalid n-gram encoding or embedding width"))?;
-            Ok((u64::from(row_bytes), None))
+            Ok((u64::from(exl3_ngram_4bit_row_bytes(embedding_width)?), None))
         }
         _ => Err(invalid("invalid n-gram encoding or embedding width")),
     }
@@ -333,8 +336,7 @@ pub(super) fn decode_with_locations(
             wire::engram_table::Encoding::Exl3Ngram4bit
                 if table.global_scale.to_bits() == 0 =>
             {
-                let row_bytes = crate::core::schema::exl3_ngram_4bit_row_bytes(table.embedding_width)
-                    .ok_or_else(|| invalid("invalid n-gram encoding or embedding width"))?;
+                let row_bytes = exl3_ngram_4bit_row_bytes(table.embedding_width)?;
                 (table.embedding_width, 0, row_bytes as usize, None)
             }
             wire::engram_table::Encoding::Fp8E4m3E8m0 => {

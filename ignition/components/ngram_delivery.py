@@ -182,6 +182,10 @@ def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor | N
             barrier_output: torch.Tensor, barrier: int, plan: int, event: int) -> None:
     wait_for_readiness(source, event, timings, frame, 0, barrier_input, barrier_output, barrier)
     state = require_prepared(plan_from_handle(plan), "sequence.ple_embedding", out.device)
+    if state.query.quant_mode == "exl3_ngram_4bit" and ids.ndim != 2:
+        raise ValueError(
+            f"exl3_ngram_4bit PLE lookup requires a 2-D ids tensor, got shape {tuple(ids.shape)}"
+        )
     lookup_weight, lookup_scale, lookup_scale_2 = _ple_lookup_planes(
         state.query.quant_mode, weight, scales, scale,
         heads=ids.shape[1] if ids.ndim == 2 else None,
