@@ -212,7 +212,7 @@ def test_decisions_wire_validation_and_typed_boolean_values(service):
     assert answer['probabilities'][0]['value'] is False
     assert answer['probabilities'][1]['value'] == 'false'
     for change in [{'extra': {}}, {'assets': {}}, {'questions': [dict(question, name=None)]},
-                   {'input': [{'role': 'user', 'content': [{'type': 'input_image', 'image_url': 'x'}]}]}]:
+                   {'input': [{'role': 'user', 'content': [{'type': 'input_image', 'image_url': 'https://example.com/a.png'}]}]}]:
         response = http.post('/v1/decisions', json={**body, **change})
         assert response.status_code == 400, response.text
         assert response.json()['error']['type'] == 'invalid_request_error'
