@@ -293,8 +293,7 @@ impl DeploymentCapabilities {
                 None => graph.kind != rwire::GraphOperation::Speculative as i32,
             }
         };
-        let encode_only =
-            model_contract.is_some_and(crate::core::schema::is_encode_contract);
+        let encode_only = mode == crate::core::schema::ContractMode::Encode;
         let spec_state_rows_per_request = if encode_only {
             0
         } else {

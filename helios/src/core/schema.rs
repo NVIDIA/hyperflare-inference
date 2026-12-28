@@ -507,11 +507,16 @@ pub fn validate_contract_mode(
 }
 
 /// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
+///
+/// Mixed or invalid operation sets fall back to `ContractMode::Text`; callers on load,
+/// describe, or export boundaries must validate first with [`validate_contract_mode`].
 pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
     validate_contract_mode(model).unwrap_or(ContractMode::Text)
 }
 
 /// Classify a deployment body's serving modality from its embedded `ModelContract`.
+///
+/// Inherits [`contract_mode`]'s `ContractMode::Text` fallback for unvalidated invalid contracts.
 pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
     body.contract
         .as_ref()
@@ -519,17 +524,17 @@ pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
         .map_or(ContractMode::Text, contract_mode)
 }
 
-/// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
+/// Whether a validated protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
 pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::DiffusionOnly
 }
 
-/// Whether a protobuf `ModelContract` declares stateless encode graphs exclusively.
+/// Whether a validated protobuf `ModelContract` declares stateless encode graphs exclusively.
 pub fn is_encode_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::Encode
 }
 
-/// Whether a protobuf `ModelContract` uses zero paged KV storage (`DiffusionOnly` or `Encode`).
+/// Whether a validated protobuf `ModelContract` uses zero paged KV storage (`DiffusionOnly` or `Encode`).
 pub fn is_zero_kv_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     matches!(
         contract_mode(model),

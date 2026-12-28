@@ -6,7 +6,10 @@
 
 //! OpenAI-compatible dense embeddings HTTP API (`POST /v1/embeddings`).
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    borrow::Cow,
+    sync::{Arc, atomic::Ordering},
+};
 
 use axum::{
     Extension, Json,
@@ -15,7 +18,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
@@ -25,10 +29,7 @@ use super::{
     images::{rejection, with_request_id},
     protocol::Protocol,
 };
-use crate::{
-    AdmissionError, Error, ExecutionError, Result,
-    model::{CoreParameters, contract::EncodeFrontendContract},
-};
+use crate::{AdmissionError, Error, ExecutionError, Result, model::CoreParameters};
 
 const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -284,10 +285,10 @@ fn decode_request(
     })
 }
 
-/// Truncate a vector to `target_dim` and L2-renormalize in f32 when `target_dim < vec.len()`.
-pub(crate) fn matryoshka_project(vector: &[f32], target_dim: usize) -> Vec<f32> {
+/// Truncate a vector to `target_dim` and L2-renormalize in f32 when `target_dim < vector.len()`.
+pub(crate) fn matryoshka_project(vector: &[f32], target_dim: usize) -> Cow<'_, [f32]> {
     if target_dim >= vector.len() {
-        return vector.to_vec();
+        return Cow::Borrowed(vector);
     }
     let mut out = vector[..target_dim].to_vec();
     let norm_sq: f64 = out.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
@@ -297,7 +298,35 @@ pub(crate) fn matryoshka_project(vector: &[f32], target_dim: usize) -> Vec<f32> 
             *v = (f64::from(*v) / norm) as f32;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EmbeddingPayload<'a> {
+    Float(Cow<'a, [f32]>),
+    Base64(String),
+}
+
+#[derive(Serialize)]
+struct EmbeddingDataItem<'a> {
+    object: &'static str,
+    index: usize,
+    embedding: EmbeddingPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct EmbeddingUsage {
+    prompt_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct EmbeddingsResponse<'a> {
+    object: &'static str,
+    data: Vec<EmbeddingDataItem<'a>>,
+    model: &'a str,
+    usage: EmbeddingUsage,
 }
 
 fn encode_f32_base64(values: &[f32]) -> String {
@@ -371,20 +400,13 @@ pub(super) async fn create(
         Err(error) => return rejection(&state, &id, "decode", error),
     };
 
-    let encode_frontend = state
-        .runtime
-        .config()
-        .contract
-        .frontend
-        .encode
-        .clone()
-        .unwrap_or_else(EncodeFrontendContract::default);
+    let encode_frontend = state.runtime.config().contract.frontend.encode.as_ref();
     let input_vocab = state.runtime.config().contract.input_vocabulary;
-    let rejected_tokens = state.runtime.config().contract.frontend.rejected_tokens.clone();
+    let rejected_tokens = &state.runtime.config().contract.frontend.rejected_tokens;
 
     let token_lists = match decoded.input {
         EmbeddingInput::TokenLists(lists) => {
-            if !encode_frontend.allow_pretokenized {
+            if !encode_frontend.is_some_and(|e| e.allow_pretokenized) {
                 return rejection(
                     &state,
                     &id,
@@ -407,7 +429,9 @@ pub(super) async fn create(
                         ),
                     );
                 }
-                if tokens.iter().any(|t| rejected_tokens.contains(t)) {
+                if !rejected_tokens.is_empty()
+                    && tokens.iter().any(|t| rejected_tokens.contains(t))
+                {
                     return rejection(
                         &state,
                         &id,
@@ -433,8 +457,8 @@ pub(super) async fn create(
                 );
             };
             let frontend = state.frontend.clone();
-            let prefix = encode_frontend.single_prefix_tokens.clone();
-            let suffix = encode_frontend.single_suffix_tokens.clone();
+            let prefix = encode_frontend.map_or_else(Vec::new, |e| e.single_prefix_tokens.clone());
+            let suffix = encode_frontend.map_or_else(Vec::new, |e| e.single_suffix_tokens.clone());
             let tokenized = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u32>>> {
                 let _permit = frontend_permit;
                 let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
@@ -464,7 +488,9 @@ pub(super) async fn create(
                                 ),
                             );
                         }
-                        if tokens.iter().any(|t| rejected_tokens.contains(t)) {
+                        if !rejected_tokens.is_empty()
+                            && tokens.iter().any(|t| rejected_tokens.contains(t))
+                        {
                             return rejection(
                                 &state,
                                 &id,
@@ -525,33 +551,33 @@ pub(super) async fn create(
     };
 
     let target_dim = decoded.dimensions.unwrap_or(result.dim);
-    let data: Vec<Value> = result
+    let data: Vec<EmbeddingDataItem<'_>> = result
         .values
         .chunks_exact(result.dim)
         .enumerate()
         .map(|(index, row)| {
             let projected = matryoshka_project(row, target_dim);
-            let embedding_val = match decoded.encoding_format {
-                EncodingFormat::Float => json!(projected),
-                EncodingFormat::Base64 => Value::String(encode_f32_base64(&projected)),
+            let embedding = match decoded.encoding_format {
+                EncodingFormat::Float => EmbeddingPayload::Float(projected),
+                EncodingFormat::Base64 => EmbeddingPayload::Base64(encode_f32_base64(&projected)),
             };
-            json!({
-                "object": "embedding",
-                "index": index,
-                "embedding": embedding_val,
-            })
+            EmbeddingDataItem {
+                object: "embedding",
+                index,
+                embedding,
+            }
         })
         .collect();
 
-    let mut response = Json(json!({
-        "object": "list",
-        "data": data,
-        "model": state.response_model,
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "total_tokens": prompt_tokens,
+    let mut response = Json(EmbeddingsResponse {
+        object: "list",
+        data,
+        model: &state.response_model,
+        usage: EmbeddingUsage {
+            prompt_tokens,
+            total_tokens: prompt_tokens,
         },
-    }))
+    })
     .into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -563,6 +589,7 @@ pub(super) async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use crate::{
         model::contract::{EncodeFrontendContract, OutputKind},
         server::{
@@ -790,7 +817,10 @@ mod tests {
 
     #[test]
     fn matryoshka_project_handles_subnormal_prefix_without_inf_or_nan() {
-        let projected = matryoshka_project(&[1e-40_f32, 0.0_f32, 1.0_f32], 2);
+        let input = [1e-40_f32, 0.0_f32, 1.0_f32];
+        assert!(matches!(matryoshka_project(&input, 3), Cow::Borrowed(_)));
+        let projected = matryoshka_project(&input, 2);
+        assert!(matches!(projected, Cow::Owned(_)));
         assert_eq!(projected.len(), 2);
         assert!(projected.iter().all(|v| v.is_finite()), "{projected:?}");
         assert!((projected[0] - 1.0).abs() < 1e-6, "{projected:?}");

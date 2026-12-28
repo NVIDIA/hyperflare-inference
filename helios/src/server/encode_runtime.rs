@@ -948,12 +948,14 @@ impl<E: EncodeExecutor> ZeroKvSleepExecutor for EncodeSleepAdapter<'_, E> {
 struct ActiveEncodeRequest {
     output: EncodeOutputSelection,
     dim: usize,
+    item_count: usize,
     core_parameters: CoreParameters,
     values: Vec<f32>,
     remaining: usize,
     response: Option<oneshot::Sender<Result<EncodeResponse>>>,
     cancelled: Arc<AtomicBool>,
     terminal_recorded: bool,
+    pending_reaped: bool,
 }
 
 impl ActiveEncodeRequest {
@@ -1086,10 +1088,10 @@ impl EncodeWorker {
             return;
         };
         let item_count = incoming.request.items.len();
-        let Some(total_floats) = item_count
+        if item_count
             .checked_mul(dim)
-            .filter(|&n| item_count <= MAX_ENCODE_ITEMS_PER_REQUEST && n <= MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST)
-        else {
+            .is_none_or(|n| item_count > MAX_ENCODE_ITEMS_PER_REQUEST || n > MAX_ENCODE_OUTPUT_FLOATS_PER_REQUEST)
+        {
             let _ = incoming.response.send(Err(Error::admission(
                 AdmissionError::Invalid,
                 "encode request exceeds maximum output element budget",
@@ -1099,7 +1101,7 @@ impl EncodeWorker {
                 .failed
                 .fetch_add(1, Ordering::Relaxed);
             return;
-        };
+        }
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         self.sleep_handles
@@ -1111,12 +1113,14 @@ impl EncodeWorker {
             ActiveEncodeRequest {
                 output: incoming.request.output,
                 dim,
+                item_count,
                 core_parameters: incoming.request.core_parameters,
-                values: vec![0.0f32; total_floats],
+                values: Vec::new(),
                 remaining: item_count,
                 response: Some(incoming.response),
                 cancelled: incoming.cancelled,
                 terminal_recorded: false,
+                pending_reaped: false,
             },
         );
         for (item_index, item) in incoming.request.items.into_iter().enumerate() {
@@ -1145,10 +1149,9 @@ impl EncodeWorker {
 
     fn reap_cancelled_pending(&mut self) -> bool {
         let mut changed = false;
-        let mut any_cancelled = false;
+        let mut any_cancelled_pending = false;
         for req in self.active_requests.values_mut() {
             if req.is_cancelled() {
-                any_cancelled = true;
                 if !req.terminal_recorded {
                     req.terminal_recorded = true;
                     req.response.take();
@@ -1163,9 +1166,13 @@ impl EncodeWorker {
                     req.values = Vec::new();
                     changed = true;
                 }
+                if !req.pending_reaped {
+                    req.pending_reaped = true;
+                    any_cancelled_pending = true;
+                }
             }
         }
-        if !any_cancelled {
+        if !any_cancelled_pending {
             return changed;
         }
         let mut remaining_pending = self.pending_items.len();
@@ -1363,6 +1370,9 @@ impl EncodeWorker {
             if req.is_cancelled() {
                 self.discard_cancelled_item(lane.request_id);
                 continue;
+            }
+            if req.values.is_empty() {
+                req.values = vec![0.0f32; req.item_count * dim];
             }
             let dst = &mut req.values[lane.item_index * dim..(lane.item_index + 1) * dim];
             dst.copy_from_slice(&self.decoded_scratch[start..start + dim]);
@@ -2100,12 +2110,7 @@ impl EncodeRuntime {
                     "encode input token ID exceeds model input vocabulary",
                 ));
             }
-            if item.tokens.len() > max_item_tokens
-                || self
-                    .catalog
-                    .select_bucket_index(1, item.tokens.len(), item.tokens.len())
-                    .is_none()
-            {
+            if item.tokens.len() > max_item_tokens {
                 return Err(Error::admission(
                     AdmissionError::Context,
                     format!(
@@ -3770,5 +3775,189 @@ pub(crate) mod tests {
         );
         rows_cfg.contract.graphs[0].state_rows_per_request = 1;
         assert!(rows_cfg.contract.validate(&rows_manifest).is_err());
+    }
+
+    fn test_worker(
+        buckets: &[(usize, usize, usize)],
+        output_dim: usize,
+    ) -> (EncodeWorker, FakeEncodeExecutor) {
+        let (config, manifest) =
+            encode_fixture(buckets, OutputKind::EmbeddingF32, output_dim, false, None);
+        let catalog = EncodeCatalog::from_contract(&config, &manifest).unwrap();
+        let inputs = EncodeInputs::new(&config, &manifest).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let (_admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let metrics = Arc::new(super::super::metrics::Metrics::new(
+            0,
+            0,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let sleep_handles = ZeroKvSleepHandles {
+            admission_gate: Arc::new(Mutex::new(EncodeAdmissionGate {
+                accepting: true,
+                sender,
+            })),
+            sleep_controller: Arc::new(OnceLock::new()),
+            sleep_state: Arc::new(Mutex::new(SleepStatus::default())),
+            sleep_phase: Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE)),
+            metrics,
+            healthy: Arc::new(AtomicBool::new(true)),
+        };
+        let worker = EncodeWorker::new(
+            catalog,
+            inputs,
+            receiver,
+            admin_rx,
+            Arc::new(AtomicBool::new(false)),
+            sleep_handles,
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest, OutputKind::EmbeddingF32, output_dim);
+        (worker, exec)
+    }
+
+    #[test]
+    fn encode_worker_reap_cancelled_pending_does_not_rescan_pending_items_while_in_flight() {
+        let (mut worker, mut exec) = test_worker(&[(1, 16, 16)], 4);
+        exec.hold_poll.store(true, Ordering::Release);
+
+        // Request 1 has 2 items; item 0 will dispatch in-flight while item 1 stays pending.
+        let (tx1, _rx1) = oneshot::channel();
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![1], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![2], shared_prefix_len: 0 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            },
+            response: tx1,
+            cancelled: cancel1.clone(),
+        });
+
+        // Requests 2 and 3 remain queued behind request 1 with multiple unrelated pending items.
+        let (tx2, mut rx2) = oneshot::channel();
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![10], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![20], shared_prefix_len: 0 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            },
+            response: tx2,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let (tx3, mut rx3) = oneshot::channel();
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![30], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            },
+            response: tx3,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Dispatch item 0 of request 1; it remains in flight while hold_poll is set.
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert!(worker.in_flight.is_some());
+        assert_eq!(worker.pending_items.len(), 4);
+
+        // Cancel request 1 while its first lane is in flight.
+        cancel1.store(true, Ordering::Release);
+        assert!(worker.reap_cancelled_pending());
+        // Item 1 of request 1 was reaped; request 1 remains active for its in-flight lane.
+        assert_eq!(worker.pending_items.len(), 3);
+        assert!(worker.active_requests[&1].pending_reaped);
+        assert_eq!(worker.active_requests[&1].remaining, 1);
+
+        // Record the ring-buffer slice layout; subsequent ticks must not rotate pending_items.
+        let (head_before, tail_before) = worker.pending_items.as_slices();
+        let before_layout = (
+            head_before.as_ptr(),
+            head_before.len(),
+            tail_before.as_ptr(),
+            tail_before.len(),
+        );
+        for _ in 0..8 {
+            assert!(!worker.reap_cancelled_pending());
+        }
+        let (head_after, tail_after) = worker.pending_items.as_slices();
+        let after_layout = (
+            head_after.as_ptr(),
+            head_after.len(),
+            tail_after.as_ptr(),
+            tail_after.len(),
+        );
+        assert_eq!(before_layout, after_layout);
+
+        // Releasing completion drains the cancelled lane and serves requests 2 and 3 in order.
+        exec.hold_poll.store(false, Ordering::Release);
+        assert!(worker.poll_completion(&mut exec).unwrap());
+        assert!(!worker.active_requests.contains_key(&1));
+        while worker.in_flight.is_some() || !worker.pending_items.is_empty() {
+            let _ = worker.dispatch_next(&mut exec).unwrap();
+            let _ = worker.poll_completion(&mut exec).unwrap();
+        }
+        assert_eq!(rx2.try_recv().unwrap().unwrap().values[0], 10.0);
+        assert_eq!(rx3.try_recv().unwrap().unwrap().values[0], 30.0);
+    }
+
+    #[test]
+    fn encode_worker_allocates_output_storage_lazily_on_first_completion() {
+        let (mut worker, mut exec) = test_worker(&[(1, 16, 16)], 8);
+
+        let (tx1, mut rx1) = oneshot::channel();
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![3], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![4], shared_prefix_len: 0 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            },
+            response: tx1,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let (tx2, mut rx2) = oneshot::channel();
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![5], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+            },
+            response: tx2,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Queued requests must not allocate output vectors prior to completion.
+        assert_eq!(worker.active_requests[&1].values.capacity(), 0);
+        assert_eq!(worker.active_requests[&2].values.capacity(), 0);
+
+        // Dispatch and complete item 0 of request 1: request 1 allocates; queued request 2 stays empty.
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert_eq!(worker.active_requests[&1].values.capacity(), 0);
+        assert!(worker.poll_completion(&mut exec).unwrap());
+        assert_eq!(worker.active_requests[&1].values.len(), 16);
+        assert_eq!(worker.active_requests[&2].values.capacity(), 0);
+
+        // Finish remaining items and verify values.
+        while worker.in_flight.is_some() || !worker.pending_items.is_empty() {
+            let _ = worker.dispatch_next(&mut exec).unwrap();
+            let _ = worker.poll_completion(&mut exec).unwrap();
+        }
+        let r1 = rx1.try_recv().unwrap().unwrap();
+        assert_eq!(r1.values.len(), 16);
+        assert_eq!(r1.values[0], 3.0);
+        assert_eq!(r1.values[8], 4.0);
+        let r2 = rx2.try_recv().unwrap().unwrap();
+        assert_eq!(r2.values.len(), 8);
+        assert_eq!(r2.values[0], 5.0);
     }
 }

@@ -268,32 +268,45 @@ pub(super) async fn create(
         );
     };
 
-    let encode_frontend = state
-        .runtime
-        .config()
-        .contract
-        .frontend
-        .encode
-        .clone()
-        .unwrap_or_else(EncodeFrontendContract::default);
-    let input_vocab = state.runtime.config().contract.input_vocabulary;
-    let rejected_tokens = state.runtime.config().contract.frontend.rejected_tokens.clone();
-    let frontend = state.frontend.clone();
+    let state_for_tok = state.clone();
     let query = decoded.query.clone();
-    let effective_instruction = decoded
-        .instruct
-        .clone()
-        .unwrap_or_else(|| encode_frontend.default_instruction.clone());
+    let instruct_override = decoded.instruct.clone();
     let doc_texts: Vec<String> = decoded.documents.iter().map(|d| d.text.clone()).collect();
 
     let tokenized = tokio::task::spawn_blocking(move || -> Result<Vec<EncodeItem>> {
         let _permit = frontend_permit;
+        let contract = &state_for_tok.runtime.config().contract;
+        let input_vocab = contract.input_vocabulary;
+        let rejected_tokens = &contract.frontend.rejected_tokens;
+        let default_encode = EncodeFrontendContract::default();
+        let encode_frontend = contract.frontend.encode.as_ref().unwrap_or(&default_encode);
+        let validate_tokens = |tokens: &[u32]| -> Result<()> {
+            if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "rerank input token exceeds model input vocabulary",
+                ));
+            }
+            if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "rerank input contains a token outside the prepared frontend contract",
+                ));
+            }
+            Ok(())
+        };
+
+        let effective_instruction = instruct_override
+            .as_deref()
+            .unwrap_or(encode_frontend.default_instruction.as_str());
         let instruct_tokens = if effective_instruction.is_empty() {
             Vec::new()
         } else {
-            frontend.encode_ordinary_fast(&effective_instruction)?
+            state_for_tok
+                .frontend
+                .encode_ordinary_fast(effective_instruction)?
         };
-        let query_tokens = frontend.encode_ordinary_fast(&query)?;
+        let query_tokens = state_for_tok.frontend.encode_ordinary_fast(&query)?;
         let mut shared_prefix = Vec::with_capacity(
             encode_frontend.pair_prefix_tokens.len()
                 + instruct_tokens.len()
@@ -306,13 +319,16 @@ pub(super) async fn create(
         shared_prefix.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
         shared_prefix.extend_from_slice(&query_tokens);
         shared_prefix.extend_from_slice(&encode_frontend.pair_doc_prefix_tokens);
+        validate_tokens(&shared_prefix)?;
+        validate_tokens(&encode_frontend.pair_suffix_tokens)?;
         let shared_prefix_len = shared_prefix.len();
 
         let refs: Vec<&str> = doc_texts.iter().map(String::as_str).collect();
-        let doc_token_lists = frontend.encode_ordinary_batch(&refs)?;
+        let doc_token_lists = state_for_tok.frontend.encode_ordinary_batch(&refs)?;
         let mut items = Vec::with_capacity(doc_token_lists.len());
         let mut total_tokens = 0usize;
         for doc_ids in doc_token_lists {
+            validate_tokens(&doc_ids)?;
             let item_len = shared_prefix
                 .len()
                 .checked_add(doc_ids.len())
@@ -351,12 +367,11 @@ pub(super) async fn create(
     let items = match tokenized {
         Ok(Ok(items)) => items,
         Ok(Err(error)) => {
-            return rejection(
-                &state,
-                &id,
-                "prepare",
-                Error::admission(AdmissionError::Invalid, error.to_string()),
-            );
+            let error = match error {
+                Error::Admission(_) => error,
+                other => Error::admission(AdmissionError::Invalid, other.to_string()),
+            };
+            return rejection(&state, &id, "prepare", error);
         }
         Err(_) => {
             return rejection(
@@ -370,31 +385,6 @@ pub(super) async fn create(
             );
         }
     };
-
-    for item in &items {
-        if item.tokens.iter().any(|&t| (t as usize) >= input_vocab) {
-            return rejection(
-                &state,
-                &id,
-                "prepare",
-                Error::admission(
-                    AdmissionError::Invalid,
-                    "rerank input token exceeds model input vocabulary",
-                ),
-            );
-        }
-        if item.tokens.iter().any(|t| rejected_tokens.contains(t)) {
-            return rejection(
-                &state,
-                &id,
-                "prepare",
-                Error::admission(
-                    AdmissionError::Invalid,
-                    "rerank input contains a token outside the prepared frontend contract",
-                ),
-            );
-        }
-    }
 
     let total_tokens: usize = items.iter().map(|i| i.tokens.len()).sum();
     let ticket = match encode_runtime.submit(EncodeRequest {
@@ -690,5 +680,117 @@ mod tests {
         assert_eq!(status, 400);
         e_serving.abort();
         e_runtime.close();
+    }
+
+    #[tokio::test]
+    async fn rerank_route_rejects_rejected_tokens_in_shared_prefix_and_documents() {
+        let frontend = Arc::new(raw_text_frontend());
+        let blocked_tok = frontend.encode_ordinary_fast("blocked").unwrap()[0];
+        let enc_fe = EncodeFrontendContract {
+            single_prefix_tokens: vec![],
+            single_suffix_tokens: vec![],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: String::new(),
+            allow_pretokenized: false,
+        };
+        let (mut config, manifest) = encode_fixture(
+            &[(1, 32, 32), (8, 64, 256)],
+            OutputKind::ScoreF32,
+            1,
+            true,
+            Some(enc_fe),
+        );
+        config.contract.frontend.rejected_tokens = vec![blocked_tok];
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let (exec, _, _, _) = FakeEncodeExecutor::new(manifest.clone(), OutputKind::ScoreF32, 1);
+        let runtime = Arc::new(
+            EncodeRuntime::start_with_executor(&manifest, config.clone(), 16, move || Ok(exec))
+                .unwrap(),
+        );
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Encode(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(
+                64,
+            )),
+            max_body_bytes: 32 << 20,
+            frontend_capacity: 2,
+            ingress_capacity: 16,
+            run: 10,
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: vec![],
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: vec![],
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            started: std::time::Instant::now(),
+            generated: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            accepting: std::sync::Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: std::sync::Mutex::new(None),
+            chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        });
+        let app = router(state, &[], 32 << 20);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Rejected token in query (shared prefix).
+        let (status, _) = http_json(
+            addr,
+            "POST",
+            "/v1/rerank",
+            Some(json!({ "query": "blocked", "documents": ["ok"] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // Rejected token in a document.
+        let (status, _) = http_json(
+            addr,
+            "POST",
+            "/v1/rerank",
+            Some(json!({ "query": "ok", "documents": ["fine", "blocked"] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // Clean query and documents still succeed.
+        let (status, _) = http_json(
+            addr,
+            "POST",
+            "/v1/rerank",
+            Some(json!({ "query": "ok", "documents": ["fine"] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        serving.abort();
+        runtime.close();
     }
 }
