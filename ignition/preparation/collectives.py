@@ -110,6 +110,8 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, pipe_tokens, hidden_size, gather_bytes)):
         raise ValueError("RoCE capacities must be positive integers")
+    if core_storage is not None and core_storage.transports:
+        raise ValueError("a rank exports at most one RoCE transport")
     # Below this size the runtime always reduces one-shot (b12x's two-shot threshold is 1 or 2 MiB).
     nbytes = max(max_tokens * hidden_size * 2, 2 << 20)
     pipe_bytes = pipe_tokens * hidden_size * 2
@@ -166,7 +168,11 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
-        core_storage.transports.append(runtime)
+        register = getattr(core_storage, "register_transport", None)
+        if callable(register):
+            register(runtime)
+        else:
+            core_storage.transports.append(runtime)
     return runtime
 
 # RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
@@ -198,14 +204,120 @@ def warmup_wait(runtime, coordinator):
         runtime.spin_limit = limit
 
 
-def _blocked_operation(state, default_ranks):
-    for index in (5, 3, 4, 1):
+def _blocked_operation(state, default_ranks, *, operations=(5, 3, 4, 1)):
+    for index in operations:
         value = state[index]
         if value:
             ranks = (getattr(value, "ranks", default_ranks) if index in (5, 3) else
                      getattr(value[0], "ranks", default_ranks) if index == 4 else value[0][1])
             return index, tuple(ranks)
     return None, None
+
+
+def _subgroup_members(states, all_ranks, local_rank, target_ranks):
+    """Select only ``target_ranks`` from ``states`` indexed in ``all_ranks`` order."""
+    target_ranks = tuple(target_ranks)
+    if not target_ranks or local_rank not in target_ranks or any(rank not in all_ranks for rank in target_ranks):
+        raise ValueError("collective operation requires a subgroup containing the local rank")
+    return [state for state, rank in zip(states, all_ranks, strict=True) if rank in target_ranks]
+
+
+def _remember_operation_ranks_for_rank(operation_ranks, states, local_rank):
+    """Record each collective/tuning operation's participating ranks for ``local_rank``."""
+
+    def remember(key, ranks):
+        ranks = tuple(ranks)
+        if local_rank in ranks:
+            operation_ranks[key] = ranks
+
+    for state in states:
+        if type(state[0]) is bool:
+            for key, ranks in state[1]:
+                remember(key, ranks)
+            if state[5] is not None and getattr(state[5], "key", None) is not None:
+                remember(state[5].key, state[5].ranks)
+            for contribution in state[4]:
+                if getattr(contribution, "key", None) is not None and getattr(contribution, "ranks", None) is not None:
+                    remember(contribution.key, contribution.ranks)
+        else:
+            for key, ranks in state[0]:
+                remember(key, ranks)
+            if state[1] is not None and getattr(state[1], "key", None) is not None:
+                remember(state[1].key, state[1].ranks)
+
+
+def _collective_subgroup_can_advance(states, all_ranks, rank, state):
+    """True when ``rank`` can advance its subgroup collective (operations 5 or 1) within ``states``."""
+    operation, local_ranks = _blocked_operation(state, all_ranks, operations=(5, 1))
+    if operation is None:
+        return False
+    if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
+        return True
+    members = [peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True) if peer_rank in local_ranks]
+    if any(peer[0] for peer in members):
+        return True
+    if not all(peer[operation] for peer in members):
+        return False
+    if operation == 5:
+        return not any(
+            peer[5] is None
+            or getattr(peer[5], "key", None) != getattr(state[5], "key", None)
+            or getattr(peer[5], "step", None) != getattr(state[5], "step", None)
+            or tuple(peer[5].ranks) != local_ranks
+            for peer in members
+        )
+    if any(tuple(ranks) != local_ranks for _, ranks in state[1]):
+        return True
+    return not any(peer[1] != state[1] for peer in members)
+
+
+def _authorize_collective_subgroup(
+    states,
+    all_ranks,
+    local_rank,
+    *,
+    finish_error="a rank finished before its peer's collective declaration",
+    conflict_error=None,
+    resolve_collective_tuning=None,
+):
+    """Authorize subgroup collective barriers (1) and collective tuning (5) within ``all_ranks``."""
+    all_ranks = tuple(all_ranks)
+    local = states[all_ranks.index(local_rank)]
+    operation, local_ranks = _blocked_operation(local, all_ranks, operations=(5, 1))
+    if operation is None:
+        if local[0]:
+            for item in states:
+                peer_op, peer_ranks = _blocked_operation(item, all_ranks, operations=(5, 1))
+                if peer_op is not None and local_rank in peer_ranks:
+                    raise RuntimeError(finish_error)
+        return {"collective_key": None}
+    members = _subgroup_members(states, all_ranks, local_rank, local_ranks)
+    if any(item[0] for item in members):
+        raise RuntimeError(finish_error)
+    if not all(item[operation] for item in members):
+        return {"collective_key": None}
+    if operation == 5:
+        if not any(
+            item[5] is None
+            or getattr(item[5], "key", None) != getattr(local[5], "key", None)
+            or getattr(item[5], "step", None) != getattr(local[5], "step", None)
+            or tuple(item[5].ranks) != local_ranks
+            for item in members
+        ):
+            values = tuple(item[5] for item in members)
+            if resolve_collective_tuning is not None:
+                values = resolve_collective_tuning(local_ranks, values)
+            return {"collective_tuning": values}
+        return {"collective_key": None}
+    if any(tuple(ranks) != local_ranks for _, ranks in local[1]):
+        raise ValueError("collective declaration mixes incompatible control groups")
+    if not any(item[1] != local[1] for item in members):
+        return {"collective_key": local[1][0][0]}
+    if conflict_error is not None and all(
+        item[1] and tuple(item[1][0][1]) == local_ranks for item in members
+    ):
+        raise RuntimeError(conflict_error)
+    return {"collective_key": None}
 
 
 def _rank_can_advance(states, all_ranks, rank, state):
@@ -399,34 +511,11 @@ class CollectivePreparation:
 
     def _remember_operation_ranks(self, states):
         """Record each operation's control group for final per-group selection checks."""
-        local_rank = self._global_rank()
-
-        def remember(key, ranks):
-            ranks = tuple(ranks)
-            if local_rank in ranks:
-                self.operation_ranks[key] = ranks
-
-        for state in states:
-            if type(state[0]) is bool:
-                for key, ranks in state[1]:
-                    remember(key, ranks)
-                if state[5] is not None and getattr(state[5], "key", None) is not None:
-                    remember(state[5].key, state[5].ranks)
-                for contribution in state[4]:
-                    if getattr(contribution, "key", None) is not None and getattr(contribution, "ranks", None) is not None:
-                        remember(contribution.key, contribution.ranks)
-            else:
-                for key, ranks in state[0]:
-                    remember(key, ranks)
-                if state[1] is not None and getattr(state[1], "key", None) is not None:
-                    remember(state[1].key, state[1].ranks)
+        _remember_operation_ranks_for_rank(self.operation_ranks, states, self._global_rank())
 
     def _members(self, states, ranks):
         """Select only the local operation's control group from a TP-wide progress exchange."""
-        ranks = tuple(ranks)
-        if not ranks or self._global_rank() not in ranks or any(rank not in self.ranks for rank in ranks):
-            raise ValueError("collective operation requires a subgroup containing the local rank")
-        return [state for state, rank in zip(states, self.ranks, strict=True) if rank in ranks]
+        return _subgroup_members(states, self.ranks, self._global_rank(), ranks)
 
     @property
     def spans_hosts(self):
@@ -745,44 +834,39 @@ class CollectivePreparation:
                     return item[1] or item[3] is not None or item[4] or item[5] is not None
                 if any(item[0] for item in members) and any(busy(item) for item in members):
                     raise RuntimeError("a rank finished before its peer's collective declaration")
-                ready = all(item[operation] for item in members)
-                if ready and operation == 5:
-                    if not any(
-                        item[5] is None
-                        or getattr(item[5], "key", None) != getattr(local[5], "key", None)
-                        or getattr(item[5], "step", None) != getattr(local[5], "step", None)
-                        or tuple(item[5].ranks) != local_ranks
-                        for item in members
-                    ):
-                        values = tuple(item[5] for item in members)
-                        authorization = {"collective_tuning": self._tuning_values(local_tuning, local_ranks, values)}
-                elif ready and operation == 3:
-                    if not any(item[3] is None or tuple(getattr(item[3], "ranks", self.ranks)) != local_ranks
-                               for item in members):
-                        # Each operation reconciles its own group's cached selections, first rank first.
-                        authorization = {"cache": tuple(item[3] for item in members)}
-                elif ready and operation == 4:
-                    contributions = [item[4] for item in members]
-                    if not any({tuple(getattr(contribution, "ranks", self.ranks)) for contribution in group} != {local_ranks}
-                               for group in contributions):
-                        races = [sorted(contribution.key for contribution in group) for group in contributions]
-                        if any(keys != races[0] for keys in races[1:]):
-                            reference = set(races[0])
-                            counts = dict(zip(local_ranks, map(len, races), strict=True))
-                            differences = {}
-                            for rank, keys in zip(local_ranks[1:], races[1:], strict=True):
-                                missing, extra = reference - set(keys), set(keys) - reference
-                                if missing or extra:
-                                    differences[rank] = {"missing": len(missing), "extra": len(extra),
-                                                         "examples": sorted(missing | extra)[:2]}
-                            raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
-                        results = _tuning_results(contribution for group in contributions for contribution in group)
-                        authorization = {"tuning": results[0] if len(results) == 1 else results}
-                elif ready:
-                    if any(tuple(ranks) != local_ranks for _, ranks in local[1]):
-                        raise ValueError("collective declaration mixes incompatible control groups")
-                    if not any(item[1] != local[1] for item in members):
-                        authorization = {"collective_key": local[1][0][0]}
+                if operation in (5, 1):
+                    authorization = _authorize_collective_subgroup(
+                        states,
+                        self.ranks,
+                        self._global_rank(),
+                        resolve_collective_tuning=lambda sub_ranks, values: self._tuning_values(
+                            local_tuning, sub_ranks, values
+                        ),
+                    )
+                else:
+                    ready = all(item[operation] for item in members)
+                    if ready and operation == 3:
+                        if not any(item[3] is None or tuple(getattr(item[3], "ranks", self.ranks)) != local_ranks
+                                   for item in members):
+                            # Each operation reconciles its own group's cached selections, first rank first.
+                            authorization = {"cache": tuple(item[3] for item in members)}
+                    elif ready and operation == 4:
+                        contributions = [item[4] for item in members]
+                        if not any({tuple(getattr(contribution, "ranks", self.ranks)) for contribution in group} != {local_ranks}
+                                   for group in contributions):
+                            races = [sorted(contribution.key for contribution in group) for group in contributions]
+                            if any(keys != races[0] for keys in races[1:]):
+                                reference = set(races[0])
+                                counts = dict(zip(local_ranks, map(len, races), strict=True))
+                                differences = {}
+                                for rank, keys in zip(local_ranks[1:], races[1:], strict=True):
+                                    missing, extra = reference - set(keys), set(keys) - reference
+                                    if missing or extra:
+                                        differences[rank] = {"missing": len(missing), "extra": len(extra),
+                                                             "examples": sorted(missing | extra)[:2]}
+                                raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
+                            results = _tuning_results(contribution for group in contributions for contribution in group)
+                            authorization = {"tuning": results[0] if len(results) == 1 else results}
                 if authorization == {"collective_key": None} and not any(
                         _rank_can_advance(states, self.ranks, rank, item)
                         for rank, item in zip(self.ranks, states, strict=True)):

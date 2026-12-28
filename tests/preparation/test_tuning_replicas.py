@@ -480,3 +480,283 @@ def test_recorded_session_tune_non_serving_replica_skips_reconcile_and_raises_tu
     assert all(ev[0] not in ("reconcile_selections", "agree_selections") for ev in events)
     assert ("barrier", "tuning_complete", (0, 1)) in events
     assert ("close",) in events
+
+
+def test_authorization_2x_tp4_dcp2_subgroups_advance_independently_per_replica():
+    # 2 replicas x TP4 = 8 processes; DCP=2 subgroups are (0, 1) and (2, 3) within each replica.
+    ranks = (0, 1, 2, 3)
+    req_dcp01_r0 = SimpleNamespace(key="dcp.combine", step="catalog", ranks=(0, 1), replica=0)
+    req_dcp23_r0 = SimpleNamespace(key="dcp.combine", step="catalog", ranks=(2, 3), replica=0)
+    req_tp4_r0 = SimpleNamespace(key="tp.reduce", step="catalog", ranks=(0, 1, 2, 3), replica=0)
+
+    # Replica 0 subgroup (0, 1) advances a DCP=2 collective while (2, 3) compiles and replica 1 is at local tuning.
+    states = [
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(),
+        _state(),
+        _state(tuning=(_contribution("gqa", 4, 300.0, "cfg4"),)),
+        _state(tuning=(_contribution("gqa", 5, 301.0, "cfg5"),)),
+        _state(tuning=(_contribution("gqa", 6, 302.0, "cfg6"),)),
+        _state(tuning=(_contribution("gqa", 7, 303.0, "cfg7"),)),
+    ]
+    for rank in (0, 1):
+        assert authorization(
+            states, replica=0, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": "dcp.gather"}
+    for rank in (2, 3):
+        assert authorization(
+            states, replica=0, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": None}
+    for rank in range(4):
+        assert authorization(
+            states, replica=1, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": None}
+
+    # Both DCP=2 subgroups in replica 0 advance concurrently with disjoint member tuples.
+    both_subgroups = [
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(pending=(("dcp.gather", (2, 3)),)),
+        _state(pending=(("dcp.gather", (2, 3)),)),
+        _state(),
+        _state(),
+        _state(),
+        _state(),
+    ]
+    for rank in range(4):
+        assert authorization(
+            both_subgroups, replica=0, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": "dcp.gather"}
+
+    # Subgroup (0, 1) waits at full-TP4 collective tuning while subgroup (2, 3) advances its DCP=2 tuning first.
+    staggered = [
+        _state(collective_tuning=req_tp4_r0),
+        _state(collective_tuning=req_tp4_r0),
+        _state(collective_tuning=req_dcp23_r0),
+        _state(collective_tuning=req_dcp23_r0),
+        _state(collective_tuning=req_dcp01_r0),
+        _state(collective_tuning=req_dcp01_r0),
+        _state(),
+        _state(),
+    ]
+    for rank in (0, 1):
+        assert authorization(
+            staggered, replica=0, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": None}
+    for rank in (2, 3):
+        assert authorization(
+            staggered, replica=0, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_tuning": (req_dcp23_r0, req_dcp23_r0)}
+    # Replica 1's subgroup (0, 1) advances independently of replica 0.
+    for rank in (0, 1):
+        assert authorization(
+            staggered, replica=1, rank=rank, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_tuning": (req_dcp01_r0, req_dcp01_r0)}
+
+    # Premature completion in subgroup (2, 3) does not fail subgroup (0, 1), but fails its own subgroup.
+    done_in_23 = [
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(done=True),
+        _state(pending=(("dcp.gather", (2, 3)),)),
+        _state(),
+        _state(),
+        _state(),
+        _state(),
+    ]
+    assert authorization(
+        done_in_23, replica=0, rank=0, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+    ) == {"collective_key": "dcp.gather"}
+    with pytest.raises(RuntimeError, match="finished before its replica's collective"):
+        authorization(
+            done_in_23, replica=0, rank=2, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        )
+    with pytest.raises(RuntimeError, match="finished before its replica's collective"):
+        authorization(
+            done_in_23, replica=0, rank=3, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        )
+
+    # Subgroup outside TP group or not containing calling rank raises ValueError.
+    bad_group = [_state(pending=(("bad", (2, 3)),))] + [_state()] * 7
+    with pytest.raises(ValueError, match="subgroup containing the local rank"):
+        authorization(
+            bad_group, replica=0, rank=0, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        )
+    outside_group = [_state(pending=(("bad", (0, 4)),))] + [_state()] * 7
+    with pytest.raises(ValueError, match="subgroup containing the local rank"):
+        authorization(
+            outside_group, replica=0, rank=0, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        )
+
+
+def _gloo_2x_tp4_dcp2_worker(replica, rank, store_path, queue):
+    role = TuningReplica(store_path, replica, replicas=2, tensor_parallel=4)
+    coord = ReplicaPreparation(role, rank, ranks=(0, 1, 2, 3), share_across_ranks=True)
+    global_idx = replica * 4 + rank
+    subgroup = (0, 1) if rank < 2 else (2, 3)
+    latencies = (340.0, 330.0, 320.0, 310.0, 305.0, 299.0, 315.0, 325.0)
+    received = {}
+
+    class _FakeHybridDcpJob:
+        def __init__(self):
+            self.step = 0
+            # Subgroup (2, 3) executes an extra collective_tuning step before TP4 so (0, 1) must wait.
+            self.extra_sub_steps = 2 if rank >= 2 else 0
+
+        def advance(self, **allowed):
+            if self.step == 0:
+                self.step = 1
+                return SimpleNamespace(
+                    done=False,
+                    ready_collectives=(),
+                    ready_cache=f"cache-{global_idx}",
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+            if self.step == 1:
+                if "cache" not in allowed:
+                    return SimpleNamespace(
+                        done=False,
+                        ready_collectives=(),
+                        ready_cache=f"cache-{global_idx}",
+                        ready_tuning=(),
+                        ready_collective_tuning=None,
+                    )
+                received["cache"] = allowed["cache"]
+                self.step = 2
+                return SimpleNamespace(
+                    done=False,
+                    ready_collectives=(),
+                    ready_cache=None,
+                    ready_tuning=(_contribution("mla", global_idx, latencies[global_idx], f"cfg-{global_idx}"),),
+                    ready_collective_tuning=None,
+                )
+            if self.step == 2:
+                if "tuning" not in allowed:
+                    return SimpleNamespace(
+                        done=False,
+                        ready_collectives=(),
+                        ready_cache=None,
+                        ready_tuning=(
+                            _contribution("mla", global_idx, latencies[global_idx], f"cfg-{global_idx}"),
+                        ),
+                        ready_collective_tuning=None,
+                    )
+                received["tuning"] = (allowed["tuning"].candidate_index, allowed["tuning"].assignment)
+                self.step = 3
+                return SimpleNamespace(
+                    done=False,
+                    ready_collectives=(SimpleNamespace(key="dcp.gather", ranks=subgroup),),
+                    ready_cache=None,
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+            if self.step == 3:
+                if allowed.get("collective_key") != "dcp.gather":
+                    return SimpleNamespace(
+                        done=False,
+                        ready_collectives=(SimpleNamespace(key="dcp.gather", ranks=subgroup),),
+                        ready_cache=None,
+                        ready_tuning=(),
+                        ready_collective_tuning=None,
+                    )
+                received["dcp_gather"] = subgroup
+                self.step = 4
+            if self.step == 4:
+                if self.extra_sub_steps > 0:
+                    ct = allowed.get("collective_tuning")
+                    if ct is not None:
+                        assert len(ct) == 2
+                        assert tuple(item.rank for item in ct) == subgroup
+                        self.extra_sub_steps -= 1
+                        ct = None
+                    if self.extra_sub_steps > 0:
+                        req = SimpleNamespace(
+                            key="dcp.combine",
+                            ranks=subgroup,
+                            step=f"queued/{self.extra_sub_steps}",
+                            rank=rank,
+                        )
+                        return SimpleNamespace(
+                            done=False,
+                            ready_collectives=(),
+                            ready_cache=None,
+                            ready_tuning=(),
+                            ready_collective_tuning=req,
+                        )
+                self.step = 5
+                return SimpleNamespace(
+                    done=False,
+                    ready_collectives=(SimpleNamespace(key="tp4.reduce", ranks=(0, 1, 2, 3)),),
+                    ready_cache=None,
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+            if self.step == 5:
+                if allowed.get("collective_key") != "tp4.reduce":
+                    return SimpleNamespace(
+                        done=False,
+                        ready_collectives=(SimpleNamespace(key="tp4.reduce", ranks=(0, 1, 2, 3)),),
+                        ready_cache=None,
+                        ready_tuning=(),
+                        ready_collective_tuning=None,
+                    )
+                received["tp4_reduce"] = (0, 1, 2, 3)
+                self.step = 6
+                return SimpleNamespace(
+                    done=True,
+                    ready_collectives=(),
+                    ready_cache=None,
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+            raise AssertionError(f"unexpected step {self.step}")
+
+        def result(self):
+            return received
+
+        def close(self):
+            pass
+
+    class _FakeSession:
+        def begin(self, requests, *, autotune):
+            return _FakeHybridDcpJob()
+
+    try:
+        out = coord.prepare(_FakeSession(), (), progress=None, autotune=True)
+        queue.put((global_idx, ("ok", out, dict(coord.operation_ranks))))
+    except BaseException as exc:
+        queue.put((global_idx, ("err", repr(exc), {})))
+        raise
+
+
+def test_replica_preparation_2x_tp4_dcp2_over_gloo(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = tmp_path / "replica_2x_tp4_dcp2_store"
+    procs = [
+        ctx.Process(target=_gloo_2x_tp4_dcp2_worker, args=(replica, rank, str(store), queue))
+        for replica in range(2)
+        for rank in range(4)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+    assert [p.exitcode for p in procs] == [0] * 8
+    results = dict(queue.get(timeout=5) for _ in range(8))
+    for replica in range(2):
+        for rank in range(4):
+            idx = replica * 4 + rank
+            subgroup = (0, 1) if rank < 2 else (2, 3)
+            status, payload, op_ranks = results[idx]
+            assert status == "ok", payload
+            assert payload["cache"] == tuple(f"cache-{i}" for i in range(8))
+            assert payload["tuning"] == (5, "cfg-5")
+            assert payload["dcp_gather"] == subgroup
+            assert payload["tp4_reduce"] == (0, 1, 2, 3)
+            assert op_ranks["dcp.gather"] == subgroup
+            assert op_ranks["tp4.reduce"] == (0, 1, 2, 3)
+            if rank >= 2:
+                assert op_ranks["dcp.combine"] == (2, 3)
