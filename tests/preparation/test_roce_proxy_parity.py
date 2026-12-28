@@ -253,6 +253,22 @@ def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
     monkeypatch.setattr(roce_oneshot, "_discover_hcas_with_gids", lambda **kw: (("mlx5_9", 4),))
     assert roce.default_gid_index() == 4
     assert roce.discover_hcas() == ("mlx5_9",)
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(is_integrated=True),
+    )
+    assert roce.is_supported() is True
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(is_integrated=False),
+    )
+    assert roce.is_supported() is False
 
 
 def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatch):

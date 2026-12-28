@@ -705,6 +705,17 @@ def test_core_storage_rejects_second_roce_transport_eagerly(monkeypatch):
     assert storage.transports == [first]
     storage.transports *= 0
     assert storage.transports == []
+    # Slice assignment with a one-shot iterator preserves items and enforces the single-transport limit.
+    storage.transports[:] = iter([first])
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports[:] = iter([first, second])
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports[1:1] = iter([second])
+    assert storage.transports == [first]
+    storage.transports[:] = iter(())
+    assert storage.transports == []
     storage.register_transport(first)
     assert storage.transports == [first]
 

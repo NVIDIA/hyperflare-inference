@@ -89,6 +89,7 @@ class _SingleTransportList(list):
             replaced = len(range(start, stop, step))
             if len(self) - replaced + len(items) > 1:
                 raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+            value = items
         super().__setitem__(index, value)
 
 
@@ -227,8 +228,6 @@ class CoreStorage:
 
     def register_transport(self, runtime):
         """Register the rank's single RoCE transport for export, failing eagerly on a second one."""
-        if len(self.transports) >= 1:
-            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
         self.transports.append(runtime)
         return runtime
 

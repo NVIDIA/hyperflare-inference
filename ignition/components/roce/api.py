@@ -36,7 +36,6 @@ from b12x.comm.roce.roce_oneshot import (
     RoceOneshotAllReduce as _B12xRoceAllReduce,
     default_gid_index as _b12x_default_gid_index,
     discover_hcas as _b12x_discover_hcas,
-    is_supported,
 )
 from b12x.preparation import FrozenMapping
 
@@ -140,6 +139,20 @@ def default_gid_index() -> int:
 def discover_hcas(gid_index: Optional[int] = None) -> tuple[str, ...]:
     """Return active RDMA devices without reading env vars."""
     return _b12x_discover_hcas(gid_index=gid_index, use_env=False)
+
+
+def is_supported(device: torch.device | int | str | None = None) -> bool:
+    """True on an integrated GPU with at least one active RDMA device, without reading env vars."""
+    if not torch.cuda.is_available():
+        return False
+    index = torch.cuda.current_device() if device is None else torch.device(device).index
+    props = torch.cuda.get_device_properties(index if index is not None else 0)
+    if not getattr(props, "is_integrated", False):
+        return False
+    try:
+        return len(discover_hcas()) > 0
+    except ValueError:
+        return False
 
 
 __all__ = [
