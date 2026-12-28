@@ -84,7 +84,7 @@ def _any_replica_can_advance(states, *, replicas, tensor_parallel, ranks, share_
                 if not state[0]:
                     return True
                 continue
-            if op in (5, 1) and _collective_subgroup_can_advance(local, group_ranks, local_rank, state):
+            if _collective_subgroup_can_advance(local, group_ranks, local_rank, state):
                 return True
     return False
 

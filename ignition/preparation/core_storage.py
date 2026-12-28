@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 import json
 import mmap
+import operator
 import os
 
 from .runtime_core import _Cuda
@@ -75,6 +76,11 @@ class _SingleTransportList(list):
     def __iadd__(self, values):
         self.extend(values)
         return self
+
+    def __imul__(self, count):
+        if len(self) and operator.index(count) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        return super().__imul__(count)
 
     def __setitem__(self, index, value):
         if isinstance(index, slice):

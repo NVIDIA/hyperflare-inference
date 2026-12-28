@@ -49,9 +49,9 @@ Linux builds with the `roce` feature (including Linux aarch64) compile the
 native Rust RoCE proxy in `helios/src/execution/roce_proxy/`, which uses ABI
 declarations derived from `verbs.h` under the OpenIB.org BSD license
 alternative (`helios/licenses/libibverbs.txt`, packaged as
-`licenses/libibverbs.txt`). The preparation modules in
-`ignition/components/roce/` adapt RoCE GPU doorbell kernels and collective
-preparation code from FlashInfer/b12x; its upstream Apache-2.0 license is
+`licenses/libibverbs.txt`). The preparation adapter in `ignition/components/roce/` wraps the installed
+FlashInfer/b12x RoCE collective package (`b12x.comm.roce`) over
+`flare_heliopause.RoceProxy`; FlashInfer's upstream Apache-2.0 license is
 retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
 
 The vLLM-derived sampler belongs to the source and preparation tools in this

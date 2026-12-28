@@ -13,7 +13,13 @@ from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import DetectedDevice, DeviceIdentity, Knob, MemoryRequirements, Plan, TuningContract
 
 from ignition.preparation.tuning import RecordedPreparationSession, _local_tuning_catalog
-from ignition.preparation.tuning_replicas import ReplicaPreparation, TuningComplete, TuningReplica, authorization
+from ignition.preparation.tuning_replicas import (
+    ReplicaPreparation,
+    TuningComplete,
+    TuningReplica,
+    _any_replica_can_advance,
+    authorization,
+)
 
 
 DEVICE_A = DetectedDevice(0, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell"))
@@ -760,3 +766,158 @@ def test_replica_preparation_2x_tp4_dcp2_over_gloo(tmp_path):
             assert op_ranks["tp4.reduce"] == (0, 1, 2, 3)
             if rank >= 2:
                 assert op_ranks["dcp.combine"] == (2, 3)
+
+
+def test_any_replica_can_advance_handles_simultaneous_ready_tuning_or_cache_and_collectives():
+    # Replica 0 has both ready_tuning/ready_cache and a ready DCP subgroup collective, while
+    # replica 1 waits at an unmatched subgroup collective. Replica 0 advances its collective in
+    # authorization(), so _any_replica_can_advance() must return True instead of declaring deadlock.
+    ranks = (0, 1, 2, 3)
+    for extra in (
+        {"tuning": (_contribution("gqa", 0, 100.0, "cfg0"),)},
+        {"cache": "cache-r0"},
+    ):
+        states = [
+            _state(pending=(("dcp.gather", (0, 1)),), **extra),
+            _state(pending=(("dcp.gather", (0, 1)),), **extra),
+            _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+            _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+            _state(pending=(("dcp.gather", (0, 1)),)),
+            _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+            _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+            _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+        ]
+        assert authorization(
+            states, replica=0, rank=0, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": "dcp.gather"}
+        assert authorization(
+            states, replica=1, rank=0, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) == {"collective_key": None}
+        assert _any_replica_can_advance(
+            states, replicas=2, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+        ) is True
+
+    # Genuine deadlock: no replica can advance cache, tuning, or any subgroup collective.
+    deadlocked = [
+        _state(pending=(("dcp.gather", (0, 1)),), tuning=(_contribution("gqa", 0, 100.0, "cfg0"),)),
+        _state(pending=(("tp.reduce", (0, 1, 2, 3)),), tuning=(_contribution("gqa", 1, 100.0, "cfg1"),)),
+        _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+        _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+        _state(pending=(("dcp.gather", (0, 1)),)),
+        _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+        _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+        _state(pending=(("tp.reduce", (0, 1, 2, 3)),)),
+    ]
+    assert _any_replica_can_advance(
+        deadlocked, replicas=2, tensor_parallel=4, ranks=ranks, share_across_ranks=True
+    ) is False
+
+
+def test_recorded_session_tune_seeds_cached_subgroup_collective_operation_ranks(monkeypatch):
+    req = _request("dcp.combine", 32)
+    req = SimpleNamespace(
+        name=req.name,
+        plan=req.plan,
+        dependencies=req.dependencies,
+        collective=SimpleNamespace(ranks=(0, 1)),
+    )
+    catalog = _local_tuning_catalog((req,))
+    events, shard_calls, holder = [], [], []
+    session = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(DEVICE_A.identity, catalog)] * 4,
+        reconcile_return=({}, False),
+        events=events,
+        shard_calls=shard_calls,
+        replica_holder=holder,
+    )
+    session._coordinator.operation_ranks = {}
+
+    # Cached subgroup collective emits no runtime operation_ranks in ReplicaPreparation.
+    def capture_agree(selections):
+        events.append(("agree_ops", dict(session._coordinator.operation_ranks)))
+
+    session._coordinator.agree_selections = capture_agree
+    session.tune()
+
+    assert ("agree_ops", {"dcp.combine": (0, 1)}) in events
+
+
+def _gloo_agree_subgroup_scopes_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from ignition.preparation.collectives import CollectivePreparation
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD, timeout=timedelta(seconds=30))
+        subgroup = (0, 1) if rank < 2 else (2, 3)
+
+        # Case 1: Both subgroups seed declared operation_ranks (even when (0, 1) hit cache and
+        # never polled), so distinct per-subgroup configs pass agree_selections on all 4 ranks.
+        coordinator.operation_ranks["dcp.combine"] = subgroup
+        selections_ok = [{
+            "name": "dcp.combine",
+            "component": "comm",
+            "config": {"alg": "ring"} if rank < 2 else {"alg": "oneshot"},
+        }]
+        coordinator.agree_selections(selections_ok)
+
+        # Case 2: Subgroup (0, 1) has an internal mismatch while subgroup (2, 3) agrees.
+        # Every rank (including 2 and 3) must raise RuntimeError cooperatively rather than hanging.
+        selections_bad = [{
+            "name": "dcp.combine",
+            "component": "comm",
+            "config": {"alg": f"r{rank}"} if rank < 2 else {"alg": "oneshot"},
+        }]
+        try:
+            coordinator.agree_selections(selections_bad)
+        except RuntimeError as exc:
+            assert "kernel selections differ" in str(exc)
+        else:
+            raise AssertionError("agree_selections must fail cooperatively on every rank")
+
+        # Case 3: Asymmetric missing operation_ranks on (0, 1) while (2, 3) has subgroup scope
+        # and configs differ across subgroups -> fails cooperatively on all 4 ranks (no wedge).
+        coordinator.operation_ranks.clear()
+        if rank >= 2:
+            coordinator.operation_ranks["dcp.combine"] = (2, 3)
+        try:
+            coordinator.agree_selections(selections_ok)
+        except RuntimeError as exc:
+            assert "kernel selections differ" in str(exc)
+        else:
+            raise AssertionError("asymmetric operation_ranks mismatch must fail cooperatively on all ranks")
+
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_agree_selections_subgroup_scopes_and_cooperative_failure_over_gloo(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = tmp_path / "agree_subgroup_scopes_store"
+    procs = [
+        ctx.Process(target=_gloo_agree_subgroup_scopes_worker, args=(rank, str(store), queue))
+        for rank in range(4)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+    assert [p.exitcode for p in procs] == [0] * 4
+    results = dict(queue.get(timeout=5) for _ in range(4))
+    assert results == {0: "ok", 1: "ok", 2: "ok", 3: "ok"}

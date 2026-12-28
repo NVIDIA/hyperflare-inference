@@ -35,7 +35,14 @@ def test_selection_checks_follow_local_group_after_readiness_exchange(monkeypatc
 
     def gather(output, local, *, group):
         for peer in owner.ranks:
-            output[peer] = {name: ("comm", '"different"' if peer == mismatch else '"same"')}
+            if peer == rank:
+                output[peer] = local
+            else:
+                peer_ranks = tuple(range(peer // 8 * 8, peer // 8 * 8 + 8))
+                output[peer] = (
+                    {name: ("comm", '"different"' if peer == mismatch else '"same"')},
+                    {name: peer_ranks},
+                )
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="kernel selections differ"):
@@ -58,7 +65,14 @@ def test_selection_checks_allow_different_choices_between_context_groups(monkeyp
 
     def gather(output, local, *, group):
         for peer in owner.ranks:
-            output[peer] = {name: ("comm", '"group-a"' if peer < 8 else '"group-b"')}
+            if peer == rank:
+                output[peer] = local
+            else:
+                peer_ranks = tuple(range(peer // 8 * 8, peer // 8 * 8 + 8))
+                output[peer] = (
+                    {name: ("comm", '"group-a"' if peer < 8 else '"group-b"')},
+                    {name: peer_ranks},
+                )
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
     owner.agree_selections([{"name": name, "component": "comm",

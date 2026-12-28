@@ -168,11 +168,18 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
-        register = getattr(core_storage, "register_transport", None)
-        if callable(register):
-            register(runtime)
-        else:
-            core_storage.transports.append(runtime)
+        try:
+            register = getattr(core_storage, "register_transport", None)
+            if callable(register):
+                register(runtime)
+            else:
+                core_storage.transports.append(runtime)
+        except BaseException as failure:
+            try:
+                runtime.close()
+            except BaseException as cleanup:
+                failure.add_note(f"RoCE runtime cleanup failed: {cleanup!r}")
+            raise
     return runtime
 
 # RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
@@ -324,6 +331,8 @@ def _rank_can_advance(states, all_ranks, rank, state):
     operation, local_ranks = _blocked_operation(state, all_ranks)
     if operation is None:
         return not state[0]
+    if operation in (5, 1):
+        return _collective_subgroup_can_advance(states, all_ranks, rank, state)
     if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
         return True
     members = [peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True) if peer_rank in local_ranks]
@@ -331,23 +340,11 @@ def _rank_can_advance(states, all_ranks, rank, state):
         return True
     if not all(peer[operation] for peer in members):
         return False
-    if operation == 5:
-        return not any(
-            peer[5] is None
-            or getattr(peer[5], "key", None) != getattr(state[5], "key", None)
-            or getattr(peer[5], "step", None) != getattr(state[5], "step", None)
-            or tuple(peer[5].ranks) != local_ranks
-            for peer in members
-        )
     if operation == 3:
         return not any(peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != local_ranks
                        for peer in members)
-    if operation == 4:
-        return not any({tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {local_ranks}
-                       for peer in members)
-    if any(tuple(ranks) != local_ranks for _, ranks in state[1]):
-        return True
-    return not any(peer[1] != state[1] for peer in members)
+    return not any({tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {local_ranks}
+                   for peer in members)
 
 
 def _describe_rank_state(state):
@@ -563,54 +560,62 @@ class CollectivePreparation:
         """Fail before compilation when ranks selected different kernels for the same request."""
         local = {item["name"]: (item["component"], json.dumps(item["config"], sort_keys=True))
                  for item in selections}
-        gathered = [None] * len(self.ranks)
-        dist.all_gather_object(gathered, local, group=self.group)
-        operation_ranks = getattr(self, "operation_ranks", {})
+        operation_ranks = dict(getattr(self, "operation_ranks", {}))
+        gathered_payloads = [None] * len(self.ranks)
+        dist.all_gather_object(gathered_payloads, (local, operation_ranks), group=self.group)
+        gathered = [payload[0] for payload in gathered_payloads]
+        gathered_ops = [payload[1] for payload in gathered_payloads]
         divergent_decl_cohorts = getattr(self, "_divergent_decl_cohorts", {})
         decl_key_members = getattr(self, "_decl_key_members", {})
         differing = set()
         cohort_differing = set()
-        for name, (component, _) in local.items():
-            ranks = operation_ranks.get(name, self.ranks)
-            positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
-            present = [index for index in positions if name in gathered[index]]
-            if not present:
-                continue
-            cohorts = divergent_decl_cohorts.get((name, component))
-            if cohorts is not None and all(
-                index in cohorts and gathered[index][name][0] == component for index in present
-            ):
-                # Rotated per-rank declarations reconciled by portable `decl_key`: verify every
-                # member sharing each declaration cohort agreed on `(component, config)`.
-                position_set = set(positions)
-                checked_sigs = set()
-                for index in present:
-                    sig = cohorts[index]
-                    if sig in checked_sigs:
-                        continue
-                    checked_sigs.add(sig)
-                    members = [
-                        (pos, member_name)
-                        for pos, member_name, member_comp in decl_key_members.get(sig, ())
-                        if pos in position_set
-                        and member_comp == component
-                        and member_name in gathered[pos]
-                    ]
-                    root_pos, root_name = members[0]
-                    root_selection = gathered[root_pos][root_name]
-                    if any(
-                        root_selection != gathered[other_pos][other_name]
-                        for other_pos, other_name in members[1:]
-                    ):
-                        cohort_differing.add(name)
-                        break
-                continue
-            if len(present) < 2:
-                continue
-            root = gathered[present[0]]
-            for index in present[1:]:
-                if root[name] != gathered[index][name]:
-                    differing.add(name)
+        checked_scopes = set()
+        for owner_local, owner_ops in zip(gathered, gathered_ops, strict=True):
+            for name, (component, _) in owner_local.items():
+                ranks = tuple(owner_ops.get(name, self.ranks))
+                scope_key = (name, component, ranks)
+                if scope_key in checked_scopes:
+                    continue
+                checked_scopes.add(scope_key)
+                positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
+                present = [index for index in positions if name in gathered[index]]
+                if not present:
+                    continue
+                cohorts = divergent_decl_cohorts.get((name, component))
+                if cohorts is not None and all(
+                    index in cohorts and gathered[index][name][0] == component for index in present
+                ):
+                    # Rotated per-rank declarations reconciled by portable `decl_key`: verify every
+                    # member sharing each declaration cohort agreed on `(component, config)`.
+                    position_set = set(positions)
+                    checked_sigs = set()
+                    for index in present:
+                        sig = cohorts[index]
+                        if sig in checked_sigs:
+                            continue
+                        checked_sigs.add(sig)
+                        members = [
+                            (pos, member_name)
+                            for pos, member_name, member_comp in decl_key_members.get(sig, ())
+                            if pos in position_set
+                            and member_comp == component
+                            and member_name in gathered[pos]
+                        ]
+                        root_pos, root_name = members[0]
+                        root_selection = gathered[root_pos][root_name]
+                        if any(
+                            root_selection != gathered[other_pos][other_name]
+                            for other_pos, other_name in members[1:]
+                        ):
+                            cohort_differing.add(name)
+                            break
+                    continue
+                if len(present) < 2:
+                    continue
+                root = gathered[present[0]]
+                for index in present[1:]:
+                    if root[name] != gathered[index][name]:
+                        differing.add(name)
         if cohort_differing:
             all_differing = sorted(differing | cohort_differing)
             raise RuntimeError(
