@@ -7170,6 +7170,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "calculator".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::Free,
             }],
             syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
