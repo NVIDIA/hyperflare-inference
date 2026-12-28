@@ -64,8 +64,16 @@ class ExecutionModel:
         if set(dict(config.drift_multipliers)) - self.catalog.keys() or set(config.poison_graphs) - self.catalog.keys():
             raise ValueError("execution changes must name a prepared graph")
         self.seed = seed
-        self.counts = {g.name: 0 for g in catalog}
+        self.counts: dict[str, int] = {g.name: 0 for g in catalog}
         self.previous_noise: dict[str, float] = {}
+
+    def _noise_key(self, graph_id: str, start_position: int = 0) -> str:
+        graph = self.catalog[graph_id]
+        regime = graph.variant_regime(start_position)
+        if regime == 0:
+            return graph_id
+        threshold = graph.context_variants[regime - 1][0]
+        return f"{graph_id}:ctx{threshold}"
 
     def nominal_means(self, views, busy_ms: float, *, context_tokens: int = 0) -> dict[str, float]:
         config = self.config
@@ -83,6 +91,35 @@ class ExecutionModel:
             means[name] = graph.duration_ms * factors.get(name, 1.0) * scale
         return means
 
+    def variant_means(
+        self,
+        views,
+        busy_ms: float,
+        *,
+        context_tokens: int = 0,
+        conditional: bool = False,
+    ) -> dict[tuple[str, int], float]:
+        nominal = self.nominal_means(views, busy_ms, context_tokens=context_tokens)
+        config = self.config
+        sigma = sqrt(log1p(config.cv ** 2))
+        result: dict[tuple[str, int], float] = {}
+        for name, graph in self.catalog.items():
+            if not graph.context_variants:
+                continue
+            ratio_base = nominal[name] / graph.duration_ms
+            for regime, (threshold, variant_duration) in enumerate(graph.context_variants, start=1):
+                mean = variant_duration * ratio_base
+                if conditional:
+                    key = f"{name}:ctx{threshold}"
+                    if key in self.previous_noise:
+                        mean *= exp(sigma * config.rho * self.previous_noise[key]
+                                    - .5 * sigma * sigma * config.rho * config.rho)
+                    if config.poison_first and not self.counts.get(key, 0) and (
+                            not config.poison_graphs or name in config.poison_graphs):
+                        mean *= 10
+                result[(name, regime)] = mean
+        return result
+
     def conditional_means(self, views, busy_ms: float, *, context_tokens: int = 0) -> dict[str, float]:
         means = self.nominal_means(views, busy_ms, context_tokens=context_tokens)
         config = self.config
@@ -96,25 +133,27 @@ class ExecutionModel:
                 means[name] *= 10
         return means
 
-    def execute(self, graph_id: str, start_ms: float, mean_ms: float) -> TimingObservation:
+    def execute(self, graph_id: str, start_ms: float, mean_ms: float, *, start_position: int = 0) -> TimingObservation:
         config = self.config
-        count = self.counts[graph_id]
-        self.counts[graph_id] += 1
-        noise = Random(f"{self.seed}:timing:{graph_id}:{count}")
+        key = self._noise_key(graph_id, start_position)
+        count = self.counts.get(key, 0)
+        self.counts[key] = count + 1
+        noise = Random(f"{self.seed}:timing:{key}:{count}")
         z = noise.gauss(0, 1)
-        if graph_id in self.previous_noise:
-            z = config.rho * self.previous_noise[graph_id] + sqrt(1 - config.rho ** 2) * z
-        self.previous_noise[graph_id] = z
+        if key in self.previous_noise:
+            z = config.rho * self.previous_noise[key] + sqrt(1 - config.rho ** 2) * z
+        self.previous_noise[key] = z
         sigma = sqrt(log1p(config.cv ** 2))
         duration = mean_ms * exp(sigma * z - sigma * sigma / 2)
         multiplier = config.outlier_multiplier if noise.random() < config.outlier_probability else 1.0
         duration *= multiplier / (1 + config.outlier_probability * (config.outlier_multiplier - 1))
         if config.poison_first and count == 0 and (not config.poison_graphs or graph_id in config.poison_graphs):
             duration *= 10
-        validity = Random(f"{self.seed}:observation:{graph_id}:{count}").random()
+        validity = Random(f"{self.seed}:observation:{key}:{count}").random()
         measured = (None if validity < config.missing_probability else
                     0.0 if validity < config.missing_probability + config.zero_probability else duration)
-        return TimingObservation(graph_id, start_ms, start_ms + duration, measured, 0.0)
+        return TimingObservation(graph_id, start_ms, start_ms + duration, measured, 0.0,
+                                 start_position=start_position)
 
 
 def percentile(values: list[float], fraction: float = .99) -> float | None:
@@ -262,12 +301,27 @@ def run_learning(requests: list[Request], catalog: tuple[Graph, ...], policy_con
         context = max(s.request.prompt_tokens - s.remaining_prefill + s.generated for s in active)
         means = physical.conditional_means(views, busy, context_tokens=context)
         nominal_means = physical.nominal_means(views, busy, context_tokens=context)
+        has_variants = any(g.context_variants for g in catalog)
+        cond_variants = (physical.variant_means(views, busy, context_tokens=context, conditional=True)
+                         if has_variants else {})
+        nom_variants = (physical.variant_means(views, busy, context_tokens=context, conditional=False)
+                        if has_variants else {})
         if policy_config.policy == "known":
-            policy.set_reference_means(means)
+            policy.set_reference_means(means, variant_mapping=cond_variants if has_variants else None)
         decision = policy.choose(views, now)
         action = decision.action
         policy.commit(decision, launches)
-        observation = physical.execute(action.graph.name, now, nominal_means[action.graph.name])
+        start_position = 0
+        if (len(action.lanes) == 1 and action.lanes[0].prefill > 0
+                and action.graph.decode_capacity == 0 and action.graph.prefill_batch_capacity == 1):
+            lane_state = states[action.lanes[0].name]
+            start_position = lane_state.request.prompt_tokens - lane_state.remaining_prefill
+        regime = physical.catalog[action.graph.name].variant_regime(start_position) if has_variants else 0
+        exec_mean = (nom_variants[(action.graph.name, regime)]
+                     if regime else nominal_means[action.graph.name])
+        true_mean = (cond_variants[(action.graph.name, regime)]
+                     if regime else means[action.graph.name])
+        observation = physical.execute(action.graph.name, now, exec_mean, start_position=start_position)
         duration = observation.elapsed_ms
         end = observation.end_ms
         committed = []
@@ -323,7 +377,7 @@ def run_learning(requests: list[Request], catalog: tuple[Graph, ...], policy_con
         if trace_sink is not None or retain_trace:
             event = {"start_ms": now, "end_ms": end, "busy_start_ms": busy, "busy_end_ms": busy + duration,
                      "graph": action.graph.name, "duration_ms": duration,
-                     "estimated_ms": decision.estimate_ms, "true_mean_ms": means[action.graph.name],
+                     "estimated_ms": decision.estimate_ms, "true_mean_ms": true_mean,
                      "category": decision.category, "reason": decision.reason,
                      "selection_score": decision.score, "measurement": measured, "drain": draining,
                      "valid_timing": observation.valid, "useful_work": useful_work, "lanes": committed,

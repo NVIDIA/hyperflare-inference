@@ -518,6 +518,7 @@ class _ReplayState:
             r.acceptance,
             r.weight,
             self.last_service_ms,
+            consumed_prefill=r.prompt_tokens - self.remaining_prefill,
         )
 
 

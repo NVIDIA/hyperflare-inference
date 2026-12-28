@@ -68,6 +68,24 @@ def scenarios():
     packed_graphs = catalog(packed_prefill=True)
     packed_burst = tuple(Request(f"prompt-{index}", 1024, 128) for index in range(4))
     add(Scenario("packed-4-prefills-cv0.2", "core", packed_burst, packed_graphs, {"cv": .2}))
+    variant_single = (
+        Graph("prefill-1024", 3., prefill_capacity=1024),
+        Graph("prefill-4096", 16., prefill_capacity=4096, context_variants=((4096, 6.),)),
+        Graph("decode-b1-w1", 15., decode_capacity=1),
+        Graph("decode-b1-w8", 30., decode_capacity=1, width=8),
+    )
+    add(Scenario("prefill-context-variant-cv0.2", "core",
+                 (Request("prompt", 16384, 32, acceptance=(.8,) * 7),),
+                 variant_single, {"cv": .2}))
+    variant_multi = (
+        Graph("prefill-1024", 3., prefill_capacity=1024),
+        Graph("prefill-4096", 16., prefill_capacity=4096, context_variants=((4096, 14.), (8192, 5.))),
+        Graph("decode-b1-w1", 15., decode_capacity=1),
+        Graph("decode-b1-w8", 30., decode_capacity=1, width=8),
+    )
+    add(Scenario("prefill-context-variant-multi-cv0.2", "core",
+                 (Request("prompt", 20480, 32, acceptance=(.8,) * 7),),
+                 variant_multi, {"cv": .2}))
     for count in (2, 16):
         add(Scenario(f"{count}-prefills", "core",
                      tuple(Request(f"prompt-{index}", 8192, 128) for index in range(count)), graphs))
@@ -158,6 +176,6 @@ def selected_scenarios(selection="all"):
 
 SMOKE_SCENARIOS = "prefill-8192-cv0,idle-31s,recovery-2-slow-fast"
 SCREEN_SCENARIOS = ("prefill-8192-cv0,prefill-4-decoders-cv0.2,tail-64-cv0.2,"
-                    "packed-4-prefills-cv0.2,"
+                    "packed-4-prefills-cv0.2,prefill-context-variant-cv0.2,"
                     "catalog-prefill-efficiency-knee,recovery-2-slow-fast,poisoned-first-10x,"
                     "mature-1000-recovery-2-slow-fast")

@@ -4,6 +4,7 @@
 """Maximum expected useful work per millisecond over prepared graph choices."""
 
 from collections.abc import Callable
+from dataclasses import replace
 
 from .model import Action, Graph, Lane, Value, View, expected_output
 
@@ -103,12 +104,17 @@ def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
             rows = [lane for _, lane in rows[:graph.decode_capacity]]
         for view in [None, *prefills] if graph.prefill_capacity else [None]:
             lanes = list(rows)
+            action_graph = graph
             if view is not None:
                 tokens = min(view.remaining_prefill, graph.prefill_capacity)
                 emitted = float(tokens == view.remaining_prefill)
                 lanes.append(Lane(view.name, tokens, 0, emitted, view.weight))
+                if graph.context_variants and not graph.decode_capacity:
+                    duration = graph.duration_at(view.consumed_prefill)
+                    if duration != graph.duration_ms:
+                        action_graph = replace(graph, duration_ms=duration)
             if lanes:
-                actions.append(Action(graph, tuple(lanes)))
+                actions.append(Action(action_graph, tuple(lanes)))
     return actions
 
 
