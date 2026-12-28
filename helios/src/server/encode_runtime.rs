@@ -2304,12 +2304,12 @@ impl EncodeRuntime {
         let (lock, condvar) = &*self.finished;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if *guard {
-            return true;
+            return false;
         }
         let (guard, _) = condvar
             .wait_timeout_while(guard, timeout, |done| !*done)
             .unwrap_or_else(|e| e.into_inner());
-        *guard
+        !*guard
     }
 
     pub fn close(&self) -> Shutdown {
@@ -3631,7 +3631,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("panicked"), "{err}");
-        assert!(runtime.wait(Duration::from_secs(2)));
+        assert!(!runtime.wait(Duration::from_secs(2)));
         assert!(!runtime.healthy());
         assert_eq!(runtime.metrics().pending.load(Ordering::Relaxed), 0);
         let shutdown = runtime.close();
@@ -3644,6 +3644,30 @@ pub(crate) mod tests {
             "unexpected shutdown error: {:?}",
             shutdown.error
         );
+    }
+
+    #[test]
+    fn encode_runtime_wait_returns_true_while_running_and_false_after_stop() {
+        let (config, manifest) = encode_fixture(
+            &[(2, 16, 32)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 8, move || Ok(exec)).unwrap();
+
+        assert!(runtime.wait(Duration::from_millis(20)));
+        assert!(runtime.healthy());
+
+        runtime.request_stop();
+        assert!(!runtime.wait(Duration::from_secs(2)));
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
     }
 
     #[tokio::test]
