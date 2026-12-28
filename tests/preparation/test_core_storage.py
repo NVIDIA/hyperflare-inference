@@ -674,6 +674,111 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     assert prepared_no_storage.runtime is runtime
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
 
+def test_core_storage_rejects_second_roce_transport_eagerly(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from ignition.components import roce as roce_pkg
+    from ignition.preparation import collectives
+    from ignition.preparation.core_storage import CoreStorage, _SingleTransportList
+
+    storage = object.__new__(CoreStorage)
+    storage.transports = _SingleTransportList()
+    first = object()
+    second = object()
+
+    assert storage.register_transport(first) is first
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.register_transport(second)
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports.append(second)
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports.extend([second])
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports += [second]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports *= 2
+    storage.transports *= 1
+    assert storage.transports == [first]
+    storage.transports *= 0
+    assert storage.transports == []
+    # Slice assignment with a one-shot iterator preserves items and enforces the single-transport limit.
+    storage.transports[:] = iter([first])
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports[:] = iter([first, second])
+    assert storage.transports == [first]
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        storage.transports[1:1] = iter([second])
+    assert storage.transports == [first]
+    storage.transports[:] = iter(())
+    assert storage.transports == []
+    storage.register_transport(first)
+    assert storage.transports == [first]
+
+    # create_roce_runtime rejects a second transport before constructing roce.AllReduce.
+    created = []
+    closed = []
+
+    class _FakeAllReduce:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def close(self):
+            closed.append(self)
+
+    storage2 = object.__new__(CoreStorage)
+    storage2.transports = _SingleTransportList()
+    storage2.host_allocate = lambda name, shape, dtype: SimpleNamespace(host_view=torch.zeros(shape, dtype=dtype))
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(roce_devices=lambda *a: [("roce0", 3)]),
+    )
+    monkeypatch.setattr(roce_pkg, "AllReduce", _FakeAllReduce)
+
+    rt = collectives.create_roce_runtime(
+        group=None,
+        device="cpu",
+        max_tokens=16,
+        pipe_tokens=16,
+        hidden_size=128,
+        gather_bytes=128,
+        core_storage=storage2,
+    )
+    assert storage2.transports == [rt]
+    assert len(created) == 1
+    with pytest.raises(ValueError, match="a rank exports at most one RoCE transport"):
+        collectives.create_roce_runtime(
+            group=None,
+            device="cpu",
+            max_tokens=16,
+            pipe_tokens=16,
+            hidden_size=128,
+            gather_bytes=128,
+            core_storage=storage2,
+        )
+    assert len(created) == 1
+    assert storage2.transports == [rt]
+
+    # If registration raises after construction, create_roce_runtime closes the newly created runtime.
+    storage3 = object.__new__(CoreStorage)
+    storage3.transports = _SingleTransportList()
+    storage3.host_allocate = storage2.host_allocate
+    storage3.register_transport = lambda runtime: (_ for _ in ()).throw(RuntimeError("register failed"))
+    with pytest.raises(RuntimeError, match="register failed"):
+        collectives.create_roce_runtime(
+            group=None,
+            device="cpu",
+            max_tokens=16,
+            pipe_tokens=16,
+            hidden_size=128,
+            gather_bytes=128,
+            core_storage=storage3,
+        )
+    assert len(closed) == 1
+    assert storage3.transports == []
+
 
 @pytest.mark.parametrize(
     "rank,world,explicit_window,expected_window",

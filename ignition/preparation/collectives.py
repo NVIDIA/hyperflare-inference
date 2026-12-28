@@ -110,6 +110,8 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, pipe_tokens, hidden_size, gather_bytes)):
         raise ValueError("RoCE capacities must be positive integers")
+    if core_storage is not None and core_storage.transports:
+        raise ValueError("a rank exports at most one RoCE transport")
     # Below this size the runtime always reduces one-shot (b12x's two-shot threshold is 1 or 2 MiB).
     nbytes = max(max_tokens * hidden_size * 2, 2 << 20)
     pipe_bytes = pipe_tokens * hidden_size * 2
@@ -166,7 +168,18 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
-        core_storage.transports.append(runtime)
+        try:
+            register = getattr(core_storage, "register_transport", None)
+            if callable(register):
+                register(runtime)
+            else:
+                core_storage.transports.append(runtime)
+        except BaseException as failure:
+            try:
+                runtime.close()
+            except BaseException as cleanup:
+                failure.add_note(f"RoCE runtime cleanup failed: {cleanup!r}")
+            raise
     return runtime
 
 # RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
