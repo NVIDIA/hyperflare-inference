@@ -580,8 +580,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `[a-zA-Z0-9_-]+`, distinct across calls/choices/requests/restarts/hosts).
   General tool arguments cap at `8 MiB`. DeepSeek DSML (`deepseek-recipe` state
   machine) streams function arguments once the name completes, buffers custom
-  calls until complete, buffers `string="false"` privately and falls back to
-  JSON string on parse failure or >126-level nesting, discards parameter tags
+  calls until complete, and buffers `string="false"` privately. For a top-level
+  parameter declared directly as `type: array` or `type: object`, either DSML
+  string flag must carry a single JSON container of that type. The decoder
+  buffers the value until validated and reports a decoding error on failure
+  instead of returning a string. Other literals fall back to a JSON string on
+  parse failure or >126-level nesting. When rendering history, the DeepSeek
+  frontend decodes stringified containers matching the declaration. For arrays
+  ending in an object it also accepts a missing final `}` before `]` or a
+  missing `}]` after `}` if the result parses. This recovery applies only to
+  history, never to generated calls. Other malformed history remains unchanged.
+  DSML discards parameter tags
   closing before `string`, caps UTF-8 name+arguments at `1 MiB` (enforced on
   the crossing append without retracting streamed fragments), discards text
   after the closing calls block, and switches to verbatim structured answers
@@ -631,7 +640,7 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
   Qwen/ChatML, GLM, TMLv0, and `DELIMITED_ARGS_JSON` constrain required and
   named calls during generation even for non-strict tools. Non-strict arguments
-  still stream without schema validation. With DSML and `DELIMITED_ARGS_JSON`,
+  stream without full schema validation; the DSML container checks above still apply. With DSML and `DELIMITED_ARGS_JSON`,
   optional reasoning and whitespace may precede a forced call, but prose and
   EOS cannot. In `"auto"` mode, prose may introduce a call unless an answer
   format is set. A forced choice alone does not add a grammar for assistant

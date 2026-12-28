@@ -10,6 +10,8 @@ pub mod cache;
 mod template_fixtures;
 mod cuda;
 mod queued_copy;
+#[cfg(feature = "frontend")]
+mod tool_container;
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub mod engram;
 pub mod error;
