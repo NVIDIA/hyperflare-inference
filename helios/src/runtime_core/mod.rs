@@ -54,6 +54,7 @@ pub use metadata::{
 mod memory;
 pub use memory::{DEFAULT_KV_TARGET, KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
 mod model;
+pub mod overlay;
 mod payload;
 mod peer_access;
 mod persistent_worker;
@@ -74,6 +75,9 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 }
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
+}
+pub fn validate_core_overlay_declarations(value: &wire::ModelContract) -> crate::Result<()> {
+    protobuf::validate_core_overlay_declarations(value)
 }
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
@@ -4001,6 +4005,297 @@ impl NativeResources {
             }
         }
         Ok(())
+    }
+}
+
+/// Resolved physical target for one materialized runtime buffer overlay on a single rank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedOverlayTarget {
+    overlay_name: String,
+    allocation: String,
+    alloc_offset: usize,
+    alloc_end: usize,
+    address: u64,
+    memory: Memory,
+}
+
+fn resolve_overlay_targets_for_layout(
+    rank: usize,
+    core: &Core,
+    allocations: &HashMap<String, Storage>,
+    device_pool_allocations: &HashSet<String>,
+    cache_protected_buffers: &[String],
+    overlays: &[overlay::MaterializedOverlay],
+) -> Result<Vec<ResolvedOverlayTarget>> {
+    if overlays.is_empty() {
+        return Ok(Vec::new());
+    }
+    let execution = core
+        .execution
+        .as_ref()
+        .ok_or_else(|| invalid("core lacks execution metadata for overlay upload"))?;
+
+    // Collect protected physical allocation ranges (memory_capacity, cache regions and page
+    // tables, tuning outputs/status, grammar delivery buffers, persistent worker stop_flag/
+    // metrics, and async-transfer control/completion spans) so distinct buffer names aliasing
+    // a protected physical range fail closed even when logical buffer names differ.
+    let mut protected_spans: Vec<(&str, usize, usize, &str)> = Vec::new();
+    let mut record_buffer_span = |buf_name: &str, label: &'static str| -> Result<()> {
+        if let Some(buf) = execution.buffers.iter().find(|b| b.name == buf_name)
+            && let Some(reference) = buf.reference.as_ref()
+        {
+            let start = usize::try_from(reference.offset)
+                .map_err(|_| invalid("protected buffer reference offset exceeds host address space"))?;
+            let len = usize::try_from(buf.nbytes)
+                .map_err(|_| invalid("protected buffer length exceeds host address space"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| invalid("protected buffer span overflow"))?;
+            if len > 0 {
+                protected_spans.push((reference.allocation.as_str(), start, end, label));
+            }
+        }
+        Ok(())
+    };
+    record_buffer_span("memory_capacity", "memory_capacity")?;
+    for buf_name in cache_protected_buffers {
+        record_buffer_span(buf_name, "cache/page-table buffer")?;
+    }
+    for tuning in &execution.tuning_graphs {
+        for output in &tuning.outputs {
+            record_buffer_span(output, "startup tuning output buffer")?;
+        }
+        record_buffer_span(&tuning.status_buffer, "startup tuning status buffer")?;
+    }
+    if let Some(gd) = execution.grammar_delivery.as_ref() {
+        record_buffer_span(&gd.mailbox_buffer, "grammar_delivery mailbox_buffer")?;
+        record_buffer_span(
+            &gd.row_mask_index_buffer,
+            "grammar_delivery row_mask_index_buffer",
+        )?;
+        record_buffer_span(&gd.masks_buffer, "grammar_delivery masks_buffer")?;
+    }
+    for worker in &execution.persistent_workers {
+        if let Some(stop_flag) = worker.stop_flag.as_ref() {
+            let start = usize::try_from(stop_flag.offset).map_err(|_| {
+                invalid("persistent worker stop_flag offset exceeds host address space")
+            })?;
+            let end = start
+                .checked_add(std::mem::size_of::<u32>())
+                .ok_or_else(|| invalid("persistent worker stop_flag span overflow"))?;
+            protected_spans.push((
+                stop_flag.allocation.as_str(),
+                start,
+                end,
+                "persistent worker stop_flag",
+            ));
+        }
+        if let Some(metrics) = worker.metrics.as_ref()
+            && worker.metrics_count > 0
+        {
+            let start = usize::try_from(metrics.offset).map_err(|_| {
+                invalid("persistent worker metrics offset exceeds host address space")
+            })?;
+            let len = (worker.metrics_count as usize)
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or_else(|| invalid("persistent worker metrics length overflow"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| invalid("persistent worker metrics span overflow"))?;
+            protected_spans.push((
+                metrics.allocation.as_str(),
+                start,
+                end,
+                "persistent worker metrics",
+            ));
+        }
+    }
+    for channel in &execution.async_transfers {
+        if let Some(ctrl) = channel.control.as_ref()
+            && channel.control_bytes > 0
+        {
+            let start = usize::try_from(ctrl.offset)
+                .map_err(|_| invalid("async_transfer control offset exceeds host address space"))?;
+            let len = usize::try_from(channel.control_bytes)
+                .map_err(|_| invalid("async_transfer control_bytes exceeds host address space"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| invalid("async_transfer control span overflow"))?;
+            protected_spans.push((ctrl.allocation.as_str(), start, end, "async_transfer control"));
+        }
+        if let Some(comp) = channel.device_completions.as_ref()
+            && channel.completion_slots > 0
+        {
+            let start = usize::try_from(comp.offset)
+                .map_err(|_| invalid("async_transfer completions offset exceeds host address space"))?;
+            let len = (channel.completion_slots as usize)
+                .checked_mul(8)
+                .ok_or_else(|| invalid("async_transfer completions length overflow"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| invalid("async_transfer completions span overflow"))?;
+            protected_spans.push((
+                comp.allocation.as_str(),
+                start,
+                end,
+                "async_transfer device_completions",
+            ));
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(overlays.len());
+    for overlay in overlays {
+        let buffer_name = overlay.buffer();
+        let offset = overlay.offset();
+        let nbytes = overlay.bytes().len();
+        if nbytes == 0 {
+            return Err(invalid(format!(
+                "core overlay '{}' requires a positive byte length",
+                overlay.name()
+            )));
+        }
+        let buffer = execution
+            .buffers
+            .iter()
+            .find(|b| b.name == buffer_name)
+            .ok_or_else(|| invalid(format!("unknown overlay execution buffer {buffer_name:?}")))?;
+        let reference = buffer.reference.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "overlay execution buffer {buffer_name:?} lacks an allocation reference"
+            ))
+        })?;
+        let alloc_desc = core
+            .allocations
+            .iter()
+            .find(|a| a.name == reference.allocation)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "overlay execution buffer {buffer_name:?} references unknown allocation {:?}",
+                    reference.allocation
+                ))
+            })?;
+        if alloc_desc.sizing.is_some() {
+            return Err(invalid(format!(
+                "overlay buffer {buffer_name:?} cannot target runtime-sized allocation {:?}",
+                reference.allocation
+            )));
+        }
+        if device_pool_allocations.contains(&reference.allocation) {
+            return Err(invalid(format!(
+                "overlay buffer {buffer_name:?} cannot target reloadable DEVICE_POOL allocation {:?}",
+                reference.allocation
+            )));
+        }
+        let storage = allocations.get(&reference.allocation).ok_or_else(|| {
+            invalid(format!(
+                "overlay allocation {:?} is not mapped on local rank {rank}",
+                reference.allocation
+            ))
+        })?;
+        if !matches!(storage.memory, Memory::Device | Memory::MappedHost) {
+            return Err(invalid(format!(
+                "overlay allocation {:?} must be device or mapped-host memory",
+                reference.allocation
+            )));
+        }
+        let buf_nbytes = usize::try_from(buffer.nbytes)
+            .map_err(|_| invalid("overlay buffer length exceeds host address space"))?;
+        let rel_end = offset
+            .checked_add(nbytes)
+            .ok_or_else(|| invalid("overlay offset and length overflow"))?;
+        if rel_end > buf_nbytes {
+            return Err(invalid(format!(
+                "overlay span {offset}..{rel_end} exceeds buffer {buffer_name:?} size {buf_nbytes}"
+            )));
+        }
+        let ref_offset = usize::try_from(reference.offset)
+            .map_err(|_| invalid("overlay buffer reference offset exceeds host address space"))?;
+        let alloc_offset = ref_offset
+            .checked_add(offset)
+            .ok_or_else(|| invalid("overlay allocation offset overflow"))?;
+        let alloc_end = alloc_offset
+            .checked_add(nbytes)
+            .ok_or_else(|| invalid("overlay allocation end overflow"))?;
+        if alloc_end > storage.nbytes {
+            return Err(invalid(format!(
+                "overlay span {alloc_offset}..{alloc_end} exceeds allocation {:?} size {}",
+                reference.allocation, storage.nbytes
+            )));
+        }
+        for &(prot_alloc, prot_start, prot_end, label) in &protected_spans {
+            if prot_alloc == reference.allocation
+                && alloc_offset < prot_end
+                && prot_start < alloc_end
+            {
+                return Err(invalid(format!(
+                    "core overlay '{}' span {alloc_offset}..{alloc_end} in allocation {:?} overlaps protected {label} span {prot_start}..{prot_end}",
+                    overlay.name(),
+                    reference.allocation
+                )));
+            }
+        }
+        let address = storage
+            .address
+            .checked_add(alloc_offset as u64)
+            .ok_or_else(|| invalid("overlay target address overflow"))?;
+        resolved.push(ResolvedOverlayTarget {
+            overlay_name: overlay.name().to_owned(),
+            allocation: reference.allocation.clone(),
+            alloc_offset,
+            alloc_end,
+            address,
+            memory: storage.memory,
+        });
+    }
+
+    // Reject overlapping physical byte spans across distinct overlays (including distinct
+    // logical buffer names aliasing the same physical allocation range).
+    let mut by_alloc: HashMap<&str, Vec<(usize, usize, &str)>> = HashMap::new();
+    for target in &resolved {
+        by_alloc
+            .entry(target.allocation.as_str())
+            .or_default()
+            .push((target.alloc_offset, target.alloc_end, target.overlay_name.as_str()));
+    }
+    for (alloc, mut spans) in by_alloc {
+        spans.sort_unstable_by_key(|&(start, _, _)| start);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(invalid(format!(
+                    "core overlays '{}' and '{}' overlap in physical allocation {:?}",
+                    pair[0].2, pair[1].2, alloc
+                )));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+impl NativeResources {
+    fn resolve_overlay_targets(
+        &self,
+        core: &Core,
+        device_pool_allocations: &HashSet<String>,
+        cache_protected_buffers: &[String],
+        overlays: &[overlay::MaterializedOverlay],
+    ) -> Result<Vec<ResolvedOverlayTarget>> {
+        resolve_overlay_targets_for_layout(
+            self.rank,
+            core,
+            &self.allocations,
+            device_pool_allocations,
+            cache_protected_buffers,
+            overlays,
+        )
+    }
+
+    fn upload_overlay_span(&self, address: u64, bytes: &[u8]) -> Result<()> {
+        let span = BufferSpan {
+            address: usize::try_from(address)
+                .map_err(|_| invalid("overlay address exceeds host address space"))?,
+            nbytes: bytes.len(),
+        };
+        self.write_span(span, bytes)
     }
 }
 
@@ -14428,5 +14723,696 @@ mod early_tuning_tests {
             vec![0u8; 64],
             reloc,
         )]));
+    }
+
+    #[test]
+    fn resolve_overlay_targets_rejects_device_pool_protected_and_physical_overlaps() {
+        let mut core = Core {
+            resources: HashMap::new(),
+            architecture: [12, 0],
+            context: format::Context::default(),
+            reservations: Vec::new(),
+            allocations: vec![
+                format::Allocation {
+                    name: "fixed_slab".into(),
+                    memory: Memory::Device,
+                    nbytes: 256,
+                    alignment: 256,
+                    file: None,
+                    data_spans: Vec::new(),
+                    address: Some(0x10_0000),
+                    sizing: None,
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                },
+                format::Allocation {
+                    name: "fixed_device_pool".into(),
+                    memory: Memory::Device,
+                    nbytes: 256,
+                    alignment: 256,
+                    file: None,
+                    data_spans: Vec::new(),
+                    address: Some(0x20_0000),
+                    sizing: None,
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                },
+                format::Allocation {
+                    name: "mapped_host_slab".into(),
+                    memory: Memory::MappedHost,
+                    nbytes: 128,
+                    alignment: 128,
+                    file: None,
+                    data_spans: Vec::new(),
+                    address: Some(0x30_0000),
+                    sizing: None,
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                },
+            ],
+            modules: Vec::new(),
+            functions: Vec::new(),
+            events: Vec::new(),
+            graphs: Vec::new(),
+            external_extents: Vec::new(),
+            strided_initializers: Vec::new(),
+            execution: Some(wire::Execution {
+                abi_version: 1,
+                completion_token_capacity: 8,
+                max_active: 1,
+                input_frame_bytes: 64,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "buf_a".into(),
+                        dtype: "float32".into(),
+                        shape: vec![16],
+                        strides: vec![1],
+                        nbytes: 64,
+                        reference: Some(wire::Reference {
+                            allocation: "fixed_slab".into(),
+                            offset: 0,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "buf_b_alias".into(),
+                        dtype: "float32".into(),
+                        shape: vec![16],
+                        strides: vec![1],
+                        nbytes: 64,
+                        reference: Some(wire::Reference {
+                            allocation: "fixed_slab".into(),
+                            offset: 32,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "buf_c_disjoint".into(),
+                        dtype: "float32".into(),
+                        shape: vec![16],
+                        strides: vec![1],
+                        nbytes: 64,
+                        reference: Some(wire::Reference {
+                            allocation: "fixed_slab".into(),
+                            offset: 64,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "pool_buf".into(),
+                        dtype: "float32".into(),
+                        shape: vec![16],
+                        strides: vec![1],
+                        nbytes: 64,
+                        reference: Some(wire::Reference {
+                            allocation: "fixed_device_pool".into(),
+                            offset: 0,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "tune_out".into(),
+                        dtype: "int32".into(),
+                        shape: vec![4],
+                        strides: vec![1],
+                        nbytes: 16,
+                        reference: Some(wire::Reference {
+                            allocation: "fixed_slab".into(),
+                            offset: 192,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "alias_tune".into(),
+                        dtype: "int32".into(),
+                        shape: vec![4],
+                        strides: vec![1],
+                        nbytes: 16,
+                        reference: Some(wire::Reference {
+                            allocation: "fixed_slab".into(),
+                            offset: 196,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "mapped_buf".into(),
+                        dtype: "float32".into(),
+                        shape: vec![8],
+                        strides: vec![1],
+                        nbytes: 32,
+                        reference: Some(wire::Reference {
+                            allocation: "mapped_host_slab".into(),
+                            offset: 0,
+                        }),
+                    },
+                ],
+                graphs: Vec::new(),
+                tuning_graphs: vec![wire::TuningGraph {
+                    name: "early_tune".into(),
+                    outputs: vec!["tune_out".into()],
+                    status_buffer: "tune_out".into(),
+                }],
+                persistent_workers: Vec::new(),
+                async_transfers: vec![wire::AsyncTransfer {
+                    name: "ch0".into(),
+                    device_pool: "fixed_device_pool".into(),
+                    control: None,
+                    control_bytes: 0,
+                    device_completions: Some(wire::Reference {
+                        allocation: "fixed_slab".into(),
+                        offset: 240,
+                    }),
+                    completion_slots: 2,
+                    ring_capacity: 16,
+                    max_host_pool_bytes: 0,
+                    alignment: 4096,
+                    extents: Vec::new(),
+                }],
+                grammar_delivery: None,
+            }),
+        };
+
+        let mut allocations = HashMap::new();
+        allocations.insert(
+            "fixed_slab".into(),
+            Storage {
+                base: 0x10_0000,
+                address: 0x10_0000,
+                nbytes: 256,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "fixed_device_pool".into(),
+            Storage {
+                base: 0x20_0000,
+                address: 0x20_0000,
+                nbytes: 256,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "mapped_host_slab".into(),
+            Storage {
+                base: 0x30_0000,
+                address: 0x30_0000,
+                nbytes: 128,
+                memory: Memory::MappedHost,
+                fixed: false,
+                mappings: Vec::new(),
+            },
+        );
+
+        let device_pools =
+            model::collect_device_pool_allocations(&core, core.execution.as_ref());
+        assert!(device_pools.contains("fixed_device_pool"));
+
+        // 1. Fixed async_transfers[*].device_pool allocation is rejected even though sizing is None.
+        let empty_cache_bufs: Vec<String> = Vec::new();
+        let pool_overlay = overlay::MaterializedOverlay::for_test("p", "pool_buf", 0, vec![1u8; 16]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &empty_cache_bufs,
+            &[pool_overlay],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("DEVICE_POOL"), "unexpected error: {err}");
+
+        // 2. Distinct logical buffers aliasing overlapping physical ranges fail closed.
+        let ov_a = overlay::MaterializedOverlay::for_test("a", "buf_a", 0, vec![1u8; 64]);
+        let ov_b = overlay::MaterializedOverlay::for_test("b", "buf_b_alias", 0, vec![2u8; 64]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &empty_cache_bufs,
+            &[ov_a.clone(), ov_b],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("overlap in physical allocation"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Distinct logical buffer aliasing a startup tuning output span fails closed.
+        let ov_tune = overlay::MaterializedOverlay::for_test("t", "alias_tune", 0, vec![3u8; 8]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &empty_cache_bufs,
+            &[ov_tune],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("overlaps protected"), "unexpected error: {err}");
+
+        // 4. Adjacent disjoint physical spans across Device and MappedHost succeed.
+        let ov_c = overlay::MaterializedOverlay::for_test("c", "buf_c_disjoint", 0, vec![4u8; 64]);
+        let ov_m = overlay::MaterializedOverlay::for_test("m", "mapped_buf", 0, vec![5u8; 32]);
+        let resolved = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &empty_cache_bufs,
+            &[ov_a, ov_c, ov_m],
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].address, 0x10_0000);
+        assert_eq!(resolved[1].address, 0x10_0040);
+        assert_eq!(resolved[2].address, 0x30_0000);
+        assert_eq!(resolved[2].memory, Memory::MappedHost);
+
+        // 5. Physical overlap with async_transfer device_completions is also rejected.
+        core.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+            name: "alias_comp".into(),
+            dtype: "uint8".into(),
+            shape: vec![8],
+            strides: vec![1],
+            nbytes: 8,
+            reference: Some(wire::Reference {
+                allocation: "fixed_slab".into(),
+                offset: 244,
+            }),
+        });
+        let ov_comp = overlay::MaterializedOverlay::for_test("comp", "alias_comp", 0, vec![6u8; 8]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &empty_cache_bufs,
+            &[ov_comp],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("async_transfer device_completions"),
+            "unexpected error: {err}"
+        );
+
+        // 6. Physical aliasing against cache.regions, cache.page_tables, grammar_delivery
+        //    (mailbox_buffer, row_mask_index_buffer, masks_buffer), and persistent_workers
+        //    (stop_flag and metrics) all fail closed even via distinct logical buffer names.
+        let exec = core.execution.as_mut().unwrap();
+        exec.buffers.extend([
+            wire::Buffer {
+                name: "cache_region_buf".into(),
+                dtype: "uint8".into(),
+                shape: vec![16],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 128,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_cache_region".into(),
+                dtype: "uint8".into(),
+                shape: vec![8],
+                strides: vec![1],
+                nbytes: 8,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 132,
+                }),
+            },
+            wire::Buffer {
+                name: "page_table_buf".into(),
+                dtype: "int32".into(),
+                shape: vec![4],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 144,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_page_table".into(),
+                dtype: "int32".into(),
+                shape: vec![2],
+                strides: vec![1],
+                nbytes: 8,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 148,
+                }),
+            },
+            wire::Buffer {
+                name: "gd_mailbox".into(),
+                dtype: "int64".into(),
+                shape: vec![4],
+                strides: vec![1],
+                nbytes: 32,
+                reference: Some(wire::Reference {
+                    allocation: "mapped_host_slab".into(),
+                    offset: 32,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_gd_mailbox".into(),
+                dtype: "int64".into(),
+                shape: vec![2],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "mapped_host_slab".into(),
+                    offset: 40,
+                }),
+            },
+            wire::Buffer {
+                name: "gd_rmi".into(),
+                dtype: "int32".into(),
+                shape: vec![4],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 160,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_gd_rmi".into(),
+                dtype: "int32".into(),
+                shape: vec![2],
+                strides: vec![1],
+                nbytes: 8,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 164,
+                }),
+            },
+            wire::Buffer {
+                name: "gd_masks".into(),
+                dtype: "int32".into(),
+                shape: vec![4],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 176,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_gd_masks".into(),
+                dtype: "int32".into(),
+                shape: vec![2],
+                strides: vec![1],
+                nbytes: 8,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 180,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_pw_stop".into(),
+                dtype: "uint32".into(),
+                shape: vec![1],
+                strides: vec![1],
+                nbytes: 4,
+                reference: Some(wire::Reference {
+                    allocation: "mapped_host_slab".into(),
+                    offset: 64,
+                }),
+            },
+            wire::Buffer {
+                name: "alias_pw_metrics".into(),
+                dtype: "uint64".into(),
+                shape: vec![2],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "mapped_host_slab".into(),
+                    offset: 80,
+                }),
+            },
+        ]);
+        exec.grammar_delivery = Some(wire::GrammarDelivery {
+            mailbox_buffer: "gd_mailbox".into(),
+            row_mask_index_buffer: "gd_rmi".into(),
+            masks_buffer: "gd_masks".into(),
+            ready_event: "gd_ready".into(),
+            max_packed_rows: 4,
+            mask_words: 1,
+            commit_token_capacity: 1,
+            readiness_interval: None,
+        });
+        exec.persistent_workers.push(wire::PersistentWorker {
+            worker_sm_count: 1,
+            graph: "worker".into(),
+            stop_flag: Some(wire::Reference {
+                allocation: "mapped_host_slab".into(),
+                offset: 64,
+            }),
+            metrics: Some(wire::Reference {
+                allocation: "mapped_host_slab".into(),
+                offset: 72,
+            }),
+            metrics_count: 3, // 72..96 overlaps alias_pw_metrics at 80..96
+        });
+
+        let cache_bufs = vec!["cache_region_buf".into(), "page_table_buf".into()];
+        for (alias_buf, nbytes, expected_label) in [
+            ("alias_cache_region", 8usize, "cache/page-table buffer"),
+            ("alias_page_table", 8, "cache/page-table buffer"),
+            ("alias_gd_mailbox", 16, "grammar_delivery mailbox_buffer"),
+            ("alias_gd_rmi", 8, "grammar_delivery row_mask_index_buffer"),
+            ("alias_gd_masks", 8, "grammar_delivery masks_buffer"),
+            ("alias_pw_stop", 4, "persistent worker stop_flag"),
+            ("alias_pw_metrics", 16, "persistent worker metrics"),
+        ] {
+            let ov = overlay::MaterializedOverlay::for_test("p", alias_buf, 0, vec![7u8; nbytes]);
+            let err = resolve_overlay_targets_for_layout(
+                0,
+                &core,
+                &allocations,
+                &device_pools,
+                &cache_bufs,
+                &[ov],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(expected_label),
+                "expected {expected_label} rejection for {alias_buf}, got: {err}"
+            );
+        }
+
+        // 7. Physical aliasing with async_transfer.control fails closed.
+        core.execution.as_mut().unwrap().async_transfers[0].control = Some(wire::Reference {
+            allocation: "mapped_host_slab".into(),
+            offset: 96,
+        });
+        core.execution.as_mut().unwrap().async_transfers[0].control_bytes = 16;
+        core.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+            name: "alias_async_ctrl".into(),
+            dtype: "uint8".into(),
+            shape: vec![8],
+            strides: vec![1],
+            nbytes: 8,
+            reference: Some(wire::Reference {
+                allocation: "mapped_host_slab".into(),
+                offset: 100,
+            }),
+        });
+        let ov_ctrl =
+            overlay::MaterializedOverlay::for_test("ctrl", "alias_async_ctrl", 0, vec![8u8; 8]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &cache_bufs,
+            &[ov_ctrl],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("async_transfer control"),
+            "unexpected error: {err}"
+        );
+
+        // 8. Boundary checks:
+        //    - Overlay ending right at a protected span start (`alloc_end == prot_start`) succeeds.
+        //    - Overlay ending right at `storage.nbytes` (`alloc_end == storage.nbytes`) succeeds;
+        //      exceeding `storage.nbytes` fails.
+        //    - Zero-length protected spans (0-byte buffer, metrics_count=0, control_bytes=0,
+        //      completion_slots=0) pointing inside an overlay do not trigger false overlaps.
+        //    - Runtime-sized allocations (`sizing: Some(...)`) fail closed.
+        core.allocations.push(format::Allocation {
+            name: "sized_slab".into(),
+            memory: Memory::Device,
+            nbytes: 64,
+            alignment: 64,
+            file: None,
+            data_spans: Vec::new(),
+            address: Some(0x40_0000),
+            sizing: Some(wire::Sizing {
+                capacity: 0,
+                unit_bytes: 64,
+                maximum: 1,
+                ..Default::default()
+            }),
+            sources: Vec::new(),
+            relocations: Vec::new(),
+        });
+        allocations.insert(
+            "sized_slab".into(),
+            Storage {
+                base: 0x40_0000,
+                address: 0x40_0000,
+                nbytes: 64,
+                memory: Memory::Device,
+                fixed: false,
+                mappings: Vec::new(),
+            },
+        );
+        let exec = core.execution.as_mut().unwrap();
+        exec.buffers.extend([
+            wire::Buffer {
+                name: "sized_buf".into(),
+                dtype: "uint8".into(),
+                shape: vec![16],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "sized_slab".into(),
+                    offset: 0,
+                }),
+            },
+            wire::Buffer {
+                name: "exact_end_mapped".into(),
+                dtype: "uint8".into(),
+                shape: vec![16],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "mapped_host_slab".into(),
+                    offset: 112, // 112..128 == storage.nbytes, starts right after async_ctrl 96..112
+                }),
+            },
+            wire::Buffer {
+                name: "over_end_mapped".into(),
+                dtype: "uint8".into(),
+                shape: vec![20],
+                strides: vec![1],
+                nbytes: 20,
+                reference: Some(wire::Reference {
+                    allocation: "mapped_host_slab".into(),
+                    offset: 112, // 112..132 > storage.nbytes (128)
+                }),
+            },
+            wire::Buffer {
+                name: "zero_len_protected".into(),
+                dtype: "uint8".into(),
+                shape: vec![0],
+                strides: vec![1],
+                nbytes: 0,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 16, // inside buf_a (0..64)
+                }),
+            },
+            wire::Buffer {
+                name: "touch_before_cache".into(),
+                dtype: "uint8".into(),
+                shape: vec![16],
+                strides: vec![1],
+                nbytes: 16,
+                reference: Some(wire::Reference {
+                    allocation: "fixed_slab".into(),
+                    offset: 112, // 112..128 touches cache_region_buf at 128..144 without overlapping
+                }),
+            },
+        ]);
+        exec.persistent_workers.push(wire::PersistentWorker {
+            worker_sm_count: 1,
+            graph: "worker_zero".into(),
+            stop_flag: None,
+            metrics: Some(wire::Reference {
+                allocation: "fixed_slab".into(),
+                offset: 20, // inside buf_a, but metrics_count == 0
+            }),
+            metrics_count: 0,
+        });
+        exec.async_transfers.push(wire::AsyncTransfer {
+            name: "ch_zero".into(),
+            device_pool: "fixed_device_pool".into(),
+            control: Some(wire::Reference {
+                allocation: "fixed_slab".into(),
+                offset: 24, // inside buf_a, but control_bytes == 0
+            }),
+            control_bytes: 0,
+            device_completions: Some(wire::Reference {
+                allocation: "fixed_slab".into(),
+                offset: 28, // inside buf_a, but completion_slots == 0
+            }),
+            completion_slots: 0,
+            ring_capacity: 16,
+            max_host_pool_bytes: 0,
+            alignment: 4096,
+            extents: Vec::new(),
+        });
+
+        let cache_bufs_with_zero = vec![
+            "cache_region_buf".into(),
+            "page_table_buf".into(),
+            "zero_len_protected".into(),
+        ];
+        // Sized allocation rejected.
+        let ov_sized = overlay::MaterializedOverlay::for_test("s", "sized_buf", 0, vec![1u8; 16]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &cache_bufs_with_zero,
+            &[ov_sized],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("runtime-sized"), "unexpected error: {err}");
+
+        // Exceeding storage.nbytes rejected.
+        let ov_over =
+            overlay::MaterializedOverlay::for_test("ov", "over_end_mapped", 0, vec![1u8; 20]);
+        let err = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &cache_bufs_with_zero,
+            &[ov_over],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exceeds allocation"), "unexpected error: {err}");
+
+        // Exact end of storage + touching protected span start + zero-length protected entries all succeed.
+        let ov_a_zero = overlay::MaterializedOverlay::for_test("a", "buf_a", 0, vec![1u8; 64]);
+        let ov_touch =
+            overlay::MaterializedOverlay::for_test("t", "touch_before_cache", 0, vec![2u8; 16]);
+        let ov_exact =
+            overlay::MaterializedOverlay::for_test("e", "exact_end_mapped", 0, vec![3u8; 16]);
+        let ok = resolve_overlay_targets_for_layout(
+            0,
+            &core,
+            &allocations,
+            &device_pools,
+            &cache_bufs_with_zero,
+            &[ov_a_zero, ov_touch, ov_exact],
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[2].alloc_end, 128);
     }
 }

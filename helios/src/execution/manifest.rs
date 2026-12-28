@@ -711,6 +711,9 @@ pub struct ExecutionManifest {
     /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
     /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
     pub audio_output_graphs: Vec<usize>,
+    /// Active runtime buffer overlays loaded on this rank as `(name, sha256)` pairs.
+    /// Verified for exact cross-rank agreement in multi-rank/multi-host layout handshakes.
+    pub core_overlay_digests: Vec<(String, [u8; 32])>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -1796,6 +1799,20 @@ impl ExecutionManifest {
         }
         self.validate_video_outputs()?;
         self.validate_audio_output_graphs()?;
+        if self
+            .core_overlay_digests
+            .iter()
+            .any(|(name, _)| name.is_empty())
+            || self
+                .core_overlay_digests
+                .windows(2)
+                .any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "core_overlay_digests names must be nonempty, unique, and sorted canonically",
+            ));
+        }
         if self.max_output_readback_bytes(true)? > isize::MAX as usize {
             return Err(Error::execution(
                 ExecutionError::Manifest,

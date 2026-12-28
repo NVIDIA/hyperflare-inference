@@ -1630,6 +1630,16 @@ pub struct CoreOptions {
     )]
     pub deployment: Option<String>,
 
+    /// Populate a core-declared startup buffer overlay from a safetensors file (repeatable; last wins).
+    #[arg(
+        long,
+        value_name = "NAME=PATH",
+        value_parser = core_overlay,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub core_overlay: Vec<(String, PathBuf)>,
+
     /// GPUs in rank order, relative to CUDA_VISIBLE_DEVICES when set.
     /// Omitted: the first N visible GPUs, where N is the core's local rank count.
     #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
@@ -1907,6 +1917,35 @@ fn core_parameter_map(entries: &[(String, f32)]) -> std::collections::BTreeMap<S
     entries.iter().cloned().collect()
 }
 
+fn core_overlay(value: &str) -> Result<(String, PathBuf), String> {
+    let Some((name, raw_path)) = value.split_once('=') else {
+        return Err(format!(
+            "invalid core overlay '{value}'; expected NAME=PATH"
+        ));
+    };
+    if name.is_empty() {
+        return Err("core overlay name must not be empty".into());
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(format!(
+            "core overlay name '{name}' must contain only ASCII letters, digits, '_', '-', or '.'"
+        ));
+    }
+    if raw_path.is_empty() {
+        return Err(format!("core overlay '{name}' path must not be empty"));
+    }
+    Ok((name.to_owned(), PathBuf::from(raw_path)))
+}
+
+fn core_overlay_map(
+    entries: &[(String, PathBuf)],
+) -> std::collections::BTreeMap<String, PathBuf> {
+    entries.iter().cloned().collect()
+}
+
 fn deployment_id(value: &str) -> Result<String, String> {
     if value.trim().is_empty() {
         Err("deployment ID must not be empty".into())
@@ -1927,6 +1966,10 @@ impl Run {
     /// Core-parameter default overrides keyed by name; later occurrences win.
     pub fn core_parameter_defaults(&self) -> std::collections::BTreeMap<String, f32> {
         core_parameter_map(&self.server.core_parameter)
+    }
+
+    pub fn core_overlays(&self) -> std::collections::BTreeMap<String, PathBuf> {
+        core_overlay_map(&self.serving.load.core_overlay)
     }
 
     /// Defaults for Orbit and single-host previews before applying their respective options.
@@ -2192,6 +2235,12 @@ impl ServingOptions {
                 token_file.display().to_string(),
             ]);
         }
+        for (name, path) in core_overlay_map(&self.core_overlay) {
+            options.extend([
+                "--core-overlay".into(),
+                format!("{name}={}", path.display()),
+            ]);
+        }
         options
     }
 
@@ -2246,6 +2295,8 @@ impl ServingOptions {
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
+            // Populated after pre-GPU single-pass materialization in `main.rs` / `distribution::peer`.
+            core_overlays: Vec::new(),
         }
     }
 }
@@ -5042,5 +5093,59 @@ mod cache_cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn core_overlay_flag_parses_repeats_last_wins_and_forwards_to_ranks() {
+        let Command::Run(run) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.core",
+            "--core-overlay",
+            "slot_a=/tmp/a1.safetensors",
+            "--core-overlay",
+            "slot-b=/tmp/b.safetensors",
+            "--core-overlay",
+            "slot_a=/tmp/a2.safetensors",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        let overlays = run.core_overlays();
+        assert_eq!(overlays.len(), 2);
+        assert_eq!(
+            overlays.get("slot_a"),
+            Some(&PathBuf::from("/tmp/a2.safetensors"))
+        );
+        assert_eq!(
+            overlays.get("slot-b"),
+            Some(&PathBuf::from("/tmp/b.safetensors"))
+        );
+        assert!(run.serving.load_options(None).core_overlays.is_empty());
+
+        let forwarded = run.rank_options();
+        let pairs: Vec<&str> = forwarded
+            .windows(2)
+            .filter_map(|w| (w[0] == "--core-overlay").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec!["slot-b=/tmp/b.safetensors", "slot_a=/tmp/a2.safetensors"]
+        );
+
+        for invalid in [
+            "missing_equals",
+            "=only_path.safetensors",
+            "only_name=",
+            "bad name=/tmp/x.safetensors",
+        ] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "model.core", "--core-overlay", invalid])
+                    .is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
     }
 }

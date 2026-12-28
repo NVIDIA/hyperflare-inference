@@ -3194,6 +3194,7 @@ mod tests {
                 max_steps,
             }),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -3212,7 +3213,7 @@ mod tests {
             queued_upload_module: None,
             buffers,
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4486,6 +4487,7 @@ mod lifecycle_tests {
                 max_steps: MAX_STEPS,
             }),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -4511,7 +4513,7 @@ mod lifecycle_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -5859,6 +5861,7 @@ mod omni_tests {
                 max_steps: 16,
             }),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -5879,7 +5882,7 @@ mod omni_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs: manifest_graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6332,7 +6335,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6444,6 +6447,7 @@ mod omni_tests {
                 max_steps: 16,
             }),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();

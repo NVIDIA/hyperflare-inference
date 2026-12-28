@@ -581,7 +581,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let mut reader = Reader(&hello);
             if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
                 return Err(invalid(
-                    "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
+                    "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs (including active runtime overlay digests)",
                 ));
             }
             peers.push(Peer {

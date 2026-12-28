@@ -4330,6 +4330,7 @@ mod cuda_tests {
             peer_copy_graphs: vec![],
             video_outputs: vec![],
             audio_output_graphs: vec![],
+            core_overlay_digests: vec![],
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4786,6 +4787,7 @@ mod cuda_tests {
                 peer_copy_graphs: vec![],
                 video_outputs: vec![],
                 audio_output_graphs: vec![],
+                core_overlay_digests: vec![],
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
             };

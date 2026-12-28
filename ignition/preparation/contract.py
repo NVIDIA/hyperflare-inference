@@ -492,6 +492,139 @@ def core_parameter(name, default, *, minimum=None, maximum=None):
     return result
 
 
+_OVERLAY_DTYPE_SIZES = {
+    "F32": 4,
+    "BF16": 2,
+    "F16": 2,
+    "I32": 4,
+    "I64": 8,
+    "U8": 1,
+    "F8_E4M3": 1,
+}
+_OVERLAY_FLOAT_DTYPES = frozenset(("F32", "BF16", "F16", "F8_E4M3"))
+
+
+def overlay_tensor(
+    key,
+    *,
+    offset,
+    dtype,
+    shape,
+    optional=False,
+    finite_only=False,
+    default_f32=None,
+    pad_leading_dim=False,
+    fallback_key=None,
+):
+    """Declare one safetensors tensor mapping inside a CoreOverlay byte span."""
+    if not isinstance(key, str) or not key:
+        raise ValueError("overlay tensor key must be a nonempty string")
+    if not _is_int(offset) or int(offset) < 0:
+        raise ValueError(f"overlay tensor {key!r} offset must be a nonnegative integer")
+    if dtype not in _OVERLAY_DTYPE_SIZES:
+        raise ValueError(f"overlay tensor {key!r} has unsupported dtype {dtype!r}")
+    dims = [int(d) for d in shape]
+    if any(not _is_int(d) or int(d) <= 0 for d in shape):
+        raise ValueError(f"overlay tensor {key!r} shape dimensions must be positive integers")
+    if pad_leading_dim and not dims:
+        raise ValueError(f"overlay tensor {key!r} pad_leading_dim requires a non-scalar shape")
+    if finite_only and dtype not in _OVERLAY_FLOAT_DTYPES:
+        raise ValueError(f"overlay tensor {key!r} finite_only requires a floating-point dtype")
+    elems = 1
+    for d in dims:
+        elems *= d
+    nbytes = elems * _OVERLAY_DTYPE_SIZES[dtype]
+    entry = dict(
+        key=key,
+        offset=int(offset),
+        nbytes=int(nbytes),
+        dtype=dtype,
+        shape=dims,
+        optional=bool(optional),
+        finite_only=bool(finite_only),
+        pad_leading_dim=bool(pad_leading_dim),
+    )
+    if default_f32 is not None:
+        if dtype != "F32":
+            raise ValueError(f"overlay tensor {key!r} default_f32 requires F32 dtype")
+        entry["default_f32"] = wire_fp32(default_f32, f"overlay tensor {key!r} default_f32")
+    if fallback_key is not None:
+        if not isinstance(fallback_key, str) or not fallback_key:
+            raise ValueError(f"overlay tensor {key!r} fallback_key must be a nonempty string")
+        entry["fallback_key"] = fallback_key
+    return entry
+
+
+def overlay_metadata_scalar(key, *, offset, choices, default_value=None):
+    """Declare one safetensors __metadata__ string -> FP32 scalar mapping inside a CoreOverlay."""
+    if not isinstance(key, str) or not key:
+        raise ValueError("overlay metadata_scalar key must be a nonempty string")
+    if not _is_int(offset) or int(offset) < 0 or int(offset) % 4 != 0:
+        raise ValueError(f"overlay metadata_scalar {key!r} offset must be 4-byte aligned")
+    items = list(choices.items()) if isinstance(choices, dict) else list(choices)
+    if not items:
+        raise ValueError(f"overlay metadata_scalar {key!r} requires at least one choice")
+    parsed_choices = []
+    seen = set()
+    for val, scalar in items:
+        if not isinstance(val, str) or not val or val in seen:
+            raise ValueError(
+                f"overlay metadata_scalar {key!r} choices must have nonempty unique string values"
+            )
+        seen.add(val)
+        parsed_choices.append(dict(value=val, scalar=wire_fp32(scalar, f"overlay scalar {key!r}={val!r}")))
+    entry = dict(key=key, offset=int(offset), choices=parsed_choices)
+    if default_value is not None:
+        entry["default_value"] = wire_fp32(default_value, f"overlay metadata_scalar {key!r} default")
+    return entry
+
+
+def core_overlay(
+    name,
+    *,
+    buffer,
+    nbytes,
+    offset=0,
+    required_metadata=(),
+    tensors=(),
+    metadata_scalars=(),
+):
+    """Declare one named startup safetensors buffer overlay in ModelContract."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("core overlay name must be a nonempty string")
+    if not all(ch.isascii() and (ch.isalnum() or ch in "_-.") for ch in name):
+        raise ValueError("core overlay name must contain only ASCII letters, digits, '_', '-', or '.'")
+    if not isinstance(buffer, str) or not buffer:
+        raise ValueError("core overlay buffer must be a nonempty string")
+    if not _is_int(offset) or int(offset) < 0:
+        raise ValueError("core overlay offset must be a nonnegative integer")
+    if not _is_int(nbytes) or int(nbytes) <= 0:
+        raise ValueError("core overlay nbytes must be a positive integer")
+    req_items = (
+        list(required_metadata.items())
+        if isinstance(required_metadata, dict)
+        else list(required_metadata)
+    )
+    req_list = [dict(key=str(k), value=str(v)) for k, v in req_items]
+    tensor_list = list(tensors)
+    scalar_list = list(metadata_scalars)
+    if not tensor_list and not scalar_list:
+        raise ValueError("core overlay must declare at least one tensor or metadata_scalar")
+    result = dict(
+        name=name,
+        buffer=buffer,
+        offset=int(offset),
+        nbytes=int(nbytes),
+    )
+    if req_list:
+        result["required_metadata"] = req_list
+    if tensor_list:
+        result["tensors"] = tensor_list
+    if scalar_list:
+        result["metadata_scalars"] = scalar_list
+    return result
+
+
 def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     """Minimal FrontendContract for text-to-image diffusion cores."""
     if position_dimensions not in (0, 3):
@@ -589,7 +722,7 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
 
 
 def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
-                   frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
+                   frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None, overlays=()):
     """Build a version-3 `ModelContract` dict.
 
     `Bracketed` vision recipes whose per-patch float width differs from the legacy `1176`
@@ -627,6 +760,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:
         result["core_parameters"] = list(core_parameters)
+    if overlays:
+        result["overlays"] = list(overlays)
     if iteration_bounds is not None:
         result["iteration_bounds"] = iteration_bounds
     if audio_input is not None:

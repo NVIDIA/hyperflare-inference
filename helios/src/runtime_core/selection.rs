@@ -73,6 +73,9 @@ pub struct LoadOptions {
     pub prefix_cache_background_batch_bytes: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+    /// Pre-materialized runtime buffer overlays validated against `ModelContract.overlays`
+    /// before GPU initialization.
+    pub core_overlays: Vec<super::overlay::MaterializedOverlay>,
 }
 
 impl LoadOptions {

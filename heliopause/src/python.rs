@@ -523,6 +523,7 @@ fn execution_manifest_with_grammar_mode(
         peer_copy_graphs: Vec::new(),
         video_outputs: Vec::new(),
         audio_output_graphs: Vec::new(),
+        core_overlay_digests: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })
@@ -1238,6 +1239,7 @@ mod binding_tests {
                 core_parameters: vec![],
                 iteration_bounds: None,
                 audio_input: AudioInputCapabilities::default(),
+                overlays: vec![],
             };
             let contract_json = serde_json::to_string(&contract).unwrap();
 

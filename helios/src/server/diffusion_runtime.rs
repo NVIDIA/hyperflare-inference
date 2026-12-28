@@ -3342,7 +3342,7 @@ pub(crate) mod tests {
             shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(),
         };
 
         let iteration_bounds = IterationBounds {
@@ -3385,7 +3385,8 @@ pub(crate) mod tests {
                 },
                 core_parameters: core_params,
                 iteration_bounds: Some(iteration_bounds),
-            audio_input: Default::default(),
+                audio_input: Default::default(),
+                overlays: Vec::new(),
             },
             identity: [0x42; 32],
             model_id: "org/test-diffusion".into(),

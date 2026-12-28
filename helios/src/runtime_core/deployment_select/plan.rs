@@ -107,6 +107,22 @@ impl ServingProfile<'_> {
         Ok(())
     }
 
+    pub fn validate_overlays(
+        &self,
+        overlays: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<()> {
+        if !overlays.is_empty() {
+            let contract = self
+                .contract
+                .model_contract
+                .as_ref()
+                .ok_or_else(|| invalid("core has no model contract"))?;
+            let declared = protobuf::parse_core_overlay_declarations(contract)?;
+            super::super::overlay::load_overlays(&declared, overlays)?;
+        }
+        Ok(())
+    }
+
     /// Check the selected GPUs in rank order. Legacy cores expose fixed placement
     /// requirements but lack payload deployment profiles for pre-context sizing.
     pub fn estimate(

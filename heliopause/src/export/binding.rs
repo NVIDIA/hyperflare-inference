@@ -1568,6 +1568,7 @@ pub(crate) fn serving_metadata(
     let zero_kv = diffusion_only || encode_only;
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
+        helios_core::runtime_core::validate_core_overlay_declarations(model_contract)?;
         if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
             if !has_diffusion {
                 return Err(super::invalid(
@@ -2488,6 +2489,95 @@ mod asset_tests {
                 {"name": "gain", "default_value": 0.0},
                 {"name": "gain", "default_value": 0.5}
             ]),
+        ] {
+            let mut bad = super::super::wire::ModelIndex::default();
+            assert!(super::serving_metadata(&mut bad, &base_server(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn serving_metadata_round_trips_and_validates_core_overlays() {
+        let base_server = |overlays: serde_json::Value| {
+            serde_json::json!({
+                "model_id": "test/model",
+                "identity": "test/model",
+                "max_sequence_tokens": 128,
+                "prefill_chunk_size": 64,
+                "pages": 4,
+                "state_rows": 4,
+                "page_tokens": 64,
+                "assets": {"tokenizer": {"path": "/tmp/tok.json", "sha256": "00"}},
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "frontend": {"prompt_encoder": 1, "eos_token_ids": [2]},
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 100,
+                    "input_vocabulary": 100,
+                    "overlays": overlays,
+                    "graphs": [{
+                        "graph": "decode",
+                        "kind": 5,
+                        "inputs": [],
+                        "state_rows_per_request": 1
+                    }]
+                }
+            })
+        };
+        let mut index = super::super::wire::ModelIndex::default();
+        super::serving_metadata(
+            &mut index,
+            &base_server(serde_json::json!([{
+                "name": "adapter",
+                "buffer": "overlay.adapter",
+                "offset": 0,
+                "nbytes": 64,
+                "required_metadata": [{"key": "format", "value": "v1"}],
+                "tensors": [{
+                    "key": "layers.0.weight",
+                    "offset": 16,
+                    "nbytes": 32,
+                    "dtype": "F32",
+                    "shape": [2, 4],
+                    "optional": true,
+                    "finite_only": true,
+                    "pad_leading_dim": true
+                }],
+                "metadata_scalars": [{
+                    "key": "mode",
+                    "offset": 0,
+                    "choices": [{"value": "off", "scalar": 0.0}, {"value": "on", "scalar": 1.0}],
+                    "default_value": 0.0
+                }]
+            }])),
+        )
+        .unwrap();
+        let contract = index.contract.unwrap().model_contract.unwrap();
+        assert_eq!(contract.overlays.len(), 1);
+        assert_eq!(contract.overlays[0].name, "adapter");
+        assert_eq!(contract.overlays[0].buffer, "overlay.adapter");
+        assert_eq!(contract.overlays[0].tensors.len(), 1);
+        assert_eq!(contract.overlays[0].metadata_scalars.len(), 1);
+
+        // Invalid overlay declarations fail closed during serving_metadata binding.
+        for invalid in [
+            serde_json::json!([{"name": "", "buffer": "overlay.a", "offset": 0, "nbytes": 64}]),
+            serde_json::json!([{
+                "name": "adapter",
+                "buffer": "overlay.a",
+                "offset": 0,
+                "nbytes": 16,
+                "tensors": [{
+                    "key": "t",
+                    "offset": 0,
+                    "nbytes": 32,
+                    "dtype": "F32",
+                    "shape": [8]
+                }]
+            }]),
         ] {
             let mut bad = super::super::wire::ModelIndex::default();
             assert!(super::serving_metadata(&mut bad, &base_server(invalid)).is_err());

@@ -29,7 +29,8 @@ readiness, and graph replay begins only after every rank is ready. Each peer's `
 digest)` entry (40 bytes per binding, preceded by an 8-byte count word) so rank zero can
 verify cross-rank output agreement without shipping raw payloads over the control socket; the
 records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
-rank-control protocol version (`16`); packet-framing changes do not require core re-export.
+rank-control protocol version (`17`), which includes canonical active runtime overlay
+`(name, sha256)` digests in `HELLO`; packet-framing changes do not require core re-export.
 
 A peer that sends `READY` waits up to 120 seconds for `COMMIT`. If an earlier frame
 is still executing on that peer, the wait starts when the earlier frame completes.

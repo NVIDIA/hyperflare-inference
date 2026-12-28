@@ -79,6 +79,72 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
     parse_core_parameter_declarations(contract).map(|_| ())
 }
 
+pub(super) fn parse_core_overlay_declarations(
+    contract: &wire::ModelContract,
+) -> Result<Vec<crate::model::contract::CoreOverlay>> {
+    let mut parsed = Vec::with_capacity(contract.overlays.len());
+    for overlay in &contract.overlays {
+        let mut required_metadata = Vec::with_capacity(overlay.required_metadata.len());
+        for req in &overlay.required_metadata {
+            required_metadata.push(crate::model::contract::OverlayMetadataRequirement {
+                key: req.key.clone(),
+                value: req.value.clone(),
+            });
+        }
+        let mut tensors = Vec::with_capacity(overlay.tensors.len());
+        for tensor in &overlay.tensors {
+            let mut shape = Vec::with_capacity(tensor.shape.len());
+            for &dim in &tensor.shape {
+                shape.push(size(dim)?);
+            }
+            tensors.push(crate::model::contract::OverlayTensor {
+                key: tensor.key.clone(),
+                offset: size(tensor.offset)?,
+                nbytes: size(tensor.nbytes)?,
+                dtype: tensor.dtype.clone(),
+                shape,
+                optional: tensor.optional,
+                finite_only: tensor.finite_only,
+                default_f32: tensor.default_f32,
+                pad_leading_dim: tensor.pad_leading_dim,
+                fallback_key: tensor.fallback_key.clone(),
+            });
+        }
+        let mut metadata_scalars = Vec::with_capacity(overlay.metadata_scalars.len());
+        for scalar in &overlay.metadata_scalars {
+            let mut choices = Vec::with_capacity(scalar.choices.len());
+            for choice in &scalar.choices {
+                choices.push(crate::model::contract::OverlayScalarChoice {
+                    value: choice.value.clone(),
+                    scalar: choice.scalar,
+                });
+            }
+            metadata_scalars.push(crate::model::contract::OverlayMetadataScalar {
+                key: scalar.key.clone(),
+                offset: size(scalar.offset)?,
+                choices,
+                default_value: scalar.default_value,
+            });
+        }
+        parsed.push(crate::model::contract::CoreOverlay {
+            name: overlay.name.clone(),
+            buffer: overlay.buffer.clone(),
+            offset: size(overlay.offset)?,
+            nbytes: size(overlay.nbytes)?,
+            required_metadata,
+            tensors,
+            metadata_scalars,
+        });
+    }
+    crate::model::contract::validate_core_overlay_declarations(&parsed)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(parsed)
+}
+
+pub(super) fn validate_core_overlay_declarations(contract: &wire::ModelContract) -> Result<()> {
+    parse_core_overlay_declarations(contract).map(|_| ())
+}
+
 pub(super) fn serving_contract(
     value: wire::ServingContract,
     _prepared_concurrency: u64,
@@ -90,6 +156,7 @@ pub(super) fn serving_contract(
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
     validate_core_parameter_declarations(contract)?;
+    validate_core_overlay_declarations(contract)?;
     if let Some(bounds) = contract.iteration_bounds.as_ref() {
         let parsed = crate::model::contract::IterationBounds {
             default_steps: bounds.default_steps,

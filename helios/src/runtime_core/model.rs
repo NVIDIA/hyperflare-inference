@@ -31,6 +31,7 @@ pub struct NativeModel {
     gpu_codecs: crate::offload::GpuCodecSleepHandle,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    overlays: Vec<super::overlay::MaterializedOverlay>,
     #[cfg(feature = "server")]
     preloaded_frontend: Option<crate::server::PreloadedFrontend>,
 }
@@ -68,6 +69,7 @@ struct LoadCatalog {
     peer_memory: Vec<protobuf::wire::PeerMemory>,
     engram: Option<protobuf::wire::Engram>,
     options: LoadOptions,
+    overlays: Vec<super::overlay::MaterializedOverlay>,
     prepared_active: usize,
     #[cfg(target_os = "linux")]
     embedding_table_sharing: Option<crate::engram::SharedResident>,
@@ -771,6 +773,16 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
+        let declared_overlays = serving
+            .model_contract
+            .as_ref()
+            .map(protobuf::parse_core_overlay_declarations)
+            .transpose()?
+            .unwrap_or_default();
+        let overlays = super::overlay::validate_materialized_overlays(
+            &declared_overlays,
+            &options.core_overlays,
+        )?;
         let zero_kv = match serving.model_contract.as_ref() {
             Some(model) => matches!(
                 crate::core::schema::validate_contract_mode(model)?,
@@ -787,6 +799,10 @@ impl LoadCatalog {
                 .ok_or_else(|| invalid("model core has no serving contract"))?
                 .max_active,
         )?;
+        if !overlays.is_empty() {
+            server_config["core_overlay_digests"] =
+                serde_json::json!(super::overlay::overlay_digest_map(&overlays));
+        }
         if let Some(defaults) = descriptor.sampling_defaults.take() {
             server_config["sampling_defaults"] = protobuf::sampling_defaults(defaults)?;
         } else if !zero_kv {
@@ -827,6 +843,7 @@ impl LoadCatalog {
             peer_memory: descriptor.peer_memory,
             engram: descriptor.engram,
             options,
+            overlays,
             prepared_active,
             #[cfg(target_os = "linux")]
             embedding_table_sharing,
@@ -1463,6 +1480,19 @@ impl NativeModel {
             has_scale_planes,
             mut staging_bytes,
         } = catalog.stage(devices, phase)?;
+        let cache_protected_buffers: Vec<String> = prepared
+            .cache
+            .regions
+            .iter()
+            .map(|region| region.storage.buffer.clone())
+            .chain(
+                prepared
+                    .cache
+                    .page_tables
+                    .iter()
+                    .map(|view| view.buffer.clone()),
+            )
+            .collect();
         let LoadCatalog {
             core_envelope_digest,
             cores,
@@ -1471,6 +1501,7 @@ impl NativeModel {
             cluster,
             roce,
             options,
+            overlays,
             prepared_active,
             #[cfg(target_os = "linux")]
             embedding_table_sharing,
@@ -1546,6 +1577,7 @@ impl NativeModel {
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             cluster: cluster.clone(),
             roce: roce.clone(),
+            overlays: overlays.clone(),
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
@@ -2978,11 +3010,15 @@ impl NativeModel {
                 attach_engram_groups(&mut model, loaded_groups, phase)?;
             }
             progress.check_cancelled()?;
+            let resolved_overlays =
+                model.apply_core_overlays(&cores, files, &cache_protected_buffers, progress)?;
+            progress.check_cancelled()?;
             model.initialize_vmm_sleep(
                 files.path(),
                 &cores,
                 device_plans,
                 &prepared.capacity_publication,
+                &resolved_overlays,
             )?;
             #[cfg(feature = "server")]
             {
@@ -3485,11 +3521,18 @@ impl NativeModel {
                     .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))
             })
             .transpose()?;
+        let mut core_overlay_digests: Vec<(String, [u8; 32])> = self
+            .overlays
+            .iter()
+            .map(|overlay| (overlay.name().to_owned(), overlay.sha256()))
+            .collect();
+        core_overlay_digests.sort_by(|a, b| a.0.cmp(&b.0));
         self.ranks
             .iter()
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
+                manifest.core_overlay_digests = core_overlay_digests.clone();
                 if let Some(contract) = &contract {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);
@@ -3550,6 +3593,62 @@ impl NativeModel {
         self.gpu_codecs.clone()
     }
 
+    fn apply_core_overlays(
+        &mut self,
+        cores: &[Core],
+        files: &FilesRef,
+        cache_protected_buffers: &[String],
+        progress: &StartupProgress,
+    ) -> Result<Vec<Vec<super::ResolvedOverlayTarget>>> {
+        if self.overlays.is_empty() {
+            return Ok(vec![Vec::new(); cores.len()]);
+        }
+        let per_rank_bytes: u64 = self
+            .overlays
+            .iter()
+            .map(|overlay| overlay.bytes().len() as u64)
+            .sum();
+        let aggregate_bytes = per_rank_bytes.saturating_mul(cores.len() as u64);
+        let phase = progress.phase("Apply core overlays", Some(aggregate_bytes));
+        let overlays = self.overlays.clone();
+        let resolved_per_rank = std::sync::Mutex::new(vec![Vec::new(); cores.len()]);
+        self.parallel(cores, files, |rank, core, _| {
+            let device_pool_allocations = collect_device_pool_allocations(
+                core,
+                rank.execution.as_ref().or(core.execution.as_ref()),
+            );
+            let targets = rank.resolve_overlay_targets(
+                core,
+                &device_pool_allocations,
+                cache_protected_buffers,
+                &overlays,
+            )?;
+            for (target, overlay) in targets.iter().zip(overlays.iter()) {
+                rank.upload_overlay_span(target.address, overlay.bytes())?;
+                phase.advance_bytes(overlay.bytes().len() as u64);
+            }
+            resolved_per_rank.lock().unwrap()[rank.rank] = targets;
+            Ok(())
+        })?;
+        let summary = self
+            .overlays
+            .iter()
+            .map(|overlay| format!("{}={}", overlay.name(), &overlay.sha256_hex()[..12]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mib = (1u64 << 20) as f64;
+        if cores.len() == 1 {
+            phase.finish(format!("{summary} ({:.2} MiB)", per_rank_bytes as f64 / mib));
+        } else {
+            phase.finish(format!(
+                "{summary} ({:.2} MiB total · {:.2} MiB per rank)",
+                aggregate_bytes as f64 / mib,
+                per_rank_bytes as f64 / mib,
+            ));
+        }
+        Ok(resolved_per_rank.into_inner().unwrap())
+    }
+
     /// Build per-rank VMM sleep state and retain direct-I/O level-2 reload metadata.
     fn initialize_vmm_sleep(
         &mut self,
@@ -3557,6 +3656,7 @@ impl NativeModel {
         cores: &[Core],
         device_plans: Vec<super::payload::DeviceLoadPlan>,
         capacity_publication: &super::memory::PendingCapacityPublication,
+        resolved_overlays: &[Vec<super::ResolvedOverlayTarget>],
     ) -> Result<()> {
         for (idx, ((rank, core), mut device_plan)) in self
             .ranks
@@ -3647,6 +3747,22 @@ impl NativeModel {
                 }
             }
 
+            // Do not insert overlay target allocations into `payload_backed`: non-payload
+            // allocations stay zeroed on Level-1/Level-2 wake without whole-allocation host RAM
+            // backups, and `overlay_uploads` replays each materialized span on both Level-1 and
+            // Level-2 wake from the shared `Arc<[u8]>`.
+            let overlay_uploads: Vec<super::sleep::OverlayUploadSpan> = resolved_overlays
+                .get(idx)
+                .into_iter()
+                .flatten()
+                .zip(self.overlays.iter())
+                .filter(|(target, _)| matches!(target.memory, Memory::Device))
+                .map(|(target, overlay)| super::sleep::OverlayUploadSpan {
+                    destination_address: target.address,
+                    bytes: overlay.bytes_arc(),
+                })
+                .collect();
+
             let cold_wake_graphs = std::mem::take(&mut rank.cold_wake_tuning_graphs);
             let cold_wake = if cold_wake_graphs.is_empty() {
                 None
@@ -3663,6 +3779,7 @@ impl NativeModel {
                 source_path: source_path.to_path_buf(),
                 device_plan,
                 relocations,
+                overlay_uploads,
                 capacity_target,
                 tuning_output_spans,
                 cold_wake,
@@ -3702,7 +3819,7 @@ impl NativeModel {
 
 /// Collect all reloadable `DEVICE_POOL` allocation names declared either by
 /// `Execution.async_transfers[*].device_pool` or by `Capacity::DevicePool` runtime sizing.
-fn collect_device_pool_allocations(
+pub(super) fn collect_device_pool_allocations(
     core: &Core,
     execution: Option<&super::protobuf::wire::Execution>,
 ) -> HashSet<String> {
@@ -3953,6 +4070,40 @@ pub(super) fn offload_identity(config: &serde_json::Value) -> Result<[u8; 32]> {
     hash.update(b"flare-prefix-state-v1\0");
     hash.update(digest);
     hash.update([state]);
+    if let Some(value) = config.get("core_overlay_digests") {
+        let overlays = value
+            .as_object()
+            .ok_or_else(|| invalid("core_overlay_digests must be an object"))?;
+        if !overlays.is_empty() {
+            let mut entries: Vec<(&str, &str)> = Vec::with_capacity(overlays.len());
+            for (name, val) in overlays {
+                if name.is_empty() {
+                    return Err(invalid("core_overlay_digests keys must be nonempty"));
+                }
+                let hex = val
+                    .as_str()
+                    .ok_or_else(|| invalid("core_overlay_digests values must be hex strings"))?;
+                if hex.len() != 64
+                    || !hex
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err(invalid(
+                        "core_overlay_digests values must be 64 lowercase hexadecimal characters",
+                    ));
+                }
+                entries.push((name.as_str(), hex));
+            }
+            entries.sort_unstable_by_key(|&(name, _)| name);
+            hash.update(b"\x01flare-core-overlays-v1\0");
+            for (name, hex) in entries {
+                hash.update((name.len() as u64).to_le_bytes());
+                hash.update(name.as_bytes());
+                hash.update((hex.len() as u64).to_le_bytes());
+                hash.update(hex.as_bytes());
+            }
+        }
+    }
     Ok(hash.finalize().into())
 }
 
@@ -4238,6 +4389,7 @@ mod tests {
             copy_gate: None,
             cluster: None,
             roce: Vec::new(),
+            overlays: Vec::new(),
             gpu_codec_cubins: Vec::new(),
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             #[cfg(feature = "server")]
@@ -6279,6 +6431,7 @@ mod identity_tests {
             iteration_bounds: None,
             core_parameters: Vec::new(),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
         let make_core = || Core {
             resources: std::collections::HashMap::new(),
@@ -6403,5 +6556,77 @@ mod identity_tests {
                 ..Default::default()
             });
         assert!(validate_staged_state_geometry(&encode_contract, &server_config, &[with_state_pool]).is_err());
+    }
+
+    #[test]
+    fn offload_identity_namespaces_core_overlays_without_changing_empty_default() {
+        let base = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "speculative_widths": [],
+        });
+        let empty_overlays = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "speculative_widths": [],
+            "core_overlay_digests": {},
+        });
+        let baseline = offload_identity(&base).unwrap();
+        assert_eq!(baseline, offload_identity(&empty_overlays).unwrap());
+
+        let with_a = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "speculative_widths": [],
+            "core_overlay_digests": {
+                "alpha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "beta": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            },
+        });
+        let with_a_reordered = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "speculative_widths": [],
+            "core_overlay_digests": {
+                "beta": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "alpha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            },
+        });
+        let with_b = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "speculative_widths": [],
+            "core_overlay_digests": {
+                "alpha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "beta": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            },
+        });
+        let id_a = offload_identity(&with_a).unwrap();
+        assert_ne!(id_a, baseline);
+        assert_eq!(id_a, offload_identity(&with_a_reordered).unwrap());
+        assert_ne!(id_a, offload_identity(&with_b).unwrap());
+
+        let non_string = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "speculative_widths": [],
+            "core_overlay_digests": { "alpha": 42 },
+        });
+        assert!(offload_identity(&non_string).is_err());
+
+        for malformed in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!(42),
+            serde_json::json!("not-an-object"),
+            serde_json::json!({ "": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+            serde_json::json!({ "alpha": "short" }),
+            serde_json::json!({ "alpha": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+            serde_json::json!({ "alpha": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }),
+        ] {
+            let bad = serde_json::json!({
+                "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "speculative_widths": [],
+                "core_overlay_digests": malformed,
+            });
+            assert!(
+                offload_identity(&bad).is_err(),
+                "expected offload_identity rejection for core_overlay_digests={bad}"
+            );
+        }
     }
 }

@@ -88,6 +88,10 @@ struct Plan {
     stage_only: bool,
     #[serde(default)]
     prestaged: bool,
+    /// Active runtime overlay digests (`name -> 64-char lowercase hex SHA-256`) materialized on
+    /// rank zero before distribution; peers must match this exact overlay set and digests.
+    #[serde(default)]
+    core_overlay_digests: std::collections::BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -283,6 +287,7 @@ pub struct Received {
     pub authorized: AuthorizedCore,
     pub membership: Membership,
     pub lease: Option<Entry>,
+    pub materialized_overlays: Vec<runtime_core::overlay::MaterializedOverlay>,
 }
 
 fn probe_local_rank_capability() -> runtime_core::RankCapability {
@@ -403,8 +408,10 @@ fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Res
 
 /// Join serving ranks using a complete source or independently staged local cores,
 /// optionally requiring mutual `FLAREAU1` authentication under `token`.
-/// Returns the negotiated core, cluster membership, and effective RoCE shape (explicit or inferred
-/// from rendezvous RDMA endpoints).
+/// Returns the negotiated core, cluster membership, effective RoCE shape (explicit or inferred
+/// from rendezvous RDMA endpoints), and rank zero's finalized materialized runtime overlays
+/// (re-materialized against the negotiated deployment if cluster negotiation switched it).
+#[allow(clippy::too_many_arguments)]
 pub fn root(
     core: AuthorizedCore,
     publisher: &Publisher,
@@ -413,7 +420,16 @@ pub fn root(
     progress: &StartupProgress,
     local_capability: runtime_core::RankCapability,
     token: Option<&[u8; 32]>,
-) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
+    initial_overlays: Vec<runtime_core::overlay::MaterializedOverlay>,
+) -> Result<
+    (
+        AuthorizedCore,
+        Membership,
+        crate::cluster::Shape,
+        Vec<runtime_core::overlay::MaterializedOverlay>,
+    ),
+    Failure,
+> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -435,6 +451,7 @@ pub fn root(
         endpoint(&args.serving.roce)?,
         local_capability,
         token,
+        initial_overlays,
     )
 }
 
@@ -450,7 +467,7 @@ fn root_on(
     network: (TcpListener, Endpoint),
     local_capability: runtime_core::RankCapability,
 ) -> Result<(AuthorizedCore, Membership), Failure> {
-    let (core, membership, _) = root_on_with_shape(
+    let (core, membership, _, _) = root_on_with_shape(
         core,
         publisher,
         primary,
@@ -460,6 +477,7 @@ fn root_on(
         network,
         local_capability,
         None,
+        Vec::new(),
     )?;
     Ok((core, membership))
 }
@@ -565,7 +583,16 @@ fn root_on_with_shape(
     network: (TcpListener, Endpoint),
     local_capability: runtime_core::RankCapability,
     token: Option<&[u8; 32]>,
-) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
+    initial_overlays: Vec<runtime_core::overlay::MaterializedOverlay>,
+) -> Result<
+    (
+        AuthorizedCore,
+        Membership,
+        crate::cluster::Shape,
+        Vec<runtime_core::overlay::MaterializedOverlay>,
+    ),
+    Failure,
+> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -811,6 +838,7 @@ fn root_on_with_shape(
             }
         }
     }
+    let initial_deployment_id = core.deployment_id().map(str::to_owned);
     let (core, negotiated) = negotiate_cluster_deployment(
         core,
         publisher,
@@ -825,6 +853,22 @@ fn root_on_with_shape(
     if negotiated_world != world {
         return Err("negotiated deployment cluster size differs from connected ranks".into());
     }
+    let deployment_changed = core.deployment_id() != initial_deployment_id.as_deref();
+    let requested_overlays = args.core_overlays();
+    let finalized_overlays = if deployment_changed
+        || (initial_overlays.is_empty() && !requested_overlays.is_empty())
+    {
+        if requested_overlays.is_empty() {
+            Vec::new()
+        } else {
+            let declared = core.core_overlays().map_err(|e| e.to_string())?;
+            runtime_core::overlay::load_overlays(&declared, &requested_overlays)
+                .map_err(|e| e.to_string())?
+        }
+    } else {
+        initial_overlays
+    };
+    let core_overlay_digests = runtime_core::overlay::overlay_digest_map(&finalized_overlays);
     let mut wait_summary = format!("{} peer ranks", world - 1);
     if let Some(selected) = negotiated {
         wait_summary.push_str(&format!(" · {}", selected.summary));
@@ -912,6 +956,7 @@ fn root_on_with_shape(
                 streams,
                 stage_only: args.stage_only,
                 prestaged: args.prestaged,
+                core_overlay_digests: core_overlay_digests.clone(),
             },
         )?;
     }
@@ -978,6 +1023,7 @@ fn root_on_with_shape(
                 .collect::<Result<_, _>>()?,
         ),
         resolved_shape,
+        finalized_overlays,
     ))
 }
 fn expect(socket: &mut ControlSocket, expected: &str) -> Result<(), Failure> {
@@ -1242,6 +1288,7 @@ fn peer_on(
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;
     select_plan_deployment(args, &plan.deployment_id)?;
+    validate_peer_overlay_names(&args.core_overlays(), &plan.core_overlay_digests)?;
     let relay = if plan.prestaged {
         None
     } else {
@@ -1276,6 +1323,11 @@ fn peer_on(
         {
             return Err("local core signed envelope differs from --expected-envelope".into());
         }
+        let materialized_overlays = validate_and_materialize_peer_overlays(
+            &authorized,
+            &args.core_overlays(),
+            &plan.core_overlay_digests,
+        )?;
         if let Some(pending) = pending {
             pending.persist().map_err(|e| e.to_string())?;
         }
@@ -1288,6 +1340,7 @@ fn peer_on(
             authorized,
             membership: Membership::Peer(control.into_rank_stream()?),
             lease,
+            materialized_overlays,
         });
     }
     let Some(relay) = relay else {
@@ -1317,6 +1370,11 @@ fn peer_on(
             return Err("received core differs from the requested filename".into());
         }
     }
+    let materialized_overlays = validate_and_materialize_peer_overlays(
+        &authorized,
+        &args.core_overlays(),
+        &plan.core_overlay_digests,
+    )?;
     write(&mut control, &"verified")?;
     expect(&mut control, "serve")?;
     relay.finish()?;
@@ -1324,7 +1382,45 @@ fn peer_on(
         authorized,
         membership: Membership::Peer(control.into_rank_stream()?),
         lease: Some(entry),
+        materialized_overlays,
     })
+}
+
+fn validate_peer_overlay_names(
+    local: &std::collections::BTreeMap<String, PathBuf>,
+    expected: &std::collections::BTreeMap<String, String>,
+) -> Result<(), Failure> {
+    let local_names: std::collections::BTreeSet<&str> = local.keys().map(String::as_str).collect();
+    let expected_names: std::collections::BTreeSet<&str> =
+        expected.keys().map(String::as_str).collect();
+    if local_names != expected_names {
+        return Err(format!(
+            "peer --core-overlay set ({local_names:?}) differs from rank zero's plan ({expected_names:?})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_and_materialize_peer_overlays(
+    authorized: &AuthorizedCore,
+    local: &std::collections::BTreeMap<String, PathBuf>,
+    expected: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<runtime_core::overlay::MaterializedOverlay>, Failure> {
+    validate_peer_overlay_names(local, expected)?;
+    if local.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declared = authorized.core_overlays().map_err(|e| e.to_string())?;
+    let materialized =
+        runtime_core::overlay::load_overlays(&declared, local).map_err(|e| e.to_string())?;
+    let actual = runtime_core::overlay::overlay_digest_map(&materialized);
+    if actual != *expected {
+        return Err(
+            "peer materialized --core-overlay SHA-256 digests differ from rank zero's plan".into(),
+        );
+    }
+    Ok(materialized)
 }
 
 /// Compare a locally supplied authorized core with rank zero's plan.
@@ -2853,6 +2949,7 @@ pub(crate) fn test_write_peer_bootstrap_marker(
         streams: 1,
         stage_only: false,
         prestaged: false,
+        core_overlay_digests: Default::default(),
     };
     write_verified_marker(entry_dir, &plan, rank, deployment_id)
 }
@@ -3048,6 +3145,7 @@ mod tests {
             streams: 1,
             stage_only: true,
             prestaged: false,
+            core_overlay_digests: Default::default(),
         };
         let model_root = tempfile::tempdir().unwrap();
         let entry = receive_rank(
@@ -3220,6 +3318,7 @@ mod tests {
                             streams: 8,
                             stage_only: true,
                             prestaged: false,
+                            core_overlay_digests: Default::default(),
                         };
                         let root = Root::open(temporary.path().join("cache")).unwrap();
                         let staging = root
@@ -3344,6 +3443,7 @@ mod tests {
             streams: 1,
             stage_only: false,
             prestaged: false,
+            core_overlay_digests: Default::default(),
         };
         assert!(verified_marker_matches(root, &plan, 1, Some("sm120-tp2-a")));
 
@@ -3678,6 +3778,7 @@ mod tests {
                 &progress,
                 runtime_core::RankCapability::default(),
                 None,
+                Vec::new(),
             )
             .err()
             .expect("6-rank manual rendezvous hairpin must fail before waiting")
@@ -3929,6 +4030,7 @@ mod tests {
             streams: 1,
             stage_only: false,
             prestaged: false,
+            core_overlay_digests: Default::default(),
         };
         let plan_r1 = make_plan(1, "weights/rank-1.safetensors");
         let plan_r2 = make_plan(2, "weights/rank-2.safetensors");
@@ -4071,6 +4173,7 @@ mod tests {
             streams: 1,
             stage_only: false,
             prestaged: false,
+            core_overlay_digests: Default::default(),
         };
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
@@ -5176,8 +5279,9 @@ mod tests {
                 (net_listener, net_endpoint),
                 runtime_core::RankCapability::default(),
                 Some(&token),
+                Vec::new(),
             )
-            .map(|(_, membership, _)| membership)
+            .map(|(_, membership, _, _)| membership)
         });
 
         let wait_ready = || {
@@ -5374,6 +5478,7 @@ mod tests {
                         (net_listener, net_endpoint),
                         runtime_core::RankCapability::default(),
                         use_token.then_some(&token),
+                        Vec::new(),
                     )
                     .map(|_| ())
                 });
@@ -5453,6 +5558,7 @@ mod tests {
                     (net_listener, net_endpoint),
                     runtime_core::RankCapability::default(),
                     use_token.then_some(&token),
+                    Vec::new(),
                 )
                 .map(|_| ())
             });
@@ -5691,6 +5797,495 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn peer_rejects_plan_with_mismatched_core_overlay_set_before_relay() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (_, _, mut plan) = cache_tests::fixture_tps(temp.path(), "ov-pin", &[2]);
+        plan.rank = 1;
+        plan.core_overlay_digests.insert(
+            "slot_a".into(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net_endpoint = Endpoint {
+            record: b"a 127.0.0.1/8 -\n".to_vec(),
+            port: net_listener.local_addr().unwrap().port(),
+        };
+        let mut args = match crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            "--rank",
+            "1",
+            "--rendezvous",
+            &address,
+        ])
+        .unwrap()
+        .command
+        {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ctrl = ControlSocket(flare_helios::execution::RankStream::Tcp(tcp));
+            let _join: Join = read(&mut ctrl).unwrap();
+            write(&mut ctrl, &plan).unwrap();
+            // Peer must abort before sending "ready" or opening any relay.
+            assert!(read::<String>(&mut ctrl).is_err());
+        });
+        let mut progress = StartupProgress::silent();
+        let err = peer_on(
+            &mut args,
+            &mut progress,
+            (net_listener, net_endpoint),
+            runtime_core::RankCapability::default(),
+        )
+        .err()
+        .expect("mismatched overlay set must fail before relay")
+        .to_string();
+        assert!(err.contains("--core-overlay"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn peer_validate_and_materialize_overlays_enforces_digest_agreement_before_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, _, publisher, _) =
+            crate::hub::tests::publish_fixture(temp.path(), "ov-test", "sm120", "org/ov", |req| {
+                let mc = req.deployments[0]
+                    .body
+                    .contract
+                    .as_mut()
+                    .unwrap()
+                    .model_contract
+                    .as_mut()
+                    .unwrap();
+                mc.overlays.push(flare_helios::runtime_core::wire::CoreOverlay {
+                    name: "slot_a".into(),
+                    buffer: "overlay.slot_a".into(),
+                    offset: 0,
+                    nbytes: 4,
+                    required_metadata: Vec::new(),
+                    tensors: vec![flare_helios::runtime_core::wire::OverlayTensor {
+                        key: "w".into(),
+                        offset: 0,
+                        nbytes: 4,
+                        dtype: "F32".into(),
+                        shape: vec![1],
+                        optional: false,
+                        finite_only: true,
+                        default_f32: None,
+                        pad_leading_dim: false,
+                        fallback_key: None,
+                    }],
+                    metadata_scalars: Vec::new(),
+                });
+            });
+        let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+            &core_dir,
+            std::slice::from_ref(&publisher),
+            1,
+            Some(0),
+        )
+        .unwrap()
+        .authorize(&publisher.namespace, true)
+        .unwrap();
+
+        let write_st = |name: &str, val: f32| -> PathBuf {
+            let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+            let path = temp.path().join(name);
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(header).unwrap();
+            file.write_all(&val.to_le_bytes()).unwrap();
+            path
+        };
+        let path_a = write_st("a.safetensors", 1.0);
+        let path_b = write_st("b.safetensors", 2.0);
+        let declared = authorized.core_overlays().unwrap();
+        let mut rank0_req = std::collections::BTreeMap::new();
+        rank0_req.insert("slot_a".to_owned(), path_a.clone());
+        let rank0_mat = runtime_core::overlay::load_overlays(&declared, &rank0_req).unwrap();
+        let rank0_digests = runtime_core::overlay::overlay_digest_map(&rank0_mat);
+
+        // Matching overlay file passes and returns the materialized overlay for LoadOptions.
+        let peer_ok =
+            validate_and_materialize_peer_overlays(&authorized, &rank0_req, &rank0_digests)
+                .unwrap();
+        assert_eq!(peer_ok.len(), 1);
+        assert_eq!(peer_ok[0].sha256(), rank0_mat[0].sha256());
+
+        // Same overlay name with different safetensors bytes fails closed on SHA-256 mismatch.
+        let mut peer_mismatch = std::collections::BTreeMap::new();
+        peer_mismatch.insert("slot_a".to_owned(), path_b);
+        let err =
+            validate_and_materialize_peer_overlays(&authorized, &peer_mismatch, &rank0_digests)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("SHA-256 digests differ"), "{err}");
+
+        // Missing file on peer fails closed before GPU load.
+        let mut peer_missing = std::collections::BTreeMap::new();
+        peer_missing.insert("slot_a".to_owned(), temp.path().join("absent.safetensors"));
+        assert!(
+            validate_and_materialize_peer_overlays(&authorized, &peer_missing, &rank0_digests)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_deployment_cluster_negotiation_updates_plan_digests_and_returned_overlays() {
+        use clap::Parser;
+        use flare_helios::core::{PayloadId, container, export as publish, schema::wire};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core_dir = temp.path().join("core");
+        fs::create_dir_all(&core_dir).unwrap();
+        let weights = b"multi deployment overlay weights".repeat(4);
+        let weight_id = PayloadId::of(&weights);
+        let raw_weights = temp.path().join("weights.bin");
+        fs::write(&raw_weights, &weights).unwrap();
+        let graph = temp.path().join("graph.bin");
+        fs::write(&graph, b"graph-bytes").unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "MultiDep".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+
+        let make_deployment = |dep_id: &str,
+                               fixed_device_bytes: u64,
+                               overlay_offset: u64,
+                               overlay_nbytes: u64,
+                               extra_default: f32| {
+            let mut tensors = vec![flare_helios::runtime_core::wire::OverlayTensor {
+                key: "w".into(),
+                offset: 0,
+                nbytes: 4,
+                dtype: "F32".into(),
+                shape: vec![1],
+                optional: false,
+                finite_only: true,
+                default_f32: None,
+                pad_leading_dim: false,
+                fallback_key: None,
+            }];
+            tensors.push(flare_helios::runtime_core::wire::OverlayTensor {
+                key: "bias".into(),
+                offset: 4,
+                nbytes: 4,
+                dtype: "F32".into(),
+                shape: vec![1],
+                optional: true,
+                finite_only: true,
+                default_f32: Some(extra_default),
+                pad_leading_dim: false,
+                fallback_key: None,
+            });
+            let contract = flare_helios::runtime_core::wire::ServingContract {
+                model_id: "multi-dep-ov".into(),
+                identity: format!("multi-dep-ov-{dep_id}"),
+                max_sequence_tokens: 8,
+                prefill_chunk_size: 1,
+                pages: 1,
+                state_rows: 1,
+                page_tokens: 1,
+                model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                    vocabulary: 8,
+                    graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                        graph: "decode".into(),
+                        ..Default::default()
+                    }],
+                    overlays: vec![flare_helios::runtime_core::wire::CoreOverlay {
+                        name: "slot_a".into(),
+                        buffer: "overlay.slot_a".into(),
+                        offset: overlay_offset,
+                        nbytes: overlay_nbytes,
+                        required_metadata: Vec::new(),
+                        tensors,
+                        metadata_scalars: Vec::new(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let ranks = (0u32..2)
+                .map(|rank| publish::PublishRank {
+                    body: wire::RankBody {
+                        rank,
+                        deployment_id: dep_id.into(),
+                        context: Some(Default::default()),
+                        allocations: vec![wire::Allocation {
+                            name: "device-0".into(),
+                            nbytes: fixed_device_bytes,
+                            alignment: 4096,
+                            ..Default::default()
+                        }],
+                        initializers: vec![wire::Initializer {
+                            allocation: "device-0".into(),
+                            destination_offset: 0,
+                            source: Some(wire::PayloadUse {
+                                slice: Some(wire::PayloadSlice {
+                                    payload_id: weight_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: weights.len() as u64,
+                                }),
+                                role: wire::PayloadRole::Weights as i32,
+                            }),
+                        }],
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![publish::PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: format!("weights/{dep_id}/rank{rank}.safetensors"),
+                        source: container::Slice::new(
+                            std::sync::Arc::new(File::open(&raw_weights).unwrap()),
+                            0,
+                            weights.len() as u64,
+                        )
+                        .unwrap()
+                        .into(),
+                        id: weight_id,
+                        tensor: None,
+                    }],
+                    resources: vec![publish::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph.clone(),
+                        nbytes: 11,
+                    }],
+                })
+                .collect();
+            publish::PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: dep_id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    contract: Some(contract),
+                    cluster: Some(flare_helios::runtime_core::wire::Cluster {
+                        world: 2,
+                        export_id: "multidep-ov".into(),
+                    }),
+                    ..Default::default()
+                },
+                ranks,
+                payloads: vec![],
+            }
+        };
+
+        let request = publish::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/multi-dep-ov".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![
+                // Deployment A requires 16 GiB fixed device memory; overlay bias default = 1.0, offset 0, len 8.
+                make_deployment("sm120-tp2-large", 16u64 << 30, 0, 8, 1.0),
+                // Deployment B requires 64 MiB fixed device memory; overlay bias default = 2.5, offset 4, len 12.
+                make_deployment("sm120-tp2-small", 64u64 << 20, 4, 12, 2.5),
+            ],
+            core_id: [0x55u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        publish::publish(&request, &key, publish::Destination::Directory(&core_dir)).unwrap();
+        let primary = core_dir.join("model.safetensors");
+
+        // Write one safetensors overlay file containing only `w`; `bias` takes each deployment's default_f32
+        // and Deployment B has a different offset/length so materialized bytes & SHA-256 differ.
+        let ov_path = temp.path().join("slot_a.safetensors");
+        {
+            let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+            let mut f = File::create(&ov_path).unwrap();
+            f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(header).unwrap();
+            f.write_all(&5.0f32.to_le_bytes()).unwrap();
+        }
+        let mut cli_overlays = std::collections::BTreeMap::new();
+        cli_overlays.insert("slot_a".to_owned(), ov_path.clone());
+
+        // Rank 0 opens Deployment A initially (has 32 GiB GPU) and materializes overlays against A.
+        let initial_core = runtime_core::VerifiedCore::open_deployment_id(
+            &primary,
+            std::slice::from_ref(&publisher),
+            "sm120-tp2-large",
+            Some(0),
+        )
+        .unwrap()
+        .authorize(&publisher.namespace, true)
+        .unwrap();
+        let initial_declared = initial_core.core_overlays().unwrap();
+        let initial_overlays =
+            runtime_core::overlay::load_overlays(&initial_declared, &cli_overlays).unwrap();
+        let initial_digests = runtime_core::overlay::overlay_digest_map(&initial_overlays);
+
+        // Compute expected overlays for Deployment B so we can assert negotiation switched to B.
+        let expected_b_core = runtime_core::VerifiedCore::open_deployment_id(
+            &primary,
+            std::slice::from_ref(&publisher),
+            "sm120-tp2-small",
+            Some(1),
+        )
+        .unwrap()
+        .authorize(&publisher.namespace, true)
+        .unwrap();
+        let expected_b_declared = expected_b_core.core_overlays().unwrap();
+        let expected_b_overlays =
+            runtime_core::overlay::load_overlays(&expected_b_declared, &cli_overlays).unwrap();
+        let expected_b_digests = runtime_core::overlay::overlay_digest_map(&expected_b_overlays);
+        assert_ne!(
+            initial_digests, expected_b_digests,
+            "fixture deployments must produce distinct materialized overlay digests"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net_endpoint = Endpoint {
+            record: b"a 127.0.0.1/8 -\n".to_vec(),
+            port: net_listener.local_addr().unwrap().port(),
+        };
+        let ov_arg = format!("slot_a={}", ov_path.display());
+        let args = match crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            primary.to_str().unwrap(),
+            "--prestaged",
+            "--rank",
+            "0",
+            "--rendezvous",
+            &address,
+            "--core-overlay",
+            &ov_arg,
+        ])
+        .unwrap()
+        .command
+        {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+
+        let rank0_cap = runtime_core::RankCapability {
+            device: Some(runtime_core::DeviceCapability {
+                architecture: [12, 0],
+                memory_class: runtime_core::DeviceMemoryClass::Discrete,
+                memory: runtime_core::MemorySnapshot {
+                    free: 32u64 << 30,
+                    total: 32u64 << 30,
+                },
+                multi_processor_count: None,
+            }),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 64u64 << 30,
+                total: 64u64 << 30,
+            }),
+        };
+        let rank1_cap = runtime_core::RankCapability {
+            device: Some(runtime_core::DeviceCapability {
+                architecture: [12, 0],
+                memory_class: runtime_core::DeviceMemoryClass::Discrete,
+                memory: runtime_core::MemorySnapshot {
+                    free: 4u64 << 30,
+                    total: 4u64 << 30,
+                },
+                multi_processor_count: None,
+            }),
+            host_ram: Some(runtime_core::MemorySnapshot {
+                free: 64u64 << 30,
+                total: 64u64 << 30,
+            }),
+        };
+
+        let progress = StartupProgress::silent();
+        let primary_root = primary.clone();
+        let publisher_root = publisher.clone();
+        let root_thread = thread::spawn(move || {
+            root_on_with_shape(
+                initial_core,
+                &publisher_root,
+                &primary_root,
+                &args,
+                &progress,
+                listener,
+                (net_listener, net_endpoint),
+                rank0_cap,
+                None,
+                initial_overlays,
+            )
+        });
+
+        let tcp = TcpStream::connect(&address).unwrap();
+        configure(&tcp, Duration::from_secs(5)).unwrap();
+        let mut peer_ctrl = ControlSocket(flare_helios::execution::RankStream::Tcp(tcp));
+        write(
+            &mut peer_ctrl,
+            &Join {
+                version: VERSION,
+                rank: 1,
+                endpoint: Endpoint {
+                    record: b"a 127.0.0.1/8 -\n".to_vec(),
+                    port: 12345,
+                },
+                capability: rank1_cap,
+            },
+        )
+        .unwrap();
+        let received_plan: Plan = read(&mut peer_ctrl).unwrap();
+        write(&mut peer_ctrl, &"ready").unwrap();
+        expect(&mut peer_ctrl, "transfer").unwrap();
+        write(&mut peer_ctrl, &"verified").unwrap();
+        expect(&mut peer_ctrl, "serve").unwrap();
+
+        let (negotiated_core, _membership, _shape, final_overlays) =
+            root_thread.join().unwrap().unwrap();
+        assert_eq!(negotiated_core.deployment_id(), Some("sm120-tp2-small"));
+        assert_eq!(received_plan.deployment_id, "sm120-tp2-small");
+        assert_eq!(
+            received_plan.core_overlay_digests, expected_b_digests,
+            "Plan.core_overlay_digests must reflect post-negotiation deployment B, not stale deployment A"
+        );
+        assert_eq!(final_overlays.len(), 1);
+        assert_eq!(final_overlays[0].offset(), 4);
+        assert_eq!(final_overlays[0].bytes(), expected_b_overlays[0].bytes());
+        assert_eq!(final_overlays[0].sha256(), expected_b_overlays[0].sha256());
+
+        // Peer materializing against negotiated deployment B agrees with the Plan digests.
+        let peer_overlays = validate_and_materialize_peer_overlays(
+            &expected_b_core,
+            &cli_overlays,
+            &received_plan.core_overlay_digests,
+        )
+        .unwrap();
+        assert_eq!(peer_overlays[0].sha256(), final_overlays[0].sha256());
+    }
 }
 
 #[cfg(test)]

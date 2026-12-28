@@ -390,6 +390,150 @@ pub struct PreparedContract {
         serde(default, deserialize_with = "deserialize_null_default")
     )]
     pub audio_input: AudioInputCapabilities,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub overlays: Vec<CoreOverlay>,
+}
+
+/// Named startup buffer overlay populated from an operator-supplied safetensors file.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct CoreOverlay {
+    pub name: String,
+    pub buffer: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub offset: usize,
+    pub nbytes: usize,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub required_metadata: Vec<OverlayMetadataRequirement>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub tensors: Vec<OverlayTensor>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub metadata_scalars: Vec<OverlayMetadataScalar>,
+}
+
+/// Exact safetensors `__metadata__` key-value requirement for a [`CoreOverlay`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct OverlayMetadataRequirement {
+    pub key: String,
+    pub value: String,
+}
+
+/// One safetensors tensor mapping inside a [`CoreOverlay`] byte span.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct OverlayTensor {
+    pub key: String,
+    pub offset: usize,
+    pub nbytes: usize,
+    pub dtype: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub shape: Vec<usize>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub optional: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub finite_only: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_f32: Option<f32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pad_leading_dim: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub fallback_key: Option<String>,
+}
+
+/// Safetensors `__metadata__` key mapped to a 4-byte little-endian FP32 scalar in a [`CoreOverlay`].
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct OverlayMetadataScalar {
+    pub key: String,
+    pub offset: usize,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub choices: Vec<OverlayScalarChoice>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_value: Option<f32>,
+}
+
+/// One allowed string value and resulting FP32 scalar for [`OverlayMetadataScalar`].
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct OverlayScalarChoice {
+    pub value: String,
+    pub scalar: f32,
+}
+
+/// Supported safetensors element dtypes for [`OverlayTensor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayDtype {
+    F32,
+    BF16,
+    F16,
+    I32,
+    I64,
+    U8,
+    F8E4M3,
+}
+
+impl OverlayDtype {
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "F32" => Some(Self::F32),
+            "BF16" => Some(Self::BF16),
+            "F16" => Some(Self::F16),
+            "I32" => Some(Self::I32),
+            "I64" => Some(Self::I64),
+            "U8" => Some(Self::U8),
+            "F8_E4M3" => Some(Self::F8E4M3),
+            _ => None,
+        }
+    }
+
+    pub const fn itemsize(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 => 4,
+            Self::BF16 | Self::F16 => 2,
+            Self::I64 => 8,
+            Self::U8 | Self::F8E4M3 => 1,
+        }
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::BF16 | Self::F16 | Self::F8E4M3)
+    }
 }
 
 #[cfg(any(feature = "frontend", feature = "runtime-core"))]
@@ -1116,6 +1260,242 @@ pub fn validate_resolved_core_parameters(
     Ok(())
 }
 
+fn checked_overlay_span(offset: usize, nbytes: usize) -> Option<usize> {
+    if nbytes == 0 {
+        return None;
+    }
+    offset.checked_add(nbytes)
+}
+
+fn checked_overlay_member_span(offset: usize, nbytes: usize, limit: usize) -> Option<usize> {
+    checked_overlay_span(offset, nbytes).filter(|&end| end <= limit)
+}
+
+fn checked_overlay_tensor_nbytes(shape: &[usize], itemsize: usize) -> Option<usize> {
+    let mut elems = 1usize;
+    for &dim in shape {
+        if dim == 0 {
+            return None;
+        }
+        elems = elems.checked_mul(dim)?;
+    }
+    elems.checked_mul(itemsize)
+}
+
+fn spans_are_pairwise_disjoint(spans: &mut [(usize, usize)]) -> bool {
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    !spans.windows(2).any(|pair| pair[0].1 > pair[1].0)
+}
+
+fn cross_overlay_spans_disjoint(entries: &mut [(&str, usize, usize)]) -> bool {
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    !entries
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
+}
+
+fn fallback_graph_has_cycle(next: &[Option<usize>]) -> bool {
+    for start in 0..next.len() {
+        let mut cur = next[start];
+        let mut steps = 0usize;
+        while let Some(node) = cur {
+            if steps >= next.len() {
+                return true;
+            }
+            steps += 1;
+            cur = next.get(node).copied().flatten();
+        }
+    }
+    false
+}
+
+impl CoreOverlay {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.buffer.is_empty() || self.nbytes == 0 {
+            return Err("core overlay requires nonempty name, buffer, and positive nbytes".into());
+        }
+        if !self
+            .name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(
+                "core overlay name must contain only ASCII letters, digits, '_', '-', or '.'"
+                    .into(),
+            );
+        }
+        if checked_overlay_span(self.offset, self.nbytes).is_none() {
+            return Err("core overlay offset and nbytes overflow".into());
+        }
+        if self.tensors.is_empty() && self.metadata_scalars.is_empty() {
+            return Err("core overlay must declare at least one tensor or metadata scalar".into());
+        }
+        let mut req_keys = std::collections::BTreeSet::new();
+        for req in &self.required_metadata {
+            if req.key.is_empty() || !req_keys.insert(req.key.as_str()) {
+                return Err(
+                    "core overlay required_metadata keys must be nonempty and unique".into(),
+                );
+            }
+        }
+        let mut spans: Vec<(usize, usize)> =
+            Vec::with_capacity(self.tensors.len() + self.metadata_scalars.len());
+        let mut tensor_index = std::collections::BTreeMap::new();
+        for (idx, tensor) in self.tensors.iter().enumerate() {
+            if tensor.key.is_empty() || tensor_index.insert(tensor.key.as_str(), idx).is_some() {
+                return Err("core overlay tensor keys must be nonempty and unique".into());
+            }
+            let Some(dtype) = OverlayDtype::parse(&tensor.dtype) else {
+                return Err(format!(
+                    "core overlay '{}' tensor '{}' has unsupported dtype '{}'",
+                    self.name, tensor.key, tensor.dtype
+                )
+                .into());
+            };
+            if tensor.shape.contains(&0) {
+                return Err("core overlay tensor shape dimensions must be positive".into());
+            }
+            let expected_nbytes = checked_overlay_tensor_nbytes(&tensor.shape, dtype.itemsize())
+                .ok_or("core overlay tensor byte length overflow")?;
+            if tensor.nbytes != expected_nbytes {
+                return Err(format!(
+                    "core overlay '{}' tensor '{}' nbytes {} does not match shape/dtype ({expected_nbytes})",
+                    self.name, tensor.key, tensor.nbytes
+                )
+                .into());
+            }
+            let end = checked_overlay_member_span(tensor.offset, tensor.nbytes, self.nbytes)
+                .ok_or_else(|| {
+                    format!(
+                        "core overlay '{}' tensor '{}' exceeds overlay byte length {}",
+                        self.name, tensor.key, self.nbytes
+                    )
+                })?;
+            if tensor.pad_leading_dim && tensor.shape.is_empty() {
+                return Err("core overlay pad_leading_dim requires a non-scalar tensor".into());
+            }
+            if tensor.finite_only && !dtype.is_float() {
+                return Err("core overlay finite_only requires a floating-point dtype".into());
+            }
+            if let Some(default_val) = tensor.default_f32
+                && (dtype != OverlayDtype::F32 || !default_val.is_finite())
+            {
+                return Err("core overlay default_f32 requires finite F32 tensor".into());
+            }
+            spans.push((tensor.offset, end));
+        }
+        let mut fallback_targets = Vec::with_capacity(self.tensors.len());
+        for (idx, tensor) in self.tensors.iter().enumerate() {
+            if let Some(fb) = tensor.fallback_key.as_deref() {
+                let Some(&target_idx) = tensor_index.get(fb) else {
+                    return Err(format!(
+                        "core overlay '{}' tensor '{}' fallback_key '{}' is not declared",
+                        self.name, tensor.key, fb
+                    )
+                    .into());
+                };
+                if target_idx == idx {
+                    return Err("core overlay tensor fallback_key cannot reference itself".into());
+                }
+                let target = &self.tensors[target_idx];
+                if target.dtype != tensor.dtype
+                    || target.shape != tensor.shape
+                    || target.pad_leading_dim != tensor.pad_leading_dim
+                {
+                    return Err(format!(
+                        "core overlay '{}' tensor '{}' fallback_key '{}' must share dtype, shape, and pad_leading_dim",
+                        self.name, tensor.key, fb
+                    )
+                    .into());
+                }
+                fallback_targets.push(Some(target_idx));
+            } else {
+                fallback_targets.push(None);
+            }
+        }
+        if fallback_graph_has_cycle(&fallback_targets) {
+            return Err("core overlay tensor fallback_key chain contains a cycle".into());
+        }
+        let mut scalar_keys = std::collections::BTreeSet::new();
+        for scalar in &self.metadata_scalars {
+            if scalar.key.is_empty() || !scalar_keys.insert(scalar.key.as_str()) {
+                return Err(
+                    "core overlay metadata_scalar keys must be nonempty and unique".into(),
+                );
+            }
+            if scalar.offset % 4 != 0 {
+                return Err("core overlay metadata_scalar offset must be 4-byte aligned".into());
+            }
+            let end = checked_overlay_member_span(scalar.offset, 4, self.nbytes)
+                .ok_or("core overlay metadata_scalar exceeds overlay byte length")?;
+            if scalar.choices.is_empty() {
+                return Err("core overlay metadata_scalar requires at least one choice".into());
+            }
+            let mut choice_vals = std::collections::BTreeSet::new();
+            for choice in &scalar.choices {
+                if choice.value.is_empty()
+                    || !choice.scalar.is_finite()
+                    || !choice_vals.insert(choice.value.as_str())
+                {
+                    return Err(
+                        "core overlay metadata_scalar choices must have nonempty unique values and finite scalars"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(default_val) = scalar.default_value
+                && !default_val.is_finite()
+            {
+                return Err("core overlay metadata_scalar default_value must be finite".into());
+            }
+            spans.push((scalar.offset, end));
+        }
+        if !spans_are_pairwise_disjoint(&mut spans) {
+            return Err(format!(
+                "core overlay '{}' has overlapping destination byte spans",
+                self.name
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_against_manifest(&self, manifest: &ExecutionManifest) -> Result<()> {
+        self.validate()?;
+        let buffer = manifest.buffer(&self.buffer)?;
+        let end = self
+            .offset
+            .checked_add(self.nbytes)
+            .ok_or("core overlay offset and nbytes overflow")?;
+        if end > buffer.nbytes {
+            return Err(format!(
+                "core overlay '{}' span {}..{} exceeds buffer '{}' size {}",
+                self.name, self.offset, end, self.buffer, buffer.nbytes
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_core_overlay_declarations(overlays: &[CoreOverlay]) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut entries: Vec<(&str, usize, usize)> = Vec::with_capacity(overlays.len());
+    for overlay in overlays {
+        overlay.validate()?;
+        if !names.insert(overlay.name.as_str()) {
+            return Err("duplicate core overlay declaration".into());
+        }
+        let end = checked_overlay_span(overlay.offset, overlay.nbytes)
+            .ok_or("core overlay offset and nbytes overflow")?;
+        entries.push((overlay.buffer.as_str(), overlay.offset, end));
+    }
+    if !cross_overlay_spans_disjoint(&mut entries) {
+        return Err("core overlays targeting the same buffer have overlapping byte spans".into());
+    }
+    Ok(())
+}
+
 impl PreparedContract {
     pub fn has_text(&self) -> bool {
         self.graphs.iter().any(|graph| graph.kind.is_text_forward())
@@ -1174,6 +1554,10 @@ impl PreparedContract {
         self.core_parameters
             .iter()
             .find(|parameter| parameter.name == name)
+    }
+
+    pub fn overlay(&self, name: &str) -> Option<&CoreOverlay> {
+        self.overlays.iter().find(|overlay| overlay.name == name)
     }
 
     pub fn resolve_core_parameters(
@@ -1256,6 +1640,10 @@ impl PreparedContract {
         self.vision.validate()?;
         self.audio_input.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
+        validate_core_overlay_declarations(&self.overlays)?;
+        for overlay in &self.overlays {
+            overlay.validate_against_manifest(manifest)?;
+        }
         let mut text_forward_count = 0usize;
         let mut encode_graph_count = 0usize;
         let mut text_parameter_counts: std::collections::HashMap<&str, usize> =
@@ -1329,6 +1717,33 @@ impl PreparedContract {
                         || graph.draft_cursor.as_ref().is_some_and(|cursor| &cursor.state.buffer == *name)
                 }) {
                 return Err("startup tuning storage overlaps request inputs or state".into());
+            }
+        }
+        for overlay in &self.overlays {
+            if protected.contains(&overlay.buffer)
+                || overlay.buffer == "memory_capacity"
+                || self
+                    .cache
+                    .regions
+                    .iter()
+                    .any(|region| region.storage.buffer == overlay.buffer)
+                || self
+                    .cache
+                    .page_tables
+                    .iter()
+                    .any(|view| view.buffer == overlay.buffer)
+                || manifest.grammar_delivery.as_ref().is_some_and(|gd| {
+                    let desc = gd.controller.descriptor();
+                    overlay.buffer == desc.mailbox_buffer
+                        || overlay.buffer == desc.row_mask_index_buffer
+                        || overlay.buffer == desc.masks_buffer
+                })
+            {
+                return Err(format!(
+                    "core overlay '{}' cannot target protected runtime buffer '{}'",
+                    overlay.name, overlay.buffer
+                )
+                .into());
             }
         }
         let mut names = std::collections::HashSet::new();
@@ -2127,7 +2542,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![], core_overlay_digests: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -2674,7 +3089,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {
@@ -2735,6 +3150,7 @@ mod tests {
             }],
             iteration_bounds: Some(valid_bounds),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
         contract.validate(&manifest).unwrap();
 
@@ -3785,5 +4201,407 @@ mod tests {
             err.to_string().contains("iteration_bounds"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn core_overlay_validation_enforces_schema_and_manifest_bounds() {
+        let mut config = crate::model::tests::config();
+        let mut manifest = crate::model::testing::manifest(&config);
+        manifest.buffers.push(BufferDescriptor {
+            name: "overlay.slot".into(),
+            address: 0,
+            dtype: Dtype::Float32,
+            shape: vec![32],
+            strides: vec![1],
+            nbytes: 128,
+        });
+        let valid_overlay = CoreOverlay {
+            name: "slot".into(),
+            buffer: "overlay.slot".into(),
+            offset: 0,
+            nbytes: 128,
+            required_metadata: vec![OverlayMetadataRequirement {
+                key: "format".into(),
+                value: "v1".into(),
+            }],
+            tensors: vec![
+                OverlayTensor {
+                    key: "w0".into(),
+                    offset: 16,
+                    nbytes: 32,
+                    dtype: "F32".into(),
+                    shape: vec![2, 4],
+                    optional: true,
+                    finite_only: true,
+                    default_f32: None,
+                    pad_leading_dim: true,
+                    fallback_key: None,
+                },
+                OverlayTensor {
+                    key: "w1".into(),
+                    offset: 48,
+                    nbytes: 32,
+                    dtype: "F32".into(),
+                    shape: vec![2, 4],
+                    optional: true,
+                    finite_only: true,
+                    default_f32: None,
+                    pad_leading_dim: true,
+                    fallback_key: Some("w0".into()),
+                },
+            ],
+            metadata_scalars: vec![OverlayMetadataScalar {
+                key: "mode".into(),
+                offset: 0,
+                choices: vec![
+                    OverlayScalarChoice {
+                        value: "a".into(),
+                        scalar: 0.0,
+                    },
+                    OverlayScalarChoice {
+                        value: "b".into(),
+                        scalar: 1.0,
+                    },
+                ],
+                default_value: Some(0.0),
+            }],
+        };
+        config.contract.overlays = vec![valid_overlay.clone()];
+        config.contract.validate(&manifest).unwrap();
+        assert_eq!(config.contract.overlay("slot"), Some(&valid_overlay));
+
+        // Exceeds execution buffer length.
+        let mut oob = valid_overlay.clone();
+        oob.offset = 64;
+        assert!(oob.validate_against_manifest(&manifest).is_err());
+
+        // Unknown target buffer.
+        let mut missing_buf = valid_overlay.clone();
+        missing_buf.buffer = "overlay.missing".into();
+        assert!(missing_buf.validate_against_manifest(&manifest).is_err());
+
+        // Overlapping tensor and metadata scalar span.
+        let mut overlap = valid_overlay.clone();
+        overlap.metadata_scalars[0].offset = 16;
+        assert!(overlap.validate().is_err());
+
+        // Fallback cycle rejected.
+        let mut cycle = valid_overlay.clone();
+        cycle.tensors[0].fallback_key = Some("w1".into());
+        assert!(cycle.validate().is_err());
+
+        // Non-float finite_only rejected.
+        let mut bad_finite = valid_overlay.clone();
+        bad_finite.tensors[0].dtype = "I32".into();
+        bad_finite.tensors[1].dtype = "I32".into();
+        assert!(bad_finite.validate().is_err());
+
+        // Unaligned metadata scalar rejected.
+        let mut unaligned = valid_overlay.clone();
+        unaligned.metadata_scalars[0].offset = 2;
+        assert!(unaligned.validate().is_err());
+
+        // Empty metadata scalar choice value rejected.
+        let mut empty_choice = valid_overlay.clone();
+        empty_choice.metadata_scalars[0]
+            .choices
+            .push(OverlayScalarChoice {
+                value: String::new(),
+                scalar: 2.0,
+            });
+        assert!(empty_choice.validate().is_err());
+
+        // Individual guard checks for top-level fields, metadata keys, defaults, fallback
+        // compatibility, and metadata scalar choices.
+        let mut empty_name = valid_overlay.clone();
+        empty_name.name.clear();
+        assert!(empty_name.validate().is_err());
+
+        let mut empty_buf = valid_overlay.clone();
+        empty_buf.buffer.clear();
+        assert!(empty_buf.validate().is_err());
+
+        let mut zero_nbytes = valid_overlay.clone();
+        zero_nbytes.nbytes = 0;
+        assert!(zero_nbytes.validate().is_err());
+
+        let mut empty_req = valid_overlay.clone();
+        empty_req.required_metadata.push(OverlayMetadataRequirement {
+            key: String::new(),
+            value: "v".into(),
+        });
+        assert!(empty_req.validate().is_err());
+
+        let mut dup_req = valid_overlay.clone();
+        let first_req = dup_req.required_metadata[0].clone();
+        dup_req.required_metadata.push(first_req);
+        assert!(dup_req.validate().is_err());
+
+        let mut non_f32_default = valid_overlay.clone();
+        non_f32_default.tensors[0].dtype = "I32".into();
+        non_f32_default.tensors[0].finite_only = false;
+        non_f32_default.tensors[0].default_f32 = Some(1.0);
+        non_f32_default.tensors[1].dtype = "I32".into();
+        non_f32_default.tensors[1].finite_only = false;
+        assert!(non_f32_default.validate().is_err());
+
+        let mut nan_default = valid_overlay.clone();
+        nan_default.tensors[0].default_f32 = Some(f32::NAN);
+        assert!(nan_default.validate().is_err());
+
+        let mut fb_dtype_mismatch = valid_overlay.clone();
+        fb_dtype_mismatch.tensors[1].dtype = "I32".into();
+        fb_dtype_mismatch.tensors[1].finite_only = false;
+        assert!(fb_dtype_mismatch.validate().is_err());
+
+        let mut fb_shape_mismatch = valid_overlay.clone();
+        fb_shape_mismatch.tensors[1].shape = vec![1, 4];
+        fb_shape_mismatch.tensors[1].nbytes = 16;
+        assert!(fb_shape_mismatch.validate().is_err());
+
+        let mut fb_pad_mismatch = valid_overlay.clone();
+        fb_pad_mismatch.tensors[1].pad_leading_dim = !fb_pad_mismatch.tensors[0].pad_leading_dim;
+        assert!(fb_pad_mismatch.validate().is_err());
+
+        let mut empty_scalar_key = valid_overlay.clone();
+        empty_scalar_key.metadata_scalars[0].key.clear();
+        assert!(empty_scalar_key.validate().is_err());
+
+        let mut dup_scalar_key = valid_overlay.clone();
+        let mut second_scalar = dup_scalar_key.metadata_scalars[0].clone();
+        second_scalar.offset = 4;
+        dup_scalar_key.metadata_scalars.push(second_scalar);
+        assert!(dup_scalar_key.validate().is_err());
+
+        let mut inf_choice = valid_overlay.clone();
+        inf_choice.metadata_scalars[0].choices[0].scalar = f32::INFINITY;
+        assert!(inf_choice.validate().is_err());
+
+        let mut dup_choice = valid_overlay.clone();
+        let dup_val = dup_choice.metadata_scalars[0].choices[0].clone();
+        dup_choice.metadata_scalars[0].choices.push(dup_val);
+        assert!(dup_choice.validate().is_err());
+
+        // Non-trivial lollipop cycle (0 -> 1 -> 2 -> 1) in fallback_graph_has_cycle.
+        assert!(fallback_graph_has_cycle(&[Some(1), Some(2), Some(1)]));
+        assert!(!fallback_graph_has_cycle(&[Some(1), Some(2), None]));
+
+        // Duplicate overlay names rejected.
+        assert!(
+            validate_core_overlay_declarations(&[valid_overlay.clone(), valid_overlay.clone()])
+                .is_err()
+        );
+
+        // Distinct overlays with overlapping spans on the same buffer are rejected.
+        let mut second_overlap = valid_overlay.clone();
+        second_overlap.name = "slot_b".into();
+        second_overlap.offset = 64;
+        second_overlap.nbytes = 64;
+        second_overlap.tensors = vec![OverlayTensor {
+            key: "v0".into(),
+            offset: 0,
+            nbytes: 16,
+            dtype: "F32".into(),
+            shape: vec![4],
+            optional: false,
+            finite_only: true,
+            default_f32: None,
+            pad_leading_dim: false,
+            fallback_key: None,
+        }];
+        second_overlap.metadata_scalars.clear();
+        assert!(
+            validate_core_overlay_declarations(&[valid_overlay.clone(), second_overlap.clone()])
+                .is_err()
+        );
+
+        // Adjacent disjoint spans on the same buffer are accepted.
+        let mut first_half = second_overlap.clone();
+        first_half.name = "slot_a".into();
+        first_half.offset = 0;
+        first_half.nbytes = 64;
+        validate_core_overlay_declarations(&[first_half.clone(), second_overlap.clone()]).unwrap();
+        config.contract.overlays = vec![first_half.clone(), second_overlap.clone()];
+        config.contract.validate(&manifest).unwrap();
+
+        // Overlays targeting protected tuning outputs/status, cache regions, page tables,
+        // or memory_capacity are rejected by PreparedContract::validate.
+        let mut manifest_with_protected = manifest.clone();
+        manifest_with_protected.buffers.push(BufferDescriptor {
+            name: "tune_out".into(),
+            address: 0,
+            dtype: Dtype::Int32,
+            shape: vec![16],
+            strides: vec![1],
+            nbytes: 64,
+        });
+        manifest_with_protected.buffers.push(BufferDescriptor {
+            name: "tune_status".into(),
+            address: 0,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+            nbytes: 4,
+        });
+        manifest_with_protected.buffers.push(BufferDescriptor {
+            name: "memory_capacity".into(),
+            address: 0,
+            dtype: Dtype::Int64,
+            shape: vec![2],
+            strides: vec![1],
+            nbytes: 16,
+        });
+        manifest_with_protected.tuning_graphs.push(
+            crate::execution::TuningGraphDescriptor {
+                name: "startup_tune".into(),
+                handle: 1,
+                outputs: vec!["tune_out".into()],
+                status_buffer: "tune_status".into(),
+                completed: false,
+            },
+        );
+
+        let mut contract_with_protected = config.contract.clone();
+        if contract_with_protected.cache.regions.is_empty() {
+            manifest_with_protected.buffers.push(BufferDescriptor {
+                name: "kv_cache_region".into(),
+                address: 0,
+                dtype: Dtype::Uint8,
+                shape: vec![1, 64],
+                strides: vec![64, 1],
+                nbytes: 64,
+            });
+            contract_with_protected.cache.regions.push(HistoryRegion {
+                kind: HistoryKind::PagedKeyValue,
+                storage: StateView {
+                    buffer: "kv_cache_region".into(),
+                    offset: 0,
+                    stride: 64,
+                    nbytes: 64,
+                },
+                tokens_per_record: 1,
+                window_tokens: 0,
+                replicated: false,
+            });
+        }
+        if contract_with_protected.cache.page_tables.is_empty() {
+            manifest_with_protected.buffers.push(BufferDescriptor {
+                name: "kv_page_table".into(),
+                address: 0,
+                dtype: Dtype::Int32,
+                shape: vec![1, 4],
+                strides: vec![4, 1],
+                nbytes: 16,
+            });
+            contract_with_protected
+                .cache
+                .page_tables
+                .push(PageTableView {
+                    buffer: "kv_page_table".into(),
+                    page_offset: 0,
+                });
+        }
+
+        // Add grammar delivery buffers and binding so PreparedContract::validate rejects them too.
+        let gd_desc = crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "grammar_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 4,
+            mask_words: 4,
+            commit_token_capacity: manifest_with_protected.completion_token_capacity.max(1),
+            readiness_interval: None,
+        };
+        let mb_words = crate::grammar_delivery::mailbox_words(
+            manifest_with_protected.request_capacity(),
+            gd_desc.commit_token_capacity,
+        )
+        .unwrap();
+        manifest_with_protected.buffers.push(BufferDescriptor {
+            name: gd_desc.mailbox_buffer.clone(),
+            address: 0,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+            nbytes: mb_words * 8,
+        });
+        manifest_with_protected.buffers.push(BufferDescriptor {
+            name: gd_desc.row_mask_index_buffer.clone(),
+            address: 0,
+            dtype: Dtype::Int32,
+            shape: vec![gd_desc.max_packed_rows],
+            strides: vec![1],
+            nbytes: gd_desc.max_packed_rows * 4,
+        });
+        manifest_with_protected.buffers.push(BufferDescriptor {
+            name: gd_desc.masks_buffer.clone(),
+            address: 0,
+            dtype: Dtype::Int32,
+            shape: vec![gd_desc.max_packed_rows, gd_desc.mask_words],
+            strides: vec![gd_desc.mask_words, 1],
+            nbytes: gd_desc.max_packed_rows * gd_desc.mask_words * 4,
+        });
+        let gd_controller = crate::grammar_delivery::Controller::new_for_test_with_world(
+            gd_desc.clone(),
+            manifest_with_protected.request_capacity(),
+            manifest_with_protected.completion_token_capacity,
+            1,
+        )
+        .unwrap();
+        manifest_with_protected.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: gd_controller,
+            rank: 0,
+            event: 0,
+        });
+
+        let cache_region_buf = contract_with_protected.cache.regions[0]
+            .storage
+            .buffer
+            .clone();
+        let page_table_buf = contract_with_protected.cache.page_tables[0].buffer.clone();
+        for forbidden_buf in [
+            "tune_out".to_string(),
+            "tune_status".to_string(),
+            "memory_capacity".to_string(),
+            cache_region_buf,
+            page_table_buf,
+            gd_desc.mailbox_buffer.clone(),
+            gd_desc.row_mask_index_buffer.clone(),
+            gd_desc.masks_buffer.clone(),
+        ] {
+            let bad_overlay = CoreOverlay {
+                name: "bad".into(),
+                buffer: forbidden_buf.clone(),
+                offset: 0,
+                nbytes: 4,
+                required_metadata: Vec::new(),
+                tensors: vec![OverlayTensor {
+                    key: "x".into(),
+                    offset: 0,
+                    nbytes: 4,
+                    dtype: "I32".into(),
+                    shape: vec![1],
+                    optional: false,
+                    finite_only: false,
+                    default_f32: None,
+                    pad_leading_dim: false,
+                    fallback_key: None,
+                }],
+                metadata_scalars: Vec::new(),
+            };
+            let mut bad_contract = contract_with_protected.clone();
+            bad_contract.overlays = vec![bad_overlay.clone()];
+            let err = bad_contract
+                .validate(&manifest_with_protected)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("protected runtime buffer"),
+                "expected protected-buffer rejection for {forbidden_buf}, got: {err}"
+            );
+            // Sanity-check the overlay itself is structurally valid.
+            bad_overlay.validate().unwrap();
+        }
     }
 }

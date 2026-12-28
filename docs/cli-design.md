@@ -374,7 +374,26 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   parsed as finite FP32 numbers (canonicalizing `-0.0` to `+0.0`), validated
   against the core's declared names and inclusive ranges before loading GPU
   resources (rejecting undeclared names and out-of-range values), and remain
-  overridden by explicit per-request `core_parameters`. `--host` accepts numeric IPv4 or unbracketed
+  overridden by explicit per-request `core_parameters`. `--core-overlay NAME=PATH`
+  (repeatable on `flare run` and `flare plan`; ASCII `[A-Za-z0-9_.-]` name and
+  nonempty regular-file path; last occurrence per name wins) populates a
+  core-declared `ModelContract.overlays` slot from a safetensors file at
+  startup. Each file is opened non-blocking (`O_NONBLOCK` on Unix before
+  regular-file verification), validated and materialized once into host memory
+  before GPU initialization (checking bounded header/file sizes, unique JSON
+  and `__metadata__` keys, disjoint `data_offsets`, required metadata and
+  tensors, finiteness, leading-dimension padding, fallback chains, defaults,
+  and metadata-derived FP32 scalars), and passed directly to `NativeModel::load`
+  without re-reading or re-hashing from disk. Multi-host `flare run --hosts`
+  and Orbit launches forward `--core-overlay NAME=PATH` verbatim to every rank
+  (requiring identical files provisioned at the same path on each rank host);
+  rank zero transmits its materialized `(name, sha256)` digest map in the
+  serving distribution plan so peers fail closed on name mismatches before core
+  transfer and on missing, corrupt, or divergent files before GPU load, and
+  Helios independently enforces identical `(name, sha256)` sets across ranks in
+  its tensor-parallel `HELLO` layout handshake. Active materialized overlay
+  SHA-256 digests salt persistent prefix-cache `offload_identity` namespaces
+  while leaving zero-overlay cores bit-identical. `--host` accepts numeric IPv4 or unbracketed
   IPv6 (`::1`). `--api-key-file` (`[server] api_key_file`, exclusive with
   `[server] api_key`) loads the bearer key from a file. `--allow-origin ORIGIN`
   (repeatable; overrides `[server] allowed_origins`) permits exact

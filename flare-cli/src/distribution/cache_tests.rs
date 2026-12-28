@@ -336,6 +336,7 @@ fn fixture_tps_signed(
         streams: 1,
         stage_only: true,
         prestaged: false,
+        core_overlay_digests: Default::default(),
     };
     (files, specs, plan)
 }
@@ -362,6 +363,7 @@ fn plan_like(plan: &Plan, export: &str) -> Plan {
         streams: plan.streams,
         stage_only: plan.stage_only,
         prestaged: plan.prestaged,
+        core_overlay_digests: plan.core_overlay_digests.clone(),
     }
 }
 
@@ -930,6 +932,7 @@ fn signed_legacy_cluster_custom_primary_distributes_a_sparse_rank_and_warms() {
         streams: 1,
         stage_only: true,
         prestaged: false,
+        core_overlay_digests: Default::default(),
     };
 
     let receive = |files: Vec<Vec<Arc<File>>>, specs: Vec<Vec<FileSpec>>| {

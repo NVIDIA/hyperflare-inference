@@ -171,6 +171,7 @@ fn resolve(
         )
         .map_err(|e| e.to_string())?;
     profile.validate_parameters(&args.core_parameter_defaults())?;
+    profile.validate_overlays(&args.core_overlays())?;
     let cap = profile.deployment.as_ref();
     if selection.devices.is_empty() {
         return Err("no visible GPU capabilities for planning. Use `flare inspect CORE` for prepared limits".into());
@@ -836,6 +837,7 @@ mod tests {
         assert!(preview(&["--deployment", "missing"]).is_err());
         assert!(preview(&["--tensor-parallel", "2"]).is_err());
         assert!(preview(&["--core-parameter", "missing=1"]).is_err());
+        assert!(preview(&["--core-overlay", "missing=/tmp/overlay.safetensors"]).is_err());
         let unverified = arguments(dir, &core, &profile, &config, &[]);
         std::fs::write(&profile, "[]").unwrap();
         assert!(plan(unverified, &config, vec![device([12, 0], false)]).is_err());

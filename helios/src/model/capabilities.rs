@@ -661,7 +661,7 @@ mod tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), core_overlay_digests: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -749,6 +749,7 @@ mod tests {
                 max_steps: 16,
             }),
             audio_input: Default::default(),
+            overlays: Vec::new(),
         };
         (contract, manifest)
     }

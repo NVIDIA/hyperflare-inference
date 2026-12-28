@@ -632,7 +632,7 @@ fn grammar_masks_packet_bytes(index_bytes: usize, masks_bytes: usize) -> Option<
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        16,
+        17,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -728,6 +728,12 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, range.start as usize);
             number(&mut bytes, range.end as usize);
         }
+    }
+    // `ExecutionManifest::validate` enforces canonical ascending order by overlay name.
+    number(&mut bytes, manifest.core_overlay_digests.len());
+    for (name, digest) in &manifest.core_overlay_digests {
+        string(&mut bytes, name);
+        bytes.extend_from_slice(digest);
     }
     bytes
 }

@@ -2515,15 +2515,17 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
                 && a.output_bindings == b.output_bindings
                 && a.tuned_bindings == b.tuned_bindings
                 && a.input_bindings.len() == b.input_bindings.len()
-                && a.input_bindings
-                    .iter()
-                    .zip(&b.input_bindings)
-                    .all(|(a, b)| {
-                        a.buffer_name == b.buffer_name
-                            && a.host_offset == b.host_offset
-                            && a.nbytes == b.nbytes
-                    })
+        && a.input_bindings
+            .iter()
+            .zip(&b.input_bindings)
+            .all(|(a, b)| {
+                a.buffer_name == b.buffer_name
+                    && a.host_offset == b.host_offset
+                    && a.nbytes == b.nbytes
+            })
         })
+        // `ExecutionManifest::validate` enforces canonical ascending order by overlay name.
+        && a.core_overlay_digests == b.core_overlay_digests
 }
 
 #[cfg(test)]
@@ -2537,6 +2539,12 @@ mod tests {
         let mut b = a.clone();
         b.abi_version = 5;
         assert!(same_layout(&a, &b));
+        let mut c = a.clone();
+        c.core_overlay_digests = vec![("slot".into(), [0x11; 32])];
+        assert!(!same_layout(&a, &c));
+        let mut d = c.clone();
+        d.core_overlay_digests = vec![("slot".into(), [0x22; 32])];
+        assert!(!same_layout(&c, &d));
         b.completion_token_capacity += 1;
         assert!(!same_layout(&a, &b));
     }

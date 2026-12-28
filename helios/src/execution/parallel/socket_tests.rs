@@ -2053,6 +2053,76 @@ fn startup_handshake_tuning_and_peer_failed_propagation_over_socket() {
         peer_thread.join().unwrap();
     }
 
+    // 2b. ExecutionManifest requires canonically sorted nonempty unique overlay digests, and
+    // HELLO rejects active runtime overlay digest mismatches before local engine construction.
+    {
+        let mut root_manifest = manifest.clone();
+        root_manifest.core_overlay_digests = vec![
+            ("alpha".into(), [0xAA; 32]),
+            ("beta".into(), [0xBB; 32]),
+        ];
+        root_manifest.validate().unwrap();
+
+        let mut unsorted_manifest = manifest.clone();
+        unsorted_manifest.core_overlay_digests = vec![
+            ("beta".into(), [0xBB; 32]),
+            ("alpha".into(), [0xAA; 32]),
+        ];
+        assert!(
+            unsorted_manifest
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("sorted canonically")
+        );
+
+        let mut duplicate_manifest = manifest.clone();
+        duplicate_manifest.core_overlay_digests = vec![
+            ("alpha".into(), [0xAA; 32]),
+            ("alpha".into(), [0xAA; 32]),
+        ];
+        assert!(duplicate_manifest.validate().is_err());
+
+        let mut empty_name_manifest = manifest.clone();
+        empty_name_manifest.core_overlay_digests = vec![("".into(), [0xAA; 32])];
+        assert!(empty_name_manifest.validate().is_err());
+
+        let matching_peer = root_manifest.clone();
+        assert_eq!(layout(&root_manifest), layout(&matching_peer));
+
+        // Divergent digest, missing overlay, or extra overlay each fail closed in HELLO handshake.
+        let mut wrong_digest = root_manifest.clone();
+        wrong_digest.core_overlay_digests[0].1 = [0xCC; 32];
+        let missing_overlay = manifest.clone();
+        let mut extra_overlay = root_manifest.clone();
+        extra_overlay
+            .core_overlay_digests
+            .push(("gamma".into(), [0xDD; 32]));
+
+        for mismatched_peer in [wrong_digest, missing_overlay, extra_overlay] {
+            assert_ne!(layout(&root_manifest), layout(&mismatched_peer));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let mut peer_chan = Channel::new(peer_stream).unwrap();
+            let peer_thread = thread::spawn(move || {
+                let mut hello = Vec::new();
+                number(&mut hello, 1);
+                number(&mut hello, 2);
+                hello.extend(layout(&mismatched_peer));
+                peer_chan.send(HELLO, &hello).unwrap();
+            });
+            let err = ParallelCoordinator::<MockEngine>::new_with(
+                root_manifest.clone(),
+                vec![root_stream],
+                |_| panic!("local engine must not be built when overlay digests mismatch"),
+            )
+            .err()
+            .expect("HELLO overlay digest mismatch must fail closed")
+            .to_string();
+            assert!(err.contains("runtime overlay digests"), "{err}");
+            peer_thread.join().unwrap();
+        }
+    }
+
     // 3. Peer startup tuning failure propagates error via TUNED and drains peer cleanly.
     {
         let mut tuning = super::super::tests::tuning_manifest();

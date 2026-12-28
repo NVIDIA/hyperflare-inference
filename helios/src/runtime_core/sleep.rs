@@ -316,11 +316,71 @@ pub(super) struct ResolvedDeviceRelocation {
     pub(super) kind: RelocationKind,
 }
 
+/// One validated runtime buffer overlay slice retained for level-1 and level-2 VMM wake restoration.
+#[derive(Clone, Debug)]
+pub(super) struct OverlayUploadSpan {
+    pub(super) destination_address: u64,
+    pub(super) bytes: Arc<[u8]>,
+}
+
+/// Ordered wake-restore operations invoked by [`RankVmmState::wake_remap_and_restore_staged`].
+///
+/// Keeping phase ordering in one shared helper ensures both level-1 and level-2 wake replay
+/// `overlay_uploads` after host backups, cold-wake tuning graphs, shared cache remap, capacity
+/// upload, and deferred tuning backups (matching cold startup ordering where early tuning runs
+/// before `apply_core_overlays`, without forcing whole-allocation level-1 host RAM backups for
+/// non-payload overlay allocations).
+trait WakeRestoreOps {
+    fn remap_shared_cache(&mut self) -> Result<()>;
+    fn restore_host_backups(&mut self) -> Result<()>;
+    fn restore_level1_tuning_backups(&mut self) -> Result<()>;
+    fn reload_level2_payload_and_relocations(&mut self) -> Result<(bool, Option<(u64, [u64; 2])>)>;
+    fn replay_cold_wake_tuning(&mut self) -> Result<()>;
+    fn upload_capacity_target(&mut self, address: u64, values: [u64; 2]) -> Result<()>;
+    fn restore_level2_deferred_tuning_backups(&mut self) -> Result<()>;
+    fn replay_overlay_uploads(&mut self) -> Result<()>;
+    fn zero_async_transfer_completions(&mut self) -> Result<()>;
+    fn sync_wake(&mut self) -> Result<()>;
+}
+
+fn execute_wake_restore_phases(level: SleepLevel, ops: &mut impl WakeRestoreOps) -> Result<()> {
+    match level {
+        SleepLevel::Level1 => {
+            // Level-1 wake restores post-tuning weights and tuning outputs verbatim from host
+            // backups; never re-run `cold_wake_tuning_graphs`.
+            ops.remap_shared_cache()?;
+            ops.restore_host_backups()?;
+            ops.restore_level1_tuning_backups()?;
+        }
+        SleepLevel::Level2 => {
+            let (has_cold_wake, capacity_target) = ops.reload_level2_payload_and_relocations()?;
+            if has_cold_wake {
+                // Replay torn-down early tuning graphs before remapping `shared_cache` so the
+                // startup KV VRAM budget fits without OOM.
+                ops.replay_cold_wake_tuning()?;
+            }
+            ops.remap_shared_cache()?;
+            if let Some((address, values)) = capacity_target {
+                ops.upload_capacity_target(address, values)?;
+            }
+            // Restore deferred tuning backups after `cold_wake` replay (`early` -> `deferred`).
+            ops.restore_level2_deferred_tuning_backups()?;
+        }
+    }
+    // Replay runtime overlay spans on both Level-1 and Level-2 wake after backups and cold-wake
+    // tuning graphs, matching cold startup order and preserving non-payload overlay allocations
+    // without whole-allocation Level-1 host backups.
+    ops.replay_overlay_uploads()?;
+    ops.zero_async_transfer_completions()?;
+    ops.sync_wake()
+}
+
 /// Retained local-core reload metadata for level-2 VMM wake without re-opening or re-verifying.
 pub(super) struct DeviceReloadPlan {
     pub(super) source_path: PathBuf,
     pub(super) device_plan: DeviceLoadPlan,
     pub(super) relocations: Vec<ResolvedDeviceRelocation>,
+    pub(super) overlay_uploads: Vec<OverlayUploadSpan>,
     pub(super) capacity_target: Option<(u64, [u64; 2])>,
     pub(super) tuning_output_spans: Vec<TuningOutputSpan>,
     pub(super) cold_wake: Option<ColdWakeReplayPlan>,
@@ -976,171 +1036,243 @@ impl RankVmmState {
                     restored_bytes = restored_bytes.saturating_add(alloc.nbytes as u64);
                 }
 
-                let remap_shared_cache = |state: &mut Self,
-                                          staged: &mut Vec<(String, u64, usize)>,
-                                          restored_bytes: &mut u64|
-                 -> Result<()> {
-                    let Some(shared) = state.shared_cache.clone() else {
-                        return Ok(());
-                    };
-                    for chunk in &shared.chunks {
-                        let (physical, owns_handle) = if let Some(group_id) = chunk.shared_host_group
-                            && let Some(&handle) = shared_host_handles.get(&group_id)
-                        {
-                            (handle, false)
-                        } else {
-                            let chunk_properties = shared_cache_chunk_properties(
-                                chunk.tier,
-                                &properties,
-                                shared.host_location,
-                            )?;
-                            let mut handle = 0;
-                            state.driver.check(
-                                "cuMemCreate(wake_cache)",
-                                (state.driver.physical_create)(
-                                    &mut handle,
-                                    chunk.bytes as usize,
-                                    &chunk_properties,
-                                    0,
-                                ),
-                            )?;
-                            (handle, true)
+                struct LiveWakeRestore<'a> {
+                    state: &'a mut RankVmmState,
+                    properties: &'a AllocationProperties,
+                    shared_host_handles: &'a HashMap<usize, u64>,
+                    staged: &'a mut Vec<(String, u64, usize)>,
+                    restored_bytes: &'a mut u64,
+                }
+
+                impl WakeRestoreOps for LiveWakeRestore<'_> {
+                    fn remap_shared_cache(&mut self) -> Result<()> {
+                        let Some(shared) = self.state.shared_cache.clone() else {
+                            return Ok(());
                         };
-                        let map_result = (|| -> Result<()> {
-                            for (name, address, length) in &chunk.mappings {
-                                state.driver.check(
-                                    "cuMemMap(wake_cache)",
-                                    (state.driver.map)(
+                        unsafe {
+                            for chunk in &shared.chunks {
+                                let (physical, owns_handle) = if let Some(group_id) =
+                                    chunk.shared_host_group
+                                    && let Some(&handle) = self.shared_host_handles.get(&group_id)
+                                {
+                                    (handle, false)
+                                } else {
+                                    let chunk_properties = shared_cache_chunk_properties(
+                                        chunk.tier,
+                                        self.properties,
+                                        shared.host_location,
+                                    )?;
+                                    let mut handle = 0;
+                                    self.state.driver.check(
+                                        "cuMemCreate(wake_cache)",
+                                        (self.state.driver.physical_create)(
+                                            &mut handle,
+                                            chunk.bytes as usize,
+                                            &chunk_properties,
+                                            0,
+                                        ),
+                                    )?;
+                                    (handle, true)
+                                };
+                                let map_result = (|| -> Result<()> {
+                                    for (name, address, length) in &chunk.mappings {
+                                        self.state.driver.check(
+                                            "cuMemMap(wake_cache)",
+                                            (self.state.driver.map)(
+                                                *address,
+                                                *length as usize,
+                                                0,
+                                                physical,
+                                                0,
+                                            ),
+                                        )?;
+                                        self.state
+                                            .active_mappings
+                                            .entry(name.clone())
+                                            .or_default()
+                                            .push((*address, *length as usize));
+                                        self.staged.push((name.clone(), *address, *length as usize));
+                                    }
+                                    Ok(())
+                                })();
+                                if owns_handle {
+                                    (self.state.driver.physical_release)(physical);
+                                }
+                                map_result?;
+                                if !chunk.read_only {
+                                    *self.restored_bytes =
+                                        self.restored_bytes.saturating_add(chunk.bytes);
+                                }
+                            }
+                            for name in &shared.allocation_names {
+                                self.state.grant_access_for(name, Some(&shared))?;
+                            }
+                            for &(address, bytes) in &shared.zero_ranges {
+                                self.state.driver.check(
+                                    "cuMemsetD8_v2(wake_cache)",
+                                    (self.state.driver.zero)(address, 0, bytes),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    }
+
+                    fn restore_host_backups(&mut self) -> Result<()> {
+                        unsafe {
+                            for (address, bytes) in &self.state.host_backups {
+                                self.state.driver.check(
+                                    "cuMemcpyHtoD_v2(wake_restore)",
+                                    (self.state.driver.upload)(
                                         *address,
-                                        *length as usize,
-                                        0,
-                                        physical,
-                                        0,
+                                        bytes.as_ptr().cast(),
+                                        bytes.len(),
                                     ),
                                 )?;
-                                state
-                                    .active_mappings
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .push((*address, *length as usize));
-                                staged.push((name.clone(), *address, *length as usize));
                             }
-                            Ok(())
-                        })();
-                        if owns_handle {
-                            (state.driver.physical_release)(physical);
                         }
-                        map_result?;
-                        if !chunk.read_only {
-                            *restored_bytes = restored_bytes.saturating_add(chunk.bytes);
-                        }
+                        Ok(())
                     }
-                    for name in &shared.allocation_names {
-                        state.grant_access_for(name, Some(&shared))?;
-                    }
-                    for &(address, bytes) in &shared.zero_ranges {
-                        state.driver.check(
-                            "cuMemsetD8_v2(wake_cache)",
-                            (state.driver.zero)(address, 0, bytes),
-                        )?;
-                    }
-                    Ok(())
-                };
 
-                match level {
-                    SleepLevel::Level1 => {
-                        // Level-1 wake restores post-tuning weights and tuning outputs verbatim
-                        // from host backups; never re-run `cold_wake_tuning_graphs`.
-                        remap_shared_cache(self, &mut staged, &mut restored_bytes)?;
-                        for (address, bytes) in &self.host_backups {
-                            self.driver.check(
-                                "cuMemcpyHtoD_v2(wake_restore)",
-                                (self.driver.upload)(*address, bytes.as_ptr().cast(), bytes.len()),
-                            )?;
+                    fn restore_level1_tuning_backups(&mut self) -> Result<()> {
+                        unsafe {
+                            for entry in &self.state.tuning_backups {
+                                self.state.driver.check(
+                                    "cuMemcpyHtoD_v2(wake_tuning)",
+                                    (self.state.driver.upload)(
+                                        entry.address,
+                                        entry.bytes.as_ptr().cast(),
+                                        entry.bytes.len(),
+                                    ),
+                                )?;
+                            }
                         }
-                        for entry in &self.tuning_backups {
-                            self.driver.check(
-                                "cuMemcpyHtoD_v2(wake_tuning)",
-                                (self.driver.upload)(
-                                    entry.address,
-                                    entry.bytes.as_ptr().cast(),
-                                    entry.bytes.len(),
-                                ),
-                            )?;
-                        }
+                        Ok(())
                     }
-                    SleepLevel::Level2 => {
-                        let (has_cold_wake, capacity_target) = {
-                            let reload = self.reload_plan.as_ref().ok_or_else(|| {
-                                invalid("level-2 wake requires retained core reload metadata")
-                            })?;
+
+                    fn reload_level2_payload_and_relocations(
+                        &mut self,
+                    ) -> Result<(bool, Option<(u64, [u64; 2])>)> {
+                        let reload = self.state.reload_plan.as_ref().ok_or_else(|| {
+                            invalid("level-2 wake requires retained core reload metadata")
+                        })?;
+                        unsafe {
                             payload::load_device_plan_direct(
-                                &self.driver,
+                                &self.state.driver,
                                 &reload.source_path,
                                 &reload.device_plan,
                             )?;
                             for reloc in &reload.relocations {
-                                apply_resolved_relocation(&self.driver, *reloc)?;
+                                apply_resolved_relocation(&self.state.driver, *reloc)?;
                             }
-                            (
-                                reload.cold_wake.as_ref().is_some_and(|p| !p.graphs.is_empty()),
-                                reload.capacity_target,
-                            )
-                        };
-                        if has_cold_wake {
+                        }
+                        Ok((
+                            reload.cold_wake.as_ref().is_some_and(|p| !p.graphs.is_empty()),
+                            reload.capacity_target,
+                        ))
+                    }
+
+                    fn replay_cold_wake_tuning(&mut self) -> Result<()> {
+                        unsafe {
                             // Synchronize default-stream zeroing and direct weight reload before
-                            // launching cold-wake tuning on a non-blocking stream, and tear down
-                            // each tuning executable + exclusive cubin BEFORE remapping
-                            // `shared_cache` so the startup KV VRAM budget fits without OOM.
-                            self.driver.check(
+                            // launching cold-wake tuning on a non-blocking stream.
+                            self.state.driver.check(
                                 "cuCtxSynchronize(pre_cold_wake_tuning)",
-                                (self.driver.context_sync)(),
+                                (self.state.driver.context_sync)(),
                             )?;
-                            self.replay_cold_wake_tuning_graphs(
-                                Instant::now() + WAKE_TUNING_TIMEOUT,
-                            )?;
-                            self.driver.check(
+                        }
+                        self.state
+                            .replay_cold_wake_tuning_graphs(Instant::now() + WAKE_TUNING_TIMEOUT)?;
+                        unsafe {
+                            self.state.driver.check(
                                 "cuCtxSetCurrent(post_cold_wake_tuning)",
-                                (self.driver.context_set)(self.context),
+                                (self.state.driver.context_set)(self.state.context),
                             )?;
                         }
-                        remap_shared_cache(self, &mut staged, &mut restored_bytes)?;
-                        if let Some((address, values)) = capacity_target {
-                            self.driver.check(
+                        Ok(())
+                    }
+
+                    fn upload_capacity_target(&mut self, address: u64, values: [u64; 2]) -> Result<()> {
+                        unsafe {
+                            self.state.driver.check(
                                 "cuMemcpyHtoD_v2(wake_capacity)",
-                                (self.driver.upload)(address, values.as_ptr().cast(), 16),
-                            )?;
+                                (self.state.driver.upload)(address, values.as_ptr().cast(), 16),
+                            )
                         }
-                        // Restore all remaining deferred tuning backups after `cold_wake` replay,
-                        // reproducing exact startup order (`early` -> `deferred`) even when
-                        // distinct tuning output buffers share or alias device byte ranges.
-                        for entry in &self.tuning_backups {
-                            if entry.replayed_on_cold_wake {
-                                continue;
+                    }
+
+                    fn restore_level2_deferred_tuning_backups(&mut self) -> Result<()> {
+                        unsafe {
+                            for entry in &self.state.tuning_backups {
+                                if entry.replayed_on_cold_wake {
+                                    continue;
+                                }
+                                self.state.driver.check(
+                                    "cuMemcpyHtoD_v2(wake_tuning)",
+                                    (self.state.driver.upload)(
+                                        entry.address,
+                                        entry.bytes.as_ptr().cast(),
+                                        entry.bytes.len(),
+                                    ),
+                                )?;
                             }
-                            self.driver.check(
-                                "cuMemcpyHtoD_v2(wake_tuning)",
-                                (self.driver.upload)(
-                                    entry.address,
-                                    entry.bytes.as_ptr().cast(),
-                                    entry.bytes.len(),
-                                ),
-                            )?;
+                        }
+                        Ok(())
+                    }
+
+                    fn replay_overlay_uploads(&mut self) -> Result<()> {
+                        if let Some(reload) = self.state.reload_plan.as_ref() {
+                            unsafe {
+                                for overlay in &reload.overlay_uploads {
+                                    if !overlay.bytes.is_empty() {
+                                        self.state.driver.check(
+                                            "cuMemcpyHtoD_v2(overlay_wake)",
+                                            (self.state.driver.upload)(
+                                                overlay.destination_address,
+                                                overlay.bytes.as_ptr().cast(),
+                                                overlay.bytes.len(),
+                                            ),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+
+                    fn zero_async_transfer_completions(&mut self) -> Result<()> {
+                        // Zero VRAM async-transfer completion words after payload/backup restore
+                        // so reset channels and replayed tuning graphs observe fresh slot state.
+                        unsafe {
+                            for channel in &self.state.async_transfers {
+                                if let Some((address, nbytes)) = channel.device_completions_span() {
+                                    self.state.driver.check(
+                                        "cuMemsetD8_v2(wake_device_completions)",
+                                        (self.state.driver.zero)(address, 0, nbytes),
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+
+                    fn sync_wake(&mut self) -> Result<()> {
+                        unsafe {
+                            self.state.driver.check(
+                                "cuCtxSynchronize(wake)",
+                                (self.state.driver.context_sync)(),
+                            )
                         }
                     }
                 }
-                // Zero VRAM async-transfer completion words after payload/backup restore so
-                // reset channels and replayed tuning graphs observe fresh monotonic slot state.
-                for channel in &self.async_transfers {
-                    if let Some((address, nbytes)) = channel.device_completions_span() {
-                        self.driver.check(
-                            "cuMemsetD8_v2(wake_device_completions)",
-                            (self.driver.zero)(address, 0, nbytes),
-                        )?;
-                    }
-                }
-                self.driver
-                    .check("cuCtxSynchronize(wake)", (self.driver.context_sync)())?;
+
+                let mut runner = LiveWakeRestore {
+                    state: self,
+                    properties: &properties,
+                    shared_host_handles,
+                    staged: &mut staged,
+                    restored_bytes: &mut restored_bytes,
+                };
+                execute_wake_restore_phases(level, &mut runner)?;
             }
             Ok(())
         })();
@@ -2816,6 +2948,7 @@ mod tests {
             source_path: PathBuf::new(),
             device_plan: DeviceLoadPlan::empty(),
             relocations: Vec::new(),
+            overlay_uploads: Vec::new(),
             capacity_target: None,
             tuning_output_spans: all_tuning_spans.clone(),
             cold_wake: None,
@@ -2941,6 +3074,124 @@ mod tests {
         assert_eq!(dedup_extracted[1].bytes.len(), 8);
         assert_eq!(dedup_extracted[2].address, 0x1020);
         assert_eq!(dedup_extracted[2].bytes.len(), 16);
+    }
+
+    #[test]
+    fn wake_restore_phases_replay_overlays_after_backups_and_cold_wake_on_both_levels() {
+        struct RecordingOps {
+            events: Vec<&'static str>,
+            has_cold_wake: bool,
+            capacity_target: Option<(u64, [u64; 2])>,
+        }
+
+        impl WakeRestoreOps for RecordingOps {
+            fn remap_shared_cache(&mut self) -> Result<()> {
+                self.events.push("remap_shared_cache");
+                Ok(())
+            }
+            fn restore_host_backups(&mut self) -> Result<()> {
+                self.events.push("restore_host_backups");
+                Ok(())
+            }
+            fn restore_level1_tuning_backups(&mut self) -> Result<()> {
+                self.events.push("restore_level1_tuning_backups");
+                Ok(())
+            }
+            fn reload_level2_payload_and_relocations(
+                &mut self,
+            ) -> Result<(bool, Option<(u64, [u64; 2])>)> {
+                self.events.push("reload_level2_payload_and_relocations");
+                Ok((self.has_cold_wake, self.capacity_target))
+            }
+            fn replay_cold_wake_tuning(&mut self) -> Result<()> {
+                self.events.push("replay_cold_wake_tuning");
+                Ok(())
+            }
+            fn upload_capacity_target(&mut self, _address: u64, _values: [u64; 2]) -> Result<()> {
+                self.events.push("upload_capacity_target");
+                Ok(())
+            }
+            fn restore_level2_deferred_tuning_backups(&mut self) -> Result<()> {
+                self.events.push("restore_level2_deferred_tuning_backups");
+                Ok(())
+            }
+            fn replay_overlay_uploads(&mut self) -> Result<()> {
+                self.events.push("replay_overlay_uploads");
+                Ok(())
+            }
+            fn zero_async_transfer_completions(&mut self) -> Result<()> {
+                self.events.push("zero_async_transfer_completions");
+                Ok(())
+            }
+            fn sync_wake(&mut self) -> Result<()> {
+                self.events.push("sync_wake");
+                Ok(())
+            }
+        }
+
+        // Level-1 wake must replay overlays AFTER host_backups and tuning_backups without
+        // requiring non-payload overlay allocations to be inserted into `payload_backed`.
+        let mut l1_ops = RecordingOps {
+            events: Vec::new(),
+            has_cold_wake: true,
+            capacity_target: Some((0x1000, [1, 2])),
+        };
+        execute_wake_restore_phases(SleepLevel::Level1, &mut l1_ops).unwrap();
+        assert_eq!(
+            l1_ops.events,
+            vec![
+                "remap_shared_cache",
+                "restore_host_backups",
+                "restore_level1_tuning_backups",
+                "replay_overlay_uploads",
+                "zero_async_transfer_completions",
+                "sync_wake",
+            ]
+        );
+
+        // Level-2 wake must replay overlays AFTER cold-wake tuning graphs AND deferred tuning
+        // backups (matching cold startup order where early tuning runs before apply_core_overlays).
+        let mut l2_ops = RecordingOps {
+            events: Vec::new(),
+            has_cold_wake: true,
+            capacity_target: Some((0x1000, [1, 2])),
+        };
+        execute_wake_restore_phases(SleepLevel::Level2, &mut l2_ops).unwrap();
+        assert_eq!(
+            l2_ops.events,
+            vec![
+                "reload_level2_payload_and_relocations",
+                "replay_cold_wake_tuning",
+                "remap_shared_cache",
+                "upload_capacity_target",
+                "restore_level2_deferred_tuning_backups",
+                "replay_overlay_uploads",
+                "zero_async_transfer_completions",
+                "sync_wake",
+            ]
+        );
+
+        // Non-payload fixed allocation hosting an overlay does not enter `preserve_in_level1`
+        // and contributes zero host-RAM backup bytes on Level-1 sleep.
+        let fixed = vec![
+            FixedVmmAllocation {
+                name: "weights".into(),
+                address: 0x10_0000,
+                nbytes: 4096,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            },
+            FixedVmmAllocation {
+                name: "overlay_slot_alloc".into(),
+                address: 0x20_0000,
+                nbytes: 64 << 20,
+                pinned: false,
+                preserve_in_level1: false,
+                zero_on_level2_wake: true,
+            },
+        ];
+        assert_eq!(planned_level1_backup_bytes(&fixed, &[]), 4096);
     }
 
     #[test]
@@ -4278,6 +4529,7 @@ stamp:
                 peer_copy_graphs: vec![],
                 video_outputs: vec![],
                 audio_output_graphs: vec![],
+                core_overlay_digests: vec![],
                 offload: None,
             };
             manifest.validate().unwrap();
@@ -5070,6 +5322,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 source_path: reload_file,
                 device_plan: DeviceLoadPlan::empty(),
                 relocations: Vec::new(),
+                overlay_uploads: Vec::new(),
                 capacity_target: None,
                 tuning_output_spans: Vec::new(),
                 cold_wake: None,
@@ -6324,10 +6577,16 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
 
         let reload_file = Arc::new(std::fs::File::open(&reload_path).unwrap());
         let device_plan = DeviceLoadPlan::single_contiguous_for_test(reload_file, weights_va, 4096);
+        let overlay_va = weights_va + 0x200;
+        let overlay_bytes: Arc<[u8]> = Arc::from(0xBEEF_CAFEu32.to_le_bytes());
         let reload_plan = DeviceReloadPlan {
             source_path: reload_path.clone(),
             device_plan,
             relocations: Vec::new(),
+            overlay_uploads: vec![OverlayUploadSpan {
+                destination_address: overlay_va,
+                bytes: Arc::clone(&overlay_bytes),
+            }],
             capacity_target: None,
             tuning_output_spans: vec![
                 TuningOutputSpan {
@@ -6419,9 +6678,20 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         assert_eq!(read_u32(dst_va + 4), overlap_deferred_word);
         assert_eq!(read_u32(marker_va), 0xCAFE_BABE);
         assert_eq!(read_u32(status_va), 0);
+        assert_eq!(read_u32(overlay_va), 0xBEEF_CAFE);
 
-        // Also exercise Level-1 sleep -> Level-2 downgrade -> Level-2 cold wake on the same
-        // overlapping early + deferred spans.
+        // Also exercise Level-1 sleep -> Level-1 wake (verifying overlay replay on Level-1 wake
+        // even after clobbering/zeroing), then Level-1 -> Level-2 downgrade -> Level-2 cold wake.
+        let l1_only_sleep = controller.sleep(SleepLevel::Level1).unwrap();
+        assert_eq!(l1_only_sleep.level, 1);
+        assert_eq!(l1_only_sleep.host_backup_bytes, weights_bytes as u64);
+        let l1_only_wake = controller.wake().unwrap();
+        assert_eq!(
+            l1_only_wake.restored_bytes,
+            (weights_bytes + cache_bytes) as u64
+        );
+        assert_eq!(read_u32(overlay_va), 0xBEEF_CAFE);
+
         let l1_sleep = controller.sleep(SleepLevel::Level1).unwrap();
         assert_eq!(l1_sleep.level, 1);
         assert_eq!(l1_sleep.host_backup_bytes, weights_bytes as u64);
@@ -6438,6 +6708,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         assert_eq!(read_u32(dst_va + 4), overlap_deferred_word);
         assert_eq!(read_u32(marker_va), 0xCAFE_BABE);
         assert_eq!(read_u32(status_va), 0);
+        assert_eq!(read_u32(overlay_va), 0xBEEF_CAFE);
 
         // Clean up VMM mappings, VA reservation, temp payload file, and CUDA context.
         let remaining = state_arc.lock().unwrap().take_teardown_mappings();
@@ -6450,5 +6721,213 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             let _ = (driver.context_destroy)(context);
         }
         let _ = std::fs::remove_file(&reload_path);
+    }
+
+    #[test]
+    fn live_cuda_vmm_sleep_wake_restores_non_payload_overlay_without_level1_backup() {
+        if std::env::var("FLARE_RUN_CUDA_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let device = 0i32;
+        let mut integrated_raw = 0i32;
+        unsafe {
+            driver
+                .check("cuInit", (driver.init)(0))
+                .expect("cuInit");
+            let _ = (driver.device_attribute)(&mut integrated_raw, 18, device);
+        }
+        let integrated = integrated_raw != 0;
+        let mut context = null_mut();
+        unsafe {
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .expect("create CUDA context");
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .expect("set current context");
+        }
+        let properties = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut gran, &properties, 1),
+                )
+                .expect("query VMM granularity");
+        }
+        let alloc_bytes = gran.max(2 << 20);
+        let mut base_va = 0u64;
+        let mut phys = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut base_va, alloc_bytes, gran, 0, 0),
+                )
+                .expect("reserve VA");
+            driver
+                .check(
+                    "cuMemCreate",
+                    (driver.physical_create)(&mut phys, alloc_bytes, &properties, 0),
+                )
+                .expect("create physical handle");
+            let mapped = (driver.map)(base_va, alloc_bytes, 0, phys, 0);
+            let _ = (driver.physical_release)(phys);
+            driver.check("cuMemMap", mapped).expect("map VMM range");
+            let access = super::super::driver::Access {
+                location: Location { kind: 1, device },
+                flags: 3,
+            };
+            driver
+                .check(
+                    "cuMemSetAccess",
+                    (driver.access)(base_va, alloc_bytes, &access, 1),
+                )
+                .expect("grant access");
+            driver
+                .check("cuMemsetD8_v2", (driver.zero)(base_va, 0, alloc_bytes))
+                .expect("zero allocation");
+        }
+        let overlay_offset = 64u64;
+        let overlay_va = base_va + overlay_offset;
+        let overlay_pattern: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xF0, 0x0F,
+        ];
+        // Write a nonzero sentinel outside the overlay span so Level-1 and Level-2 wake prove
+        // the non-payload allocation was freshly zeroed rather than backed up in host RAM.
+        let sentinel_va = base_va + 256;
+        let sentinel_word = 0xDEAD_BEEFu32.to_le_bytes();
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2(init_overlay)",
+                    (driver.upload)(
+                        overlay_va,
+                        overlay_pattern.as_ptr().cast(),
+                        overlay_pattern.len(),
+                    ),
+                )
+                .expect("upload initial overlay");
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2(init_sentinel)",
+                    (driver.upload)(
+                        sentinel_va,
+                        sentinel_word.as_ptr().cast(),
+                        sentinel_word.len(),
+                    ),
+                )
+                .expect("upload sentinel");
+            driver
+                .check("cuCtxSynchronize", (driver.context_sync)())
+                .expect("sync init");
+        }
+        let read_bytes = |addr: u64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            unsafe {
+                driver
+                    .check("cuCtxSetCurrent(read)", (driver.context_set)(context))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(read)",
+                        (driver.download)(out.as_mut_ptr().cast(), addr, len),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuCtxSynchronize(read)", (driver.context_sync)())
+                    .unwrap();
+            }
+            out
+        };
+
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("overlay_only".into(), vec![(base_va, alloc_bytes)]);
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("overlay_only".into(), base_va);
+        let reload_plan = DeviceReloadPlan {
+            source_path: PathBuf::new(),
+            device_plan: DeviceLoadPlan::empty(),
+            relocations: Vec::new(),
+            overlay_uploads: vec![OverlayUploadSpan {
+                destination_address: overlay_va,
+                bytes: Arc::from(overlay_pattern.as_slice()),
+            }],
+            capacity_target: None,
+            tuning_output_spans: Vec::new(),
+            cold_wake: None,
+        };
+        let state = RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![FixedVmmAllocation {
+                name: "overlay_only".into(),
+                address: base_va,
+                nbytes: alloc_bytes,
+                pinned: false,
+                preserve_in_level1: false,
+                zero_on_level2_wake: true,
+            }],
+            shared_cache: None,
+            allocation_bases,
+            reload_plan: Some(reload_plan),
+            active_mappings,
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        };
+        let state_arc = Arc::new(Mutex::new(state));
+        let controller = ModelSleepController::new(vec![Arc::downgrade(&state_arc)]);
+
+        if !integrated {
+            let l1 = controller.sleep(SleepLevel::Level1).expect("L1 sleep");
+            assert_eq!(l1.host_backup_bytes, 0);
+            assert_eq!(l1.reclaimed_bytes, alloc_bytes as u64);
+            controller.wake().expect("L1 wake");
+            assert_eq!(read_bytes(overlay_va, overlay_pattern.len()), overlay_pattern);
+            assert_eq!(read_bytes(sentinel_va, 4), [0u8; 4]);
+        }
+
+        let l2 = controller.sleep(SleepLevel::Level2).expect("L2 sleep");
+        assert_eq!(l2.host_backup_bytes, 0);
+        assert_eq!(l2.reclaimed_bytes, alloc_bytes as u64);
+        controller.wake().expect("L2 wake");
+        assert_eq!(read_bytes(overlay_va, overlay_pattern.len()), overlay_pattern);
+        assert_eq!(read_bytes(sentinel_va, 4), [0u8; 4]);
+
+        let remaining = state_arc.lock().unwrap().take_teardown_mappings();
+        unsafe {
+            let _ = (driver.context_set)(context);
+            for (addr, len) in remaining {
+                let _ = (driver.unmap)(addr, len);
+            }
+            let _ = (driver.release_address)(base_va, alloc_bytes);
+            let _ = (driver.context_destroy)(context);
+        }
     }
 }

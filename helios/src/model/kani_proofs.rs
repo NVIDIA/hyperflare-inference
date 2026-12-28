@@ -86,6 +86,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
             core_parameters: Vec::new(),
             iteration_bounds: None,
             audio_input: Default::default(),
+            overlays: Vec::new(),
         },
         identity: [0; 32],
         model_id: String::new(),

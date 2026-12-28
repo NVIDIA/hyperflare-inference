@@ -493,7 +493,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     #[cfg(unix)]
     let _lease: Option<flare_helios::core::cache::Entry>;
     #[cfg(unix)]
-    let (authorized, mut membership) = if args.rank.is_some_and(|rank| rank != 0) {
+    let (authorized, mut membership, materialized_overlays) = if args.rank.is_some_and(|rank| rank != 0) {
         if !args.hosts.is_empty() {
             return Err("--hosts applies only to rank zero".into());
         }
@@ -507,7 +507,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .apply_model(&mut args.serving, None, &received.authorized.model_names()?)
             .map_err(|error| error.to_string())?;
         _lease = received.lease;
-        (received.authorized, Some(received.membership))
+        (
+            received.authorized,
+            Some(received.membership),
+            received.materialized_overlays,
+        )
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
@@ -518,6 +522,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
         }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
+        let materialized_overlays = materialize_core_overlays(&authorized, &args.core_overlays())?;
         configuration
             .apply_model(
                 &mut args.serving,
@@ -580,7 +585,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     .map_err(|e| e.to_string())?,
             );
         }
-        let (authorized, membership) = match (
+        let (authorized, membership, materialized_overlays) = match (
             flare_helios::runtime_core::core_cluster(&authorized),
             args.rendezvous.as_ref(),
         ) {
@@ -602,18 +607,20 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                         }
                     }
                 };
-                let (authorized, membership, effective_shape) = distribution::root(
-                    authorized,
-                    &publisher,
-                    &root,
-                    &args,
-                    &progress,
-                    rank0_capability,
-                    token.as_ref(),
-                )
-                .map_err(|e| e.to_string())?;
+                let (authorized, membership, effective_shape, materialized_overlays) =
+                    distribution::root(
+                        authorized,
+                        &publisher,
+                        &root,
+                        &args,
+                        &progress,
+                        rank0_capability,
+                        token.as_ref(),
+                        materialized_overlays,
+                    )
+                    .map_err(|e| e.to_string())?;
                 apply_resolved_roce_shape(&mut args, effective_shape);
-                (authorized, Some(membership))
+                (authorized, Some(membership), materialized_overlays)
             }
             (Some(_), None) => {
                 return Err("a multi-host core requires --rendezvous HOST:PORT or --hosts".into());
@@ -628,15 +635,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     );
                 }
                 validate_single_host_flags(&args)?;
-                (authorized, None)
+                (authorized, None, materialized_overlays)
             }
         };
-        (authorized, membership)
+        (authorized, membership, materialized_overlays)
     };
     #[cfg(windows)]
-    let (authorized, _lease): (
+    let (authorized, _lease, materialized_overlays): (
         flare_helios::runtime_core::AuthorizedCore,
         Option<flare_helios::core::cache::Entry>,
+        Vec<flare_helios::runtime_core::overlay::MaterializedOverlay>,
     ) = {
         let (_, authorized, _, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
@@ -647,6 +655,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
         }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
+        let materialized_overlays = materialize_core_overlays(&authorized, &args.core_overlays())?;
         configuration
             .apply_model(
                 &mut args.serving,
@@ -655,7 +664,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             )
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
-        (authorized, lease)
+        (authorized, lease, materialized_overlays)
     };
     #[cfg(windows)]
     let mut membership: Option<cluster::Membership> = None;
@@ -669,7 +678,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if membership.is_some() {
         cluster::require_transport()?;
     }
-    let options = args.load_options();
+    let mut options = args.load_options();
+    options.core_overlays = materialized_overlays;
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;
     let routing = cluster::Routing {
@@ -794,6 +804,23 @@ fn validate_core_parameter_defaults(
     flare_helios::model::contract::apply_core_parameter_defaults(&mut declared, overrides)
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn materialize_core_overlays(
+    authorized: &flare_helios::runtime_core::AuthorizedCore,
+    overlays: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<
+    Vec<flare_helios::runtime_core::overlay::MaterializedOverlay>,
+    Box<dyn std::error::Error>,
+> {
+    if overlays.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declared = authorized
+        .core_overlays()
+        .map_err(|error| error.to_string())?;
+    flare_helios::runtime_core::overlay::load_overlays(&declared, overlays)
+        .map_err(|error| error.to_string().into())
 }
 
 #[cfg(unix)]

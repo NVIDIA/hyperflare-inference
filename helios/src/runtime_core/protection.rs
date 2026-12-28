@@ -257,6 +257,15 @@ impl AuthorizedCore {
         super::protobuf::parse_core_parameter_declarations(model_contract)
     }
 
+    /// Validated runtime buffer overlays declared by the signed serving contract.
+    pub fn core_overlays(&self) -> Result<Vec<crate::model::contract::CoreOverlay>> {
+        let contract = self.serving_contract()?;
+        let model_contract = contract.model_contract.as_ref().ok_or_else(|| {
+            invalid("unsupported prepared model contract version; re-export the model core")
+        })?;
+        super::protobuf::parse_core_overlay_declarations(model_contract)
+    }
+
     fn serving_contract(&self) -> Result<&wire::ServingContract> {
         match &self.kind {
             AuthorizedKind::Legacy { index, .. } => index.contract.as_ref(),

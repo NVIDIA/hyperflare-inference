@@ -51,12 +51,14 @@ or using unfamiliar versions.
 
 `ModelContract` (`proto/runtime_core.proto`) carries semantic version 1, 2, or 3
 (exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, `cache`,
-`graphs`, `frontend`, optional `core_parameters`, and optional
-`iteration_bounds` (`default_steps`, `min_steps`, `max_steps` satisfying
+`graphs`, `frontend`, optional `core_parameters`, optional `iteration_bounds`
+(`default_steps`, `min_steps`, `max_steps` satisfying
 `1 <= min_steps <= default_steps <= max_steps` for iterative graph families such
-as diffusion). Enum zero is unspecified, unknown identifiers/versions/semantic
-JSON fields are rejected, enum numbers are stable, and removed wire fields or
-values must be reserved. Two fields require strict structural validation:
+as diffusion), optional `audio_input`, and optional `overlays` (`repeated
+CoreOverlay overlays = 11`). Enum zero is unspecified, unknown
+identifiers/versions/semantic JSON fields are rejected, enum numbers are stable,
+and removed wire fields or values must be reserved. Three fields require strict
+structural validation:
 
 - `vision` (`VisionCapacity` / `VisionCapabilities`) must decode non-null:
   text-only cores encode explicit zeros (`feature_slots`, `features_per_request`,
@@ -71,6 +73,44 @@ values must be reserved. Two fields require strict structural validation:
   core's embedding-table catalog length; cores without embedding-table resources
   require empty `embedding_tables` on every graph, and out-of-range entries fail
   with `graph requires an absent embedding-table resource`.
+- `overlays` (`CoreOverlay`, optional and empty on existing cores) declares
+  named fixed byte spans within execution buffers that operators may populate
+  at startup from validated safetensors files via `--core-overlay NAME=PATH`.
+  Each entry must declare a unique nonempty ASCII name (`[A-Za-z0-9_.-]`), a
+  nonempty target `buffer`, overflow-checked `offset + nbytes <= buffer.nbytes`
+  with positive `nbytes`, and at least one `OverlayTensor` or
+  `OverlayMetadataScalar`. Every `required_metadata` key must be nonempty and
+  unique. Every `OverlayTensor` must have a unique nonempty key, a supported
+  dtype (`F32`, `BF16`, `F16`, `I32`, `I64`, `U8`, `F8_E4M3`), positive shape
+  dimensions matching `nbytes`, overflow-checked bounds within the overlay,
+  non-scalar shape when `pad_leading_dim` is set, floating-point dtype when
+  `finite_only` is set, finite `F32` when `default_f32` is set, and acyclic
+  `fallback_key` chains sharing dtype, shape, and `pad_leading_dim`. When an
+  optional tensor is omitted from the file, resolution copies the nearest
+  file-present ancestor along `fallback_key`; if no ancestor is present in the
+  file, `default_f32` on the tensor takes precedence over the nearest ancestor
+  `default_f32` along `fallback_key`, otherwise the span stays zero-filled.
+  Every `OverlayMetadataScalar` must have a unique nonempty key, 4-byte-aligned
+  offset within the overlay, nonempty unique choice strings with finite FP32
+  scalars, and finite `default_value` when present. Destination byte spans must
+  be pairwise disjoint within each overlay, across distinct overlays targeting
+  the same logical buffer, and across resolved physical `(allocation,
+  alloc_offset..alloc_end)` ranges at load time. Overlays cannot target
+  protected runtime buffers or physical spans (`tuning_graphs` outputs or status
+  buffers, `cache.regions`, `cache.page_tables`, `grammar_delivery` mailbox and
+  mask buffers, `persistent_workers` `stop_flag` and `metrics` spans,
+  `memory_capacity`, `async_transfers` control/completion spans), runtime-sized
+  allocations, or reloadable `DEVICE_POOL` allocations. At load time, validated
+  overlays are materialized into shared host byte spans once before GPU
+  initialization, uploaded into fixed `Device` or `MappedHost` allocations after
+  early startup tuning graphs, replayed for `Device` overlay spans on both
+  Level-1 and Level-2 VMM wake after host backups, cold-wake tuning graphs, and
+  deferred tuning backups (without forcing whole-allocation Level-1 host backups
+  for non-payload allocations; `MappedHost` overlay spans remain mapped across
+  sleep), verified for exact canonical `(name, sha256)` agreement across
+  tensor-parallel ranks in both serving bootstrap plans and `HELLO` layout
+  handshakes, and salted into persistent prefix-cache `offload_identity`
+  (leaving the zero-overlay identity unchanged).
 
 ## Host values and graph state
 

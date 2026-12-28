@@ -277,6 +277,43 @@ message ModelContract {
   IterationBounds iteration_bounds = 9;
   // Reference audio input capacity for zero-shot voice cloning; absent otherwise.
   AudioInputCapacity audio_input = 10;
+  // Named startup buffer overlays populated from operator-supplied safetensors files.
+  repeated CoreOverlay overlays = 11;
+}
+message CoreOverlay {
+  string name = 1;
+  string buffer = 2;
+  uint64 offset = 3;
+  uint64 nbytes = 4;
+  repeated OverlayMetadataRequirement required_metadata = 5;
+  repeated OverlayTensor tensors = 6;
+  repeated OverlayMetadataScalar metadata_scalars = 7;
+}
+message OverlayMetadataRequirement {
+  string key = 1;
+  string value = 2;
+}
+message OverlayTensor {
+  string key = 1;
+  uint64 offset = 2;
+  uint64 nbytes = 3;
+  string dtype = 4;
+  repeated uint64 shape = 5;
+  bool optional = 6;
+  bool finite_only = 7;
+  optional float default_f32 = 8;
+  bool pad_leading_dim = 9;
+  optional string fallback_key = 10;
+}
+message OverlayMetadataScalar {
+  string key = 1;
+  uint64 offset = 2;
+  repeated OverlayScalarChoice choices = 3;
+  optional float default_value = 4;
+}
+message OverlayScalarChoice {
+  string value = 1;
+  float scalar = 2;
 }
 message AudioInputCapacity {
   // Zero inherits prepared execution concurrency when max_samples is nonzero.
