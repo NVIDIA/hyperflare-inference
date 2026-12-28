@@ -1593,8 +1593,9 @@ def main():
                 ],
             )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
-                ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
-                 "_capacity: None,\n                admission: admitted,",
+                ("unread response admission",
+                 "_capacity: Some(capacity.clone()),\n                _handoff_pipeline: None,\n                admission: admitted,",
+                 "_capacity: None,\n                _handoff_pipeline: None,\n                admission: admitted,",
                  "retained output lost its admission reservation"),
                 ("unfinished producer admission", "_capacity: Some(capacity.clone()),\n                arrival_ns:",
                  "_capacity: None,\n                arrival_ns:",
