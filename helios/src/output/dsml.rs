@@ -10,7 +10,7 @@ use super::{
     Event, Input, ModelOutput, Termination,
     tagged::{OutputConfig, OutputStart},
 };
-use crate::Result;
+use crate::{Result, tool_container::Container};
 use deepseek_recipe::stream::{
     ParsingOptions, ThinkingInitialStage,
     output_parser::{ArgumentsLabel, ChunkKind, OutputAction, OutputActionSegment, OutputParser},
@@ -31,7 +31,9 @@ struct Call {
     name: String,
     arguments: String,
     strict: bool,
-    /// Where the current `string="false"` value starts in `arguments`.
+    key_start: usize,
+    expected: Option<Container>,
+    /// Start of an unpublished literal, including a string-tagged container.
     literal: Option<usize>,
     literal_quoted: bool,
     literal_escaped: bool,
@@ -63,20 +65,26 @@ impl Call {
         Ok(())
     }
 
-    /// Retain the model's text when it cannot be decoded as a value in the argument object.
-    fn close_literal(&mut self) {
+    /// Preserve the old text fallback only for parameters without a container contract.
+    fn close_literal(&mut self) -> Result<()> {
         let Some(start) = self.literal.take() else {
-            return;
+            return Ok(());
         };
         self.literal_quoted = false;
         self.literal_escaped = false;
         let text = &self.arguments[start..];
         // A one-element array consumes the same nesting level as the argument object
         // and requires the parameter to contain exactly one JSON value.
-        if serde_json::from_str::<[Value; 1]>(&format!("[{text}]")).is_err() {
+        let parsed = serde_json::from_str::<[Value; 1]>(&format!("[{text}]"));
+        if let Some(kind) = self.expected.take() {
+            if !matches!(parsed, Ok([ref value]) if kind.accepts(value)) {
+                return Err(format!("invalid DeepSeek tool argument: expected JSON {kind:?}").into());
+            }
+        } else if parsed.is_err() {
             let retained = serde_json::to_string(text).expect("serializing a string cannot fail");
             self.arguments.replace_range(start.., &retained);
         }
+        Ok(())
     }
 }
 
@@ -89,6 +97,7 @@ pub struct DsmlOutput<const SPACED: bool> {
     last_action: OutputAction,
     call: Option<Call>,
     strict_tools: HashSet<String>,
+    tools: Vec<Value>,
     calls: usize,
     structured: bool,
     verbatim: bool,
@@ -162,21 +171,36 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         .as_mut()
                         .ok_or("DeepSeek tool arguments have no call")?;
                     if label == ArgumentsLabel::ArgumentSeparator {
-                        call.close_literal();
+                        call.close_literal()?;
                     }
-                    call.arguments.push_str(label.as_str());
-                    // The parser labels a string value's opening quote; other values follow bare.
-                    call.literal = match label {
-                        ArgumentsLabel::KeyValueSeparator => Some(call.arguments.len()),
-                        ArgumentsLabel::StringOpen => None,
-                        _ => call.literal,
-                    };
+                    if label == ArgumentsLabel::KeyValueSeparator {
+                        let key = serde_json::from_str::<String>(&call.arguments[call.key_start..])
+                            .map_err(|_| "invalid DeepSeek tool parameter name")?;
+                        call.expected = super::resolve_tool_function(&self.tools, &call.name)
+                            .and_then(|f| Container::declared(&f["parameters"]["properties"][&key]));
+                    }
+                    // A quoted container must stay private until the whole value validates.
+                    match label {
+                        ArgumentsLabel::StringOpen | ArgumentsLabel::StringClose
+                            if call.expected.is_some() => {}
+                        _ => {
+                            call.arguments.push_str(label.as_str());
+                            match label {
+                                ArgumentsLabel::ObjectOpen | ArgumentsLabel::ArgumentSeparator => {
+                                    call.key_start = call.arguments.len();
+                                }
+                                ArgumentsLabel::KeyValueSeparator => call.literal = Some(call.arguments.len()),
+                                ArgumentsLabel::StringOpen => call.literal = None,
+                                ArgumentsLabel::StringClose => {}
+                            }
+                        }
+                    }
                 }
                 OutputAction::ToolCallArgumentsText {
                     is_string_value: string,
                 } => {
                     let call = self.call.as_mut().ok_or("DeepSeek tool arguments have no call")?;
-                    if string {
+                    if string && call.expected.is_none() {
                         let escaped = serde_json::to_string(source)
                             .expect("serializing a string cannot fail");
                         call.arguments.push_str(&escaped[1..escaped.len() - 1]);
@@ -197,7 +221,7 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         .call
                         .take()
                         .ok_or("DeepSeek tool arguments have no call")?;
-                    call.close_literal();
+                    call.close_literal()?;
                     call.arguments.push_str(closing_text);
                     validate_arguments(&call.arguments)?;
                     call.publish(self.calls, events)?;
@@ -347,6 +371,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
                 }
                 strict_tools
             },
+            tools: config.tools,
             calls: 0,
             structured: config.structured,
             verbatim: false,
@@ -834,6 +859,59 @@ mod streaming_tests {
             .apply(parser.finish(Termination::Eos).unwrap())
             .unwrap();
         output.finish().unwrap();
+    }
+
+    fn container_config() -> OutputConfig {
+        let mut config = config();
+        config.tools[0]["function"]["parameters"] = json!({"properties":{
+            "items":{"type":"array"},"meta":{"type":"object"},"text":{"type":"string"}
+        }});
+        config
+    }
+
+    #[test]
+    fn container_arguments_publish_only_validated_json_at_every_split() {
+        let text = envelope(&format!(
+            "{}{}{}",
+            string_parameter("items", r#"[{"label":"東京"}]"#),
+            string_parameter("text", "[1]"),
+            string_parameter("meta", r#"{"n":2}"#),
+        ));
+        for (at, _) in text.char_indices() {
+            let mut parser = DsmlOutput::<false>::new(container_config());
+            let mut result = arguments(&parser.push(Input::Text(&text[..at])).unwrap());
+            result += &arguments(&parser.push(Input::Text(&text[at..])).unwrap());
+            result += &arguments(&parser.finish(Termination::Eos).unwrap());
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+                json!({"items":[{"label":"東京"}],"text":"[1]","meta":{"n":2}}));
+        }
+    }
+
+    #[test]
+    fn spaced_dsml_resolves_namespaced_container_without_publishing_a_string() {
+        let mut config = container_config();
+        config.tools[0]["function"]["namespace"] = json!("db");
+        config.tools[0]["function"]["name"] = json!("db__write");
+        let mut parser = DsmlOutput::<true>::new(config);
+        let text = r#"thought</think><｜DSML｜ calls><｜DSML｜ invoke name="write"><｜DSML｜ parameter name="items" string="true">[1"#;
+        let mut result = arguments(&parser.push(Input::Text(text)).unwrap());
+        assert!(!result.contains('['));
+        let tail = ",2]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        result += &arguments(&parser.push(Input::Text(tail)).unwrap());
+        result += &arguments(&parser.finish(Termination::Eos).unwrap());
+        assert_eq!(result, r#"{"items": [1,2]}"#);
+    }
+
+    #[test]
+    fn malformed_or_wrong_container_never_completes() {
+        for flag in ["true", "false"] {
+            for value in [r#"[{"x":1]"#, "{}", "[1], [2]", "null", ""] {
+                let text = envelope(&string_parameter("items", value).replace("true", flag));
+                let mut parser = DsmlOutput::<false>::new(container_config());
+                let error = parser.push(Input::Text(&text)).unwrap_err();
+                assert!(error.to_string().contains("expected JSON Array"));
+            }
+        }
     }
 
     #[test]

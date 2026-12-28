@@ -128,15 +128,25 @@ fn parse_tool_definitions(value: &Json) -> Result<Vec<ToolDefinition>> {
     Ok(tools)
 }
 
-fn tool_arguments(value: &Json) -> Result<String> {
-    let parsed = if let Some(text) = value.as_str() {
+fn tool_arguments(value: &Json, parameters: Option<&Json>) -> Result<String> {
+    let mut parsed = if let Some(text) = value.as_str() {
         serde_json::from_str::<Json>(text)
             .map_err(|_| invalid("tool arguments must contain a JSON object"))?
     } else {
         value.clone()
     };
-    if !parsed.is_object() {
-        return Err(invalid("tool arguments must contain a JSON object"));
+    let fields = parsed.as_object_mut()
+        .ok_or_else(|| invalid("tool arguments must contain a JSON object"))?;
+    // Do not teach the model to mark replayed array/object arguments as strings.
+    if let Some(properties) = parameters.and_then(|schema| schema.get("properties")) {
+        for (name, value) in fields {
+            if let Some(text) = value.as_str()
+                && let Some(kind) = crate::tool_container::Container::declared(&properties[name.as_str()])
+                && let Some(decoded) = kind.history(text)
+            {
+                *value = decoded;
+            }
+        }
     }
     serde_json::to_string(&parsed).map_err(|e| invalid(e.to_string()))
 }
@@ -376,13 +386,14 @@ fn conversation(
                             .iter()
                             .map(|call| {
                                 let function = &call["function"];
+                                let name = function["name"].as_str()
+                                    .ok_or_else(|| invalid("tool call requires a name"))?;
+                                let schema = tools.iter().find(|tool| tool.name == name)
+                                    .map(|tool| &tool.parameters);
                                 Ok(ToolCall {
                                     id: call["id"].as_str().unwrap_or("").to_owned(),
-                                    name: function["name"]
-                                        .as_str()
-                                        .ok_or_else(|| invalid("tool call requires a name"))?
-                                        .to_owned(),
-                                    arguments: tool_arguments(&function["arguments"])?,
+                                    name: name.to_owned(),
+                                    arguments: tool_arguments(&function["arguments"], schema)?,
                                 })
                             })
                             .collect::<Result<Vec<_>>>()
@@ -806,6 +817,24 @@ impl Frontend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_restores_only_declared_containers() {
+        use serde_json::json;
+        let schema = json!({"properties": {
+            "a":{"type":"array"}, "b":{"type":"object"}, "c":{"type":"string"},
+            "d":{"type":["array","string"]}
+        }});
+        for a in [r#"[{"x":{}}]"#, r#"[{"x":{}]"#, r#"[{"x":{}"#] {
+            let args = json!({"a":a,"b":"{}","c":"[]","d":"[]","unknown":"{}"});
+            let text = tool_arguments(&json!(args.to_string()), Some(&schema)).unwrap();
+            assert_eq!(serde_json::from_str::<Json>(&text).unwrap(),
+                json!({"a":[{"x":{}}],"b":{},"c":"[]","d":"[]","unknown":"{}"}));
+            assert_eq!(tool_arguments(&args, None).unwrap(), args.to_string());
+        }
+        let bad = json!({"a":"[not JSON]","b":"[]"});
+        assert_eq!(tool_arguments(&bad, Some(&schema)).unwrap(), bad.to_string());
+    }
 
     #[test]
     fn content_accepts_case_insensitive_image_data_url_prefix() {
