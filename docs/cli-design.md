@@ -420,6 +420,22 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   DRAM, `compression = auto`, bounded shutdown drain, graceful degradation under
   `--memory-limit`) remain gated on Section 4 isolation qualification
   ([TODO.txt](TODO.txt)).
+- **Disaggregated prefill delegation.** `--prefill-server URL` (repeatable,
+  `[server] prefill_servers`) configures a Decode instance to delegate prompt
+  prefill to one or more sibling Prefill `flare run` instances sharing the same
+  centralized `flare selene` pool (`--prefix-cache-pool` with
+  `--lossless-kv-compression off`, single-host serving). Pass
+  `--no-prefill-server` on Prefill or standalone launches when `[server]
+  prefill_servers` is configured in a shared `config.toml`, or place
+  `prefill_servers` in a Decode-specific `--config` file. Optional
+  `--prefill-handoff-policy fallback|strict` (`[server] prefill_handoff_policy`,
+  default `fallback`) controls whether RPC or Selene claim failures fall back to
+  local prefill or return HTTP `503`. Optional `--prefill-api-key-file PATH`
+  (`[server] prefill_api_key_file`) sends a Bearer token when Prefill enforces
+  `--api-key-file`. In `config.toml`, `prefill_handoff_policy` and
+  `prefill_api_key_file` apply only when disaggregated prefill servers are
+  active, leaving single-instance zero-argument `flare run <CORE>` unchanged.
+  See [disaggregated serving](disaggregated-serving.md).
 
 ### Runtime memory limits
 
@@ -745,7 +761,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

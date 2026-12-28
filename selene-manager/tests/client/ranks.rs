@@ -168,6 +168,8 @@ fn put_and_wait(
                 page_bytes: page,
                 row_bytes,
             })),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         })
         .unwrap();
     let mut outcome = None;
@@ -481,6 +483,8 @@ fn fetch_for(
             part,
             pages: scratch.iter().map(|p| PageId(*p)).collect(),
             slot: Some(StateSlotId(9)),
+            consume_ephemeral: false,
+            direct_history: None,
         },
     }
 }
@@ -1708,6 +1712,8 @@ fn host_put(manager: &Manager, world: usize, reach: &[Reach]) {
                 pages,
                 bad: false,
             }))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         })
         .unwrap();
     let outcome = writer.event("the put", |e| match e {

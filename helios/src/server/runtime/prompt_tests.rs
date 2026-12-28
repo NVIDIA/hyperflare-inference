@@ -57,6 +57,9 @@ fn prompt_prefill_gpu_and_native_costs() {
                         preserve_message_anchor: false,
                         defer_uneconomical_anchor: false,
                         cache_write_policy: Default::default(),
+                        handoff_put: None,
+                        prefix_handoff: None,
+                        prederived_cache_salt: None,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();

@@ -998,12 +998,12 @@ impl Agent {
 
     /// Slots for claims, puts and exports, each with the stated window credits.
     fn staging_slots(&self, hello: &wire::HelloReply) -> u32 {
-        let limits = conn::checked_limits(hello.limits);
-        super::limits::staging_slots(
-            &limits,
-            limits.max_claims_in_flight,
-            limits.max_export_slots,
-        )
+        let mut limits = conn::checked_limits(hello.limits);
+        // Match Engine::net_shape and PoolBuilder TCP concurrency caps so remote
+        // peer ranks do not pin unused data-channel staging slots.
+        limits.max_open_puts = limits.max_open_puts.min(4);
+        let claim_slots = limits.max_claims_in_flight.min(4);
+        super::limits::staging_slots(&limits, claim_slots, limits.max_export_slots)
     }
 
     /// The size of one slot of the data-channel staging.

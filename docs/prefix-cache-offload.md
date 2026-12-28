@@ -871,7 +871,7 @@ worker hooks:
   locally while retaining the pending ticket for one readmission on a longer
   prefix (Section 2.8). Claims budget 10 s setup (clamped to manager's 30 s
   default) plus bytes at 8 MiB/s (requester adds 12 s plus allowance for queued
-  restores ahead), alongside the 3 s no-progress timeout.
+  restores ahead), alongside the 5 s no-progress timeout.
 - **Eviction cascade and disk-queue fairness:** records cascade DRAM -> local
   NVMe -> manager under pressure, retaining sources until acceptance. In
   `Staged::pump_all`, inbound restores run before outbound writes, then
@@ -884,9 +884,9 @@ worker hooks:
   equivalent local copy after drain, never replanning other pool sources.
 - **Remote staging and multi-host pools:** against a remote manager, the
   instance registers private staging of
-  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (28
-  default with 8 claim slots, 4 open puts, 2 export slots, and 2 window
-  credits), each `max(4 MiB, page_record, row_record)` (`>= 112 MiB`). Copy
+  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (20
+  default with 4 claim slots, 4 open puts, 2 export slots, and 2 window
+  credits), each `max(4 MiB, page_record, row_record)` (`>= 80 MiB`). Copy
   priority is fixed (neighbour GPU, host DRAM, host NVMe, remote NVMe) with no
   synthetic startup transfers; failed and row-only restores do not update rates.
   For multi-host pooled instances, rank 0 owns the session and peers run rank
@@ -903,8 +903,22 @@ worker hooks:
   bounded by host budget so records can be encoded before announcing
   `PackedOffer` lengths, capping GPU page capacity so one full chain plus one
   row fits (failing `host budget cannot hold a full pool capture` if even the
-  minimum cannot fit). Up to 4 puts run concurrently while the manager accepts
-  puts; multi-host pool-only instances only restore. DRAM-to-pool shutdown
+  minimum cannot fit). `HostStore::pool_scope_id` and `HostStore::pool_ready`
+  expose the negotiated 32-byte pool `scope_id` and session readiness. For
+  disaggregated prefill/decode handoff (`--prefill-server`),
+  `HostStore::store_handoff` pushes uncompressed raw GPU checkpoints
+  (`PutSource::Gpu`, rejecting compressed pools and multi-host rank processes)
+  with `PutBegin.handoff_lease_ms` and `PutBegin.ephemeral` (always skipping
+  local tiers, and skipping `Tier::Gpu` notices when `ephemeral` is true), and
+  `HostStore::direct_manager_hit` constructs a direct `SourceId::Manager` claim
+  without a prior `Lookup`, cryptographically verifying every granted record key
+  against `PrefixHistory` before starting H2D DMA. Up to 16 open puts run
+  concurrently over same-host UDS/SHM (capped to 4 open puts on remote TCP
+  sessions to keep private remote staging bounded), while each client session
+  caps active concurrent claims at 4 (`4 * WINDOW_CREDITS = 8 <= QUEUE_DEPTH`)
+  so granted claims do not starve tail windows past Selene's progress timeout
+  under `CopyEngineGate` contention; multi-host pool-only instances only
+  restore. DRAM-to-pool shutdown
   drain skips clean handed-over records, stops early when the manager cannot
   accept, and cancels unfinished puts before closing the copier.
 

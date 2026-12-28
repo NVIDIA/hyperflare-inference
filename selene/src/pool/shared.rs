@@ -127,6 +127,8 @@ pub struct PutRequest {
     pub next_child: Option<PrefixKey>,
     pub row: bool,
     pub packed: Option<crate::shared::wire::PackedOffer>,
+    pub handoff_lease_ms: u32,
+    pub ephemeral: bool,
     pub source: PutSource,
 }
 
@@ -172,6 +174,19 @@ pub enum PutOutcome {
     Failed(Error),
 }
 
+/// Cryptographic prefix history carried alongside a direct manager claim so the
+/// pool engine validates every granted `Record.key` before copying bytes.
+#[derive(Clone)]
+pub struct DirectHistory(pub Arc<dyn crate::History + Send + Sync>);
+
+impl std::fmt::Debug for DirectHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectHistory")
+            .field("tokens", &self.0.token_count())
+            .finish()
+    }
+}
+
 /// One part of a pool restore.
 #[derive(Clone, Debug)]
 pub struct FetchPart {
@@ -182,6 +197,11 @@ pub struct FetchPart {
     pub pages: Vec<PageId>,
     /// The state slot that receives the row when this part carries it.
     pub slot: Option<StateSlotId>,
+    /// Allow claiming and consuming an ephemeral manager record.
+    pub consume_ephemeral: bool,
+    /// When `Some`, bypasses pre-planned chain-node matching and validates every
+    /// granted record key in `ClaimGranted` directly against this history.
+    pub direct_history: Option<DirectHistory>,
 }
 
 /// A restore the pool performs.
@@ -237,6 +257,10 @@ pub(crate) struct Shared {
     registry: Mutex<Registry>,
     /// Lookups the manager accepts at once; 0 until the manager states it.
     max_lookups: AtomicU32,
+    /// Open puts the manager accepts at once; 0 until the manager states it.
+    max_open_puts: AtomicU32,
+    /// Bound 32-byte scope identity echoed by `SessionOpened`.
+    scope_id: Mutex<Option<[u8; 32]>>,
     lookup_grace: Mutex<std::time::Duration>,
     /// No lookups start before this instant after a refusal or timeout.
     paused_until: Mutex<Option<Instant>>,
@@ -257,6 +281,8 @@ impl Shared {
             commands: Mutex::new(VecDeque::new()),
             registry: Mutex::new(Registry::default()),
             max_lookups: AtomicU32::new(0),
+            max_open_puts: AtomicU32::new(0),
+            scope_id: Mutex::new(None),
             lookup_grace: Mutex::new(super::lookup::LOOKUP_GRACE),
             paused_until: Mutex::new(None),
             quarantined: std::sync::atomic::AtomicBool::new(false),
@@ -346,6 +372,22 @@ impl Shared {
 
     pub(crate) fn set_max_lookups(&self, max: u32) {
         self.max_lookups.store(max, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_max_open_puts(&self, max: u32) {
+        self.max_open_puts.store(max, Ordering::Relaxed);
+    }
+
+    pub(crate) fn max_open_puts(&self) -> u32 {
+        self.max_open_puts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_scope_id(&self, id: [u8; 32]) {
+        *self.scope_id.lock().unwrap() = Some(id);
+    }
+
+    pub(crate) fn scope_id(&self) -> Option<[u8; 32]> {
+        *self.scope_id.lock().unwrap()
     }
 
     pub(crate) fn set_quarantined(&self) {

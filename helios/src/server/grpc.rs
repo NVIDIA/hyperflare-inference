@@ -765,6 +765,32 @@ async fn run_prefill_anchor(
             cleanup.push_history(history);
         }
     }
+    if let Some(pool) = state.prefill_pool.get() {
+        let query_model = Arc::clone(&model);
+        let probe = prepared.prompt.clone();
+        let already_resident = prepared.prompt.cache_write_policy.allows_gpu_checkpoints()
+            && tokio::task::spawn_blocking(move || query_model.has_ready_prefix(&probe))
+                .await
+                .unwrap_or(false);
+        if !already_resident {
+            match pool
+                .delegate_prefill_only(&prepared.prompt, state.runtime.metrics())
+                .await
+                .map_err(|e| map_error_to_status(&e))?
+            {
+                Some(reused_tokens) => {
+                    return Ok(PrefillAnchorOutcome {
+                        prompt_tokens: rendered_tokens,
+                        conditioning,
+                        prefix_boundary_tokens,
+                        reused_tokens,
+                        prefix: next_prefix,
+                    });
+                }
+                None => {}
+            }
+        }
+    }
     let mut generation = model
         .prefill_anchor(prepared.prompt)
         .map_err(|e| map_error_to_status(&e))?;
@@ -791,6 +817,32 @@ async fn run_prefill_anchor(
         }
     }
     Err(map_error_to_status(&generation.failure()))
+}
+
+async fn evict_superseded_flush(
+    model: &Arc<runtime::ModelRuntime>,
+    core_parameters: &crate::model::CoreParameters,
+    cache_salt: Option<&str>,
+    prev_tokens: &[u32],
+    prev_conditioning: &[crate::cache::ConditioningEvent],
+    next_tokens: &[u32],
+) {
+    let shared = common_prefix_len(prev_tokens, next_tokens) as u64;
+    if let Ok(history) = build_continuation_prefix_history(
+        model,
+        core_parameters,
+        cache_salt,
+        prev_tokens,
+        &[],
+        prev_conditioning,
+    ) && history.token_count() > shared
+    {
+        let model = Arc::clone(model);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = model.evict_prefix_branch(vec![history], shared);
+        })
+        .await;
+    }
 }
 
 #[tonic::async_trait]
@@ -1173,26 +1225,6 @@ impl ContinuationService for ContinuationsGrpc {
         let mut abort_cleanup = header
             .ephemeral_prefix_cache
             .then(|| BranchAbortCleanup::new(Arc::clone(model), append_retain_up_to));
-        let evict_superseded_flush = |prev_tokens: &[u32],
-                                      prev_conditioning: &[crate::cache::ConditioningEvent],
-                                      next_tokens: &[u32]| {
-            let shared = common_prefix_len(prev_tokens, next_tokens) as u64;
-            if let Ok(history) = build_continuation_prefix_history(
-                model,
-                &core_parameters,
-                cache_salt.as_deref(),
-                prev_tokens,
-                &[],
-                prev_conditioning,
-            ) && history.token_count() > shared
-            {
-                let model = Arc::clone(model);
-                tokio::task::spawn_blocking(move || {
-                    model.evict_prefix_branch_detached(vec![history], shared);
-                });
-            }
-        };
-
         while let Some(item) = stream.next().await {
             let item = item?;
             match item.payload {
@@ -1224,10 +1256,14 @@ impl ContinuationService for ContinuationsGrpc {
                         .await?;
                         if header.ephemeral_prefix_cache && prefilled_once {
                             evict_superseded_flush(
+                                model,
+                                &core_parameters,
+                                cache_salt.as_deref(),
                                 &last_prompt_tokens,
                                 &last_conditioning,
                                 &outcome.prompt_tokens,
-                            );
+                            )
+                            .await;
                         }
                         last_prompt_tokens = outcome.prompt_tokens;
                         last_conditioning = outcome.conditioning;
@@ -1268,10 +1304,14 @@ impl ContinuationService for ContinuationsGrpc {
             .await?;
             if header.ephemeral_prefix_cache && prefilled_once {
                 evict_superseded_flush(
+                    model,
+                    &core_parameters,
+                    cache_salt.as_deref(),
                     &last_prompt_tokens,
                     &last_conditioning,
                     &outcome.prompt_tokens,
-                );
+                )
+                .await;
             }
             last_prompt_tokens = outcome.prompt_tokens;
             last_conditioning = outcome.conditioning;
@@ -2170,8 +2210,41 @@ async fn run_session_turn(
         None
     };
 
+    let handoff_pipeline = if let Some(pool) = state.prefill_pool.get() {
+        match pool
+            .delegate_prompts(
+                &model,
+                std::slice::from_mut(&mut prepared.prompt),
+                state.runtime.metrics(),
+            )
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(err) => {
+                if let Some(cleanup) = abort_cleanup.as_mut() {
+                    cleanup.disarm();
+                }
+                let _ = emit_turn_error(
+                    &tx,
+                    map_error_to_session_code(&err),
+                    err.to_string(),
+                    true,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let generation = match model.generate(prepared.prompt) {
-        Ok(generation) => generation,
+        Ok(mut generation) => {
+            if let Some(permit) = handoff_pipeline {
+                generation.attach_handoff_pipeline(permit);
+            }
+            generation
+        }
         Err(err) => {
             if let Some(cleanup) = abort_cleanup.as_mut() {
                 cleanup.disarm();

@@ -2986,6 +2986,7 @@ async fn responses_compaction_real_prefix_cache_reuses_cached_tokens_over_http_s
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let app = router(state.clone(), &[], state.max_body_bytes);

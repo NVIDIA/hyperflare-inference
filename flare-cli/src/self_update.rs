@@ -1180,6 +1180,25 @@ struct UpdateLock {
     file: fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        let fd = self.file.as_raw_fd();
+        loop {
+            // A concurrent `fork()` can briefly inherit this open file description before `execve`
+            // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
+            // immediately instead of keeping it held until the child reaches `execve`.
+            if unsafe { libc::flock(fd, libc::LOCK_UN) } == 0 {
+                break;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
 impl UpdateLock {
     fn try_acquire(install_root: &Path) -> Result<Option<Self>, Failure> {
         let path = update_lock_path(install_root)?;
@@ -1198,9 +1217,15 @@ impl UpdateLock {
                 .create(true)
                 .truncate(false)
                 .open(&path)?;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    break;
+                }
                 let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if err.kind() == io::ErrorKind::WouldBlock {
                     return Ok(None);
                 }
@@ -3403,5 +3428,23 @@ mod tests {
         cleanup_stale_backups_in(&root, None);
         assert!(recovery_file.is_file());
         assert!(!stale_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_lock_drop_releases_flock_with_duplicated_descriptor_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        fs::create_dir_all(&install_root).unwrap();
+
+        let lock = UpdateLock::try_acquire(&install_root).unwrap().unwrap();
+        let inherited = lock.file.try_clone().unwrap();
+        assert!(UpdateLock::try_acquire(&install_root).unwrap().is_none());
+
+        drop(lock);
+        let reacquired = UpdateLock::try_acquire(&install_root).unwrap();
+        assert!(reacquired.is_some());
+        drop(reacquired);
+        drop(inherited);
     }
 }

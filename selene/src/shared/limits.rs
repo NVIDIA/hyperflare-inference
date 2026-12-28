@@ -8,8 +8,11 @@
 use super::wire;
 use std::time::Duration;
 
-pub const MAX_OPEN_PUTS: u32 = 4;
-pub const PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
+pub const MAX_OPEN_PUTS: u32 = 16;
+pub const MAX_CLAIMS_IN_FLIGHT: u32 = 16;
+pub const MAX_HANDOFF_LEASE_MS: u32 = 60_000;
+pub const DEFAULT_HANDOFF_LEASE_MS: u32 = 30_000;
+pub const PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Total transfer allowance at a conservative 8 MiB/s, plus setup time.
 pub fn transfer_timeout(setup: Duration, bytes: u64) -> Duration {
     setup + Duration::from_millis(bytes.div_ceil((8 << 20) / 1000))
@@ -48,7 +51,7 @@ impl Default for Limits {
             max_notices_per_batch: 256,
             max_resync_chunk_entries: 1024,
             max_resync_entries: 4_000_000,
-            max_claims_in_flight: 8,
+            max_claims_in_flight: MAX_CLAIMS_IN_FLIGHT,
             max_export_slots: 2,
             window_credits: WINDOW_CREDITS,
             max_window_bytes: MAX_WINDOW_BYTES,

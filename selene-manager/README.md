@@ -265,7 +265,7 @@ files outside images and mounted read-only (`deploy/compose-network.yaml`).
 - **Data channel.** Remote sessions lack shared memory and move bytes over `DATA_CHANNEL` (level
   5 for manager-store records; peer exports relay through manager staging; framing in
   [`selene/src/shared/frame.rs`](../selene/src/shared/frame.rs)). Transfers fail after the
-  3 s default progress timeout or a 20 s stalled socket, and windows return to the store only
+  5 s default progress timeout or a 20 s stalled socket, and windows return to the store only
   after the manager's data handler exits.
 - **RDMA (experimental).** Default builds and the root `Dockerfile` do not link `libibverbs`.
   Build `flare` with `--features rdma` (or `selene-manager/Dockerfile.rdma`) and run
@@ -323,6 +323,10 @@ Non-obvious metric semantics:
 - Evaluate `selene_nvme_bytes_total` over matched windows alongside `selene_arena_only_bytes`,
   `selene_oldest_dirty_seconds`, `selene_put_writeback_waits_total`, and
   `selene_policy_{records,bytes}_total`.
+- Disaggregated handoff lease and volatile consume-once state are exposed via
+  `selene_handoff_leases_active`, `selene_handoff_leases_bytes`,
+  `selene_handoff_leases_expired_total`, `selene_ephemeral_records`,
+  `selene_ephemeral_consumed_total`, and `selene_ephemeral_expired_total`.
 
 ## Tests
 
@@ -348,16 +352,17 @@ target (for example `--test pool_l0`).
 - **Test layout.** `selene` includes unit tests plus integration targets in `selene/tests/`
   (`mixed_codec_root.rs`, `sharded_partial_failure.rs`). `selene-manager/tests/` covers protocol
   state machines (`pool_{l0,claims,store,net,channel,relay}.rs`), store durability (`l0.rs`), v4
-  packed envelopes (`packed.rs`), client-manager integration (`client.rs`,
-  `pooled_cross_instance.rs`, `builder.rs`, `offload.rs`), and real-process `SIGKILL` quarantine
-  (`rank_processes.rs`). GPU integration tests live in `helios`.
+  packed envelopes (`packed.rs`), disaggregated handoff leases, ephemeral records, and direct
+  manager claims (`handoff_lease.rs`, `ephemeral_handoff.rs`, `direct_claim.rs`), client-manager
+  integration (`client.rs`, `pooled_cross_instance.rs`, `builder.rs`, `offload.rs`), and
+  real-process `SIGKILL` quarantine (`rank_processes.rs`). GPU integration tests live in `helios`.
 - **Environment.** Instance disk-tier tests use `FLARE_OFFLOAD_TEST_DIR` (or `TMPDIR`) and skip
   when that filesystem refuses `O_DIRECT`. Test managers place sockets and roots under `TMPDIR`
   and allocate shared memory in `/dev/shm` (pass `--shm-size=4g` in containers).
 - **Scope limits.** Automated data-channel tests run over loopback (and Soft-RoCE for RDMA) and
   cover CPU paths and shared-memory windows without real network latency or loss, GPU transfers,
   scheduling, or model execution. Half-open network peers are bounded by the 20 s socket I/O
-  timeouts and the 3 s claim progress timeout.
+  timeouts and the 5 s claim progress timeout.
 
 ### Two-host TCP and TLS data-channel verification
 
