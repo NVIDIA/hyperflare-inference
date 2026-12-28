@@ -2078,6 +2078,25 @@ fn invalid_utility_configuration_is_rejected_before_admission() {
             checkpoint_extra_work_fraction: fraction, ..Default::default()
         }).is_err());
     }
+    assert_eq!(PolicyConfig::default().snapshot_high_watermark, 0.0);
+    assert_eq!(PolicyConfig::throughput().snapshot_high_watermark, 0.0);
+    assert_eq!(PolicyConfig::interactive().snapshot_high_watermark, 0.0);
+    for watermark in [-0.01, 1.0, 1.01, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let mut s = engine(1, false);
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.75,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            s.configure_policy(PolicyConfig {
+                snapshot_high_watermark: watermark,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert_eq!(s.policy.snapshot_high_watermark, 0.75);
+    }
     for policy in [
         PolicyConfig {
             output_token_value: f64::INFINITY,

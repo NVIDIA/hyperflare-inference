@@ -3076,6 +3076,8 @@ pub(crate) mod tests {
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
             ("prefill_servers", json!(["http://127.0.0.1:8001"])),
+            ("scheduler_snapshot_high_watermark", json!(0.0)),
+            ("scheduler_snapshot_high_watermark", json!(0.8)),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;

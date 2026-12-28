@@ -12,6 +12,76 @@ use super::*;
 thread_local! {
     pub(super) static STORAGE_SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SNAPSHOT_POOL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PENDING_BACKING_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PENDING_PROJECTION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Monotonic revision token for proactive writable-pool snapshot reclamation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProactiveSnapshotRevision {
+    pub(crate) writable: u64,
+    pub(crate) backing: u64,
+    pub(crate) candidates: u64,
+    pub(crate) retirements: u64,
+}
+
+/// Memoized projection of pending retirement writable pages and marginal snapshot-alias counts
+/// keyed on `(backing_revision, cache.retirement_drain_revision(), writable_limit)` with O(R log W)
+/// append-only incremental updates during multi-victim bursts behind held fences, isolated from
+/// shared scratch.
+#[derive(Default)]
+pub(super) struct PendingProjection {
+    valid: bool,
+    backing_revision: u64,
+    retirement_drain_revision: u64,
+    writable: WritablePageIds,
+    num_pages: usize,
+    retiring_applied_len: usize,
+    retiring_writable_pages: usize,
+    /// Per-page retiring snapshot alias refcount (`len == num_pages`).
+    retiring_page_refs: Vec<u32>,
+    /// 1-indexed Fenwick tree over `0..num_pages` storing 1 where
+    /// `page_snapshot_refs[page].saturating_sub(retiring_page_refs[page]) == 1`.
+    marginal_bit: Vec<i32>,
+    marginal_count: i32,
+    /// Deduplication mask over `0..snapshot_pages.len()` for snapshots already applied.
+    retiring_snapshot_seen: Vec<bool>,
+    retiring_diff: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+enum FreeableLookup<'a> {
+    Prefix(&'a [i32]),
+    Fenwick(&'a [i32]),
+}
+
+impl FreeableLookup<'_> {
+    fn range_sum(self, start: usize, end: usize) -> usize {
+        match self {
+            Self::Prefix(prefix) => (prefix[end] - prefix[start]).max(0) as usize,
+            Self::Fenwick(bit) => {
+                (fenwick_prefix(bit, end) - fenwick_prefix(bit, start)).max(0) as usize
+            }
+        }
+    }
+}
+
+fn fenwick_add(bit: &mut [i32], idx: usize, delta: i32) {
+    let mut i = idx + 1;
+    while i < bit.len() {
+        bit[i] += delta;
+        i += i & i.wrapping_neg();
+    }
+}
+
+fn fenwick_prefix(bit: &[i32], len: usize) -> i32 {
+    let mut sum = 0i32;
+    let mut i = len;
+    while i > 0 {
+        sum += bit[i];
+        i -= i & i.wrapping_neg();
+    }
+    sum
 }
 
 /// Reusable scratch buffers for read-only backing and snapshot-fit projections.
@@ -344,7 +414,8 @@ impl<'a> SnapshotQuotePool<'a> {
                         }
                     }
                 };
-                let freeable_prefix = has_prefix.then_some(scratch.as_slice());
+                let freeable_prefix =
+                    has_prefix.then_some(FreeableLookup::Prefix(scratch.as_slice()));
                 let writable = scheduler.writable_page_ids();
                 self.cache.eviction_candidate_with_priority(
                     Some(rank),
@@ -653,7 +724,7 @@ fn fill_freeable_page_prefix(
 /// `RequestScheduler::writable_page_id_end` (pages at or above it lie in the read-only host tier
 /// under shared host-VMM backing) and outside the balloon hole `[hole_start, hole_end)`, whose
 /// released pages are parked instead.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct WritablePageIds {
     end: u32,
     hole_start: u32,
@@ -670,9 +741,9 @@ impl WritablePageIds {
     }
 
     /// Pages of `range` in this set, restricted to pages `prefix` marks freeable when given.
-    fn count(self, range: &std::ops::Range<u32>, prefix: Option<&[i32]>) -> usize {
+    fn count(self, range: &std::ops::Range<u32>, prefix: Option<FreeableLookup<'_>>) -> usize {
         let span = |start: u32, end: u32| match prefix {
-            Some(prefix) => (prefix[end as usize] - prefix[start as usize]).max(0) as usize,
+            Some(lookup) => lookup.range_sum(start as usize, end as usize),
             None => (end - start) as usize,
         };
         let start = range.start.min(self.end);
@@ -686,7 +757,7 @@ impl WritablePageIds {
 /// Writable pages that evicting `snapshot`'s owner frees from its alias span.
 fn freeable_snapshot_pages_for(
     snapshot_pages: &[std::ops::Range<u32>],
-    freeable_prefix: Option<&[i32]>,
+    freeable_prefix: Option<FreeableLookup<'_>>,
     writable: WritablePageIds,
     snapshot: SnapshotId,
 ) -> usize {
@@ -830,7 +901,8 @@ impl PageSweep {
         // The fallback's prefix excludes non-evictable owners and treats
         // pending retirements as released. Count private pages once across
         // disjoint intervals, even when many spans cover the same page.
-        let pages = |a: u32, b: u32| writable.count(&(a..b), freeable);
+        let freeable_lookup = freeable.map(FreeableLookup::Prefix);
+        let pages = |a: u32, b: u32| writable.count(&(a..b), freeable_lookup);
         let (mut count, mut sole) = (0usize, 0usize);
         let mut shared = false;
         for pair in self.edges.windows(2) {
@@ -957,7 +1029,7 @@ impl PageSweep {
 fn page_pressure_victim_priority(
     cache: &crate::cache::PrefixCheckpointCache,
     snapshot_pages: &[std::ops::Range<u32>],
-    freeable_prefix: Option<&[i32]>,
+    freeable_prefix: Option<FreeableLookup<'_>>,
     writable: WritablePageIds,
     node: &crate::cache::Checkpoint,
     role_preserving_compaction: bool,
@@ -998,8 +1070,10 @@ impl RequestScheduler {
                     .into(),
             );
         }
+        self.has_aliased_snapshot_pages = ranges.iter().any(|r| !r.is_empty());
         self.snapshot_pages = ranges.to_vec();
         self.rebalance_ballooned_snapshots();
+        self.bump_backing_revision();
         Ok(())
     }
 
@@ -1021,6 +1095,7 @@ impl RequestScheduler {
         assert!(self.free_snapshots.remove(&id));
         let limit = self.writable_page_id_end();
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
+            let non_empty = !range.is_empty();
             for page in range.clone() {
                 self.remove_free_page(PageId(page));
                 let count = &mut self.page_snapshot_refs[page as usize];
@@ -1030,6 +1105,9 @@ impl RequestScheduler {
                     self.shared_writable_snapshot_pages += 1;
                 }
                 *count += 1;
+            }
+            if non_empty {
+                self.bump_backing_revision();
             }
         }
     }
@@ -1292,6 +1370,8 @@ impl RequestScheduler {
     /// reaches its fence, together with the snapshots those owners release. Returns the
     /// number of writable pages in that projection.
     fn fill_pending_backing(&self, extra: &Reclaimable, scratch: &mut ProjectionScratch) -> usize {
+        #[cfg(test)]
+        PENDING_BACKING_FILLS.with(|c| c.set(c.get() + 1));
         let num_pages = self.limits.pages as usize;
         scratch.available.clear();
         scratch.available.reserve_exact(num_pages);
@@ -1402,9 +1482,244 @@ impl RequestScheduler {
         writable_available
     }
 
+    /// Count writable pages queued across cache and request retirement queues when no snapshot
+    /// aliases KV pages (`self.snapshot_pages.is_empty()`). Because live free pages, retired
+    /// cache tails, and retired request pages are mutually disjoint, this avoids touching
+    /// `projection_scratch` or walking `self.free_pages`.
+    fn pending_unaliased_pages(&self) -> usize {
+        let writable = self.writable_page_ids();
+        let pages = self
+            .cache
+            .pending_retirement()
+            .iter()
+            .map(|r| r.pages.as_slice())
+            .chain(self.retired.iter().map(|r| r.pages.as_slice()));
+        if !writable.is_unrestricted(self.limits.pages) {
+            pages
+                .flatten()
+                .filter(|page| writable.contains(**page))
+                .count()
+        } else {
+            pages.map(<[PageId]>::len).sum()
+        }
+    }
+
+    /// Ensure `self.pending_projection` holds the current aliased pending-retirement delta and
+    /// marginal writable snapshot-alias Fenwick tree (`remaining == 1`). Rebuilds in O(W) when
+    /// `backing_revision`, `cache.retirement_drain_revision()`, or `writable` changes, and
+    /// applies append-only retirement bursts incrementally in O(tail + R log W).
+    fn ensure_aliased_pending_projection(&self) -> std::cell::Ref<'_, PendingProjection> {
+        debug_assert!(self.has_aliased_snapshot_pages);
+        let writable = self.writable_page_ids();
+        let num_pages = (writable.end as usize).min(self.page_snapshot_refs.len());
+        let drain_rev = self.cache.retirement_drain_revision();
+        let pending = self.cache.pending_retirement();
+        let needs_update = {
+            let proj = self.pending_projection.borrow();
+            !(proj.valid
+                && proj.backing_revision == self.backing_revision
+                && proj.retirement_drain_revision == drain_rev
+                && proj.writable == writable
+                && proj.num_pages == num_pages
+                && proj.retiring_applied_len == pending.len())
+        };
+        if needs_update {
+            let mut proj = self.pending_projection.borrow_mut();
+            let can_append = proj.valid
+                && proj.backing_revision == self.backing_revision
+                && proj.retirement_drain_revision == drain_rev
+                && proj.writable == writable
+                && proj.num_pages == num_pages
+                && proj.retiring_applied_len < pending.len();
+            if can_append {
+                let start_idx = proj.retiring_applied_len;
+                for retirement in &pending[start_idx..] {
+                    for &page in &retirement.pages {
+                        debug_assert_eq!(
+                            self.page_snapshot_refs[page.0 as usize], 0,
+                            "retired cache page must not be snapshot-aliased"
+                        );
+                        if writable.contains(page) {
+                            proj.retiring_writable_pages += 1;
+                        }
+                    }
+                    let snap = retirement.snapshot.0 as usize;
+                    debug_assert!(
+                        !self.free_snapshots.contains(&retirement.snapshot),
+                        "retiring snapshot id must not also be in free_snapshots"
+                    );
+                    if snap < proj.retiring_snapshot_seen.len()
+                        && !proj.retiring_snapshot_seen[snap]
+                    {
+                        proj.retiring_snapshot_seen[snap] = true;
+                        if let Some(range) = self.snapshot_pages.get(snap)
+                            && !range.is_empty()
+                        {
+                            let start = (range.start as usize).min(num_pages);
+                            let end = (range.end as usize).min(num_pages);
+                            for page in start..end {
+                                let total_refs = self.page_snapshot_refs[page];
+                                let old_ret = proj.retiring_page_refs[page];
+                                let new_ret = old_ret + 1;
+                                proj.retiring_page_refs[page] = new_ret;
+                                debug_assert!(
+                                    new_ret <= total_refs,
+                                    "retiring_refs ({new_ret}) must stay within page_snapshot_refs ({total_refs})"
+                                );
+                                if !writable.contains(PageId(page as u32)) {
+                                    continue;
+                                }
+                                let old_rem = total_refs.saturating_sub(old_ret);
+                                let new_rem = total_refs.saturating_sub(new_ret);
+                                if old_rem > 0 && new_rem == 0 {
+                                    proj.retiring_writable_pages += 1;
+                                }
+                                if old_rem == 1 && new_rem == 0 {
+                                    fenwick_add(&mut proj.marginal_bit, page, -1);
+                                    proj.marginal_count -= 1;
+                                } else if old_rem == 2 && new_rem == 1 {
+                                    fenwick_add(&mut proj.marginal_bit, page, 1);
+                                    proj.marginal_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                proj.retiring_applied_len = pending.len();
+            } else {
+                #[cfg(test)]
+                PENDING_PROJECTION_BUILDS.with(|c| c.set(c.get() + 1));
+
+                let snap_len = self.snapshot_pages.len();
+                proj.retiring_snapshot_seen.clear();
+                proj.retiring_snapshot_seen.resize(snap_len, false);
+                let mut retiring_tail_writable = 0usize;
+                let mut has_retiring_aliases = false;
+                for retirement in pending {
+                    for &page in &retirement.pages {
+                        debug_assert_eq!(
+                            self.page_snapshot_refs[page.0 as usize], 0,
+                            "retired cache page must not be snapshot-aliased"
+                        );
+                        if writable.contains(page) {
+                            retiring_tail_writable += 1;
+                        }
+                    }
+                    let snap = retirement.snapshot.0 as usize;
+                    debug_assert!(
+                        !self.free_snapshots.contains(&retirement.snapshot),
+                        "retiring snapshot id must not also be in free_snapshots"
+                    );
+                    if snap < snap_len && !proj.retiring_snapshot_seen[snap] {
+                        proj.retiring_snapshot_seen[snap] = true;
+                        has_retiring_aliases = true;
+                    }
+                }
+                for retirement in &self.retired {
+                    for &page in &retirement.pages {
+                        debug_assert_eq!(
+                            self.page_snapshot_refs[page.0 as usize], 0,
+                            "retired request page must not be snapshot-aliased"
+                        );
+                        if writable.contains(page) {
+                            retiring_tail_writable += 1;
+                        }
+                    }
+                    for &snapshot in retirement.snapshots.iter().flatten() {
+                        let snap = snapshot.0 as usize;
+                        debug_assert!(
+                            !self.free_snapshots.contains(&snapshot),
+                            "retiring snapshot id must not also be in free_snapshots"
+                        );
+                        if snap < snap_len && !proj.retiring_snapshot_seen[snap] {
+                            proj.retiring_snapshot_seen[snap] = true;
+                            has_retiring_aliases = true;
+                        }
+                    }
+                }
+
+                if has_retiring_aliases {
+                    let PendingProjection {
+                        retiring_snapshot_seen,
+                        retiring_diff,
+                        ..
+                    } = &mut *proj;
+                    retiring_diff.clear();
+                    retiring_diff.reserve_exact(num_pages + 1);
+                    retiring_diff.resize(num_pages + 1, 0);
+                    for (snap, &seen) in retiring_snapshot_seen.iter().enumerate() {
+                        if seen
+                            && let Some(range) = self.snapshot_pages.get(snap)
+                            && !range.is_empty()
+                        {
+                            let start = (range.start as usize).min(num_pages);
+                            let end = (range.end as usize).min(num_pages);
+                            if start < end {
+                                retiring_diff[start] += 1;
+                                retiring_diff[end] -= 1;
+                            }
+                        }
+                    }
+                }
+
+                proj.retiring_page_refs.clear();
+                proj.retiring_page_refs.resize(num_pages, 0);
+                proj.marginal_bit.clear();
+                proj.marginal_bit.resize(num_pages + 1, 0);
+                let mut retiring_aliased = 0usize;
+                let mut marginal_count = 0i32;
+                let mut retiring_refs = 0i32;
+                for page in 0..num_pages {
+                    if has_retiring_aliases {
+                        retiring_refs += proj.retiring_diff[page];
+                    }
+                    let total_refs = self.page_snapshot_refs[page];
+                    debug_assert!(
+                        retiring_refs >= 0 && (retiring_refs as u32) <= total_refs,
+                        "retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
+                    );
+                    proj.retiring_page_refs[page] = retiring_refs as u32;
+                    if !writable.contains(PageId(page as u32)) {
+                        continue;
+                    }
+                    if retiring_refs > 0 && retiring_refs as u32 == total_refs {
+                        retiring_aliased += 1;
+                    }
+                    let remaining = total_refs.saturating_sub(retiring_refs as u32);
+                    if remaining == 1 {
+                        marginal_count += 1;
+                        proj.marginal_bit[page + 1] = 1;
+                    }
+                }
+                for i in 1..=num_pages {
+                    let parent = i + (i & i.wrapping_neg());
+                    if parent <= num_pages {
+                        proj.marginal_bit[parent] += proj.marginal_bit[i];
+                    }
+                }
+                proj.retiring_writable_pages = retiring_tail_writable + retiring_aliased;
+                proj.marginal_count = marginal_count;
+                proj.backing_revision = self.backing_revision;
+                proj.retirement_drain_revision = drain_rev;
+                proj.writable = writable;
+                proj.num_pages = num_pages;
+                proj.retiring_applied_len = pending.len();
+                proj.valid = true;
+            }
+        }
+        self.pending_projection.borrow()
+    }
+
     /// Project free backing after every already-retired owner reaches its fence.
     pub(super) fn pending_page_count(&self) -> usize {
-        self.pending_capacity(0, 0).0
+        if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+            return self.free_writable_page_count();
+        }
+        if !self.has_aliased_snapshot_pages {
+            return self.free_writable_page_count() + self.pending_unaliased_pages();
+        }
+        let proj = self.ensure_aliased_pending_projection();
+        self.free_writable_page_count() + proj.retiring_writable_pages
     }
 
     pub(super) fn pending_resources(&self, pages: usize, snapshots: usize) -> bool {
@@ -1738,6 +2053,7 @@ impl RequestScheduler {
         } else {
             None
         };
+        let freeable_prefix = freeable_prefix.map(FreeableLookup::Prefix);
         let Some(id) = grouped.or_else(|| {
             self.cache
                 .eviction_candidate_with_priority(
@@ -1791,6 +2107,137 @@ impl RequestScheduler {
         report
     }
 
+    /// Whether proactive writable-pool snapshot reclamation is enabled in policy (`0.0 < w < 1.0`).
+    pub(crate) fn proactive_snapshot_reclamation_enabled(&self) -> bool {
+        let watermark = self.policy.snapshot_high_watermark;
+        watermark.is_finite() && watermark > 0.0 && watermark < 1.0
+    }
+
+    /// Retire at most one ready, removable checkpoint that strictly increases projected free
+    /// writable KV pages when projected occupancy exceeds `policy.snapshot_high_watermark`.
+    ///
+    /// Projects writable free space after already-fenced retirements drain so repeated worker
+    /// ticks while GPU frames are in flight stop once projected occupancy meets the watermark
+    /// instead of cascading through the prefix cache. Only checkpoints whose single retirement
+    /// yields at least one marginal writable page (a leaf tail page in `writable_page_ids`
+    /// or a writable snapshot-alias page with exactly one non-retiring owner left) are retired.
+    pub(crate) fn reclaim_proactive_snapshot(&mut self) -> Result<bool> {
+        #[cfg(test)]
+        {
+            self.proactive_snapshot_attempts += 1;
+        }
+        if !self.proactive_snapshot_reclamation_enabled() {
+            return Ok(false);
+        }
+        let watermark = self.policy.snapshot_high_watermark;
+        let writable_capacity = self.writable_page_capacity();
+        if writable_capacity == 0 {
+            return Ok(false);
+        }
+        let physical_occupied = writable_capacity.saturating_sub(self.free_writable_page_count());
+        if (physical_occupied as f64) / (writable_capacity as f64) <= watermark {
+            return Ok(false);
+        }
+        if !self.cache.has_unpinned_ready_checkpoint() {
+            return Ok(false);
+        }
+        let has_leaf = self.cache.has_unpinned_ready_leaf();
+        if !self.has_aliased_snapshot_pages && !has_leaf {
+            return Ok(false);
+        }
+
+        let writable = self.writable_page_ids();
+        let selected = if !self.has_aliased_snapshot_pages {
+            let projected_free = self.pending_page_count();
+            let projected_occupied = writable_capacity.saturating_sub(projected_free);
+            if (projected_occupied as f64) / (writable_capacity as f64) <= watermark {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            {
+                self.proactive_snapshot_scans += 1;
+            }
+            self.select_proactive_snapshot_victim(None, writable)
+        } else {
+            let selected = {
+                let proj = self.ensure_aliased_pending_projection();
+                let projected_free = self.free_writable_page_count() + proj.retiring_writable_pages;
+                let projected_occupied = writable_capacity.saturating_sub(projected_free);
+                if (projected_occupied as f64) / (writable_capacity as f64) <= watermark {
+                    return Ok(false);
+                }
+                let marginal_count = proj.marginal_count;
+                if !has_leaf && marginal_count == 0 {
+                    return Ok(false);
+                }
+                self.select_proactive_snapshot_victim(
+                    Some(FreeableLookup::Fenwick(proj.marginal_bit.as_slice())),
+                    writable,
+                )
+            };
+            #[cfg(test)]
+            {
+                self.proactive_snapshot_scans += 1;
+            }
+            selected
+        };
+
+        let Some((id, freeable_snap)) = selected else {
+            return Ok(false);
+        };
+
+        let retired = self.cache.evict_checkpoint_with_freeable_snapshot_pages(
+            id,
+            Some(freeable_snap),
+        )?;
+        let mut report = EvictionReport::default();
+        report.pages_scheduled += retired.pages.len();
+        report.snapshots_scheduled += 1;
+        report.retired.push(retired);
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += report.retired.len() as u64;
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(true)
+    }
+
+    fn select_proactive_snapshot_victim(
+        &self,
+        freeable_prefix: Option<FreeableLookup<'_>>,
+        writable: WritablePageIds,
+    ) -> Option<(CheckpointId, usize)> {
+        self.cache
+            .eviction_candidate_with_priority(
+                None,
+                false,
+                None,
+                |node, role_preserving, spends_protected_budget| {
+                    page_pressure_victim_priority(
+                        &self.cache,
+                        &self.snapshot_pages,
+                        freeable_prefix,
+                        writable,
+                        node,
+                        role_preserving,
+                        spends_protected_budget,
+                    )
+                },
+            )
+            .and_then(|(id, _)| {
+                let node = self.cache.checkpoint(id).ok()?;
+                let freeable_snap = freeable_snapshot_pages_for(
+                    &self.snapshot_pages,
+                    freeable_prefix,
+                    writable,
+                    node.snapshot(),
+                );
+                let can_free_page = (node.child_count() == 0
+                    && node.tail_pages().iter().any(|&p| writable.contains(p)))
+                    || freeable_snap > 0;
+                can_free_page.then_some((id, freeable_snap))
+            })
+    }
+
     /// Returns `id` to `free_snapshots`, or withholds it in `ballooned_snapshots` when its alias
     /// range intersects the balloon hole so no request can reserve a row that may be unmapped.
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
@@ -1802,6 +2249,7 @@ impl RequestScheduler {
         assert!(released, "snapshot released twice");
         let limit = self.writable_page_id_end();
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
+            let non_empty = !range.is_empty();
             for page in range.clone() {
                 let count = &mut self.page_snapshot_refs[page as usize];
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
@@ -1811,6 +2259,9 @@ impl RequestScheduler {
                 } else if *count == 1 && (page as usize) < limit {
                     self.shared_writable_snapshot_pages -= 1;
                 }
+            }
+            if non_empty {
+                self.bump_backing_revision();
             }
         }
     }
@@ -5431,5 +5882,1025 @@ mod tests {
             "direct scheduler.evict must filter by writable_page_limit on shared host-VMM"
         );
         assert!(s.cache.checkpoint(host_cold).is_ok());
+    }
+
+    #[test]
+    fn proactive_snapshot_disabled_and_zero_limit_are_noops() {
+        use crate::cache::RetentionRole;
+
+        let mut s = super::super::tests::scheduler(2, 4, 4);
+        for i in 0..4u32 {
+            s.reserve_snapshot_id(SnapshotId(i));
+            assert!(s.remove_free_page(PageId(i)));
+            publish_at(
+                &mut s,
+                &history_fill(100 + i, 64),
+                None,
+                64,
+                vec![PageId(i)],
+                SnapshotId(i),
+                RetentionRole::Endpoint,
+                1 + i as u64,
+            );
+        }
+        assert_eq!(s.free_writable_page_count(), 0);
+        assert!(!s.proactive_snapshot_reclamation_enabled());
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s.proactive_snapshot_scans, 0);
+        assert_eq!(s.stats().snapshot_evictions, 0);
+
+        // Explicit -0.0 also stays disabled.
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: -0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s.proactive_snapshot_reclamation_enabled());
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s.proactive_snapshot_scans, 0);
+
+        // Shared host-VMM with zero writable device pages is a no-op even when enabled with a
+        // published unpinned host checkpoint present.
+        let mut s_zero = super::super::tests::scheduler(1, 4, 2);
+        s_zero.set_device_pages(0);
+        s_zero.set_shared_host_kv(true);
+        s_zero.reserve_snapshot_id(SnapshotId(0));
+        assert!(s_zero.remove_free_page(PageId(0)));
+        publish_at(
+            &mut s_zero,
+            &history_fill(5, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        s_zero
+            .configure_policy(PolicyConfig {
+                snapshot_high_watermark: 0.5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!s_zero.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s_zero.proactive_snapshot_scans, 0);
+    }
+
+    #[test]
+    fn proactive_snapshot_boundary_equality_and_oversized_victim() {
+        use crate::cache::RetentionRole;
+
+        // Verify exact binary64 ratio comparisons at 80/100 == 0.8 and 29/100 == 0.29.
+        let mut s = super::super::tests::scheduler(1, 100, 100);
+        for i in 0..80u32 {
+            s.reserve_snapshot_id(SnapshotId(i));
+            assert!(s.remove_free_page(PageId(i)));
+            publish_at(
+                &mut s,
+                &history_fill(1 + i, 64),
+                None,
+                64,
+                vec![PageId(i)],
+                SnapshotId(i),
+                RetentionRole::Endpoint,
+                1 + i as u64,
+            );
+        }
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+        // Exactly at 80/100 == 0.8: never retire at equality.
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s.proactive_snapshot_scans, 0);
+        assert_eq!(s.stats().snapshot_evictions, 0);
+
+        // Add one more 1-page leaf (81/100 > 0.8): retires exactly one coldest leaf, back to 80/100.
+        s.reserve_snapshot_id(SnapshotId(80));
+        assert!(s.remove_free_page(PageId(80)));
+        publish_at(
+            &mut s,
+            &history_fill(500, 64),
+            None,
+            64,
+            vec![PageId(80)],
+            SnapshotId(80),
+            RetentionRole::Endpoint,
+            200,
+        );
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s.free_writable_page_count(), 20);
+        assert_eq!(s.stats().snapshot_evictions, 1);
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+
+        // Check 29/100 == 0.29 where naive floor(0.29 * 100.0) == 28 would wrongly evict.
+        let mut s29 = super::super::tests::scheduler(1, 100, 35);
+        for i in 0..29u32 {
+            s29.reserve_snapshot_id(SnapshotId(i));
+            assert!(s29.remove_free_page(PageId(i)));
+            publish_at(
+                &mut s29,
+                &history_fill(1 + i, 64),
+                None,
+                64,
+                vec![PageId(i)],
+                SnapshotId(i),
+                RetentionRole::Endpoint,
+                1 + i as u64,
+            );
+        }
+        s29.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.29,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s29.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s29.stats().snapshot_evictions, 0);
+
+        // Oversized victim crossing below watermark stops the next pass cleanly.
+        let mut s_big = super::super::tests::scheduler(1, 100, 10);
+        let mut p = 0u32;
+        for snap in 0..8u32 {
+            s_big.reserve_snapshot_id(SnapshotId(snap));
+            let pages: Vec<_> = (0..10)
+                .map(|_| {
+                    let id = PageId(p);
+                    p += 1;
+                    assert!(s_big.remove_free_page(id));
+                    id
+                })
+                .collect();
+            publish_at(
+                &mut s_big,
+                &history_fill(10 + snap, 640),
+                None,
+                640,
+                pages,
+                SnapshotId(snap),
+                RetentionRole::Endpoint,
+                10 + snap as u64,
+            );
+        }
+        // Push to 81/100 with a 1-page warm leaf (epoch 100); coldest victim is 10-page snap 0.
+        s_big.reserve_snapshot_id(SnapshotId(8));
+        assert!(s_big.remove_free_page(PageId(80)));
+        publish_at(
+            &mut s_big,
+            &history_fill(999, 64),
+            None,
+            64,
+            vec![PageId(80)],
+            SnapshotId(8),
+            RetentionRole::Endpoint,
+            100,
+        );
+        s_big
+            .configure_policy(PolicyConfig {
+                snapshot_high_watermark: 0.8,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(s_big.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s_big.free_writable_page_count(), 29);
+        assert!(!s_big.reclaim_proactive_snapshot().unwrap());
+    }
+
+    #[test]
+    fn proactive_snapshot_fenced_retirement_prevents_overshoot_and_cascade() {
+        use crate::cache::RetentionRole;
+
+        // Exact scenario: W=100, w=0.8, 86 occupied (F=14), two coldest 3-page leaves behind a
+        // held GPU read fence -> E moves 14 -> 17 -> 20 while F stays 14, then 20 further passes
+        // retire ZERO additional checkpoints.
+        let mut s = super::super::tests::scheduler(1, 100, 40);
+        let mut next_page = 0u32;
+        let mut ids = Vec::new();
+        for snap in 0..28u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+            let pages: Vec<_> = (0..3)
+                .map(|_| {
+                    let id = PageId(next_page);
+                    next_page += 1;
+                    assert!(s.remove_free_page(id));
+                    id
+                })
+                .collect();
+            let cp = publish_at(
+                &mut s,
+                &history_fill(1 + snap, 192),
+                None,
+                192,
+                pages,
+                SnapshotId(snap),
+                RetentionRole::Endpoint,
+                1 + snap as u64,
+            );
+            s.cache.mark_used(cp, Fence(5)).unwrap();
+            ids.push(cp);
+        }
+        // Add 2 more occupied pages (84 + 2 = 86 occupied, F = 14).
+        s.reserve_snapshot_id(SnapshotId(28));
+        assert!(s.remove_free_page(PageId(84)));
+        assert!(s.remove_free_page(PageId(85)));
+        let hot = publish_at(
+            &mut s,
+            &history_fill(900, 128),
+            None,
+            128,
+            vec![PageId(84), PageId(85)],
+            SnapshotId(28),
+            RetentionRole::Endpoint,
+            500,
+        );
+        s.cache.mark_used(hot, Fence(5)).unwrap();
+
+        assert_eq!(s.free_writable_page_count(), 14);
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Pass 1: retires coldest 3-page leaf -> F stays 14, E becomes 17, zero backing bitmap fills.
+        let fills_before = PENDING_BACKING_FILLS.with(|c| c.get());
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s.free_writable_page_count(), 14);
+        assert_eq!(s.pending_page_count(), 17);
+        assert_eq!(s.stats().snapshot_evictions, 1);
+
+        // Pass 2: retires second coldest 3-page leaf -> F stays 14, E becomes 20 (80/100 == 0.8).
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(s.free_writable_page_count(), 14);
+        assert_eq!(s.pending_page_count(), 20);
+        assert_eq!(s.stats().snapshot_evictions, 2);
+
+        // Passes 3..22 while GPU fence is still held: zero overshoot, zero further evictions,
+        // and zero O(W) fill_pending_backing sweeps on pure paged-KV cores!
+        for _ in 0..20 {
+            assert!(!s.reclaim_proactive_snapshot().unwrap());
+        }
+        assert_eq!(
+            PENDING_BACKING_FILLS.with(|c| c.get()) - fills_before,
+            0,
+            "pure paged-KV proactive reclamation must never run fill_pending_backing"
+        );
+        assert_eq!(s.stats().snapshot_evictions, 2);
+        assert_eq!(s.pending_page_count(), 20);
+        for &cp in &ids[2..] {
+            assert!(s.cache.checkpoint(cp).is_ok());
+        }
+        assert!(s.cache.checkpoint(hot).is_ok());
+
+        // Drain the fence: physical F rises to 20, projected E stays 20 (no double credit).
+        s.completed = Fence(5);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_writable_page_count(), 20);
+        assert_eq!(s.pending_page_count(), 20);
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+    }
+
+    #[test]
+    fn proactive_snapshot_shared_host_kv_skips_host_only_and_zero_gain_victims() {
+        use crate::cache::RetentionRole;
+
+        let mut s = super::super::tests::scheduler(1, 8, 4);
+        s.set_device_pages(4);
+        s.set_shared_host_kv(true);
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.5,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Cold host-only leaf (pages 4, 5 >= writable_limit 4) and warm device leaf (pages 0, 1).
+        // Also occupy device pages 2, 3 via a pinned device leaf so writable occupancy is 4/4 (100%).
+        for i in 0..3u32 {
+            s.reserve_snapshot_id(SnapshotId(i));
+        }
+        for p in 0..6u32 {
+            assert!(s.remove_free_page(PageId(p)));
+        }
+        let host_cold = publish_at(
+            &mut s,
+            &history_fill(10, 128),
+            None,
+            128,
+            vec![PageId(4), PageId(5)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let dev_warm = publish_at(
+            &mut s,
+            &history_fill(20, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let dev_pinned = publish_at(
+            &mut s,
+            &history_fill(30, 128),
+            None,
+            128,
+            vec![PageId(2), PageId(3)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            30,
+        );
+        s.pin_checkpoint(dev_pinned).unwrap();
+
+        // Pass 1 must retire dev_warm (2 writable pages freed -> 2/4 == 0.5) and keep host_cold.
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(dev_warm).is_err());
+        assert!(s.cache.checkpoint(host_cold).is_ok());
+        assert_eq!(s.free_writable_page_count(), 2);
+
+        // Raise occupancy to 3/4 with another pinned device page (page 0), leaving only host_cold
+        // removable: proactive maintenance must return false and NEVER evict host_cold!
+        s.reserve_snapshot_id(SnapshotId(3));
+        assert!(s.remove_free_page(PageId(0)));
+        let dev_pinned_2 = publish_at(
+            &mut s,
+            &history_fill(40, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(3),
+            RetentionRole::Endpoint,
+            40,
+        );
+        s.pin_checkpoint(dev_pinned_2).unwrap();
+        assert_eq!(s.free_writable_page_count(), 1);
+        let evictions_before = s.stats().snapshot_evictions;
+        assert!(
+            !s.reclaim_proactive_snapshot().unwrap(),
+            "proactive reclamation must reject zero-gain host-only victims"
+        );
+        assert_eq!(s.stats().snapshot_evictions, evictions_before);
+        assert!(s.cache.checkpoint(host_cold).is_ok());
+        assert!(!s.pinned_eviction_pressure);
+    }
+
+    #[test]
+    fn proactive_snapshot_marginal_alias_gain_guards_overlapping_rows() {
+        use crate::cache::RetentionRole;
+
+        // Two zero-tail evictable checkpoints sharing alias span 0..4 (W=8, watermark=0.25).
+        // Retiring either one alone frees 0 marginal writable pages, so both must survive when
+        // no positive-gain victim exists. Once one is already retiring (held behind a fence),
+        // the second becomes the last non-retiring owner and qualifies!
+        let mut s = super::super::tests::scheduler(1, 8, 4);
+        s.share_snapshot_pages(&[0..4, 0..4, 4..6, 6..6]).unwrap();
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
+
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        let a = publish_at(
+            &mut s,
+            &history_fill(1, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let b = publish_at(
+            &mut s,
+            &history_fill(2, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        // 4/8 = 0.5 > 0.25, yet neither `a` nor `b` alone frees a writable page.
+        assert_eq!(s.free_writable_page_count(), 4);
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(a).is_ok());
+        assert!(s.cache.checkpoint(b).is_ok());
+
+        // Add a warmer positive-gain snapshot `c` (disjoint alias 4..6): `c` MUST be chosen!
+        s.reserve_snapshot_id(SnapshotId(2));
+        let c = publish_at(
+            &mut s,
+            &history_fill(3, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            100,
+        );
+        assert_eq!(s.free_writable_page_count(), 2);
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(c).is_err());
+        assert!(s.cache.checkpoint(a).is_ok());
+        assert!(s.cache.checkpoint(b).is_ok());
+
+        // Now retire `a` behind a held fence so `a` is in pending_retirement() (still refcounting
+        // 0..4 physically). `b` now has remaining_refs == 1 on 0..4 and MUST qualify!
+        s.cache.mark_used(a, Fence(9)).unwrap();
+        let _ = s.cache.evict_checkpoint(a).unwrap();
+        assert_eq!(s.free_writable_page_count(), 4);
+        assert_eq!(s.pending_page_count(), 4);
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(b).is_err());
+        assert_eq!(s.pending_page_count(), 8);
+    }
+
+    #[test]
+    fn proactive_snapshot_sustained_multi_session_saturation_eliminates_admission_wait() {
+        use crate::cache::RetentionRole;
+
+        // Compare disabled control vs watermark=0.8 over 25 distinct 4-page sessions in a 40-page
+        // pool (2.5x pool turnover). Keep the most recent GPU read fence held across the fresh
+        // 8-page probe so the control's demand eviction is fenced (returning Capacity wait until
+        // the fence drains), while the watermark-enabled arm already reclaimed and drained
+        // headroom ahead of demand and admits on the first pass with zero demand evictions.
+        let run_workload = |watermark: f64| {
+            let mut s = super::super::tests::scheduler(2, 40, 40);
+            s.configure_policy(PolicyConfig {
+                snapshot_high_watermark: watermark,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut next_fence = 1u64;
+            let mut latest_ids = Vec::new();
+            for session in 0..25u32 {
+                // Acquire 4 writable pages and 1 snapshot via demand admission.
+                s.ensure_resources(4, 1).unwrap();
+                let snap = s.reserve_snapshot(4).unwrap();
+                let pages: Vec<_> = (0..4).map(|_| s.pop_free_writable_page().unwrap()).collect();
+                let cp = publish_at(
+                    &mut s,
+                    &history_fill(1000 + session, 256),
+                    None,
+                    256,
+                    pages,
+                    snap,
+                    RetentionRole::Endpoint,
+                    1 + session as u64,
+                );
+                let f = Fence(next_fence);
+                next_fence += 1;
+                s.cache.mark_used(cp, f).unwrap();
+                latest_ids.push(cp);
+
+                // Run worker maintenance across passes while fence is held, then drain fence.
+                for _ in 0..4 {
+                    if !s.reclaim_proactive_snapshot().unwrap() {
+                        break;
+                    }
+                }
+                s.completed = f;
+                let update = s.cache.advance_completed(s.completed).unwrap();
+                s.apply_completion(update);
+                while s.reclaim_proactive_snapshot().unwrap() {}
+            }
+            // Simulate an in-flight read fence touching cached checkpoints when the fresh 8-page
+            // session arrives (matching active decode/replay frames while a new session queues).
+            let held_fence = Fence(next_fence);
+            for &id in &latest_ids {
+                if s.cache.checkpoint(id).is_ok() {
+                    s.cache.mark_used(id, held_fence).unwrap();
+                }
+            }
+            let free_before_probe = s.free_writable_page_count();
+            let evictions_before_probe = s.stats().snapshot_evictions;
+            let first_probe_err = s.ensure_resources(8, 1).err().map(|e| e.to_string());
+            let demand_evictions_on_probe = s.stats().snapshot_evictions - evictions_before_probe;
+            // If blocked awaiting GPU retirement, draining the held fence allows admission.
+            let admitted_after_drain = if first_probe_err.is_some() {
+                s.completed = held_fence;
+                let update = s.cache.advance_completed(s.completed).unwrap();
+                s.apply_completion(update);
+                s.ensure_resources(8, 1).is_ok()
+            } else {
+                true
+            };
+            let recent_hot_kept = latest_ids[latest_ids.len() - 5..]
+                .iter()
+                .filter(|&&id| s.cache.checkpoint(id).is_ok())
+                .count();
+            (
+                free_before_probe,
+                first_probe_err,
+                admitted_after_drain,
+                demand_evictions_on_probe,
+                recent_hot_kept,
+            )
+        };
+
+        let (ctrl_free, ctrl_first_err, ctrl_after_drain, ctrl_demand_evictions, _) =
+            run_workload(0.0);
+        let (wm_free, wm_first_err, wm_after_drain, wm_demand_evictions, wm_hot_kept) =
+            run_workload(0.8);
+
+        assert_eq!(ctrl_free, 0, "disabled control fills pool to 100%");
+        assert!(
+            ctrl_first_err
+                .as_deref()
+                .is_some_and(|msg| msg.contains("awaiting GPU retirement")),
+            "disabled control must block awaiting GPU retirement on held-fence probe: {ctrl_first_err:?}"
+        );
+        assert!(ctrl_after_drain, "disabled control admits only after held fence drains");
+        assert!(ctrl_demand_evictions > 0, "disabled control must demand-evict on probe");
+
+        assert_eq!(wm_free, 8, "watermark=0.8 holds exactly 20% (8/40) free headroom");
+        assert!(wm_first_err.is_none(), "fresh 8-page probe admits on first pass: {wm_first_err:?}");
+        assert!(wm_after_drain);
+        assert_eq!(wm_demand_evictions, 0, "probe requires zero demand evictions");
+        assert_eq!(wm_hot_kept, 5, "most recent 5 sessions stay warm in cache");
+    }
+
+    #[test]
+    fn proactive_snapshot_pinned_ancestor_skips_candidate_scan() {
+        use crate::cache::RetentionRole;
+
+        let mut s = super::super::tests::scheduler(1, 8, 4);
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.125,
+            ..Default::default()
+        })
+        .unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.remove_free_page(PageId(0)));
+        assert!(s.remove_free_page(PageId(1)));
+
+        let hist = history_fill(42, 128);
+        let root = publish_at(
+            &mut s,
+            &hist,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let child = publish_at(
+            &mut s,
+            &hist,
+            Some(root),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        s.pin_checkpoint(child).unwrap();
+        assert!(s.cache.has_unpinned_ready_checkpoint());
+        assert!(!s.cache.has_unpinned_ready_leaf());
+
+        let fills_before = PENDING_BACKING_FILLS.with(|c| c.get());
+        for _ in 0..5 {
+            assert!(!s.reclaim_proactive_snapshot().unwrap());
+        }
+        assert_eq!(
+            s.proactive_snapshot_scans, 0,
+            "pinned chain must not scan eviction candidates"
+        );
+        assert_eq!(PENDING_BACKING_FILLS.with(|c| c.get()), fills_before);
+        assert!(s.cache.checkpoint(root).is_ok());
+        assert!(s.cache.checkpoint(child).is_ok());
+
+        s.unpin_checkpoint(child).unwrap();
+        assert!(s.cache.has_unpinned_ready_leaf());
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(child).is_err());
+        assert!(s.cache.checkpoint(root).is_ok());
+    }
+
+    #[test]
+    fn proactive_snapshot_zero_marginal_alias_skips_candidate_scan() {
+        use crate::cache::RetentionRole;
+
+        // Overlapping alias ranges [2..4, 2..4]: ancestor is compactable (direct_pins == 0,
+        // child_count == 1), but marginal_count == 0 and unpinned_ready_leaves == 0 -> must skip
+        // candidate scan completely.
+        let mut s = super::super::tests::scheduler(1, 8, 2);
+        s.share_snapshot_pages(&[2..4, 2..4]).unwrap();
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        assert!(s.remove_free_page(PageId(0)));
+        assert!(s.remove_free_page(PageId(1)));
+
+        let hist = history_fill(77, 128);
+        let root = publish_at(
+            &mut s,
+            &hist,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let child = publish_at(
+            &mut s,
+            &hist,
+            Some(root),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        s.pin_checkpoint(child).unwrap();
+        assert!(!s.cache.has_unpinned_ready_leaf());
+
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+        assert_eq!(
+            s.proactive_snapshot_scans, 0,
+            "zero marginal aliases must not scan eviction candidates"
+        );
+        assert!(s.cache.checkpoint(root).is_ok());
+
+        // Positive control: disjoint alias ranges [2..4, 4..6] allow compacting the ancestor for
+        // positive alias gain even when unpinned_ready_leaves == 0.
+        let mut s2 = super::super::tests::scheduler(1, 8, 2);
+        s2.share_snapshot_pages(&[2..4, 4..6]).unwrap();
+        s2.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
+        s2.reserve_snapshot_id(SnapshotId(0));
+        s2.reserve_snapshot_id(SnapshotId(1));
+        assert!(s2.remove_free_page(PageId(0)));
+        assert!(s2.remove_free_page(PageId(1)));
+        let root2 = publish_at(
+            &mut s2,
+            &hist,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let child2 = publish_at(
+            &mut s2,
+            &hist,
+            Some(root2),
+            128,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        s2.pin_checkpoint(child2).unwrap();
+        assert!(!s2.cache.has_unpinned_ready_leaf());
+        assert!(s2.reclaim_proactive_snapshot().unwrap());
+        assert!(s2.cache.checkpoint(root2).is_err());
+        assert!(s2.cache.checkpoint(child2).is_ok());
+        assert_eq!(s2.cache.page_chain(child2).unwrap(), vec![PageId(0), PageId(1)]);
+        assert_eq!(s2.free_writable_page_count(), 4);
+    }
+
+    #[test]
+    fn pending_projection_reuses_aliased_memo_and_survives_scratch_clobber() {
+        use crate::cache::RetentionRole;
+
+        let mut s = super::super::tests::scheduler(1, 12, 5);
+        s.share_snapshot_pages(&[4..6, 4..6, 6..8, 8..10, 10..12]).unwrap();
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
+        for snap in 0..5u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+        assert!(s.remove_free_page(PageId(0)));
+        assert!(s.remove_free_page(PageId(1)));
+        let cp0 = publish_at(
+            &mut s,
+            &history_fill(10, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        // SnapshotId(1) shares pages 4..6 with SnapshotId(0) as an external reservation (no
+        // checkpoint), isolating backing_revision invalidation on release_snapshot from cache
+        // retirement_revision changes.
+        let cp2 = publish_at(
+            &mut s,
+            &history_fill(30, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let cp3 = publish_at(
+            &mut s,
+            &history_fill(40, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(3),
+            RetentionRole::Endpoint,
+            3,
+        );
+        s.pin_checkpoint(cp0).unwrap();
+        s.pin_checkpoint(cp2).unwrap();
+        s.pin_checkpoint(cp3).unwrap();
+        s.cache.mark_used(cp2, Fence(5)).unwrap();
+        s.cache.mark_used(cp3, Fence(5)).unwrap();
+
+        // Put cp2 into pending retirement behind fence 5 so pending_page_count builds the memo once.
+        s.unpin_checkpoint(cp2).unwrap();
+        let retired = s.cache.evict_checkpoint(cp2).unwrap();
+        let mut report = EvictionReport::default();
+        report.retired.push(retired);
+        s.record_evictions(&report);
+
+        let builds0 = PENDING_PROJECTION_BUILDS.with(|c| c.get());
+        let expected_free = s.pending_page_count();
+        assert_eq!(expected_free, 6); // free: 2,3 + retiring cp2 tail 0,1 + retiring alias 6,7
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Repeated calls reuse the memoized projection with zero rebuilds.
+        assert_eq!(s.pending_page_count(), expected_free);
+        assert_eq!(s.pending_page_count(), expected_free);
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Clobber shared projection_scratch via projected_fits_after with synthetic extra.
+        let _ = s.projected_fits_after(
+            &crate::cache::Reclaimable {
+                pages: vec![],
+                snapshots: vec![SnapshotId(0), SnapshotId(1)],
+            },
+            1,
+            1,
+        );
+        assert_eq!(s.pending_page_count(), expected_free);
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Append-only proactive retirement burst behind held fence 5 updates the Fenwick tree and
+        // projected count incrementally with ZERO full rebuilds!
+        s.unpin_checkpoint(cp3).unwrap();
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(cp3).is_err());
+        assert_eq!(s.pending_page_count(), 8); // +2 from retiring cp3 alias 8..10
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Releasing SnapshotId(1) drops refs on pages 4..6 from 2 -> 1 without changing free_pages
+        // or cache retirement_revision; backing_revision alone must invalidate the memo and expose
+        // cp0's 2 marginal alias pages!
+        s.unpin_checkpoint(cp0).unwrap();
+        let ret_rev_before = s.cache.retirement_revision();
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.cache.retirement_revision(), ret_rev_before);
+        assert_eq!(s.free_writable_page_count(), 2); // still 2 free (4..6 now have refcount 1)
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(cp0).is_err());
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 2);
+
+        // Verify all-empty snapshot alias ranges (e.g. alignment-padding snapshots) take the
+        // unaliased fast path with zero full projection builds.
+        let mut s_pad = super::super::tests::scheduler(1, 8, 2);
+        s_pad.share_snapshot_pages(&[0..0, 0..0]).unwrap();
+        assert!(!s_pad.has_aliased_snapshot_pages);
+        s_pad.reserve_snapshot_id(SnapshotId(0));
+        assert!(s_pad.remove_free_page(PageId(0)));
+        let cp_pad = publish_at(
+            &mut s_pad,
+            &history_fill(90, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        s_pad.cache.mark_used(cp_pad, Fence(5)).unwrap();
+        let retired_pad = s_pad.cache.evict_checkpoint(cp_pad).unwrap();
+        let mut rep_pad = EvictionReport::default();
+        rep_pad.retired.push(retired_pad);
+        s_pad.record_evictions(&rep_pad);
+        let pad_builds0 = PENDING_PROJECTION_BUILDS.with(|c| c.get());
+        assert_eq!(s_pad.pending_page_count(), 8);
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - pad_builds0, 0);
+    }
+
+    #[test]
+    fn pending_projection_incremental_fenwick_updates_marginal_queries() {
+        use crate::cache::RetentionRole;
+
+        let mut s = super::super::tests::scheduler(1, 14, 6);
+        s.share_snapshot_pages(&[4..6, 4..6, 6..8, 8..10, 10..12, 10..12])
+            .unwrap();
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.1,
+            ..Default::default()
+        })
+        .unwrap();
+        for snap in 0..6u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+        assert!(s.remove_free_page(PageId(0)));
+        assert!(s.remove_free_page(PageId(1)));
+        let cp0 = publish_at(
+            &mut s,
+            &history_fill(10, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let cp1 = publish_at(
+            &mut s,
+            &history_fill(20, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        let cp2 = publish_at(
+            &mut s,
+            &history_fill(30, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            3,
+        );
+        let cp3 = publish_at(
+            &mut s,
+            &history_fill(40, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(3),
+            RetentionRole::Endpoint,
+            4,
+        );
+        let cp4 = publish_at(
+            &mut s,
+            &history_fill(50, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(4),
+            RetentionRole::Endpoint,
+            5,
+        );
+        let cp5 = publish_at(
+            &mut s,
+            &history_fill(60, 32),
+            None,
+            32,
+            vec![],
+            SnapshotId(5),
+            RetentionRole::Endpoint,
+            6,
+        );
+        s.pin_checkpoint(cp0).unwrap();
+        s.pin_checkpoint(cp1).unwrap();
+        s.pin_checkpoint(cp3).unwrap();
+        s.pin_checkpoint(cp4).unwrap();
+        s.pin_checkpoint(cp5).unwrap();
+        for cp in [cp0, cp1, cp2, cp3] {
+            s.cache.mark_used(cp, Fence(5)).unwrap();
+        }
+
+        // Build the initial memo once behind held fence 5 via cp2.
+        let retired_cp2 = s.cache.evict_checkpoint(cp2).unwrap();
+        let mut rep2 = EvictionReport::default();
+        rep2.retired.push(retired_cp2);
+        s.record_evictions(&rep2);
+        let builds0 = PENDING_PROJECTION_BUILDS.with(|c| c.get());
+        assert_eq!(s.pending_page_count(), 8); // free 2,3,12,13 + tail 0,1 + alias 6,7
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Step 1: Retire cp1 (4..6) behind held fence 5 so can_append transitions 4..6 from
+        // ref 2 -> 1 (fenwick_add(..., +1)) with zero full rebuilds, then immediately query
+        // FreeableLookup::Fenwick via reclaim_proactive_snapshot() to select newly marginal cp0!
+        s.unpin_checkpoint(cp0).unwrap();
+        s.unpin_checkpoint(cp1).unwrap();
+        let retired_cp1 = s.cache.evict_checkpoint(cp1).unwrap();
+        let mut rep1 = EvictionReport::default();
+        rep1.retired.push(retired_cp1);
+        s.record_evictions(&rep1);
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(cp0).is_err());
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Step 2: Retiring cp0 behind held fence 5 triggers can_append 1 -> 0 (fenwick_add(..., -1))
+        // on 4..6 when the next pass runs. Unpin cp3 (8..10, ref 1) and cp4 (10..12, ref 2 with
+        // pinned cp5); Fenwick must report 0 on 4..6, 2 on 8..10, and total == marginal_count
+        // with zero rebuilds.
+        s.unpin_checkpoint(cp3).unwrap();
+        s.unpin_checkpoint(cp4).unwrap();
+        {
+            let proj = s.ensure_aliased_pending_projection();
+            assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+            assert_eq!(
+                fenwick_prefix(&proj.marginal_bit, 6) - fenwick_prefix(&proj.marginal_bit, 4),
+                0
+            );
+            assert_eq!(
+                fenwick_prefix(&proj.marginal_bit, 10) - fenwick_prefix(&proj.marginal_bit, 8),
+                2
+            );
+            assert_eq!(
+                fenwick_prefix(&proj.marginal_bit, proj.num_pages),
+                proj.marginal_count
+            );
+            assert_eq!(proj.marginal_count, 2);
+        }
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(cp3).is_err());
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+
+        // Step 3: After cp3 retires (8..10 1 -> 0), marginal_count and Fenwick total both hit 0;
+        // cp4 (10..12, ref 2 with pinned cp5) is queried via FreeableLookup::Fenwick, rejected as
+        // zero-gain, and retained with zero full rebuilds.
+        {
+            let proj = s.ensure_aliased_pending_projection();
+            assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+            assert_eq!(proj.marginal_count, 0);
+            assert_eq!(fenwick_prefix(&proj.marginal_bit, proj.num_pages), 0);
+        }
+        let scans_before = s.proactive_snapshot_scans;
+        assert!(!s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(cp4).is_ok());
+        assert_eq!(s.proactive_snapshot_scans, scans_before + 1);
+        assert_eq!(PENDING_PROJECTION_BUILDS.with(|c| c.get()) - builds0, 1);
+    }
+
+    #[test]
+    fn proactive_mixed_tier_tail_finds_later_writable_page() {
+        use crate::cache::RetentionRole;
+
+        // Shared host-VMM with writable_limit=4, tail_pages=[host(5), device(1)] where host page
+        // precedes device page (as happens after two-tier demotion/compaction): must still evict.
+        let mut s = super::super::tests::scheduler(1, 8, 4);
+        s.set_device_pages(4);
+        s.set_shared_host_kv(true);
+        s.configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.5,
+            ..Default::default()
+        })
+        .unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        for p in [0u32, 1, 2, 5] {
+            assert!(s.remove_free_page(PageId(p)));
+        }
+        let mixed = publish_at(
+            &mut s,
+            &history_fill(10, 128),
+            None,
+            128,
+            vec![PageId(5), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        let pinned = publish_at(
+            &mut s,
+            &history_fill(20, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(2)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        s.pin_checkpoint(pinned).unwrap();
+        assert_eq!(s.free_writable_page_count(), 1); // 3/4 = 75% > 50%
+
+        assert!(s.reclaim_proactive_snapshot().unwrap());
+        assert!(s.cache.checkpoint(mixed).is_err());
+        assert_eq!(s.free_writable_page_count(), 2); // 2/4 == 50%
     }
 }

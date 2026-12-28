@@ -3685,6 +3685,12 @@ struct Worker<'a> {
     /// clear it; while it stays set, the spin-wait on in-flight frames skips rescanning the
     /// prefix tree.
     proactive_demotion_exhausted: bool,
+    /// Records the scheduler revision at which a proactive writable-pool snapshot reclamation
+    /// attempt found no candidate (projected occupancy is within the watermark, or every
+    /// remaining checkpoint cannot release a writable page). Repeated worker-loop iterations
+    /// (including active decode/prefill steps that do not mutate reclaimable state) skip in O(1)
+    /// until `proactive_snapshot_revision()` advances.
+    proactive_snapshot_exhausted_at: Option<crate::scheduler::ProactiveSnapshotRevision>,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -3868,6 +3874,7 @@ impl<'a> Worker<'a> {
             next_fanout_group: 0,
             kv_migration: None,
             proactive_demotion_exhausted: false,
+            proactive_snapshot_exhausted_at: None,
         }
     }
 
@@ -4075,6 +4082,7 @@ impl<'a> Worker<'a> {
             if defer_store {
                 progress |= self.service_store()?;
             }
+            progress |= self.maybe_reclaim_proactive_snapshot()?;
             if progress {
                 self.update_metrics();
             }
@@ -6362,6 +6370,30 @@ impl<'a> Worker<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Retire at most one removable checkpoint when projected writable KV occupancy exceeds
+    /// the configured `scheduler_snapshot_high_watermark` while awake and not migrating KV
+    /// pages. Delivers any resulting host-store eviction notices immediately.
+    fn maybe_reclaim_proactive_snapshot(&mut self) -> Result<bool> {
+        if !self.scheduler.proactive_snapshot_reclamation_enabled()
+            || self.draining_for_sleep
+            || self.sleeping_level().is_some()
+            || self.kv_migration.is_some()
+        {
+            return Ok(false);
+        }
+        let revision = self.scheduler.proactive_snapshot_revision();
+        if self.proactive_snapshot_exhausted_at == Some(revision) {
+            return Ok(false);
+        }
+        let retired = self.scheduler.reclaim_proactive_snapshot()?;
+        self.proactive_snapshot_exhausted_at = (!retired).then_some(revision);
+        if retired {
+            self.flush_store_evictions();
+            self.proactive_demotion_exhausted = false;
+        }
+        Ok(retired)
     }
 
     /// Drive non-blocking urgent demotion and prefix-hit promotion for a feasible candidate

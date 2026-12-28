@@ -1072,12 +1072,20 @@ pub struct RequestScheduler {
     free_audio_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
+    has_aliased_snapshot_pages: bool,
     page_snapshot_refs: Vec<u32>,
     /// Pages in the writable tier held by at least two reserved snapshots, including
     /// retiring ones. The eviction sweep excludes any pages draining into the hole.
     shared_writable_snapshot_pages: usize,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
+    pending_projection: std::cell::RefCell<cache_memory::PendingProjection>,
+    writable_revision: u64,
+    backing_revision: u64,
+    #[cfg(test)]
+    pub(crate) proactive_snapshot_attempts: u64,
+    #[cfg(test)]
+    pub(crate) proactive_snapshot_scans: u64,
     rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
     visited_checkpoints_scratch: std::cell::RefCell<std::collections::HashSet<CheckpointId>>,
     /// Incremented whenever active requests or live inbound tickets change their
@@ -1207,12 +1215,22 @@ impl RequestScheduler {
             shared_host_kv: false,
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
+            has_aliased_snapshot_pages: false,
             page_snapshot_refs: vec![0; limits.pages as usize],
             shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
             ),
+            pending_projection: std::cell::RefCell::new(
+                cache_memory::PendingProjection::default(),
+            ),
+            writable_revision: 0,
+            backing_revision: 0,
+            #[cfg(test)]
+            proactive_snapshot_attempts: 0,
+            #[cfg(test)]
+            proactive_snapshot_scans: 0,
             rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
             visited_checkpoints_scratch: std::cell::RefCell::new(
                 std::collections::HashSet::with_capacity(limits.request_slots),
@@ -2228,6 +2246,23 @@ impl RequestScheduler {
             .filter(|slot| slot.has_live_request())
             .count()
     }
+    pub(super) fn bump_writable_revision(&mut self) {
+        self.writable_revision = self.writable_revision.wrapping_add(1);
+    }
+    pub(super) fn bump_backing_revision(&mut self) {
+        self.backing_revision = self.backing_revision.wrapping_add(1);
+    }
+    /// Monotonic token covering all scheduler and cache state that can affect proactive
+    /// writable-pool snapshot reclamation (`writable_revision`, `backing_revision`,
+    /// `cache.candidate_revision`, and `cache.retirement_revision`).
+    pub(crate) fn proactive_snapshot_revision(&self) -> ProactiveSnapshotRevision {
+        ProactiveSnapshotRevision {
+            writable: self.writable_revision,
+            backing: self.backing_revision,
+            candidates: self.cache.candidate_revision(),
+            retirements: self.cache.retirement_revision(),
+        }
+    }
     /// Sets the device VRAM page boundary (`0..device_pages` in device VRAM;
     /// `device_pages..pages` in host-backed CUDA VMM). Active requests allocate lowest page IDs
     /// first via `BTreeSet::pop_first`, so device VRAM pages are consumed first and host VMM
@@ -2353,6 +2388,9 @@ impl RequestScheduler {
             if self.is_active_device_page(page) {
                 self.free_device_pages += 1;
             }
+            if (page.0 as usize) < self.writable_page_id_end() {
+                self.bump_writable_revision();
+            }
         }
         inserted
     }
@@ -2363,8 +2401,13 @@ impl RequestScheduler {
     }
     pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
         let removed = self.free_pages.remove(&page);
-        if removed && self.is_active_device_page(page) {
-            self.free_device_pages -= 1;
+        if removed {
+            if self.is_active_device_page(page) {
+                self.free_device_pages -= 1;
+            }
+            if (page.0 as usize) < self.writable_page_id_end() {
+                self.bump_writable_revision();
+            }
         }
         removed
     }
@@ -2386,6 +2429,7 @@ impl RequestScheduler {
                 .take(limit)
                 .filter(|&&count| count > 1)
                 .count();
+            self.bump_backing_revision();
         }
     }
 
@@ -2430,6 +2474,9 @@ impl RequestScheduler {
         let page = self.free_pages.pop_first()?;
         if self.is_active_device_page(page) {
             self.free_device_pages -= 1;
+        }
+        if (page.0 as usize) < self.writable_page_id_end() {
+            self.bump_writable_revision();
         }
         Some(page)
     }
@@ -4503,9 +4550,13 @@ impl RequestScheduler {
         } else {
             None
         };
-        if let Some(id) = pinned {
+        let pinned_rev = if let Some(id) = pinned {
+            let rev_before = self.cache.candidate_revision();
             self.cache.pin(id)?;
-        }
+            Some((id, rev_before, self.cache.candidate_revision()))
+        } else {
+            None
+        };
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
             spec.prompt.len(),
@@ -4517,8 +4568,8 @@ impl RequestScheduler {
         if total_needed_pages > self.effective_total_page_limit()
             || reserved_count > self.writable_page_capacity()
         {
-            if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+            if let Some((id, rev_before, rev_after)) = pinned_rev {
+                self.cache.unpin_provisional(id, rev_before, rev_after)?;
             }
             let (pre_shrink_total, pre_shrink_writable) = self.pre_shrink_page_limits();
             if self.balloon_shrinking
@@ -4549,8 +4600,8 @@ impl RequestScheduler {
         } else {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
-            if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+            if let Some((id, rev_before, rev_after)) = pinned_rev {
+                self.cache.unpin_provisional(id, rev_before, rev_after)?;
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
@@ -6713,6 +6764,7 @@ impl RequestScheduler {
         let update = self.cache.advance_completed(fence)?;
         self.apply_completion(update);
         self.completed = fence;
+        let retired_before = self.retired.len();
         let mut waiting = Vec::new();
         for retired in std::mem::take(&mut self.retired) {
             if retired.through <= fence {
@@ -6732,6 +6784,9 @@ impl RequestScheduler {
             }
         }
         self.retired = waiting;
+        if self.retired.len() != retired_before {
+            self.bump_backing_revision();
+        }
         let mut waiting = Vec::new();
         for (slot, through) in std::mem::take(&mut self.pending_image_releases) {
             if through <= fence {
@@ -7039,6 +7094,7 @@ impl RequestScheduler {
             slot: handle.slot as usize,
             through: request.last_use,
         });
+        self.bump_backing_revision();
         self.advance_retirement(self.completed)?;
         self.refill_reservations()?;
         Ok(result.map(PublishResult::id).or(request.prefix))
@@ -7046,6 +7102,7 @@ impl RequestScheduler {
 }
 
 mod cache_memory;
+pub(crate) use cache_memory::ProactiveSnapshotRevision;
 
 #[cfg(test)]
 mod boundary_tests;

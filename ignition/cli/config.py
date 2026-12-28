@@ -26,6 +26,7 @@ _SECTIONS = {
     "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
+               "scheduler_snapshot_high_watermark": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
                "prefill_servers": list, "prefill_handoff_policy": str, "prefill_api_key_file": str},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
@@ -53,6 +54,7 @@ _BUILT_IN = {
     "server.scheduler_policy": "balanced",
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
+    "server.scheduler_snapshot_high_watermark": 0.0,
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
@@ -441,6 +443,10 @@ class Configuration:
                 raise UsageError(f"{path}: served_model_name in [{section}] must not be empty")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
+            if key == "scheduler_snapshot_high_watermark" and not (0 <= value < 1 and math.isfinite(value)):
+                raise UsageError(
+                    f"{path}: {key} in [{section}] must be finite and at least zero and less than one"
+                )
             if key == "sleep_on_idle":
                 text = value.strip()
                 if text in ("", "off"):

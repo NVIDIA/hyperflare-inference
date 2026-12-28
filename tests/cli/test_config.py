@@ -276,6 +276,20 @@ def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, 
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
 
 
+@pytest.mark.parametrize("value", [0, 0.0, 0.25, 0.8, 0.999])
+def test_snapshot_high_watermark_configuration(tmp_path, value):
+    key = "server.scheduler_snapshot_high_watermark"
+    configuration = load(tmp_path, f"[server]\nscheduler_snapshot_high_watermark = {value}\n")
+    assert configuration.get(key) == Setting(value, "[server]")
+    assert configuration.get(key, 0.0) == Setting(0.0, "flag")
+
+
+@pytest.mark.parametrize("value", ["-0.01", "1", "1.0", "1.01", "nan", "inf", "true", '\"0.8\"'])
+def test_snapshot_high_watermark_rejects_invalid_configuration(tmp_path, value):
+    with pytest.raises(UsageError, match="scheduler_snapshot_high_watermark"):
+        load(tmp_path, f"[server]\nscheduler_snapshot_high_watermark = {value}\n")
+
+
 @pytest.mark.parametrize("key", ["limit", "pool_vram", "pool_ram"])
 @pytest.mark.parametrize("value", [
     "1B", "1073741827B", "-1073741827B", "18446744073709551615B", "17179869183.99999999GiB",
@@ -450,6 +464,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_policy"): '"throughput"',
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("server", "scheduler_snapshot_high_watermark"): "0.8",
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
@@ -744,3 +759,31 @@ def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode()
 def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
     with pytest.raises(UsageError):
         load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')
+
+
+def test_debug_serve_forwards_snapshot_high_watermark_only_when_configured(tmp_path):
+    from types import SimpleNamespace
+
+    from ignition.cli.serve import _debug_serve_options, _server_options
+
+    model = SimpleNamespace(model_id="demo-model")
+    recipe = SimpleNamespace(served_name=lambda _cp: "demo-served", image_bytes=1024)
+    checkpoint = SimpleNamespace(decode_weight_bytes=0)
+    plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=4096,
+    )
+
+    empty_cfg = load(tmp_path, "")
+    assert "scheduler_snapshot_high_watermark" not in _server_options(empty_cfg, model, plan)
+    assert "scheduler_snapshot_high_watermark" not in _debug_serve_options(empty_cfg, model, plan)
+
+    for value in (0.0, 0.8):
+        configured = load(tmp_path, f"[server]\nscheduler_snapshot_high_watermark = {value}\n")
+        assert "scheduler_snapshot_high_watermark" not in _server_options(configured, model, plan)
+        debug_opts = _debug_serve_options(configured, model, plan)
+        assert debug_opts["scheduler_snapshot_high_watermark"] == value

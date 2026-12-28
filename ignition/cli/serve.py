@@ -1438,6 +1438,9 @@ def _debug_serve_options(configuration, model, plan, *, prepared=None) -> dict:
     options["scheduler_checkpoint_extra_work_fraction"] = configuration.get(
         "server.scheduler_checkpoint_extra_work_fraction"
     ).value
+    watermark = configuration.get("server.scheduler_snapshot_high_watermark")
+    if watermark.source != "default":
+        options["scheduler_snapshot_high_watermark"] = watermark.value
     allowed_origins = list(configuration.get("server.allowed_origins").value)
     if allowed_origins:
         options["allowed_origins"] = allowed_origins

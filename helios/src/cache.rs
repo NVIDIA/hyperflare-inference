@@ -234,6 +234,9 @@ impl Checkpoint {
     pub(crate) fn offloadable(&self) -> bool {
         self.offloadable
     }
+    fn is_unpinned_ready_leaf(&self) -> bool {
+        self.ready && self.pins == 0 && self.child_count == 0
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -354,6 +357,10 @@ pub struct PrefixCheckpointCache {
     ready_tail_pages: usize,
     pinned_tail_pages: usize,
     direct_pinned_checkpoints: usize,
+    unpinned_ready_leaves: usize,
+    candidate_revision: u64,
+    retirement_revision: u64,
+    retirement_drain_revision: u64,
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
     inflation_l: u128,
@@ -396,6 +403,10 @@ impl PrefixCheckpointCache {
             ready_tail_pages: 0,
             pinned_tail_pages: 0,
             direct_pinned_checkpoints: 0,
+            unpinned_ready_leaves: 0,
+            candidate_revision: 0,
+            retirement_revision: 0,
+            retirement_drain_revision: 0,
             inflation_l: 0,
             reclaim_epoch: 0,
             #[cfg(test)]
@@ -413,6 +424,7 @@ impl PrefixCheckpointCache {
         } else {
             self.unready_checkpoints += 1;
         }
+        self.unpinned_ready_leaves += usize::from(node.is_unpinned_ready_leaf());
         self.tail_pages += node.tail_pages.len();
     }
 
@@ -426,7 +438,16 @@ impl PrefixCheckpointCache {
         } else {
             self.unready_checkpoints -= 1;
         }
+        self.unpinned_ready_leaves -= usize::from(node.is_unpinned_ready_leaf());
         self.tail_pages -= node.tail_pages.len();
+    }
+
+    fn bump_candidate_revision(&mut self) {
+        self.candidate_revision = self.candidate_revision.wrapping_add(1);
+    }
+
+    fn bump_retirement_revision(&mut self) {
+        self.retirement_revision = self.retirement_revision.wrapping_add(1);
     }
 
     pub fn completed(&self) -> Fence {
@@ -448,6 +469,36 @@ impl PrefixCheckpointCache {
 
     pub(crate) fn has_pins(&self) -> bool {
         self.direct_pinned_checkpoints != 0
+    }
+
+    /// O(1) lower-bound check: false when every ready checkpoint is directly pinned (or none are
+    /// ready), proving zero eviction candidates exist without scanning `nodes` or projection
+    /// scratch.
+    pub(crate) fn has_unpinned_ready_checkpoint(&self) -> bool {
+        self.ready_checkpoints > self.direct_pinned_checkpoints
+    }
+
+    /// O(1) exact check: true iff at least one ready leaf checkpoint has zero pins (`pins == 0 &&
+    /// child_count == 0`).
+    pub(crate) fn has_unpinned_ready_leaf(&self) -> bool {
+        self.unpinned_ready_leaves != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unpinned_ready_leaves(&self) -> usize {
+        self.unpinned_ready_leaves
+    }
+
+    pub(crate) fn candidate_revision(&self) -> u64 {
+        self.candidate_revision
+    }
+
+    pub(crate) fn retirement_revision(&self) -> u64 {
+        self.retirement_revision
+    }
+
+    pub(crate) fn retirement_drain_revision(&self) -> u64 {
+        self.retirement_drain_revision
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
@@ -836,13 +887,18 @@ impl PrefixCheckpointCache {
         self.owned_pages.extend(candidate_pages);
         self.owned_snapshots.insert(proposal.snapshot.id);
         if let Some(parent) = proposal.parent {
-            let parent_node = self.nodes.get_mut(&parent).unwrap();
-            parent_node.child_count += 1;
-            parent_node.only_child = if parent_node.child_count == 1 {
-                Some(id)
-            } else {
-                None
+            let parent_was_leaf = {
+                let parent_node = self.nodes.get_mut(&parent).unwrap();
+                let was_leaf = parent_node.is_unpinned_ready_leaf();
+                parent_node.child_count += 1;
+                parent_node.only_child = if parent_node.child_count == 1 {
+                    Some(id)
+                } else {
+                    None
+                };
+                was_leaf
             };
+            self.unpinned_ready_leaves -= usize::from(parent_was_leaf);
         }
         for ancestor in parent_chain {
             let node = self.nodes.get_mut(&ancestor).unwrap();
@@ -855,6 +911,7 @@ impl PrefixCheckpointCache {
         self.count(&node);
         self.nodes_by_depth.insert((prefix.consumed_tokens, id));
         self.nodes.insert(id, node);
+        self.bump_candidate_revision();
         Ok(PublishResult::Created { id, ready })
     }
 
@@ -1276,6 +1333,7 @@ impl PrefixCheckpointCache {
         self.ready_checkpoints += 1;
         self.nodes_by_depth.insert((prefix.consumed_tokens, id));
         self.nodes.insert(id, node);
+        self.bump_candidate_revision();
         Ok(PublishResult::Created { id, ready: true })
     }
 
@@ -1297,17 +1355,26 @@ impl PrefixCheckpointCache {
         {
             return Err("checkpoint reference count exhausted".into());
         }
+        let mut changed = false;
         let node = self.nodes.get_mut(&id).unwrap();
         if node.direct_pins == 0 {
             self.direct_pinned_checkpoints += 1;
+            changed = true;
         }
         node.direct_pins += 1;
         for ancestor in chain {
             let ancestor_node = self.nodes.get_mut(&ancestor).unwrap();
+            if ancestor_node.is_unpinned_ready_leaf() {
+                self.unpinned_ready_leaves -= 1;
+            }
             if ancestor_node.pins == 0 {
                 self.pinned_tail_pages += ancestor_node.tail_pages.len();
+                changed = true;
             }
             ancestor_node.pins += 1;
+        }
+        if changed {
+            self.bump_candidate_revision();
         }
         Ok(())
     }
@@ -1317,17 +1384,42 @@ impl PrefixCheckpointCache {
             return Err("checkpoint has no direct pin to release".into());
         }
         let chain = self.chain(id)?;
+        let mut changed = false;
         let node = self.nodes.get_mut(&id).unwrap();
         node.direct_pins -= 1;
         if node.direct_pins == 0 {
             self.direct_pinned_checkpoints -= 1;
+            changed = true;
         }
         for ancestor in chain {
             let ancestor_node = self.nodes.get_mut(&ancestor).unwrap();
             ancestor_node.pins -= 1;
             if ancestor_node.pins == 0 {
                 self.pinned_tail_pages -= ancestor_node.tail_pages.len();
+                changed = true;
             }
+            if ancestor_node.is_unpinned_ready_leaf() {
+                self.unpinned_ready_leaves += 1;
+            }
+        }
+        if changed {
+            self.bump_candidate_revision();
+        }
+        Ok(())
+    }
+
+    /// Unpin a provisional admission pin without advancing `candidate_revision` when no other
+    /// candidate-set mutation occurred since `rev_before_pin`.
+    pub(crate) fn unpin_provisional(
+        &mut self,
+        id: CheckpointId,
+        rev_before_pin: u64,
+        rev_after_pin: u64,
+    ) -> Result<()> {
+        let unchanged = self.candidate_revision == rev_after_pin;
+        self.unpin(id)?;
+        if unchanged {
+            self.candidate_revision = rev_before_pin;
         }
         Ok(())
     }
@@ -2116,12 +2208,16 @@ impl PrefixCheckpointCache {
         if matched_positions.len() != swaps.len() {
             return Ok(false);
         }
+        let remapped = !matched_positions.is_empty();
         for (pos, old, new) in matched_positions {
             self.owned_pages.remove(&old);
             self.owned_pages.insert(new);
             node.tail_pages[pos] = new;
         }
         self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        if remapped {
+            self.bump_candidate_revision();
+        }
         Ok(true)
     }
 
@@ -2164,11 +2260,12 @@ impl PrefixCheckpointCache {
         }
         self.prefixes.remove(&node.prefix);
         if let Some(parent) = node.parent {
-            let new_count = {
+            let (new_count, parent_became_leaf) = {
                 let parent_node = self.nodes.get_mut(&parent).unwrap();
                 parent_node.child_count -= 1;
-                parent_node.child_count
+                (parent_node.child_count, parent_node.is_unpinned_ready_leaf())
             };
+            self.unpinned_ready_leaves += usize::from(parent_became_leaf);
             let only_child = if let Some(known) = known_only_child {
                 known
             } else if new_count == 1 {
@@ -2190,6 +2287,8 @@ impl PrefixCheckpointCache {
             retire_after: node.last_use.max(node.ready_after),
         };
         self.retirement.push(retired.clone());
+        self.bump_candidate_revision();
+        self.bump_retirement_revision();
         retired
     }
 
@@ -2310,6 +2409,8 @@ impl PrefixCheckpointCache {
             retire_after: node.last_use.max(node.ready_after),
         };
         self.retirement.push(retired.clone());
+        self.bump_candidate_revision();
+        self.bump_retirement_revision();
         retired
     }
 
@@ -2843,12 +2944,17 @@ impl PrefixCheckpointCache {
                 if !node.ready && node.ready_after <= completed {
                     node.ready = true;
                     self.ready_tail_pages += node.tail_pages.len();
+                    self.unpinned_ready_leaves += usize::from(node.is_unpinned_ready_leaf());
                     update.published.push(node.id);
                 }
             }
             self.unready_checkpoints -= update.published.len();
             self.ready_checkpoints += update.published.len();
+            if !update.published.is_empty() {
+                self.bump_candidate_revision();
+            }
         }
+        let retirement_before = self.retirement.len();
         self.retirement.retain(|record| {
             if record.retire_after > completed {
                 return true;
@@ -2866,6 +2972,10 @@ impl PrefixCheckpointCache {
             || !update.reusable.snapshots.is_empty()
         {
             self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        if self.retirement.len() != retirement_before {
+            self.bump_retirement_revision();
+            self.retirement_drain_revision = self.retirement_drain_revision.wrapping_add(1);
         }
         Ok(update)
     }
@@ -2890,6 +3000,7 @@ impl PrefixCheckpointCache {
                 self.ready_tail_pages,
                 self.pinned_tail_pages,
                 self.direct_pinned_checkpoints,
+                self.unpinned_ready_leaves,
             ),
             (
                 self.nodes.values().filter(|node| node.ready).count(),
@@ -2906,6 +3017,10 @@ impl PrefixCheckpointCache {
                     .map(|node| node.tail_pages.len())
                     .sum::<usize>(),
                 self.nodes.values().filter(|node| node.direct_pins != 0).count(),
+                self.nodes
+                    .values()
+                    .filter(|node| node.ready && node.pins == 0 && node.child_count == 0)
+                    .count(),
             ),
             "cache counts drifted from the checkpoints they count"
         );

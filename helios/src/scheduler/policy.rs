@@ -82,6 +82,10 @@ pub struct PolicyConfig {
     /// running as its own prefill graph; zero (default) keeps one graph per message piece.
     pub prefill_merge_min_rows: usize,
     pub coalescing_horizon_tokens: f64,
+    /// Maximum projected writable KV-pool occupancy before background maintenance retires one
+    /// removable checkpoint per scheduler pass. Zero (default) disables proactive reclamation;
+    /// values in `(0.0, 1.0)` enable it.
+    pub snapshot_high_watermark: f64,
 }
 
 impl Default for PolicyConfig {
@@ -106,6 +110,7 @@ impl Default for PolicyConfig {
             prefill_tail_balance: false,
             prefill_merge_min_rows: 0,
             coalescing_horizon_tokens: 64.0,
+            snapshot_high_watermark: 0.0,
         }
     }
 }
@@ -122,6 +127,13 @@ impl PolicyConfig {
             || !(0.0..=1.0).contains(&self.checkpoint_extra_work_fraction)
         {
             return Err("checkpoint extra work fraction must be finite and within 0..=1".into());
+        }
+        if !self.snapshot_high_watermark.is_finite()
+            || !(0.0..1.0).contains(&self.snapshot_high_watermark)
+        {
+            return Err(
+                "snapshot high watermark must be finite and at least zero and less than one".into(),
+            );
         }
         if !self.adaptive_verification_alpha.is_finite()
             || self.adaptive_verification_alpha <= 0.0
@@ -1273,7 +1285,12 @@ impl RequestScheduler {
             return Err("scheduling policy must be configured before admission".into());
         }
         policy.validate()?;
+        let watermark_changed = self.policy.snapshot_high_watermark.to_bits()
+            != policy.snapshot_high_watermark.to_bits();
         self.policy = policy;
+        if watermark_changed {
+            self.bump_writable_revision();
+        }
         self.costs.advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         Ok(())
     }

@@ -726,6 +726,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(watermark) = configuration.server.scheduler_snapshot_high_watermark {
+        config["scheduler_snapshot_high_watermark"] = watermark.into();
+    }
     if let Some(idle) = args.server.sleep_on_idle.filter(|d| !d.is_zero()) {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
         if args.server.sleep_on_idle_from_config {

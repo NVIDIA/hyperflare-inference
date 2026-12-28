@@ -519,6 +519,15 @@ impl Bootstrap {
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
+        if let Some(value) = object.get("scheduler_snapshot_high_watermark") {
+            reject_for_zero_kv(
+                model.contract.is_zero_kv(),
+                "scheduler_snapshot_high_watermark",
+            )?;
+            scheduling_policy.snapshot_high_watermark = value.as_f64()
+                .filter(|value| value.is_finite() && (0.0..1.0).contains(value))
+                .ok_or("scheduler_snapshot_high_watermark must be finite and at least zero and less than one")?;
+        }
         if let Some(value) = object.get("scheduler_ttft_max_chunk") {
             reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_max_chunk")?;
             scheduling_policy.ttft_max_chunk = value.as_u64().and_then(|v| usize::try_from(v).ok())
@@ -1470,6 +1479,17 @@ mod tests {
                 let mut overrides = configured.clone();
                 overrides["scheduler_checkpoint_extra_work_fraction"] = invalid;
                 assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_checkpoint_extra_work_fraction"));
+            }
+            for watermark in [0.0, 0.25, 0.8, 0.999] {
+                let mut overrides = configured.clone();
+                overrides["scheduler_snapshot_high_watermark"] = watermark.into();
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(loaded.server.scheduling_policy.snapshot_high_watermark, watermark);
+            }
+            for invalid in [json!(-0.01), json!(1.0), json!(1.1), json!("0.8"), json!(true), json!(null)] {
+                let mut overrides = configured.clone();
+                overrides["scheduler_snapshot_high_watermark"] = invalid;
+                assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_snapshot_high_watermark"));
             }
             for key in ["scheduler_terminal_value", "scheduler_terminal_age_price"] {
                 for number in [0.0, 0.5, 512.0] {

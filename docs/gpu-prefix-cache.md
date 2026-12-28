@@ -298,6 +298,29 @@ can reclaim any eligible rank and revoke unused anchor guards. Host, disk, and
 remote-store retention maintain independent eviction policies; local copy-out
 checks GPU headroom before pinning a chain.
 
+Omit `[server] scheduler_snapshot_high_watermark` on zero-KV cores
+(diffusion-only or encode-only), including when its value would be `0.0`. On
+cores with text KV, omission or `0.0` disables reclamation; a finite value
+strictly between zero and one enables awake serving maintenance at the end of
+each worker iteration (skipped during sleep, sleep drain, or active KV
+migration), comparing projected writable KV occupancy `(W - E) / W` against
+the watermark, where `W` is the writable page limit (`device_pages` under
+shared read-only host VMM, otherwise total pool pages) and `E` is
+`pending_page_count()` (already-free writable pages plus unique writable pages
+and fully retiring snapshot aliases released once already-fenced retirements
+drain). While projected occupancy exceeds the watermark, maintenance retires at
+most one ready, removable checkpoint per pass using GDSF page-pressure priority,
+requiring strictly positive marginal writable-page gain (a leaf tail page below
+`W` or a writable snapshot-alias page with one non-retiring owner left) so
+repeated passes do not discard zero-gain ancestors or cascade through the cache
+while GPU fences are still in flight. Once projected occupancy is at or below
+the watermark, or no eligible checkpoint releases a writable page, maintenance
+records the scheduler's `ProactiveSnapshotRevision` and skips in O(1) until
+reclamation-relevant scheduler or cache state changes (free writable pages,
+retirement queues, snapshot alias ownership, checkpoint topology/pins/readiness,
+or watermark configuration); ordinary serving progress alone does not restart
+the scan.
+
 Compacting a single-child ancestor transfers its ordered page segment,
 accumulated `prefill_ns`, and last-use fence to its sole child, bypasses it in
 the parent chain, and retires only its snapshot. Descendant IDs, snapshots, and

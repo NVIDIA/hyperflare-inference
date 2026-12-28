@@ -1951,6 +1951,9 @@ fn apply_settings_to_server_config(
     if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(watermark) = settings.scheduler_snapshot_high_watermark {
+        config["scheduler_snapshot_high_watermark"] = watermark.into();
+    }
     if let Some(idle) = settings.sleep_on_idle {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
         config["sleep_on_idle_level"] = settings.sleep_on_idle_level.to_string().into();
