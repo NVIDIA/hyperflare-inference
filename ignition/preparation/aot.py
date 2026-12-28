@@ -1890,7 +1890,8 @@ class ForwardCache:
                 compile_gpus = getattr(self, "compile_gpus", None)
                 pool_kwargs = {} if compile_gpus is None else {"compile_gpus": compile_gpus}
                 with CompilePool(self.device, headroom_bytes=self.headroom_bytes, options=self.options,
-                                 compile_workers=self.compile_workers, **pool_kwargs) as compiler:
+                                 compile_workers=self.compile_workers, jobs=len(missing_items),
+                                 **pool_kwargs) as compiler:
                     def finish():
                         unit, bound, path = _completed(pending)
                         try:
@@ -2132,8 +2133,10 @@ class ForwardCache:
         from .compile_pool import (
             CompilePool,
             _resolve_effective_compile_gpus,
+            allocate_compile_threads,
             allocate_workers,
             compiler_resources,
+            max_inner_compile_threads,
         )
         from .inductor_tuning import InductorSelections
 
@@ -2270,8 +2273,18 @@ class ForwardCache:
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                 counts = [count for count, _, _ in demand]
-                workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
-                stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                all_resources = [res for _, res, _ in demand]
+                workers = allocate_workers(all_resources, counts, coordinator.hosts)
+                compile_threads = allocate_compile_threads(
+                    all_resources,
+                    workers,
+                    coordinator.hosts,
+                    max_threads=max_inner_compile_threads(_compile_options(self.options)),
+                )
+                status = f"{sum(workers)} compiler workers; per rank {workers}"
+                if any(count > 1 for count in compile_threads):
+                    status += f"; inner compile_threads {compile_threads}"
+                stage.update(status)
                 assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):
                     members = [index for index, name in enumerate(coordinator.hosts) if name == host]
@@ -2290,7 +2303,8 @@ class ForwardCache:
                     else:
                         pool_helper_kwargs = helper_kwargs
                     compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share], **pool_helper_kwargs))
+                        self.device, options=self.options, workers=workers[share],
+                        compile_threads=compile_threads[share], **pool_helper_kwargs))
                 loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
                          for owner, index in forwards if owner == share and borrower != share]
                 lent = {(work[index].item_key, work[index].variant) for _, index in loans}

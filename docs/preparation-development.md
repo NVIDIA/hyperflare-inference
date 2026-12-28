@@ -302,7 +302,12 @@ graph upload.
 Retire loading, conversion, tuning, and warmup pools once their owners drop
 (a surviving tensor pins its allocator segment). Derive worker and race budgets
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
-candidates under one shared rank scratch limit. Warmup reuses one transient
+candidates under one shared rank scratch limit. On Linux integrated hosts above
+the 16 GiB small-SoC tier, `CompilePool` also sizes per-worker inner Inductor
+`compile_threads` from remaining host CPU and unified-memory headroom at 1 GiB
+per inner worker (`INNER_COMPILE_WORKER_BYTES`) when Inductor uses subprocess
+pools, while discrete GPUs, Windows hosts, and `<= 16 GiB` integrated SoCs keep
+`compile_threads=1`. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
 `retain_transient_backing()` run garbage collection and, when only ephemeral
 cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
