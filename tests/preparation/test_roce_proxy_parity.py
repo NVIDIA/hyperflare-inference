@@ -255,14 +255,24 @@ def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
     assert roce.discover_hcas() == ("mlx5_9",)
     import torch
 
+    queried_indices = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _idx: SimpleNamespace(is_integrated=True),
+        lambda idx: (queried_indices.append(idx), SimpleNamespace(is_integrated=True))[1],
     )
     assert roce.is_supported() is True
+    assert roce.is_supported("cuda") is True
+    assert roce.is_supported(torch.device("cuda")) is True
+    assert roce.is_supported(1) is True
+    assert roce.is_supported("cuda:3") is True
+    assert queried_indices == [2, 2, 2, 1, 3]
+    queried_indices.clear()
+    assert roce.is_supported("cpu") is False
+    assert roce.is_supported(torch.device("cpu")) is False
+    assert queried_indices == []
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",

@@ -374,11 +374,8 @@ exchanges dependency-closed local keys and candidate materialization
 fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
 local groups first as a sharded batch before remainder batches (non-local ranks
 still join completion and failure relays). `ReplicaPreparation` scopes
-collective and subgroup collective exchanges (including hybrid TP/DCP subgroups)
-within each serving TP replica while sharding independent local candidates
-across replicas (or across all ranks when devices and catalogs match) and
-propagating replica-zero operation rank scopes into `CollectivePreparation`
-before selection agreement.
+exchanges within each serving TP replica while sharding independent candidates
+across corresponding ranks of replicas.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and

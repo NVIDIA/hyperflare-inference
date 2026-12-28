@@ -145,8 +145,14 @@ def is_supported(device: torch.device | int | str | None = None) -> bool:
     """True on an integrated GPU with at least one active RDMA device, without reading env vars."""
     if not torch.cuda.is_available():
         return False
-    index = torch.cuda.current_device() if device is None else torch.device(device).index
-    props = torch.cuda.get_device_properties(index if index is not None else 0)
+    if device is None:
+        index = torch.cuda.current_device()
+    else:
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            return False
+        index = torch.cuda.current_device() if dev.index is None else dev.index
+    props = torch.cuda.get_device_properties(index)
     if not getattr(props, "is_integrated", False):
         return False
     try:
