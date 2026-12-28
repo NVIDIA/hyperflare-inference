@@ -277,7 +277,7 @@ pub(in crate::server) async fn generate(
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
             Json(
-                json!({"model":state.runtime.config().model_id,"answers":answers,
+                json!({"model":state.response_model.clone(),"answers":answers,
                 "usage":usage}),
             )
             .into_response()

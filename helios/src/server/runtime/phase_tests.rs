@@ -23499,3 +23499,81 @@ fn prefix_handoff_direct_claim_bypasses_worth_restore_and_enforces_policy() {
     assert!(prom.contains("flare_handoff_restore_total{outcome=\"fallback\"} 1"));
     assert!(prom.contains("flare_handoff_fallback_total{reason=\"claim_failed\"} 1"));
 }
+
+#[tokio::test]
+async fn decisions_and_systemone_echo_served_alias() {
+    use axum::{Extension, body::to_bytes, extract::State};
+
+    for (served_names, expected_model) in [
+        (vec!["served-alias".to_owned()], "served-alias"),
+        (Vec::new(), "qwen-worker-phases"),
+    ] {
+        for (path, payload) in [
+            (
+                "/v1/systemone",
+                serde_json::json!({
+                    "model": expected_model,
+                    "state": "a",
+                    "questions": {"q": {"type": "noul", "instructions": "x"}}
+                }),
+            ),
+            (
+                "/v1/decisions",
+                serde_json::json!({
+                    "model": expected_model,
+                    "input": "a",
+                    "questions": [{"type": "predicate", "instructions": "x"}]
+                }),
+            ),
+        ] {
+            let mut fixture = Fixture::with_template(b"{% mark %}a", &["<eos>"], &["A", "B"]);
+            fixture.config.max_top_logprobs = 20;
+            fixture.config.logprob_token_id_capacity = crate::execution::MAX_LOGPROB_TOKEN_IDS;
+            let (sender, receiver) = mpsc::sync_channel(4);
+            let state = http_state_for(fixture, sender, None, &served_names);
+            let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(payload.to_string()))
+                .unwrap();
+            let handle = tokio::spawn(super::super::protocol::decisions::generate(
+                State(state),
+                Extension(ingress),
+                request,
+            ));
+            let incoming = tokio::task::spawn_blocking(move || {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
+            let prompt_tokens = incoming[0].prompt.tokens.len();
+            let ids = incoming[0].prompt.logprob_token_ids.clone();
+            incoming[0].notify_admission(Ok(()));
+            incoming[0].emit(GenerationEvent::LogprobToken(
+                crate::execution::TokenLogprobs {
+                    token: ids[0],
+                    logprob: -0.5,
+                    top: ids.iter().copied().map(|id| (id, -0.5f32)).collect(),
+                },
+            ));
+            incoming[0].emit_finished(GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "stop",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+            let response = handle.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"].as_str(), Some(expected_model));
+        }
+    }
+}
