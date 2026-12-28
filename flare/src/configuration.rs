@@ -50,6 +50,7 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub fit_large_images: Option<bool>,
     pub prefill_servers: Vec<String>,
     pub prefill_handoff_policy: Option<String>,
     pub prefill_api_key_file: Option<String>,

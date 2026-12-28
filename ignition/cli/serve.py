@@ -1441,6 +1441,8 @@ def _debug_serve_options(configuration, model, plan, *, prepared=None) -> dict:
     allowed_origins = list(configuration.get("server.allowed_origins").value)
     if allowed_origins:
         options["allowed_origins"] = allowed_origins
+    if configuration.get("server.fit_large_images").value:
+        options["fit_large_images"] = True
     return options
 
 

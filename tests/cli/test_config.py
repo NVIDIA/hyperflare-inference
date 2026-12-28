@@ -453,6 +453,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "fit_large_images"): "true",
         ("server", "prefill_servers"): '["http://127.0.0.1:8001", "http://127.0.0.1:8002"]',
         ("server", "prefill_handoff_policy"): '"strict"',
         ("server", "prefill_api_key_file"): '"/tmp/prefill.key"',
@@ -744,3 +745,37 @@ def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode()
 def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
     with pytest.raises(UsageError):
         load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')
+
+
+def test_fit_large_images_config_setting(tmp_path):
+    assert load(tmp_path, "").get("server.fit_large_images") == Setting(False, "default")
+    assert load(tmp_path, "[server]\nfit_large_images = true\n").get("server.fit_large_images") == Setting(True, "[server]")
+    assert load(tmp_path, "[server]\nfit_large_images = false\n").get("server.fit_large_images") == Setting(False, "[server]")
+    with pytest.raises(UsageError, match="fit_large_images"):
+        load(tmp_path, '[server]\nfit_large_images = "yes"\n')
+
+
+def test_debug_serve_forwards_fit_large_images_without_leaking_into_export_options(tmp_path):
+    from types import SimpleNamespace
+
+    from ignition.cli.serve import _debug_serve_options, _server_options
+
+    model = SimpleNamespace(model_id="demo-model")
+    recipe = SimpleNamespace(served_name=lambda _cp: "demo-served", image_bytes=1024)
+    checkpoint = SimpleNamespace(decode_weight_bytes=0)
+    plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=4096,
+    )
+
+    empty_cfg = load(tmp_path, "")
+    assert "fit_large_images" not in _server_options(empty_cfg, model, plan)
+    assert "fit_large_images" not in _debug_serve_options(empty_cfg, model, plan)
+
+    enabled_cfg = load(tmp_path, "[server]\nfit_large_images = true\n")
+    assert "fit_large_images" not in _server_options(enabled_cfg, model, plan)
+    assert _debug_serve_options(enabled_cfg, model, plan)["fit_large_images"] is True

@@ -749,6 +749,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(name) = args.server.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
+    if args.server.fit_large_images {
+        config["fit_large_images"] = true.into();
+    }
     if !core_parameter_defaults.is_empty() {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }

@@ -424,15 +424,24 @@ impl Bootstrap {
         {
             return Err("image preparation identifier differs from its settings".into());
         }
+        let fit_large_images = match object
+            .get("fit_large_images")
+            .filter(|value| !value.is_null())
+        {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err("server configuration fit_large_images must be a boolean".into());
+            }
+        };
         let images = if model.contract.vision.enabled() {
             let image_settings = frontend_settings
                 .image
                 .ok_or("vision requires prepared image settings")?;
-            let mut processor = ImageProcessor::load(
-                image_settings,
-                image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?,
-            )?
-            .with_video_settings(frontend_settings.video)?;
+            let mut limits = image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?;
+            limits.fit_large_images = fit_large_images;
+            let mut processor = ImageProcessor::load(image_settings, limits)?
+                .with_video_settings(frontend_settings.video)?;
             validate_loaded_image_processor(&model, &mut processor, Some(&frontend))?;
             Some(processor)
         } else {
@@ -3220,5 +3229,184 @@ mod tests {
         assert!(
             validate_loaded_image_processor(&bad_width_model, &mut proc, Some(&frontend)).is_err()
         );
+    }
+
+    #[test]
+    fn bootstrap_load_parses_fit_large_images() {
+        use crate::execution::ExecutionManifest;
+        use crate::model::contract::{
+            GraphOperation, ImageLayoutKind, ImagePreparationKind, ImageTokenLayout,
+        };
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-bootstrap-fit-large-images-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer
+            .add_special_tokens(
+                ["<|image_pad|>", "<|video_pad|>"]
+                    .map(|text| tokenizers::AddedToken::from(text, true)),
+            )
+            .unwrap();
+        let img_id = tokenizer.token_to_id("<|image_pad|>").unwrap();
+        let vid_id = tokenizer.token_to_id("<|video_pad|>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = asset(
+            "tokenizer.json",
+            tokenizer.to_string(false).unwrap().as_bytes(),
+        );
+        let template_asset = asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.prepared_sequence_tokens = 2048;
+        model.limits = SchedulerLimits {
+            request_slots: 1,
+            max_active: 1,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 512,
+            pages: 64,
+            snapshots: 40,
+        };
+        model.eos_token_ids = vec![0];
+        model.contract.vision = VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 1024,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 0,
+        };
+        model.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        model.contract.frontend.position_dimensions = 3;
+        model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: img_id,
+            video_feature_token: None,
+            span: None,
+        });
+        model.contract.graphs.retain(|graph| {
+            graph.kind != GraphOperation::Speculative && graph.graph.split('-').nth(1) == Some("1")
+        });
+        let mut manifest: ExecutionManifest = crate::model::testing::manifest(&model);
+        model
+            .contract
+            .graphs
+            .push(crate::model::contract::GraphContract {
+                tuned_bindings: vec![],
+                graph: "Vision-1-256".into(),
+                kind: GraphOperation::Vision,
+                inputs: vec![],
+                state: vec![],
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: vec![],
+                pending_token: None,
+                outputs: vec![],
+            });
+        let reserved_bindings = manifest.graphs[0]
+            .input_bindings
+            .iter()
+            .filter(|b| matches!(b.buffer_name.as_str(), "frame_index" | "submission_sequence"))
+            .cloned()
+            .collect();
+        manifest.graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            output_bindings: vec![],
+            grammar_delivery: false,
+            name: "Vision-1-256".into(),
+            kind: crate::execution::GraphKind::Vision,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: manifest.graphs.len() + 1,
+            batch_capacity: 1,
+            token_capacity: 256,
+            prefill_capacity: 0,
+            estimated_duration_ns: 1000,
+            input_bindings: reserved_bindings,
+        });
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        crate::model::catalog::validate(&model, &manifest).unwrap();
+
+        let base = json!({
+            "identity": "11".repeat(32),
+            "model_id": "bootstrap-fit-large-images",
+            "max_sequence_tokens": model.prepared_sequence_tokens,
+            "prefill_chunk_size": model.limits.prefill_chunk_size,
+            "pages": model.limits.pages,
+            "snapshots": model.limits.snapshots,
+            "model_contract": model.contract,
+            "sampling_defaults": model.sampling_defaults,
+            "frontend": {
+                "tokenizer": {},
+                "eos_token_ids": [0],
+                "image": ImageSettings::Qwen(crate::frontend::images::QwenImageSettings {
+                    min_pixels: 1024,
+                    max_pixels: 16_777_216,
+                    position_side: 48,
+                    image_token_id: img_id,
+                    video_token_id: vid_id,
+                })
+            },
+            "assets": {
+                "tokenizer": tokenizer_asset,
+                "chat_template": template_asset
+            }
+        });
+
+        let absent = Bootstrap::load(&base.to_string(), &manifest).unwrap();
+        assert!(!absent.images.as_ref().unwrap().limits().fit_large_images);
+
+        for (raw, expected) in [
+            (json!(null), false),
+            (json!(false), false),
+            (json!(true), true),
+        ] {
+            let mut configured = base.clone();
+            configured["fit_large_images"] = raw;
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(
+                loaded.images.as_ref().unwrap().limits().fit_large_images,
+                expected
+            );
+        }
+
+        for invalid in [json!("true"), json!(1), json!([])] {
+            let mut configured = base.clone();
+            configured["fit_large_images"] = invalid;
+            let error = Bootstrap::load(&configured.to_string(), &manifest)
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("fit_large_images must be a boolean"),
+                "{error}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

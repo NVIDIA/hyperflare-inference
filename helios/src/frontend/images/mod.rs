@@ -63,6 +63,10 @@ pub struct ImageLimits {
     pub max_patches_per_image: usize,
     pub max_total_patches: usize,
     pub patches_per_feature: usize,
+    /// Opt-in still-image refit for patch-grid profiles (Qwen, MiMo, PatchMerge): when enabled,
+    /// downscale oversized still images to fit within `max_patches_per_image` while leaving
+    /// already-fitting images and video chunks unchanged.
+    pub fit_large_images: bool,
 }
 
 impl Default for ImageLimits {
@@ -74,6 +78,7 @@ impl Default for ImageLimits {
             max_patches_per_image: 16_384,
             max_total_patches: 16_384,
             patches_per_feature: 1,
+            fit_large_images: false,
         }
     }
 }
@@ -1768,6 +1773,114 @@ mod tests {
         ));
         assert!(processor.geometry(usize::MAX, 2).is_err());
         assert!(processor.geometry(0, 256).is_err());
+    }
+
+    #[test]
+    fn fit_large_images_downscales_oversized_images_to_patch_capacity() {
+        let default_proc = processor(ImageLimits::default());
+        assert!(default_proc.geometry(2080, 2080).is_err());
+
+        let fitting_proc = processor(ImageLimits {
+            fit_large_images: true,
+            ..ImageLimits::default()
+        });
+        assert_eq!(
+            fitting_proc.geometry(2033, 2033).unwrap(),
+            default_proc.geometry(2033, 2033).unwrap()
+        );
+        let fitted = fitting_proc.geometry(2080, 2080).unwrap();
+        assert!(fitted.patches <= ImageLimits::default().max_patches_per_image);
+        assert!(fitted.patches > 0);
+
+        let pm_settings = || {
+            ImageSettings::PatchMerge(PatchMergeImageSettings {
+                patch_size: 14,
+                min_pixels: 3136,
+                max_pixels: 451_584,
+                image_mean: [0.5, 0.5, 0.5],
+                image_std: [0.5, 0.5, 0.5],
+                image_token: "<img>".into(),
+                start_token: "<s_img>".into(),
+                end_token: "<e_img>".into(),
+            })
+        };
+        let pm_default = ImageProcessor::load(
+            pm_settings(),
+            ImageLimits {
+                max_patches_per_image: 2200,
+                max_total_patches: 2200,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let pm_fit = ImageProcessor::load(
+            pm_settings(),
+            ImageLimits {
+                max_patches_per_image: 2200,
+                max_total_patches: 2200,
+                fit_large_images: true,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pm_fit.geometry(1025, 490).unwrap(),
+            pm_default.geometry(1025, 490).unwrap()
+        );
+
+        let upscale_fit = processor(ImageLimits {
+            max_patches_per_image: 400,
+            max_total_patches: 400,
+            fit_large_images: true,
+            ..ImageLimits::default()
+        });
+        let up = upscale_fit.geometry(200, 1).unwrap();
+        assert!(up.patches <= 400);
+
+        let clamp_fit = processor(ImageLimits {
+            max_patches_per_image: 256,
+            max_total_patches: 256,
+            fit_large_images: true,
+            ..ImageLimits::default()
+        });
+        let clamped = clamp_fit.geometry(10_000, 100).unwrap();
+        assert!(clamped.patches <= 256);
+
+        let qwen_settings = || {
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 65_536,
+                max_pixels: 16_777_216,
+                position_side: 48,
+                image_token_id: 248056,
+                video_token_id: 248057,
+            })
+        };
+        let video_cfg = video::VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 1.0,
+            min_frames: 2,
+            max_frames: 64,
+            min_pixels: 65_536,
+            max_pixels: 16_777_216,
+            framing: video::VideoFramingKind::TimestampedBracketed,
+        };
+        let video_default = ImageProcessor::load(qwen_settings(), ImageLimits::default())
+            .unwrap()
+            .with_video_settings(Some(video_cfg.clone()))
+            .unwrap();
+        let video_fit = ImageProcessor::load(
+            qwen_settings(),
+            ImageLimits {
+                fit_large_images: true,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap()
+        .with_video_settings(Some(video_cfg))
+        .unwrap();
+        assert!(video_default.video_chunk_geometry(2080, 2080, 1).is_err());
+        assert!(video_fit.video_chunk_geometry(2080, 2080, 1).is_err());
     }
 
     #[test]
