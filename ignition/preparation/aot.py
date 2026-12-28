@@ -20,7 +20,7 @@ import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -36,6 +36,8 @@ from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, treespec_loads
 
 from ignition import runtime_patches
+
+from . import host_memory
 
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
@@ -911,6 +913,120 @@ class _CapturedForwardResources:
         raise RuntimeError("captured forward no longer supports Python execution")
 
 
+# Budget and per-entry estimate for retaining stripped C++ GuardManagers across
+# streamed warmup -> capture. Measured at ~1.57 MiB RSS per ~26.5 MiB compiled
+# forward on GB10; capped at 512 MiB and disabled when host/unified memory
+# headroom is tight or on small integrated (<= 16 GiB) systems.
+_DEFERRED_GUARD_BUDGET_BYTES = 512 << 20
+_DEFERRED_GUARD_ESTIMATE_BYTES = 2 << 20
+_DEFERRED_GUARD_EXTRA_HEADROOM_BYTES = 4 << 30
+
+
+def _strip_guard_manager(guards):
+    """Release Dynamo diff-tree and debug guard lists while preserving root C++ checks."""
+    guards.diff_guard_root = None
+    guards.diff_guard_sources.clear()
+    guards.code_parts.clear()
+    guards.verbose_code_parts = None
+
+
+def _guards_state_digest(guards_state: bytes | bytearray) -> bytes:
+    return hashlib.blake2b(guards_state, digest_size=16).digest()
+
+
+def _can_retain_deferred_guards(device, *, retained_bytes: int, headroom_bytes: int = 0) -> bool:
+    if retained_bytes >= _DEFERRED_GUARD_BUDGET_BYTES:
+        return False
+    available = host_memory.available_bytes()
+    dev = torch.device(device)
+    is_integrated = False
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(dev)
+            if props.is_integrated:
+                is_integrated = True
+                free, total = host_memory.device_memory_info(dev)
+                if host_memory.is_small_integrated_memory(total):
+                    return False
+                available = min(available, free)
+        except (RuntimeError, OSError):
+            return False
+    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if is_integrated else 0)
+    return available > headroom + _DEFERRED_GUARD_EXTRA_HEADROOM_BYTES
+
+
+def _extract_reusable_guard_manager(bound):
+    """Detach and strip a standalone GuardManager without retaining compiled_fn or Inductor state."""
+    artifact = getattr(bound, "artifact", None)
+    state = getattr(artifact, "_artifacts", None)
+    fn = getattr(artifact, "fn", None)
+    if state is None or fn is None:
+        return None, None
+    guards = getattr(state, "guard_manager", None)
+    guards_state = getattr(state, "guards_state", None)
+    backend_id = getattr(state, "backend_id", None)
+    if (
+        guards is None
+        or not isinstance(guards_state, (bytes, bytearray))
+        or getattr(guards, "cache_entry", None) is not None
+        or getattr(guards, "extra_state", None) is not None
+        or not isinstance(backend_id, str)
+    ):
+        return None, None
+    digest = _guards_state_digest(guards_state)
+    _strip_guard_manager(guards)
+    # GuardManager's captured f_globals dict maps backend_id -> StorageBackend;
+    # pop that entry so deferring releases the compiled backend and CUDA modules.
+    fn_globals = getattr(fn, "__globals__", None)
+    if isinstance(fn_globals, dict):
+        fn_globals.pop(backend_id, None)
+    return guards, digest
+
+
+def _retain_deferred_guard_manager(bound, device, *, retained_bytes: int, headroom_bytes: int = 0):
+    """Retain a stripped GuardManager if within budget and headroom; return `(gm, digest, new_retained_bytes)`."""
+    if not _can_retain_deferred_guards(device, retained_bytes=retained_bytes, headroom_bytes=headroom_bytes):
+        return None, None, retained_bytes
+    gm, digest = _extract_reusable_guard_manager(bound)
+    if gm is None:
+        return None, None, retained_bytes
+    return gm, digest, retained_bytes + _DEFERRED_GUARD_ESTIMATE_BYTES
+
+
+@contextmanager
+def _reuse_guard_manager(guard_manager, guards_state_digest):
+    """Short-circuit GuardManager deserialization inside `load_compiled_function` on digest match."""
+    from torch._dynamo import package
+
+    sentinel = object()
+    state = {"reused": False}
+    with _GUARD_LOCK:
+        original_load_state = package.load_guards_state
+        original_load_manager = package.load_guard_manager
+
+        def load_guards_state(raw_state):
+            if (
+                isinstance(raw_state, (bytes, bytearray))
+                and _guards_state_digest(raw_state) == guards_state_digest
+            ):
+                return sentinel
+            return original_load_state(raw_state)
+
+        def load_guard_manager(guards_state, *args, **kwargs):
+            if guards_state is sentinel:
+                state["reused"] = True
+                return guard_manager
+            return original_load_manager(guards_state, *args, **kwargs)
+
+        package.load_guards_state = load_guards_state
+        package.load_guard_manager = load_guard_manager
+        try:
+            yield state
+        finally:
+            package.load_guard_manager = original_load_manager
+            package.load_guards_state = original_load_state
+
+
 @dataclass
 class BoundForward:
     artifact: object
@@ -1001,10 +1117,7 @@ class BoundForward:
                     setattr(owner, field, value)
             pending.append(getattr(owner, "__wrapped__", None))
         # Standalone execution checks the full root, without Dynamo's diff tree or debug lists.
-        guards.diff_guard_root = None
-        guards.diff_guard_sources.clear()
-        guards.code_parts.clear()
-        guards.verbose_code_parts = None
+        _strip_guard_manager(guards)
         wrapper = _GuardedStageCall if params == ("forward", "args") else _GuardedForwardCall
         self.artifact = wrapper(self.artifact.fn, guards, backend)
         return released
@@ -1211,15 +1324,25 @@ class DeferredCompiledForward:
     capture_allocation_sizes: tuple[int, ...]
     before_run: object = None
     execution_identity: str | None = None
+    _guard_manager: object = dataclass_field(default=None, repr=False, compare=False)
+    _guards_state_digest: bytes | None = dataclass_field(default=None, repr=False, compare=False)
 
     def prepare_capture(self):
         return 0
 
     def materialize_for_capture(self):
+        guard_manager = self._guard_manager
+        guards_state_digest = self._guards_state_digest
+        self._guard_manager = None
+        self._guards_state_digest = None
+        load_kwargs = {"required": True, "before_run": self.before_run}
+        if guard_manager is not None and guards_state_digest is not None:
+            load_kwargs["guard_manager"] = guard_manager
+            load_kwargs["guards_state_digest"] = guards_state_digest
         token = _RETAIN_SERIALIZED.set(False)
         try:
             with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
-                bound = self.cache._load(self.owner, self.path, required=True, before_run=self.before_run)
+                bound = self.cache._load(self.owner, self.path, **load_kwargs)
         finally:
             _RETAIN_SERIALIZED.reset(token)
         bound.cache_hit = self.cache_hit
@@ -1962,6 +2085,7 @@ class ForwardCache:
             ordered_names = allocation_order(functions, sizes)
         else:
             ordered_names = tuple(functions)
+        retained_guard_bytes = 0
         with phase(progress, "Warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
@@ -1993,6 +2117,12 @@ class ForwardCache:
                                                 selections=selections, warmup=warmup,
                                                 before_run=call_before_run)
                             if stream:
+                                gm, gm_digest, retained_guard_bytes = _retain_deferred_guard_manager(
+                                    warmed,
+                                    self.device,
+                                    retained_bytes=retained_guard_bytes,
+                                    headroom_bytes=self.headroom_bytes,
+                                )
                                 compiled[name] = DeferredCompiledForward(
                                     cache=self,
                                     owner=forward,
@@ -2001,9 +2131,11 @@ class ForwardCache:
                                     capture_allocation_sizes=warmed.capture_allocation_sizes,
                                     before_run=call_before_run,
                                     execution_identity=warmed.execution_identity,
+                                    _guard_manager=gm,
+                                    _guards_state_digest=gm_digest,
                                 )
                                 selections.release(warmed)
-                                del bound, warmed
+                                del bound, warmed, gm
                                 release_unused(generation=1)
                             else:
                                 warmed.prepare_capture()
@@ -2489,7 +2621,7 @@ class ForwardCache:
         ordered_names = allocation_order(functions, sizes, coordinator)
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
-        published, released, stage_saved = [], 0, set()
+        published, released, stage_saved, retained_guard_bytes = [], 0, set(), 0
         with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
@@ -2635,6 +2767,12 @@ class ForwardCache:
                         _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
+                        gm, gm_digest, retained_guard_bytes = _retain_deferred_guard_manager(
+                            bound,
+                            self.device,
+                            retained_bytes=retained_guard_bytes,
+                            headroom_bytes=self.headroom_bytes,
+                        )
                         selected[name] = DeferredCompiledForward(
                             cache=self,
                             owner=forward,
@@ -2643,9 +2781,12 @@ class ForwardCache:
                             capture_allocation_sizes=bound.capture_allocation_sizes,
                             before_run=call_before_run,
                             execution_identity=bound.execution_identity,
+                            _guard_manager=gm,
+                            _guards_state_digest=gm_digest,
                         )
                         selections.release(bound)
                         bound = None
+                        gm = None
                         release_unused(generation=1)
                     else:
                         released += bound.prepare_capture()
@@ -2677,7 +2818,16 @@ class ForwardCache:
         _, _, _, _, _, sizes = pickle.loads(payload)
         return sizes
 
-    def _load(self, forward, path, *, required=False, before_run=None):
+    def _load(
+        self,
+        forward,
+        path,
+        *,
+        required=False,
+        before_run=None,
+        guard_manager=None,
+        guards_state_digest=None,
+    ):
         path = Path(path)
         try:
             file = path.open('rb')
@@ -2685,10 +2835,16 @@ class ForwardCache:
             if required:
                 raise
             return None
+        reused_guards = False
         try:
             with file, bind_device(self.device, freeze_tuning=self.options.get(
                     'triton.autotune_at_compile_time', False)):
-                artifact = torch.compiler.load_compiled_function(file)
+                if guard_manager is not None and guards_state_digest is not None:
+                    with _reuse_guard_manager(guard_manager, guards_state_digest) as reuse_state:
+                        artifact = torch.compiler.load_compiled_function(file)
+                    reused_guards = reuse_state["reused"]
+                else:
+                    artifact = torch.compiler.load_compiled_function(file)
         except _CORRUPT_ARTIFACT_ERRORS as error:
             if required:
                 raise
@@ -2708,7 +2864,16 @@ class ForwardCache:
         release_unused(generation=0)
         if not artifact.guard_check(forward):
             if required:
-                reason = artifact._artifacts.guard_manager.check_verbose(artifact.prepare_f_locals(forward))
+                gm = artifact._artifacts.guard_manager
+                if reused_guards and getattr(gm, "verbose_code_parts", None) is None:
+                    from torch._dynamo.package import load_guard_manager, load_guards_state
+
+                    gm = load_guard_manager(
+                        load_guards_state(artifact._artifacts.guards_state),
+                        artifact._artifacts.original_code,
+                        artifact.fn.__globals__,
+                    )
+                reason = gm.check_verbose(artifact.prepare_f_locals(forward))
                 raise BindingMismatch(f"rank-local forward does not match compiled guards: {reason}")
             return None
         # Dynamo guards omit some offsets and aliases checked by the storage backend.
