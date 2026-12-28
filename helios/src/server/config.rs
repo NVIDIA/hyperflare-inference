@@ -637,16 +637,14 @@ impl Bootstrap {
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|url| !url.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            crate::Error::from(
-                                "server configuration prefill_servers entries must be nonempty strings",
-                            )
-                        })
+                    let raw = value.as_str().ok_or_else(|| {
+                        crate::Error::from(
+                            "server configuration prefill_servers entries must be nonempty strings",
+                        )
+                    })?;
+                    super::prefill_client::validate_prefill_server_url(raw).map_err(|error| {
+                        crate::Error::from(format!("server configuration prefill_servers: {error}"))
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?,
             Some(_) => {
@@ -1495,6 +1493,56 @@ mod tests {
                 configured["mtp_adaptive_verification_alpha"] = invalid;
                 assert!(Bootstrap::load(&configured.to_string(), &manifest).err().unwrap()
                     .to_string().contains("adaptive verification alpha"));
+            }
+            configured.as_object_mut().unwrap().remove("mtp_adaptive_verification_alpha");
+            configured["prefill_servers"] = json!([
+                " http://127.0.0.1:8001 ",
+                "http://127.0.0.1:8001/",
+                "http://localhost",
+                "http://[::1]:8001",
+                "HTTP://localhost:8001"
+            ]);
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(
+                loaded.server.prefill_servers,
+                vec![
+                    "http://127.0.0.1:8001",
+                    "http://127.0.0.1:8001/",
+                    "http://localhost",
+                    "http://[::1]:8001",
+                    "HTTP://localhost:8001",
+                ]
+            );
+            for url in &loaded.server.prefill_servers {
+                tonic::transport::Endpoint::from_shared(url.clone()).unwrap_or_else(|e| {
+                    panic!("accepted URL {url:?} must build tonic Endpoint: {e}")
+                });
+            }
+            for bad in [
+                "https://127.0.0.1:8001",
+                "http://%6cocalhost:8001",
+                "http://localhost:99999",
+                "http://localhost:abc",
+                "http://localhost:0",
+                "http://[localhost]:8001",
+                "http://foo[bar]:8001",
+                "http://[::1]:99999",
+                "http://user:pass@127.0.0.1:8001",
+                "http://127.0.0.1:8001/prefix",
+                "http://127.0.0.1:8001?x=1",
+                "http://127.0.0.1:8001#frag",
+                "http://:8001",
+                "",
+            ] {
+                configured["prefill_servers"] = json!([bad]);
+                assert!(
+                    Bootstrap::load(&configured.to_string(), &manifest)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("prefill_servers"),
+                    "prefill_servers entry {bad:?} should be rejected"
+                );
             }
         }
         assert_eq!(

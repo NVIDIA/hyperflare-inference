@@ -48,6 +48,100 @@ const STARTUP_SCOPE_WAIT: Duration = Duration::from_secs(5);
 const STARTUP_SCOPE_POLL: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Validates a disaggregated `--prefill-server` / `[server].prefill_servers` URL
+/// using the same plaintext `http://` origin rules across `helios`, `flare`, and
+/// `flare-cli`.
+///
+/// Disaggregated prefill handoff runs over plaintext HTTP/2 gRPC on the same host
+/// (`helios` builds `tonic` without TLS), so `https://` endpoints are rejected.
+/// Only bare `http://host[:port]` origins (with an optional trailing `/`) are
+/// accepted because `tonic` ignores endpoint paths/queries, `http::Uri` strips
+/// `#fragment` suffixes, and HTTP/2 `:authority` cannot carry userinfo.
+pub fn validate_prefill_server_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("entry {trimmed:?} is not a valid URL"));
+    }
+    if trimmed.contains('#') || trimmed.contains('?') {
+        return Err(format!(
+            "entry {trimmed:?} must be a bare http:// origin without query or fragment"
+        ));
+    }
+    let uri: tonic::transport::Uri = trimmed
+        .parse()
+        .map_err(|error| format!("entry {trimmed:?} is not a valid URL: {error}"))?;
+    if uri
+        .scheme_str()
+        .is_none_or(|scheme| !scheme.eq_ignore_ascii_case("http"))
+        || uri.host().is_none_or(str::is_empty)
+    {
+        return Err(format!(
+            "entry {trimmed:?} must be an http:// URL with a host (HTTPS is not supported for disaggregated prefill endpoints)"
+        ));
+    }
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err(format!(
+            "entry {trimmed:?} must be a bare http:// origin without a path or query"
+        ));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(format!("entry {trimmed:?} is not a valid URL"));
+    };
+    let host_port = authority.as_str();
+    if host_port.contains('@') {
+        return Err(format!(
+            "entry {trimmed:?} must not include userinfo in the prefill server URL"
+        ));
+    }
+    // `http::Uri` accepts non-IPv6 bracketed hosts (such as `[localhost]`) and
+    // non-numeric or out-of-range ports (such as `:abc` or `:99999`) while
+    // returning `None` from `port_u16()`, causing `hyper-util` to fall back to
+    // port 80. Validate bracketed IPv6 literals and any explicit port strictly.
+    let explicit_port = if host_port.starts_with('[') {
+        let Some(close) = host_port.find(']') else {
+            return Err(format!("entry {trimmed:?} is not a valid URL"));
+        };
+        if host_port[1..close].parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "entry {trimmed:?} has an invalid bracketed IPv6 host"
+            ));
+        }
+        let rest = &host_port[close + 1..];
+        if rest.is_empty() {
+            None
+        } else if let Some(port) = rest.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err(format!("entry {trimmed:?} is not a valid URL"));
+        }
+    } else {
+        let (host, port) = match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        };
+        if host.is_empty() || host.contains(['[', ']']) {
+            return Err(format!("entry {trimmed:?} is not a valid URL"));
+        }
+        port
+    };
+    if let Some(port_str) = explicit_port {
+        let valid_port = !port_str.is_empty()
+            && port_str.bytes().all(|byte| byte.is_ascii_digit())
+            && port_str
+                .parse::<u16>()
+                .ok()
+                .is_some_and(|port| port > 0 && uri.port_u16() == Some(port));
+        if !valid_port {
+            return Err(format!("entry {trimmed:?} has an invalid port"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Policy controlling Decode behavior when a disaggregated Prefill handoff RPC
 /// or Selene claim fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,7 +450,13 @@ impl PrefillPool {
         }
         let mut backends = Vec::with_capacity(unique_urls.len());
         for url in &unique_urls {
-            let endpoint = Endpoint::from_shared(url.clone())
+            let validated = validate_prefill_server_url(url).map_err(|error| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("invalid --prefill-server URL {url:?}: {error}"),
+                )
+            })?;
+            let endpoint = Endpoint::from_shared(validated)
                 .map_err(|e| {
                     Error::admission(
                         AdmissionError::Invalid,

@@ -137,24 +137,9 @@ pub struct Updates {
 }
 
 /// Validates a disaggregated `--prefill-server` / `[server].prefill_servers` URL
-/// using the same `http`/`https` + host rules across `flare` and `flare-cli`.
+/// using Helios's shared plaintext `http://` + host rules across `flare` and `flare-cli`.
 pub fn validate_prefill_server_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(format!("entry {trimmed:?} is not a valid URL"));
-    }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|error| format!("entry {trimmed:?} is not a valid URL: {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(format!(
-            "entry {trimmed:?} must be an http:// or https:// URL with a host"
-        ));
-    }
-    Ok(trimmed.to_owned())
+    flare_helios::server::validate_prefill_server_url(raw)
 }
 
 impl Configuration {
@@ -766,6 +751,89 @@ embedding_table_storage = "disk"
         assert_eq!(
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
+        );
+    }
+
+    #[test]
+    fn prefill_server_url_requires_plaintext_http_tonic_uri() {
+        assert_eq!(
+            validate_prefill_server_url(" http://127.0.0.1:8001 ").unwrap(),
+            "http://127.0.0.1:8001"
+        );
+        assert_eq!(
+            validate_prefill_server_url("http://127.0.0.1:8001/").unwrap(),
+            "http://127.0.0.1:8001/"
+        );
+        assert_eq!(
+            validate_prefill_server_url("http://localhost").unwrap(),
+            "http://localhost"
+        );
+        assert_eq!(
+            validate_prefill_server_url("http://[::1]:8001").unwrap(),
+            "http://[::1]:8001"
+        );
+        assert_eq!(
+            validate_prefill_server_url("http://[::1]").unwrap(),
+            "http://[::1]"
+        );
+        assert_eq!(
+            validate_prefill_server_url("HTTP://localhost:8001").unwrap(),
+            "HTTP://localhost:8001"
+        );
+        for bad in [
+            "https://127.0.0.1:8001",
+            "HTTPS://localhost:8001",
+            "http://%6cocalhost:8001",
+            "http://localhost:99999",
+            "http://localhost:abc",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:+8001",
+            "http://127.0.0.1:8001:8002",
+            "http://[localhost]:8001",
+            "http://[127.0.0.1]:8001",
+            "http://foo[bar]:8001",
+            "http://[::1]:99999",
+            "http://[::1]:abc",
+            "http://[::1]:",
+            "http://[::1]:0",
+            "http://[::1]extra",
+            "http://user:pass@127.0.0.1:8001",
+            "http://127.0.0.1:8001/prefix",
+            "http://127.0.0.1:8001//",
+            "http://127.0.0.1:8001?x=1",
+            "http://127.0.0.1:8001#frag",
+            "http://:8001",
+            "http://",
+            "ftp://127.0.0.1:8001",
+            "127.0.0.1:8001",
+            "",
+            "http://127.0.0.1:8001/a b",
+        ] {
+            assert!(
+                validate_prefill_server_url(bad).is_err(),
+                "prefill server URL {bad:?} should be rejected"
+            );
+        }
+        assert!(
+            Configuration::parse("[server]\nprefill_servers = [\"https://127.0.0.1:8001\"]\n")
+                .is_err()
+        );
+        assert!(
+            Configuration::parse("[server]\nprefill_servers = [\"http://%6cocalhost:8001\"]\n")
+                .is_err()
+        );
+        assert!(
+            Configuration::parse("[server]\nprefill_servers = [\"http://localhost:99999\"]\n")
+                .is_err()
+        );
+        let ok = Configuration::parse(
+            "[server]\nprefill_servers = [\"http://127.0.0.1:8001\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.prefill_servers().unwrap(),
+            vec!["http://127.0.0.1:8001"]
         );
     }
 }

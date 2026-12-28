@@ -4977,8 +4977,18 @@ mod cache_cli_tests {
         };
         assert!(orphan_policy.validate_disaggregated().is_err());
 
-        // Invalid URLs (bad scheme, missing host, whitespace) are rejected at parse time.
+        // Invalid URLs (HTTPS, bad scheme, missing host, invalid port, non-origin, bad URI) are rejected at parse time.
         for bad in [
+            "https://127.0.0.1:8001",
+            "http://%6cocalhost:8001",
+            "http://localhost:99999",
+            "http://localhost:abc",
+            "http://localhost:0",
+            "http://[localhost]:8001",
+            "http://user:pass@127.0.0.1:8001",
+            "http://127.0.0.1:8001/prefix",
+            "http://127.0.0.1:8001?x=1",
+            "http://127.0.0.1:8001#frag",
             "ftp://127.0.0.1:8001",
             "http://:8001",
             "http://bad host:99999",

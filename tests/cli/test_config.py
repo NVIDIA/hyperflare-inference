@@ -718,14 +718,61 @@ def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode()
     
 
 @pytest.mark.parametrize(
+    "good_url",
+    [
+        " http://127.0.0.1:8001 ",
+        "http://127.0.0.1:8001/",
+        "http://localhost",
+        "http://[::1]:8001",
+        "http://[::1]",
+        "HTTP://localhost:8001",
+        "http://localhost:" + "0" * 5000 + "80",
+    ],
+)
+def test_prefill_servers_accepts_plaintext_http_origins(tmp_path, good_url):
+    cfg = load(tmp_path, f'[server]\nprefill_servers = ["{good_url}"]\n')
+    assert cfg.get("server.prefill_servers").value == [good_url]
+
+
+@pytest.mark.parametrize(
     "bad_url",
     [
+        "https://127.0.0.1:8001",
+        "HTTPS://localhost:8001",
+        "http://%6cocalhost:8001",
+        "http://localhost:99999",
+        "http://localhost:abc",
+        "http://localhost:",
+        "http://localhost:0",
+        "http://localhost:+8001",
+        "http://127.0.0.1:8001:8002",
+        "http://[localhost]:8001",
+        "http://[127.0.0.1]:8001",
+        "http://foo[bar]:8001",
+        "http://[::1]:99999",
+        "http://[::1]:abc",
+        "http://[::1]:",
+        "http://[::1]:0",
+        "http://[::1]extra",
+        "http://user:pass@127.0.0.1:8001",
+        "http://127.0.0.1:8001/prefix",
+        "http://127.0.0.1:8001//",
+        "http://127.0.0.1:8001?x=1",
+        "http://127.0.0.1:8001#frag",
         "ftp://127.0.0.1:8001",
+        "127.0.0.1:8001",
         "http://:8001",
+        "http://",
+        "",
         "http://bad host:8001",
         "http://[fe80::1%eth0]:8001",
+        "http://[::1",
+        "\x1chttp://localhost:8001",
+        "http://" + "a" * 65528,
     ],
 )
 def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
+    import json
+
     with pytest.raises(UsageError):
-        load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')
+        load(tmp_path, f"[server]\nprefill_servers = [{json.dumps(bad_url)}]\n")

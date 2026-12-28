@@ -301,6 +301,74 @@ def _validate_browser_origin(text: str, what: str) -> None:
         raise UsageError(f"{what}: invalid host {host!r} in origin")
 
 
+def _validate_prefill_server_url(entry: str, what: str) -> None:
+    """Validate a disaggregated prefill URL matching Helios's `validate_prefill_server_url`."""
+    trimmed = _trim_rust(entry)
+    if (
+        not trimmed
+        or len(trimmed) > 65534
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in trimmed)
+    ):
+        raise UsageError(f"{what} entry {trimmed!r} is not a valid URL")
+    if "#" in trimmed or "?" in trimmed:
+        raise UsageError(
+            f"{what} entry {trimmed!r} must be a bare http:// origin without query or fragment"
+        )
+    try:
+        parsed = urlsplit(trimmed)
+    except ValueError as error:
+        raise UsageError(f"{what} entry {trimmed!r} is not a valid URL: {error}") from error
+    if parsed.scheme.lower() != "http" or not parsed.netloc:
+        raise UsageError(
+            f"{what} entry {trimmed!r} must be an http:// URL with a host "
+            "(HTTPS is not supported for disaggregated prefill endpoints)"
+        )
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise UsageError(
+            f"{what} entry {trimmed!r} must be a bare http:// origin without a path or query"
+        )
+    netloc = parsed.netloc
+    if "@" in netloc:
+        raise UsageError(
+            f"{what} entry {trimmed!r} must not include userinfo in the prefill server URL"
+        )
+    if "%" in netloc:
+        raise UsageError(f"{what} entry {trimmed!r} is not a valid URL")
+    if netloc.startswith("["):
+        close = netloc.find("]")
+        if close == -1:
+            raise UsageError(f"{what} entry {trimmed!r} is not a valid URL")
+        try:
+            ipaddress.IPv6Address(netloc[1:close])
+        except ValueError as error:
+            raise UsageError(
+                f"{what} entry {trimmed!r} has an invalid bracketed IPv6 host"
+            ) from error
+        rest = netloc[close + 1:]
+        if not rest:
+            explicit_port = None
+        elif rest.startswith(":"):
+            explicit_port = rest[1:]
+        else:
+            raise UsageError(f"{what} entry {trimmed!r} is not a valid URL")
+    else:
+        host, sep, port = netloc.partition(":")
+        if not host or "[" in host or "]" in host or any(ch in '<>"{}|\\^`' for ch in host):
+            raise UsageError(f"{what} entry {trimmed!r} is not a valid URL")
+        explicit_port = port if sep else None
+    if explicit_port is not None:
+        stripped_port = explicit_port.lstrip("0")
+        if not (
+            explicit_port
+            and explicit_port.isascii()
+            and explicit_port.isdigit()
+            and stripped_port
+            and len(stripped_port) <= 5
+            and 1 <= int(stripped_port) <= 65535
+        ):
+            raise UsageError(f"{what} entry {trimmed!r} has an invalid port")
+
+
 def _validate_kv_cache_extend(text: str, what: str) -> None:
     """Validate `[memory] kv_cache_extend` matching `KvCacheExtend`."""
     value = _trim_rust(text)
@@ -490,27 +558,7 @@ class Configuration:
                 for entry in value:
                     if type(entry) is not str:
                         raise UsageError(f"{path}: prefill_servers in [{section}] must contain strings")
-                    trimmed = entry.strip()
-                    if not trimmed or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
-                        raise UsageError(
-                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL"
-                        )
-                    try:
-                        parsed = urlsplit(trimmed)
-                        _ = parsed.port
-                    except ValueError as error:
-                        raise UsageError(
-                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: {error}"
-                        ) from error
-                    host = parsed.hostname
-                    if parsed.scheme.lower() not in ("http", "https") or not host:
-                        raise UsageError(
-                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} must be an http:// or https:// URL with a host"
-                        )
-                    if "%" in host:
-                        raise UsageError(
-                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: zone IDs are not supported"
-                        )
+                    _validate_prefill_server_url(entry, f"{path}: prefill_servers in [{section}]")
             if key == "prefill_handoff_policy" and value.strip().lower() not in ("", "fallback", "strict"):
                 raise UsageError(
                     f"{path}: prefill_handoff_policy in [{section}] must be fallback or strict"

@@ -58,7 +58,7 @@ pub use encode_runtime::{
 };
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
-pub use prefill_client::HandoffPolicy;
+pub use prefill_client::{HandoffPolicy, validate_prefill_server_url};
 pub use runtime::{
     Generation, GenerationEvent, HandoffPut, HandoffStored, ModelRuntime, OffloadScopeMeta,
     PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, WakeReport,
