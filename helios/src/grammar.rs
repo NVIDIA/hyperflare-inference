@@ -27,6 +27,14 @@ pub(super) const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
 const MAX_SCHEMA_DEPTH: usize = 64;
 
+fn escape_atem_attr(name: &str) -> String {
+    name.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Assistant recipient framing and the registered tool recipient names.
 pub struct RecipientEnvelope {
     pub syntax: crate::model::contract::ToolParserKind,
@@ -369,7 +377,7 @@ impl GrammarCompiler {
             let mut names = Vec::new();
             let mut invocations = Vec::new();
             for (index, name) in envelope.tools.iter().enumerate() {
-                let attr = name.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;");
+                let attr = escape_atem_attr(name);
                 let invoke = marker(&format!("<atem:invoke name=\"{attr}\">"));
                 rules.push_str(&format!("invoke_{index}: {invoke} parameters\nnamed_tool_{index}: {} {message} {open} ws invoke_{index} ws {close}\n", marker(&format!(" to={name}"))));
                 names.push(format!("named_tool_{index}"));
