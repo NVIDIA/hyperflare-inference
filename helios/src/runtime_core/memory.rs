@@ -433,7 +433,7 @@ pub(super) fn append_integrated_meminfo(
 }
 
 /// Minimum swapped process memory (`VmSwap`) that triggers a startup warning when
-/// the process holds a nonzero Engram row cache.
+/// the process holds resident embedding data or an Engram row cache.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const ENGRAM_SWAP_WARN_THRESHOLD: u64 = 1 << 20;
 
@@ -463,21 +463,42 @@ pub(super) fn read_process_vm_swap() -> Option<u64> {
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn engram_swap_warning(
     vm_swap_bytes: u64,
+    storage: crate::engram::Storage,
+    resident_bytes: u64,
     cache_bytes: u64,
     integrated: bool,
 ) -> Option<String> {
-    if cache_bytes == 0 || vm_swap_bytes < ENGRAM_SWAP_WARN_THRESHOLD {
+    if (resident_bytes == 0 && cache_bytes == 0) || vm_swap_bytes < ENGRAM_SWAP_WARN_THRESHOLD {
         return None;
     }
-    let swap_mib = vm_swap_bytes as f64 / (1u64 << 20) as f64;
-    let cache_mib = cache_bytes as f64 / (1u64 << 20) as f64;
-    let hint = if integrated {
-        "lower --embedding-table-cache-size or raise --memory-limit reserve"
+    let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+    let mut held = Vec::new();
+    if resident_bytes != 0 {
+        held.push(format!(
+            "{:.0} MiB of resident embedding data",
+            mib(resident_bytes)
+        ));
+    }
+    if cache_bytes != 0 {
+        held.push(format!(
+            "a {:.0} MiB embedding row cache",
+            mib(cache_bytes)
+        ));
+    }
+    // RAM storage rejects a row-cache size, so only other host allocations can shrink.
+    let remedy = match storage {
+        crate::engram::Storage::Ram => "lower --prefix-cache-memory",
+        crate::engram::Storage::Disk => "lower --embedding-table-cache-size",
+    };
+    let reserve = if integrated {
+        " or raise --memory-limit reserve"
     } else {
-        "lower --embedding-table-cache-size"
+        ""
     };
     Some(format!(
-        "warning: {swap_mib:.0} MiB of process memory was swapped to disk while holding a {cache_mib:.0} MiB embedding row cache; row-cache lookups may stall on swap-in ({hint})",
+        "warning: {:.0} MiB of process memory was swapped to disk while holding {}; embedding lookups may stall on swap-in ({remedy}{reserve})",
+        mib(vm_swap_bytes),
+        held.join(" and "),
     ))
 }
 
@@ -7836,36 +7857,43 @@ Threads:\t48
             );
         }
 
-        // No warning when row cache is disabled or swap is below threshold.
-        assert_eq!(engram_swap_warning(1 << 30, 0, true), None);
-        assert_eq!(engram_swap_warning(0, 22 << 30, true), None);
+        use crate::engram::Storage::{Disk, Ram};
+        let swapped = 1536 << 20;
+        let resident = 188 << 30;
+        let cache = 22 << 30;
+
+        assert_eq!(engram_swap_warning(swapped, Ram, 0, 0, false), None);
+        assert_eq!(engram_swap_warning(0, Disk, 0, cache, true), None);
+        for (resident_bytes, cache_bytes) in [(resident, 0), (0, cache)] {
+            assert_eq!(
+                engram_swap_warning(
+                    ENGRAM_SWAP_WARN_THRESHOLD - 1,
+                    Disk,
+                    resident_bytes,
+                    cache_bytes,
+                    false
+                ),
+                None
+            );
+        }
+
         assert_eq!(
-            engram_swap_warning(ENGRAM_SWAP_WARN_THRESHOLD - 1, 22 << 30, true),
-            None
+            engram_swap_warning(swapped, Ram, resident, 0, false).as_deref(),
+            Some(
+                "warning: 1536 MiB of process memory was swapped to disk while holding 192512 MiB of resident embedding data; embedding lookups may stall on swap-in (lower --prefix-cache-memory)"
+            )
         );
-
-        let integrated_warning = engram_swap_warning(1536 << 20, 22 << 30, true)
-            .expect("expected warning when VmSwap meets threshold with active row cache");
-        assert!(integrated_warning.contains("1536 MiB"), "{integrated_warning}");
-        assert!(integrated_warning.contains("22528 MiB"), "{integrated_warning}");
-        assert!(
-            integrated_warning.contains("--embedding-table-cache-size"),
-            "{integrated_warning}"
+        assert_eq!(
+            engram_swap_warning(swapped, Disk, 0, cache, true).as_deref(),
+            Some(
+                "warning: 1536 MiB of process memory was swapped to disk while holding a 22528 MiB embedding row cache; embedding lookups may stall on swap-in (lower --embedding-table-cache-size or raise --memory-limit reserve)"
+            )
         );
-        assert!(
-            integrated_warning.contains("--memory-limit"),
-            "{integrated_warning}"
-        );
-
-        let discrete_warning = engram_swap_warning(1536 << 20, 22 << 30, false)
-            .expect("expected discrete warning when VmSwap meets threshold");
-        assert!(
-            discrete_warning.contains("--embedding-table-cache-size"),
-            "{discrete_warning}"
-        );
-        assert!(
-            !discrete_warning.contains("--memory-limit"),
-            "{discrete_warning}"
+        assert_eq!(
+            engram_swap_warning(swapped, Disk, resident, cache, false).as_deref(),
+            Some(
+                "warning: 1536 MiB of process memory was swapped to disk while holding 192512 MiB of resident embedding data and a 22528 MiB embedding row cache; embedding lookups may stall on swap-in (lower --embedding-table-cache-size)"
+            )
         );
     }
 

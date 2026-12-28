@@ -1566,6 +1566,8 @@ impl NativeModel {
         // Keep ownership outside the fallible load so cancellation can report
         // whether every rank drained after the scoped loaders joined.
         let mut share_downgraded = false;
+        #[cfg(target_os = "linux")]
+        let mut resident_embedding = (crate::engram::Storage::default(), 0);
         let result = (|| unsafe {
             progress.check_cancelled()?;
             let phase = progress.phase(
@@ -2023,6 +2025,10 @@ impl NativeModel {
             let embedding_table_prefetch_queue_bytes = engram_plan.prefetch_queue_bytes;
             let embedding_host_bytes = engram_plan.total_bytes;
             let resident_bytes = engram_plan.resident_bytes;
+            #[cfg(target_os = "linux")]
+            {
+                resident_embedding = (embedding_table_storage, resident_bytes);
+            }
             let defer_engram_row_cache = engram_plan.defer_row_cache;
             let embedding_memory = engram_plan.host_memory(defer_engram_row_cache);
             #[cfg(target_os = "linux")]
@@ -3019,8 +3025,15 @@ impl NativeModel {
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
             let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
+            let (storage, resident_bytes) = resident_embedding;
             if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
-                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
+                super::memory::engram_swap_warning(
+                    vm_swap,
+                    storage,
+                    resident_bytes,
+                    engram_cache_bytes,
+                    any_integrated,
+                )
             }) {
                 eprintln!("{warning}");
             }

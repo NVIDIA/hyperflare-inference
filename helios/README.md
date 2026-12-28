@@ -219,8 +219,8 @@ load in the background before `Plan cache`, while leftover disk row-cache
 allocation and pre-faulting wait until after GPU KV cache, prefix-cache
 offload, and async-transfer allocations complete so unswappable CUDA allocations
 do not trigger Linux swap-out of the row cache; Linux startup also warns on
-stderr if `/proc/self/status` reports `VmSwap` while holding a nonzero row
-cache. Cached
+stderr if `/proc/self/status` reports `VmSwap` while holding resident embedding
+data or a nonzero row cache. Cached
 entries hold immutable shared rows copied into pinned staging without altering
 consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers

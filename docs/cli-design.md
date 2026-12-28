@@ -559,8 +559,11 @@ Linux integrated GPUs, `Plan cache` appends `/proc/meminfo` `MemFree /
 MemAvailable / Cached`, warns on stderr when memory-limited with `MemAvailable
 - MemFree > 10 GiB`, and attaches those counts (with a `drop_caches` hint above
 `4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. On Linux
-hosts running with a nonzero embedding row cache, startup also warns on stderr
-when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
+hosts holding resident embedding data or a nonzero embedding row cache, startup
+also warns on stderr when `/proc/self/status` reports `VmSwap >= 1 MiB` after
+catalog load finishes. `VmSwap` counts private anonymous memory of the whole
+process, so the warning does not identify which mappings were swapped, and
+swapped shared embedding planes are not counted.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
 
