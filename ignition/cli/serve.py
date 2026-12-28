@@ -980,12 +980,14 @@ def export(args) -> int:
         and reuse_weights is None
         else cache
     )
+    embed_gpu_kv_codec = not bool(getattr(args, 'no_gpu_kv_codec', False))
     with export_options(export_cache, no_weights=getattr(args, 'no_weights', False) or reuse_weights is not None,
                         reuse_weights=reuse_weights,
                         kernel_cache=configuration.directory('kernel_cache'),
                         lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
                         lcm_shards=getattr(args, 'lcm_shards', None),
-                        reserve_kv_codec_sms=getattr(model.recipe, 'page_tokens', 0) > 0):
+                        reserve_kv_codec_sms=getattr(model.recipe, 'page_tokens', 0) > 0 and embed_gpu_kv_codec,
+                        embed_gpu_kv_codec=embed_gpu_kv_codec):
         prepare = _export_hosts if args.ranks > 1 else _prepare
         kwargs = {} if destination is None else {"destination": destination}
         if weight_source is not None:

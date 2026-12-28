@@ -687,6 +687,18 @@ def test_export_model_worker_only_headroom_and_declared_worker_cross_check(monke
     assert len(prog) == 1
     assert queried == [(0, 8, False)]
 
+    # A paged cache can retain its CPU codec layout without reserving any GPU codec SMs.
+    with export_options(tmp_path, embed_gpu_kv_codec=False):
+        worker_only_warnings, _, queried = _run_export(
+            declared_worker_sms=8,
+            emitted_worker_sms=8,
+            min_compute_sms=44,
+            has_codec=True,
+            budget=worker_only_48,
+        )
+    assert queried == [(0, 8, False)]
+    assert worker_only_warnings == warns
+
     # 3. Worker-only infeasible partition (12-SM GPU, worker=8) warns cleanly.
     worker_only_12 = compute_codec_sm_partition_budget(
         12, min_sm_partition_size=8, sm_coscheduled_alignment=8, worker_sm_count=8, reserve_codec=False

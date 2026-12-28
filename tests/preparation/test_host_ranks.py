@@ -688,7 +688,10 @@ def test_serve_peer_remaps_kernel_cache_and_forwards_export_options(tmp_path, mo
 
 
 @pytest.mark.parametrize("cache_enabled", [True, False])
-def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tmp_path, monkeypatch, cache_enabled):
+@pytest.mark.parametrize("gpu_kv_codec_enabled", [True, False])
+def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(
+    tmp_path, monkeypatch, cache_enabled, gpu_kv_codec_enabled,
+):
     import contextlib
     import signal
     from pathlib import Path
@@ -711,6 +714,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         observed["prep_atom_dir"] = None if active is None else active.lcm_atom_dir
         observed["prep_kernel_cache"] = None if active is None else active.kernel_cache
         observed["prep_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
+        observed["prep_embed_gpu_kv_codec"] = core_snapshot.should_embed_gpu_kv_codec()
         return SimpleNamespace(
             memory_report={},
             manifest=lambda: None,
@@ -764,6 +768,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         observed["export_remote_cache"] = active.remote_cache
         observed["export_kernel_cache"] = active.kernel_cache
         observed["export_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
+        observed["export_embed_gpu_kv_codec"] = core_snapshot.should_embed_gpu_kv_codec()
         observed["export_progress"] = kwargs.get("progress")
         return SimpleNamespace(memory_inventory={}, native_output=None, owners=("model",))
 
@@ -774,7 +779,8 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         remote_cache=cache_enabled,
         lcm_atom_dir=atom_dir,
         lcm_shards=4,
-        reserve_kv_codec_sms=True,
+        reserve_kv_codec_sms=gpu_kv_codec_enabled,
+        embed_gpu_kv_codec=gpu_kv_codec_enabled,
     )
     assignment = {
         "config": BasePreparationConfig(kernel_cache=rank0_cache),
@@ -825,9 +831,11 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
     assert (observed["prep_cache"] is not None) is cache_enabled
     assert observed["prep_lcm_shards"] == 4
     assert observed["prep_kernel_cache"] == Path(peer_cache)
-    assert observed["prep_reserve_kv_codec_sms"] is True
+    assert observed["prep_reserve_kv_codec_sms"] is gpu_kv_codec_enabled
+    assert observed["prep_embed_gpu_kv_codec"] is gpu_kv_codec_enabled
     assert observed["export_lcm_shards"] == 4
-    assert observed["export_reserve_kv_codec_sms"] is True
+    assert observed["export_reserve_kv_codec_sms"] is gpu_kv_codec_enabled
+    assert observed["export_embed_gpu_kv_codec"] is gpu_kv_codec_enabled
     assert observed["export_progress"] is peer_progress
     assert (observed["export_cache"] is not None) is cache_enabled
     assert observed["export_remote_cache"] is cache_enabled
@@ -2116,12 +2124,22 @@ def test_export_options_json_codec_is_dataclass_driven_and_rejects_unknown_keys(
     assert set(encoded) == {item.name for item in fields(ExportOptions)}
     decoded = host_ranks._decode_export_options(encoded)
     assert decoded == original
+    no_codec = ExportOptions(
+        cache=tmp_path / "cache",
+        reserve_kv_codec_sms=False,
+        embed_gpu_kv_codec=False,
+    )
+    assert host_ranks._decode_export_options(host_ranks._encode_export_options(no_codec)) == no_codec
     assert host_ranks._encode_export_options(None) is None
     assert host_ranks._decode_export_options(None) is None
 
     # Unknown keys fail closed instead of silently dropping future ExportOptions fields.
-    with pytest.raises(ValueError, match="unexpected export options fields: embed_gpu_kv_codec"):
-        host_ranks._decode_export_options({**encoded, "embed_gpu_kv_codec": True})
+    with pytest.raises(ValueError, match="unexpected export options fields: future_export_flag"):
+        host_ranks._decode_export_options({**encoded, "future_export_flag": True})
+
+    # Invariant violation on decode fails closed via ExportOptions.__post_init__.
+    with pytest.raises(ValueError, match="cannot reserve KV codec SMs when embed_gpu_kv_codec is False"):
+        host_ranks._decode_export_options({**encoded, "reserve_kv_codec_sms": True, "embed_gpu_kv_codec": False})
 
     # Missing required fields and invalid field types are rejected.
     with pytest.raises(ValueError, match="missing required export option 'cache'"):

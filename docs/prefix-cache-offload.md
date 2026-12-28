@@ -44,22 +44,26 @@ configured:
   persistent worker graph. Only compressed bytes cross PCIe during capture and
   GPU-decoded restores, with zero runtime dependencies beyond `libcuda.so.1`.
 
-Pure-CUDA kernels in `ignition/preparation/kv_codec_gpu.cu` compile during
-Ignition export into a cubin stored in the signed core as
-`CodecLayout.gpu_module`, loaded lazily via `cuModuleLoadData` only in `gpu`
-mode (no CUDA compiler needed for `cargo` builds; `CUDA_DISABLE_JIT=1` honored;
-cores lacking `gpu_module` support `off`/`cpu` and fail `gpu` at startup
-suggesting `cpu` or re-export). During preparation, Ignition queries the
-device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and caps the
-active preparation SM budget to the compute SMs remaining after reserving the
-aligned GPU KV codec partition for paged-KV exports, any recipe-declared
-persistent-worker SM partition (`Recipe.worker_sm_count`), or both (matching
-Helios's 2-way `(codec, compute)`, 2-way `(worker, compute)`, and 3-way
-`(worker, codec, compute)` `plan_sm_split` topologies) so captured spin-barrier
-and cooperative kernels fit within the serve-time compute Green Context. At
-export time, Ignition warns if any non-worker graph's recorded
-`min_compute_sms` still exceeds the remaining compute partition for the bundled
-GPU KV codec or persistent worker.
+For paged KV caches with a codec layout, Ignition compiles
+`ignition/preparation/kv_codec_gpu.cu` during export and stores the cubin in
+the signed core as `CodecLayout.gpu_module`. Helios loads it lazily via
+`cuModuleLoadData` only in `gpu` mode. Cargo builds need no CUDA compiler,
+and Helios honors `CUDA_DISABLE_JIT=1`.
+
+`ignition export --no-gpu-kv-codec` omits this module and releases the SMs
+otherwise reserved for the GPU codec. The core retains the cache layout for
+`off` and `cpu` modes. Requesting `--lossless-kv-compression gpu` at startup
+requires a core exported without the opt-out.
+
+Ignition queries CUDA SM resource alignment (`cuDeviceGetDevResource`) and
+limits tuning and capture to the compute SMs available at serve time. It
+reserves the aligned GPU codec partition when embedding the codec and
+independently reserves any persistent worker partition declared by
+`Recipe.worker_sm_count`. This matches Helios's `plan_sm_split` topologies
+`(codec, compute)`, `(worker, compute)`, and `(worker, codec, compute)`.
+With neither reservation, preparation can use all SMs. Ignition warns if
+any non-worker graph's recorded `min_compute_sms` exceeds the remaining
+compute partition.
 
 Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 verbatim across `MemoryStore`, `DiskStore`, `CompositeStore`, `selene-manager`
