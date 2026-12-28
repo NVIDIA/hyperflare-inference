@@ -3012,16 +3012,64 @@ impl NativeModel {
         }
         #[cfg(target_os = "linux")]
         {
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
+            let mut seen_ranges = std::collections::BTreeSet::new();
+            let mut resident_ranges = Vec::new();
+            let mut has_shared_resident = false;
+            let mut any_disk_tables = false;
+            for (shared, _) in &model.engram {
+                has_shared_resident |= shared.has_shared_resident();
+                any_disk_tables |= shared.has_disk_tables();
+                for &range in shared.resident_ranges() {
+                    if seen_ranges.insert(range) {
+                        resident_ranges.push(range);
+                    }
+                }
+            }
+            let process_vm_swap = super::memory::read_process_vm_swap().unwrap_or(0);
+            // `/proc/self/status` `VmSwap` excludes `MAP_SHARED` `memfd` swap entries,
+            // so also check `/proc/meminfo` system swap usage when shared resident
+            // tables are active while preserving the zero-swap fast path.
+            let should_scan_resident = !resident_ranges.is_empty()
+                && (process_vm_swap > 0
+                    || (has_shared_resident
+                        && super::memory::read_system_swap_used().unwrap_or(0) > 0));
+            let remaining_resident_swapped = if should_scan_resident {
+                // SAFETY: `model.engram` keeps every `Shared` (and its worker threads
+                // owning the resident mappings) alive across this call.
+                unsafe { super::memory::recover_resident_engram_swap(&resident_ranges) }
+            } else {
+                0
+            };
+            let post_vm_swap = if should_scan_resident {
+                super::memory::read_process_vm_swap().unwrap_or(process_vm_swap)
+            } else {
+                process_vm_swap
+            };
+            let resident_total_bytes: u64 = resident_ranges
+                .iter()
+                .fold(0u64, |acc, &(_, nbytes)| acc.saturating_add(nbytes as u64));
             let engram_cache_bytes: u64 = model
                 .engram
                 .iter()
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
-            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
-            if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
-                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
-            }) {
+            let resident_mode = if any_disk_tables
+                || options.embedding_table_storage == Some(crate::engram::Storage::Disk)
+            {
+                super::memory::ResidentSwapMode::DiskPromotedOrScales
+            } else {
+                super::memory::ResidentSwapMode::FullRam
+            };
+            if let Some(warning) = super::memory::engram_startup_swap_warning(
+                post_vm_swap,
+                remaining_resident_swapped,
+                resident_total_bytes,
+                engram_cache_bytes,
+                resident_mode,
+                any_integrated,
+            ) {
                 eprintln!("{warning}");
             }
         }

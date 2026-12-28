@@ -10,6 +10,8 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(all(target_os = "linux", feature = "runtime-core"))]
+pub(crate) use reader::populate_resident_range;
 #[cfg(target_os = "linux")]
 mod shared_resident;
 #[cfg(target_os = "linux")]
@@ -2580,6 +2582,15 @@ pub(crate) struct Shared {
     max_tokens: usize,
     stats: Arc<Stats>,
     storage_scope: String,
+    /// Virtual address ranges `(start, nbytes)` of RAM-resident Engram mappings
+    /// owned by this `Shared`'s live worker threads. Every mapping remains valid
+    /// and read-only until `Shared::drop` joins those workers.
+    #[cfg(target_os = "linux")]
+    resident_ranges: Vec<(usize, usize)>,
+    #[cfg(target_os = "linux")]
+    has_shared_resident: bool,
+    #[cfg(target_os = "linux")]
+    has_disk_tables: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2724,6 +2735,12 @@ impl Shared {
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
             storage_scope: String::new(),
+            #[cfg(target_os = "linux")]
+            resident_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            has_shared_resident: false,
+            #[cfg(target_os = "linux")]
+            has_disk_tables: false,
         })
     }
 
@@ -3019,6 +3036,23 @@ impl Shared {
             return Err("invalid embedding delivery geometry".into());
         }
         let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
+        #[cfg(target_os = "linux")]
+        let (resident_ranges, has_shared_resident, has_disk_tables) = {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut ranges = Vec::new();
+            let mut shared_memfd = false;
+            let mut disk_tables = false;
+            for reader in &readers {
+                disk_tables |= reader.is_disk_backed();
+                for (range, is_shared) in reader.resident_mappings() {
+                    shared_memfd |= is_shared;
+                    if seen.insert(range) {
+                        ranges.push(range);
+                    }
+                }
+            }
+            (ranges, shared_memfd, disk_tables)
+        };
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
         let mut next_pin_cpu = pin_cpu_base;
@@ -3158,6 +3192,12 @@ impl Shared {
             max_tokens,
             stats,
             storage_scope,
+            #[cfg(target_os = "linux")]
+            resident_ranges,
+            #[cfg(target_os = "linux")]
+            has_shared_resident,
+            #[cfg(target_os = "linux")]
+            has_disk_tables,
         }))
     }
 
@@ -3167,6 +3207,24 @@ impl Shared {
 
     pub(crate) fn cache_bytes(&self) -> u64 {
         self.stats.cache_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn resident_ranges(&self) -> &[(usize, usize)] {
+        &self.resident_ranges
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn has_shared_resident(&self) -> bool {
+        self.has_shared_resident
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn has_disk_tables(&self) -> bool {
+        self.has_disk_tables
     }
 
     pub(crate) fn worker_count(&self) -> usize {

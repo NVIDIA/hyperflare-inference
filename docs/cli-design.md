@@ -559,8 +559,14 @@ Linux integrated GPUs, `Plan cache` appends `/proc/meminfo` `MemFree /
 MemAvailable / Cached`, warns on stderr when memory-limited with `MemAvailable
 - MemFree > 10 GiB`, and attaches those counts (with a `drop_caches` hint above
 `4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. On Linux
-hosts running with a nonzero embedding row cache, startup also warns on stderr
-when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
+hosts holding RAM-resident embedding tables (private anonymous or
+`--embedding-table-share-directory` `memfd` mappings) or a nonzero embedding
+row cache, startup inspects swap after catalog load and host prefix-cache
+allocations complete: when swapped resident table pages are found in
+`/proc/self/smaps`, Helios re-faults those mappings via `MADV_POPULATE_READ`
+if cgroup-clamped host RAM retains at least `512 MiB` of headroom beyond the
+swapped resident bytes, and warns on stderr if resident embedding tables or
+process `VmSwap` (with a nonzero row cache) remain at or above `1 MiB`.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
 
