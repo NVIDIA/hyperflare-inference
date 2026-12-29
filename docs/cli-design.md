@@ -37,6 +37,9 @@ and mDNS records, see [native inference APIs](api.md).
   `HF_TOKEN_PATH`, `HF_HOME` — never `HF_HUB_CACHE` or `HF_ENDPOINT`);
   `TERM=dumb` (disables styling/animation); `TMPDIR` (fallback scratch,
   including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
+  `LD_PRELOAD`, `LD_LIBRARY_PATH` (`PATH` on Windows), `CUDA_HOME`, and
+  `CUDA_PATH` solely to locate `libnvJitLink` for export-time fat-cubin linking
+  ([core format](core-format-design.md));
   and on Unix, `HOME` solely as a home-directory fallback when the running UID
   has no system user-database entry (validated as a non-empty absolute path
   without `..` components; see
@@ -288,9 +291,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--no-scheduler-cost-cache` stays hidden for profiling runs.
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
-  never inferred from `W`; uncaptured draft reductions fail before GPU
-  allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
-  retaining draft weights (freeing weights needs `--no-mtp` export).
+  never inferred from `W`; a positive draft limit must leave an eligible graph
+  catalog that satisfies the generation geometry described under
+  [`flare inspect`](#53-flare-inspect), or it fails before GPU allocation.
+  `--mtp-draft-tokens 0` disables draft execution/maintenance while retaining
+  draft weights (freeing weights needs `--no-mtp` export).
   `--[no-]mtp-adaptive-verification` stays hidden for live test compatibility;
   verification token budget and alpha curves are calibrated in code and
   `scripts/scheduling_sim/`. Execution ABI labels do not gate loading, and
@@ -567,8 +572,14 @@ Linux integrated GPUs, `Plan cache` appends `/proc/meminfo` `MemFree /
 MemAvailable / Cached`, warns on stderr when memory-limited with `MemAvailable
 - MemFree > 10 GiB`, and attaches those counts (with a `drop_caches` hint above
 `4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. On Linux
-hosts running with a nonzero embedding row cache, startup also warns on stderr
-when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
+hosts holding RAM-resident embedding tables (private anonymous or
+`--embedding-table-share-directory` `memfd` mappings) or a nonzero embedding
+row cache, startup inspects swap after catalog load and host prefix-cache
+allocations complete: when swapped resident table pages are found in
+`/proc/self/smaps`, Helios re-faults those mappings via `MADV_POPULATE_READ`
+if cgroup-clamped host RAM retains at least `512 MiB` of headroom beyond the
+swapped resident bytes, and warns on stderr if resident embedding tables or
+process `VmSwap` (with a nonzero row cache) remain at or above `1 MiB`.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
 
@@ -591,9 +602,23 @@ repository names for `flare` and `hyperflare` and queries each
 [model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
 separately. Each search returns up to 500 repositories. Flare combines
 successful searches, removes duplicates and matches the query against any
-part of the repository ID, ignoring case. It keeps up to 50 matches ranked
-by downloads before filtering by GPU. Use `flare models list` for the local
-cache.
+part of the repository ID, ignoring case. Use `flare models list` for the
+local cache.
+
+A missing or null Hub download count appears as `Downloads not tracked`
+(`"downloads": null` in JSON). Flare treats a reported zero as measured only
+when the repository root lists one of Hugging Face's default tracking files
+(`config.json`, `config.yaml`, `hyperparams.yaml`, `params.json` or
+`meta.yaml`). Otherwise the zero also appears as untracked. Measured counts,
+including `Downloads 0`, are numbers in JSON.
+
+Before GPU filtering, search selects up to 50 matches. It lists positive counts
+in descending order, then untracked repositories, then measured zeros. Within
+these groups, search breaks ties by repository update time (most recent first)
+and then by repository ID (ascending). If positive and untracked matches
+together exceed 50, search reserves up to 25 places for untracked repositories.
+Positive counts take the remaining places, and untracked repositories fill
+any places left over.
 
 By default, search uses the GPU platform detection from `flare download`
 and shows single-GPU deployments. Use `--platform` to choose a target
@@ -789,17 +814,17 @@ and `[updates]`, ignoring unused keys
 everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[memory]`, `[defaults] embedding_table_storage`, and the advisory
-`[paths] embedding_table_share` (attached only under the `ram` dropdown), while desktop forwarding of
-`[server] scheduler_policy`, `[models.<name>] served_model_name`, and
-`[models.<name>] embedding_table_storage` remains tracked in
-[TODO.txt](TODO.txt). `[roce]` applies to multi-host serving ranks, core
+`[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
+the advisory `[paths] embedding_table_share` (attached only when effective
+storage is `ram`), `[models.<name>] served_model_name`, and `[models.<name>]
+embedding_table_storage`. `[roce]` applies to multi-host serving ranks, core
 distribution, the agent's fabric transfers, `flare doctor`, and Ignition
 preparation on the host; it has no command-line flag and is never forwarded to
 other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
 `[models.<name>]` matches signed canonical IDs and aliases independently of
-filename or `--served-model-name` (conflicts error unless `--max-concurrency`
-overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
+filename or `--served-model-name` (conflicts error unless overridden by
+`--max-concurrency`, `--embedding-table-storage`, or a differing desktop
+`RuntimeSettings.embedding_table_storage`). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
 when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds, and any declared
 reasoning-effort vocabulary with its served default, come from core metadata
@@ -851,22 +876,32 @@ flare plan model.safetensors
 flare plan model.safetensors --gpus 0,1 --max-concurrency 4 --json
 ```
 
-The command accepts local paths, installed `MODEL[@VERSION]` names and cached
-Hub repositories. It keeps the installed version, checks signed metadata and
-uses the same isolated hardware probe and deployment selector as `flare run`.
-Use `--offline` to skip online publisher checks. By default, planning verifies
-signed metadata. `--verify-weights` also reads and hashes stored payload data.
-Planning never downloads a core, changes the default version, grants execution
-trust, creates serving contexts or starts a listener. Use `flare download` for
-a missing core and `flare orbit run CORE --dry-run` for multi-host placement.
+The command accepts local paths, installed `MODEL[@VERSION]` names, cached Hub
+repositories, and uncached Hugging Face repositories (`ORG/NAME[@REVISION]`).
+For local and cached cores, it keeps the installed version, verifies signed
+metadata, and uses the same isolated hardware probe and deployment selector as
+`flare run`. For uncached Hugging Face payload-format cores, it queries the
+revision file listing and fetches only the primary container's signed metadata
+tensors using bounded HTTP `Range` requests, refusing responses that ignore
+`Range` (such as HTTP 200 OK) without downloading bulk weights or modifying the
+core cache or trust store. Use `--offline` to restrict planning to local or
+cached cores and skip online publisher checks. By default, planning verifies
+signed metadata. `--verify-weights` also reads and hashes stored payload data
+and is rejected for uncached remote repositories because weight payloads are not
+downloaded. Planning never downloads bulk weights, changes the default version,
+grants execution trust, creates serving contexts or starts a listener. Use
+`flare download` to materialize a core locally and
+`flare orbit run CORE --dry-run` for multi-host placement.
 
-The report identifies the core, its publisher, and the cached Hub revision and
-commit when recorded. It describes the selected deployment, other deployments
-the selector considered, and why they ranked lower or failed a constraint.
-Pinning a deployment bypasses that comparison. GPU ordinals follow rank order.
-For automatic placement across multiple GPUs, `used_nvlink_clique` reports
-whether all selected GPUs have direct NVLink connections. The value is null
-when the planner did not make that choice.
+The report identifies the core, its publisher, and the cached or remote Hub
+revision and commit when recorded. For uncached remote repositories, it also
+reports the selected deployment's download closure in bytes and file count. It
+describes the selected deployment, other deployments the selector considered,
+and why they ranked lower or failed a constraint. Pinning a deployment bypasses
+that comparison. GPU ordinals follow rank order. For automatic placement across
+multiple GPUs, `used_nvlink_clique` reports whether all selected GPUs have
+direct NVLink connections. The value is null when the planner did not make that
+choice.
 
 The serving section shows the scheduler, bind address, idle sleep level, wake
 policy and prefix-cache offload settings. The CLI and config lines list
@@ -878,6 +913,12 @@ For payload cores, the pre-context feasibility check estimates concurrency,
 speculative verification widths, embedding storage and cache capacity. Use
 `--json` to compare the following values across runs.
 
+- `source` identifies the publisher and cached or remote Hub origin. For
+  uncached remote repositories, it sets `remote` to `true`, reports the
+  selected deployment's download closure in `download_bytes` and
+  `download_files`, and reports the HTTP `Range` response payload bytes
+  received from the primary container in `metadata_bytes_transferred`. These
+  four fields are omitted for local and cached cores.
 - `deployment_candidates` gives the selector's outcome and reason for each
   candidate it evaluated.
 - `memory_limit` records the requested setting or `null` for automatic sizing.
@@ -925,6 +966,16 @@ flags: `--memory-map`, `--graphs`, `--frontend`, `--all`, `--json`, `--plain`,
 `--unverified` (primary metadata only; conflicts with `--publisher-keys` /
 `--trust-store`). Declaring `DEVICE_POOL`, `async_transfers`, `external_extents`,
 tuning graphs, or persistent workers adds dynamic-pool output in text and JSON.
+The Model panel lists each captured MTP draft depth with the batch capacities
+of its speculative graphs (`draft depths`; JSON
+`speculation.captured_draft_depths`, read from the first inspected rank;
+unverified payload inspection omits it).
+Speculation widths and draft depths are independent: packed verification can
+capture shallower graphs at small batch capacities. With speculation enabled,
+`--mtp-draft-tokens N` limits each graph shape and sampling mode to its deepest
+eligible draft depth at or below `N`, and each retained lifecycle or width-one
+speculative batch capacity `B` requires a wider speculative graph when `2 × B`
+fits the selected verification token capacity.
 
 ### 5.4 `flare doctor`
 

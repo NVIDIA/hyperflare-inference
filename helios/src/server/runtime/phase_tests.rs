@@ -183,16 +183,26 @@ impl Fixture {
     }
 
     fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
-        let manifest = crate::model::testing::manifest(&self.config);
+        self.worker_with_manifest(receiver, &crate::model::testing::manifest(&self.config))
+    }
+
+    fn worker_with_manifest(
+        &self,
+        receiver: mpsc::Receiver<WorkerMessage>,
+        manifest: &ExecutionManifest,
+    ) -> Worker<'_> {
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
             self.config.limits,
-            crate::model::scheduler_capabilities_with_manifest(&self.config, &manifest).unwrap(),
+            crate::model::scheduler_capabilities_with_manifest(&self.config, manifest).unwrap(),
         ).unwrap();
         let mut graphs = manifest.graphs.clone();
         for graph in &mut graphs {
             graph.estimated_duration_ns = 1000;
         }
+        scheduler
+            .advance_to(super::super::observation::monotonic_ns())
+            .unwrap();
         scheduler.measured_graph_durations(&graphs).unwrap();
         let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
@@ -207,10 +217,7 @@ impl Fixture {
             Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
             4,
         );
-        worker.inputs = Some(
-            crate::model::Inputs::new(&self.config, &crate::model::testing::manifest(&self.config))
-                .unwrap(),
-        );
+        worker.inputs = Some(crate::model::Inputs::new(&self.config, manifest).unwrap());
         worker
     }
 
@@ -318,6 +325,96 @@ impl Fixture {
             },
         )
     }
+}
+
+#[test]
+fn gpu_prefix_histogram_counts_first_admission_after_image_capacity_rollbacks() {
+    // One occupied image slot, or two image slots with the only window snapshot occupied.
+    for (slots, images) in [(1, 1), (2, 2)] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 2;
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: slots,
+            features_per_request: 16,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 0,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let feature = fixture.config.contract.frontend.image_tokens.as_ref().unwrap().feature_token;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        unpinned_checkpoint(&mut worker, 0, 1);
+        worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+        let before = worker.scheduler.stats();
+        let image = |suffix| {
+            let (mut incoming, generation) = fixture.incoming(vec![0; 96], 1);
+            // Distinct prompts keep the second request out of the shared-prompt fanout group.
+            incoming.prompt.tokens[95] = suffix;
+            for index in 0..images {
+                let start = 10 + index * 32;
+                for offset in 0..16 {
+                    incoming.prompt.tokens[start + offset] = feature;
+                    incoming.prompt.data.vision_token_indices[start + offset] =
+                        (16 * index + offset) as i32;
+                }
+                incoming.prompt.conditioned_inputs.push(described_image(
+                    start..start + 16,
+                    16 * index..16 * (index + 1),
+                ));
+                incoming.prompt.conditioning.push(ConditioningEvent {
+                    position: start as u64,
+                    identity: [start as u8; 32],
+                });
+            }
+            (incoming, generation)
+        };
+        let (first, owner) = image(1);
+        let (waiting, _waiting) = image(2);
+        let (text, _text) = fixture.incoming(vec![3; 8], 1);
+        sender.send(WorkerMessage::Text(vec![first, waiting, text])).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 1);
+        assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))));
+        // Admitting text changes capacity and wakes the waiting image once.
+        let stats = worker.scheduler.stats();
+        assert_eq!(stats.cache_lookups - before.cache_lookups, 4);
+        assert_eq!(stats.host_lookups - before.host_lookups, 4);
+        assert_eq!(stats.cache_hits - before.cache_hits, 3);
+        let report = worker.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"0\"} 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"1\"} 2\n"));
+
+        drop(owner);
+        let _ = worker.admit().unwrap();
+        assert!(worker.pending.is_empty());
+        let report = worker.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 3\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 2\n"));
+    }
+}
+
+#[test]
+fn gpu_prefix_histogram_excludes_prompt_scoring_without_a_lookup() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+    let (mut request, _generation) = fixture.incoming(vec![0, 1], 1);
+    request.prompt.prompt_logprobs = true;
+    request.prompt_score_end = 2;
+    sender.send(WorkerMessage::Text(vec![request])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.metrics.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.scheduler.stats().cache_lookups, 0);
+    assert!(worker.metrics.render().contains("flare_admission_gpu_prefix_tokens_count 0\n"));
 }
 
 #[test]
@@ -673,6 +770,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
                 tools: vec![],
             },
             control_tokens: vec![(close, close_text.into())],
+            structured_allows_tools: false,
         }),
     }
 }
@@ -1026,6 +1124,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                     (text_tok, "<|content_text|>".into()),
                     (end_tok, "<|end_message|>".into()),
                 ],
+                structured_allows_tools: false,
             }),
         }
     };
@@ -2072,6 +2171,9 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
         (request.phase, request.reused_prompt_tokens()),
         (RequestPhase::Restore, 13)
     );
+    let report = worker.metrics.render();
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 13\n"));
     assert!(matches!(
         generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -2122,6 +2224,28 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     worker.close_store(&mut shutdown);
     assert!(shutdown.drained);
     assert!(shutdown.error.is_none());
+}
+
+fn assert_draft_aliases(text: &str, offered: &[u64], accepted: &[u64]) {
+    let offered_total = offered.iter().sum::<u64>();
+    let accepted_total = accepted.iter().sum::<u64>();
+    for (name, expected) in [
+        ("flare_draft_request_rounds_total", offered[0]),
+        ("flare_verification_draft_tokens_total", offered_total),
+        ("flare_accepted_draft_tokens_total", accepted_total),
+        ("vllm:spec_decode_num_drafts_total", offered[0]),
+        ("vllm:spec_decode_num_draft_tokens_total", offered_total),
+        ("vllm:spec_decode_num_verified_tokens_total", offered_total),
+        ("vllm:spec_decode_num_accepted_tokens_total", accepted_total),
+    ] {
+        assert!(text.contains(&format!("\n{name} {expected}\n")), "{name}");
+    }
+    assert!(!text.contains("vllm:spec_decode_num_draft_tokens_per_pos_total"));
+    let prefix = "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"";
+    assert_eq!(text.matches(prefix).count(), accepted.len());
+    for (pos, &count) in accepted.iter().enumerate() {
+        assert!(text.contains(&format!("{prefix}{pos}\"}} {count}\n")), "accepted {pos}");
+    }
 }
 
 #[test]
@@ -2180,7 +2304,9 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     assert_eq!(fixture.metrics.snapshot(true).generated_tokens, 1);
     assert_eq!(fixture.metrics.snapshot(true).verification_rounds, 0);
     assert_eq!(fixture.metrics.snapshot(true).verification_drafts, 0);
+    assert!(!fixture.metrics.render().contains("vllm:spec_decode_"));
     worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_draft_aliases(&fixture.metrics.render(), &[1, 1, 1], &[1, 1, 0]);
     let profile = worker
         .scheduler
         .request(step.lanes[0].request)
@@ -2198,6 +2324,164 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     );
     assert_eq!(metrics.verify_steps, 1);
     assert_eq!(metrics.draft_steps, 3);
+}
+
+#[test]
+fn speculative_aliases_exclude_cancelled_lanes_and_device_errors() {
+    for status in [1, 2, 3] {
+        let mut fixture = Fixture::new();
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        let graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        fixture.metrics = Arc::new(
+            super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+                .with_speculation(&fixture.config, &graphs),
+        );
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, generation) = fixture.incoming(vec![0; 4], 16);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        let slot = step.lanes[0].request.slot as usize;
+        let mut frame = speculative_burst_frame(&worker, &step, 4, slot, 4, 1, &[1, 2], status == 2);
+        if status == 3 {
+            let record = &mut frame.records[slot];
+            record.status = 3;
+            record.error_code = 1;
+            record.consumed_tokens = 4;
+            record.generated_tokens = 1;
+            record.token_id = -1;
+            let vector = record.vector.as_mut().unwrap();
+            vector.emitted_count = 0;
+            vector.accepted_drafts = 0;
+            vector.tokens.fill(-1);
+        } else {
+            generation.cancel();
+            assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+            assert!(worker.scheduler.request(step.lanes[0].request).is_err());
+        }
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        let text = worker.metrics.render();
+        assert_draft_aliases(&text, &[0; 7], &[0; 7]);
+        assert!(text.contains("flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 1\n"));
+    }
+}
+
+#[test]
+fn speculative_aliases_exclude_trailing_frame_after_latched_device_error() {
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    let graphs = crate::model::testing::manifest(&fixture.config).graphs;
+    fixture.metrics = Arc::new(
+        super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+            .with_speculation(&fixture.config, &graphs),
+    );
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _generation) = fixture.incoming(vec![0; 4], 16);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    // Pipeline two speculative frames so frame 1 latches live.error_code while
+    // frame 2 is already in flight and completes with status 1 and non-zero drafts.
+    let step1 = planned(&mut worker, GraphKind::Speculative, 4);
+    let step2 = planned(&mut worker, GraphKind::Speculative, 5);
+    let slot = step1.lanes[0].request.slot as usize;
+    let mut frame1 = speculative_burst_frame(&worker, &step1, 4, slot, 4, 1, &[1, 2], false);
+    {
+        let record = &mut frame1.records[slot];
+        record.status = 3;
+        record.error_code = 1;
+        record.consumed_tokens = 4;
+        record.generated_tokens = 1;
+        record.token_id = -1;
+        let vector = record.vector.as_mut().unwrap();
+        vector.emitted_count = 0;
+        vector.accepted_drafts = 0;
+        vector.tokens.fill(-1);
+    }
+    let frame2 = speculative_burst_frame(&worker, &step2, 5, slot, 6, 3, &[3, 4], false);
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+    assert!(
+        worker
+            .scheduler
+            .request(step1.lanes[0].request)
+            .unwrap()
+            .error_code
+            .is_some()
+    );
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    let text = worker.metrics.render();
+    assert_draft_aliases(&text, &[0; 7], &[0; 7]);
+}
+
+#[test]
+fn mixed_speculative_aliases_clip_partial_lanes_and_skip_terminal_noops() {
+    for (limit, emitted) in [(16, 3), (4, 3), (16, 0)] {
+        let mut fixture = Fixture::new();
+        fixture.config.prepared_sequence_tokens = 256;
+        fixture.config.limits.max_sequence_tokens = 256;
+        fixture.config.limits.prefill_chunk_size = 256;
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        let manifest = crate::model::testing::mixed_manifest(&mut fixture.config, 8);
+        fixture.metrics = Arc::new(
+            super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+                .with_speculation(&fixture.config, &manifest.graphs),
+        );
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 4], limit);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker_with_manifest(receiver, &manifest);
+        worker.scheduler.enable_speculation(&[1, 8]).unwrap();
+        worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+        worker.scheduler.mixed_graphs(&[(2, 8, 64)]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        let prefill = worker.scheduler.phase_plan(GraphKind::Prefill, None);
+        worker.reserve_and_pack(&prefill, Fence(2)).unwrap();
+        let frame = completion(&worker, &prefill, 2, Some(0));
+        worker.complete(GraphKind::Prefill, frame).unwrap();
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let step = planned(&mut worker, GraphKind::Mixed, 4);
+        assert_eq!(step.lane_kind(0), GraphKind::Speculative);
+        assert_eq!(step.lanes[0].tokens, if limit == 4 { 3 } else { 8 });
+        let mut frame = completion(&worker, &step, 4, None);
+        let record = &mut frame.records[step.lanes[0].request.slot as usize];
+        record.consumed_tokens = 4 + emitted;
+        record.generated_tokens = 1 + emitted;
+        record.status = if emitted == 0 || limit == 4 { 2 } else { 1 };
+        record.token_id = if emitted == 0 { -1 } else { 1 };
+        let mut tokens = vec![-1; fixture.config.completion_token_capacity];
+        tokens[..emitted as usize].fill(1);
+        record.vector = Some(crate::execution::TokenVector {
+            verification_width: 8,
+            offered_drafts: 7,
+            accepted_drafts: emitted,
+            emitted_count: emitted,
+            draft_cache_consumed: -1,
+            tokens,
+            ..Default::default()
+        });
+        worker.complete(GraphKind::Mixed, frame).unwrap();
+        let text = worker.metrics.render();
+        if emitted == 0 {
+            assert_draft_aliases(&text, &[0; 7], &[0; 7]);
+        } else if limit == 4 {
+            assert_draft_aliases(&text, &[1, 1, 0, 0, 0, 0, 0], &[1, 1, 0, 0, 0, 0, 0]);
+        } else {
+            assert_draft_aliases(&text, &[1; 7], &[1, 1, 1, 0, 0, 0, 0]);
+        }
+    }
 }
 
 #[test]
@@ -2319,6 +2603,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     );
     assert_eq!((metrics.accepted_drafts, metrics.draft_rounds), (0, 2));
     assert_eq!((metrics.draft_steps, metrics.verify_steps), (7, 1));
+    assert_draft_aliases(&fixture.metrics.render(), &[2, 1, 1, 1, 1], &[0; 5]);
     let start = std::time::Instant::now();
     let mut history = super::super::dashboard::History::new(start, Default::default());
     history.sample(start + std::time::Duration::from_secs(1), metrics);
@@ -3058,6 +3343,9 @@ fn a_gpu_hit_refreshes_the_host_record_at_admission() {
     let _ = worker.admit().unwrap();
     assert!(worker.active[0].is_some());
     assert_eq!(fake_store(&mut worker).reused, [key]);
+    let stats = worker.scheduler.stats();
+    assert_eq!(stats.host_lookups, 1);
+    assert_eq!(stats.host_lookup_tokens, 70 - 64);
 }
 
 fn two_prompt_store(identity: [u8; 32]) -> flare_selene::memory::MemoryStore {
@@ -3296,6 +3584,7 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.pending.len(), 2);
         assert_eq!(worker.scheduler.stats().host_lookups, 0);
+        assert_eq!(worker.scheduler.stats().host_lookup_tokens, 0);
         assert!(fake_store(&mut worker).fetched.is_empty());
         for incoming in &worker.pending {
             assert!(incoming.restore_wait.started.is_some());
@@ -3321,6 +3610,7 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
             assert!(active.incoming.restore_wait.started.is_none());
         }
         assert_eq!(worker.scheduler.stats().host_lookups, 2);
+        assert_eq!(worker.scheduler.stats().host_lookup_tokens, 2 * 70);
         assert_eq!(worker.scheduler.stats().inbound_waiting, 2);
         let store = fake_store(&mut worker);
         assert_eq!(store.fetched.len(), 1);
@@ -3361,6 +3651,7 @@ fn host_restore_wait_expires_without_a_resource_change() {
         active.incoming.host_lookup_outcome,
         Some(crate::offload::LookupOutcome::CapacityRejected)
     ));
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 70);
     assert!(fake_store(&mut worker).fetched.is_empty());
 }
 
@@ -3393,6 +3684,7 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
     assert!(worker.pending[0].restore_wait.retry_at.is_some());
     // Lookup count reflects `first` (Admitted) + `unrelated` (NoMatch), not the deferred `second`.
     assert_eq!(worker.scheduler.stats().host_lookups, 2);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 2 * 70);
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     assert!(worker.active.iter().flatten().any(|a| a.incoming.prompt.tokens == vec![2; 70]));
 
@@ -3412,6 +3704,7 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
     assert_eq!(fake_store(&mut worker).fetched.len(), 2);
     assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
     assert_eq!(worker.scheduler.stats().host_lookups, 3);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 3 * 70);
     let restored = worker
         .active
         .iter()
@@ -3443,6 +3736,7 @@ fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert_eq!(worker.scheduler.stats().host_lookups, 0);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 0);
 
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
     worker.pending[0].restore_wait.started = Some(expired);
@@ -3459,6 +3753,7 @@ fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
         Some(crate::offload::LookupOutcome::EnqueueRejected)
     ));
     assert_eq!(worker.scheduler.stats().host_lookups, 1);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 70);
     assert!(fake_store(&mut worker).fetched.is_empty());
 }
 
@@ -3493,7 +3788,10 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-    let (first, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    unpinned_checkpoint(&mut worker, 0, 8);
+    let (first, _g0, mut hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    hit.resident_tokens = 8;
+    hit.chain.resident_tokens = 8;
     let (second, _g1) = fixture.incoming(vec![0; 70], 4);
     let mut store = FakeStore::new(Some(hit));
     store.max_inbound = Some(1);
@@ -3518,6 +3816,10 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
         waiter.incoming.host_lookup_outcome,
         Some(crate::offload::LookupOutcome::Admitted)
     ));
+    let report = worker.metrics.render();
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 16\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"1\"} 0\n"));
 }
 
 #[test]
@@ -3802,6 +4104,9 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
             (RequestPhase::Initialize, 0, 0)
         );
         assert_eq!(fixture.metrics.admitted.load(Ordering::Relaxed), 1);
+        let report = fixture.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 0\n"));
         assert_eq!(worker.scheduler.stats().inbound_waiting, 0);
         advance(&mut worker, GraphKind::Init, 1, None);
         advance(&mut worker, GraphKind::Prefill, 2, None);
@@ -6967,7 +7272,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     use std::io::{Read, Write};
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, Some("serving-key".into()));
-    state.runtime.metrics().progress(10, 3, 0, 0, 0, 0);
+    state.runtime.metrics().progress(10, 3, 0, &[]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = super::super::router(state.clone(), &[], 65536);
@@ -10171,6 +10476,11 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
 
         // Frame 2 completes cleanly: no extra events, no snapshot, pages reclaimed.
         worker.complete(GraphKind::Speculative, frame2).unwrap();
+        let text = worker.metrics.render();
+        assert_draft_aliases(&text, &[1; 7], &[1, 1, 1, 0, 0, 0, 0]);
+        assert!(text.contains("flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 2\n"));
+        assert!(text.contains("\nflare_generated_tokens_total 5\n"));
+        assert!(text.contains("\nflare_emitted_tokens_total 3\n"));
         assert!(generation.events.try_recv().is_err());
         assert!(worker.plan().unwrap().0.is_none());
         assert!(worker.scheduler.free_page_count() > free_while_active);
@@ -10211,6 +10521,7 @@ fn reasoning_output_config(
             start,
             tools: vec![],
         },
+        structured_allows_tools: false,
     }
 }
 

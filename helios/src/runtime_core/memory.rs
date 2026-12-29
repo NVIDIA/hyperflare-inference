@@ -82,6 +82,7 @@ pub(super) struct PendingCapacityPublication {
 /// never exceed the device page-table headroom reserved for them.
 pub(super) struct PlannedHostBudgets {
     pub offload_host: Option<u64>,
+    pub integrated_memory: Option<u64>,
     pub max_sequence_pages: Option<NonZeroU64>,
     pub async_transfer_host_caps: Vec<u64>,
     pub capacity_publication: PendingCapacityPublication,
@@ -432,10 +433,15 @@ pub(super) fn append_integrated_meminfo(
     }
 }
 
-/// Minimum swapped process memory (`VmSwap`) that triggers a startup warning when
-/// the process holds a nonzero Engram row cache.
+/// Minimum swapped process memory (`VmSwap`) or swapped resident-table bytes
+/// that triggers a startup warning.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const ENGRAM_SWAP_WARN_THRESHOLD: u64 = 1 << 20;
+
+/// Minimum cgroup-clamped host RAM headroom kept beyond swapped resident-table
+/// bytes before issuing a post-startup `MADV_POPULATE_READ` re-fault.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const RESIDENT_REFAULT_HEADROOM: u64 = 512 << 20;
 
 /// Parse `VmSwap:` from Linux `/proc/<pid>/status` into bytes.
 #[cfg(any(target_os = "linux", test))]
@@ -460,12 +466,218 @@ pub(super) fn read_process_vm_swap() -> Option<u64> {
     parse_proc_status_vm_swap(&status)
 }
 
+/// Parse system-wide used swap (`SwapTotal - SwapFree`) from Linux `/proc/meminfo`.
+/// Used alongside `VmSwap` because `/proc/self/status` `VmSwap:` excludes
+/// `MAP_SHARED` `memfd` (`shmem`) swap entries, whereas `/proc/meminfo` includes them.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn engram_swap_warning(
+pub(super) fn parse_proc_meminfo_swap_used(meminfo: &str) -> Option<u64> {
+    let mut total = None;
+    let mut free = None;
+    for line in meminfo.lines() {
+        let mut fields = line.split_whitespace();
+        let target = match fields.next() {
+            Some("SwapTotal:") => &mut total,
+            Some("SwapFree:") => &mut free,
+            _ => continue,
+        };
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" || fields.next().is_some() {
+            return None;
+        }
+        *target = Some(kib.checked_mul(1024)?);
+    }
+    Some(total?.saturating_sub(free?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_system_swap_used() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo_swap_used(&text)
+}
+
+/// Deduplicated swap scan across Linux `/proc/<pid>/smaps` for resident Engram ranges.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResidentSwapScan {
+    /// Total `Swap:` bytes across all VMAs overlapping at least one target range,
+    /// counting each VMA once even when the kernel merges adjacent mappings.
+    pub(super) total_swapped_bytes: u64,
+    /// Per-range mask indicating which target ranges overlap a VMA with `Swap > 0`.
+    pub(super) needs_refault: Vec<bool>,
+}
+
+/// Parse Linux `/proc/<pid>/smaps` for swapped bytes overlapping `ranges`.
+/// Handles both kernel-split VMAs inside one mapping and kernel-merged adjacent
+/// VMAs spanning multiple mappings without double-counting swapped bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_smaps_swapped_bytes(
+    smaps: &str,
+    ranges: &[(usize, usize)],
+) -> ResidentSwapScan {
+    let mut total_swapped_bytes = 0u64;
+    let mut needs_refault = vec![false; ranges.len()];
+    if ranges.is_empty() {
+        return ResidentSwapScan {
+            total_swapped_bytes,
+            needs_refault,
+        };
+    }
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for line in smaps.lines() {
+        if let Some(first) = line.split_whitespace().next()
+            && let Some((start_hex, end_hex)) = first.split_once('-')
+            && !start_hex.is_empty()
+            && !end_hex.is_empty()
+            && let (Ok(vma_start), Ok(vma_end)) = (
+                usize::from_str_radix(start_hex, 16),
+                usize::from_str_radix(end_hex, 16),
+            )
+        {
+            matched_indices.clear();
+            for (idx, &(start, nbytes)) in ranges.iter().enumerate() {
+                let end = start.saturating_add(nbytes);
+                if nbytes > 0 && vma_start < end && vma_end > start {
+                    matched_indices.push(idx);
+                }
+            }
+            continue;
+        }
+        if matched_indices.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("Swap:") {
+            continue;
+        }
+        if let Some(kib) = fields.next().and_then(|s| s.parse::<u64>().ok())
+            && fields.next() == Some("kB")
+            && fields.next().is_none()
+            && let Some(bytes) = kib.checked_mul(1024)
+            && bytes > 0
+        {
+            total_swapped_bytes = total_swapped_bytes.saturating_add(bytes);
+            for &idx in &matched_indices {
+                needs_refault[idx] = true;
+            }
+        }
+    }
+    ResidentSwapScan {
+        total_swapped_bytes,
+        needs_refault,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn should_refault_resident_swap(
+    swapped_bytes: u64,
+    cgroup_clamped_available: Option<u64>,
+) -> bool {
+    swapped_bytes > 0
+        && cgroup_clamped_available
+            .is_some_and(|avail| avail >= swapped_bytes.saturating_add(RESIDENT_REFAULT_HEADROOM))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResidentSwapMode {
+    /// All Engram tables are held in RAM (not running in `disk` mode).
+    FullRam,
+    /// `disk` storage is active with promoted tables and/or resident scale planes.
+    DiskPromotedOrScales,
+}
+
+/// Inspect resident Engram mappings for swapped pages after all large startup
+/// allocations finish, re-fault swapped mappings when cgroup-clamped host RAM
+/// retains safe headroom, and return the remaining swapped resident bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn recover_resident_engram_swap_with(
+    ranges: &[(usize, usize)],
+    mut read_smaps: impl FnMut() -> Option<String>,
+    read_available_ram: impl FnOnce() -> Option<u64>,
+    mut populate_index: impl FnMut(usize),
+) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let Some(initial_smaps) = read_smaps() else {
+        return 0;
+    };
+    let scan = parse_smaps_swapped_bytes(&initial_smaps, ranges);
+    if scan.total_swapped_bytes == 0 {
+        return 0;
+    }
+    if should_refault_resident_swap(scan.total_swapped_bytes, read_available_ram()) {
+        for (idx, &swapped) in scan.needs_refault.iter().enumerate() {
+            if swapped {
+                populate_index(idx);
+            }
+        }
+        match read_smaps() {
+            Some(after_smaps) => parse_smaps_swapped_bytes(&after_smaps, ranges).total_swapped_bytes,
+            None => scan.total_swapped_bytes,
+        }
+    } else {
+        scan.total_swapped_bytes
+    }
+}
+
+/// SAFETY: Every `(address, nbytes)` entry in `ranges` must identify a live,
+/// readable mapping owned by the caller for the duration of this call.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn recover_resident_engram_swap(ranges: &[(usize, usize)]) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    recover_resident_engram_swap_with(
+        ranges,
+        || std::fs::read_to_string("/proc/self/smaps").ok(),
+        // Use cgroup-clamped host RAM budget (`host_ram_bytes`) rather than raw
+        // `/proc/meminfo` `MemAvailable` so memory-limited containers never
+        // trigger a startup cgroup OOM kill when faulting pages back in.
+        || host_ram_bytes().map(|snapshot| snapshot.free),
+        |idx| {
+            let (address, nbytes) = ranges[idx];
+            let _ = unsafe { crate::engram::populate_resident_range(address, nbytes) };
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn engram_startup_swap_warning(
     vm_swap_bytes: u64,
+    resident_swapped_bytes: u64,
+    resident_total_bytes: u64,
     cache_bytes: u64,
+    resident_mode: ResidentSwapMode,
     integrated: bool,
 ) -> Option<String> {
+    if resident_total_bytes > 0 && resident_swapped_bytes >= ENGRAM_SWAP_WARN_THRESHOLD {
+        let swap_mib = resident_swapped_bytes as f64 / (1u64 << 20) as f64;
+        let resident_gib = resident_total_bytes as f64 / (1u64 << 30) as f64;
+        let cache_note = if cache_bytes > 0 {
+            let cache_mib = cache_bytes as f64 / (1u64 << 20) as f64;
+            format!(" and a {cache_mib:.0} MiB embedding row cache")
+        } else {
+            String::new()
+        };
+        let hint = match (resident_mode, integrated) {
+            (ResidentSwapMode::FullRam, true) => {
+                "lower --prefix-cache-memory, use --embedding-table-storage disk, or raise --memory-limit reserve"
+            }
+            (ResidentSwapMode::FullRam, false) => {
+                "lower --prefix-cache-memory or use --embedding-table-storage disk"
+            }
+            (ResidentSwapMode::DiskPromotedOrScales, true) => {
+                "lower --prefix-cache-memory, lower --embedding-table-cache-size, pass --no-embedding-table-resident-scales, or raise --memory-limit reserve"
+            }
+            (ResidentSwapMode::DiskPromotedOrScales, false) => {
+                "lower --prefix-cache-memory, lower --embedding-table-cache-size, or pass --no-embedding-table-resident-scales"
+            }
+        };
+        return Some(format!(
+            "warning: {swap_mib:.0} MiB of {resident_gib:.1} GiB RAM-resident embedding tables remained swapped to disk after startup allocations{cache_note}; initial lookups may stall on swap-in ({hint})",
+        ));
+    }
     if cache_bytes == 0 || vm_swap_bytes < ENGRAM_SWAP_WARN_THRESHOLD {
         return None;
     }
@@ -2973,7 +3185,7 @@ pub(super) fn plan_prefix_cache_overhead(
     input_window: u64,
     source_window: u64,
     shard: Option<(usize, usize)>,
-    integrated: bool,
+    integrated: Option<u64>,
     max_sequence_pages: Option<NonZeroU64>,
     minimum_pages: u64,
     initial_host_budget: impl FnOnce(u64) -> Result<u64>,
@@ -3809,6 +4021,7 @@ impl NativeModel {
                 Ok((memory, loaded, deferred))
             })
             .transpose()?;
+        let integrated_memory = integrated_state.map(|(memory, _, _)| memory.total);
         let host_class = self.host_memory_class();
         let policy = unified_host.map_or_else(
             || {
@@ -3980,7 +4193,7 @@ impl NativeModel {
             input_window,
             source_window,
             self.cluster().map(|cluster| (cluster.rank, cluster.world)),
-            integrated > 0,
+            integrated_memory,
             max_sequence_pages,
             minimum_pages,
             &host_budget_for,
@@ -4848,6 +5061,7 @@ impl NativeModel {
         };
         Ok(CacheSizing::Allocated(PlannedHostBudgets {
             offload_host: planned_offload_host,
+            integrated_memory,
             max_sequence_pages,
             async_transfer_host_caps,
             capacity_publication,
@@ -5547,7 +5761,7 @@ pub(super) mod tests {
             max_active: active,
             input_staging: 0,
             shard: None,
-            integrated: true,
+            integrated: Some(128 * gib),
             max_sequence_pages: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
@@ -5579,20 +5793,131 @@ pub(super) mod tests {
             memory_bytes: Some(warm_bytes),
             ..disk_only
         };
+        let orin_inputs = crate::offload::PrepareInputs {
+            integrated: Some(orin8.total),
+            ..inputs
+        };
         let orin_warm_budget =
             integrated_offload_host_budget(orin8, 4 * gib, orin(None), warm_bytes);
         let (_, warm_host) = warm_and_disk
-            .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
+            .headroom_with_inputs_for_budget(1, &layout, orin_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(warm_host, warm_bytes + bounded);
         let discrete_inputs = crate::offload::PrepareInputs {
-            integrated: false,
+            integrated: None,
             ..inputs
         };
         let (_, discrete_warm_host) = warm_and_disk
             .headroom_with_inputs_for_budget(1, &layout, discrete_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(discrete_warm_host, warm_bytes + full);
+
+        // Large-row (`row_slots >= 32`) private single-rank disk offload selects compact
+        // pageable intake (`max(64, row_slots)` slots, 0 GPU page-table charge) on `<= 16 GiB`
+        // integrated hosts while keeping 2-window registered pinned intake on `32 GiB` / `128 GiB`
+        // SM121 integrated hosts, and `plan_prefix_cache_overhead` agrees 100% with preparation.
+        let mut large_row = flare_selene::testing::geometry(128, &[("kv", 4096)], 57 * 4096);
+        for name in ["kv", "state"] {
+            large_row
+                .codec_fields
+                .push(flare_selene::geometry::CodecField {
+                    buffer: name.into(),
+                    offset: 0,
+                    length: if name == "kv" { 4096 } else { 57 * 4096 },
+                    encoding: 0,
+                });
+        }
+        let large_geom = [large_row];
+        let large_layout = flare_selene::Layout::new(&large_geom).unwrap();
+        assert_eq!(large_layout.row_slots(), 57);
+        let compact_bytes = 64 * large_layout.page_record_bytes;
+        let two_window_bytes = flare_selene::offload::intake_slots(&large_layout, 1) as u64
+            * large_layout.page_record_bytes;
+        assert_eq!(two_window_bytes, 242 * 4096);
+        let temp_dir =
+            std::env::temp_dir().join(format!("flare-memory-compact-agree-{}", std::process::id()));
+        for compression in [
+            crate::offload::KvCompression::Off,
+            crate::offload::KvCompression::Cpu,
+        ] {
+            let mut ranked = large_geom.clone();
+            ranked[0].placement = compression;
+            for (total_ram, budget, expect_compact) in [
+                (6_700_400_640, 2 * gib, true),
+                (8 * gib, 3 * gib, true),
+                (16 * gib, 6 * gib, true),
+                ((16 * gib) + 1, 6 * gib, false),
+                (32 * gib, 12 * gib, false),
+                (128 * gib, 8 * gib, false),
+                (128 * gib, 80 * gib, false),
+            ] {
+                let case_dir = temp_dir.join(format!("{compression}-{total_ram}-{budget}"));
+                let cfg = crate::offload::PrefixCacheOffload {
+                    compression,
+                    memory_bytes: Some(0),
+                    disk: Some(case_dir),
+                    disk_limit: Some(gib),
+                    ..Default::default()
+                };
+                let plan = plan_prefix_cache_overhead(
+                    &cfg,
+                    &ranked,
+                    1,
+                    8,
+                    0,
+                    0,
+                    None,
+                    Some(total_ram),
+                    NonZeroU64::new(256),
+                    64,
+                    |_| Ok(budget),
+                )
+                .unwrap();
+                let expected_tier = if expect_compact {
+                    compact_bytes
+                } else {
+                    two_window_bytes
+                };
+                let expected_dev = if expect_compact {
+                    6 << 20
+                } else {
+                    two_window_bytes.div_ceil(512) + (6 << 20)
+                };
+                assert_eq!(plan.tier_host, expected_tier);
+                assert_eq!(plan.device_bytes, expected_dev);
+
+                let registrar = flare_selene::testing::TrackingRegistrar::default();
+                let flare_selene::offload::Preparation::Store(prepared) =
+                    flare_selene::offload::prepare_with_inputs_budget(
+                        &cfg,
+                        [9; 32],
+                        ranked.to_vec(),
+                        vec![(0, 0)],
+                        crate::offload::PrepareInputs {
+                            max_active: 8,
+                            input_staging: 0,
+                            shard: None,
+                            integrated: Some(total_ram),
+                            max_sequence_pages: NonZeroU64::new(256),
+                        },
+                        Some(plan.tier_host),
+                        &registrar,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected prepared disk store");
+                };
+                let pool = prepared.memory_pool.as_ref().unwrap();
+                assert_eq!(pool.bytes(), plan.tier_host);
+                assert_eq!(pool.pageable(), expect_compact);
+                assert_eq!(pool.registered(), !expect_compact);
+                assert_eq!(
+                    registrar.calls.lock().unwrap().len(),
+                    usize::from(!expect_compact)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
@@ -5936,9 +6261,22 @@ pub(super) mod tests {
             pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
             ..Default::default()
         };
-        assert!(plan_prefix_cache_overhead(
-            &direct_cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(0),
-        ).is_ok());
+        assert!(
+            plan_prefix_cache_overhead(
+                &direct_cfg,
+                &geometry,
+                1,
+                2,
+                0,
+                0,
+                None,
+                Some(128 << 30),
+                NonZeroU64::new(pages),
+                pages,
+                |_| Ok(0),
+            )
+            .is_ok()
+        );
 
         // Compressed pool-only requires a private capture buffer and fails with
         // Capacity before registration when the host budget is short.
@@ -5948,9 +6286,21 @@ pub(super) mod tests {
             ..Default::default()
         };
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
-        let plan = |budget| plan_prefix_cache_overhead(
-            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
-        );
+        let plan = |budget| {
+            plan_prefix_cache_overhead(
+                &cfg,
+                &geometry,
+                1,
+                2,
+                0,
+                0,
+                None,
+                Some(128 << 30),
+                NonZeroU64::new(pages),
+                pages,
+                |_| Ok(budget),
+            )
+        };
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());
     }
@@ -7836,16 +8186,36 @@ Threads:\t48
             );
         }
 
-        // No warning when row cache is disabled or swap is below threshold.
-        assert_eq!(engram_swap_warning(1 << 30, 0, true), None);
-        assert_eq!(engram_swap_warning(0, 22 << 30, true), None);
+        // No warning when row cache and resident tables are absent or swap is below threshold.
         assert_eq!(
-            engram_swap_warning(ENGRAM_SWAP_WARN_THRESHOLD - 1, 22 << 30, true),
+            engram_startup_swap_warning(1 << 30, 0, 0, 0, ResidentSwapMode::FullRam, true),
+            None
+        );
+        assert_eq!(
+            engram_startup_swap_warning(0, 0, 0, 22 << 30, ResidentSwapMode::FullRam, true),
+            None
+        );
+        assert_eq!(
+            engram_startup_swap_warning(
+                ENGRAM_SWAP_WARN_THRESHOLD - 1,
+                0,
+                0,
+                22 << 30,
+                ResidentSwapMode::FullRam,
+                true,
+            ),
             None
         );
 
-        let integrated_warning = engram_swap_warning(1536 << 20, 22 << 30, true)
-            .expect("expected warning when VmSwap meets threshold with active row cache");
+        let integrated_warning = engram_startup_swap_warning(
+            1536 << 20,
+            0,
+            0,
+            22 << 30,
+            ResidentSwapMode::FullRam,
+            true,
+        )
+        .expect("expected warning when VmSwap meets threshold with active row cache");
         assert!(integrated_warning.contains("1536 MiB"), "{integrated_warning}");
         assert!(integrated_warning.contains("22528 MiB"), "{integrated_warning}");
         assert!(
@@ -7857,8 +8227,15 @@ Threads:\t48
             "{integrated_warning}"
         );
 
-        let discrete_warning = engram_swap_warning(1536 << 20, 22 << 30, false)
-            .expect("expected discrete warning when VmSwap meets threshold");
+        let discrete_warning = engram_startup_swap_warning(
+            1536 << 20,
+            0,
+            0,
+            22 << 30,
+            ResidentSwapMode::FullRam,
+            false,
+        )
+        .expect("expected discrete warning when VmSwap meets threshold");
         assert!(
             discrete_warning.contains("--embedding-table-cache-size"),
             "{discrete_warning}"
@@ -7867,6 +8244,211 @@ Threads:\t48
             !discrete_warning.contains("--memory-limit"),
             "{discrete_warning}"
         );
+
+        // /proc/meminfo system swap parsing for memfd shared-resident fast-path check.
+        assert_eq!(
+            parse_proc_meminfo_swap_used("SwapTotal:       8388608 kB\nSwapFree:        8388608 kB\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_proc_meminfo_swap_used("SwapTotal:       8388608 kB\nSwapFree:        7340032 kB\n"),
+            Some(1_048_576 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo_swap_used("SwapTotal: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn smaps_swapped_bytes_and_resident_engram_recovery_flow() {
+        let smaps_split = "\
+7f0000000000-7f0010000000 r--p 00000000 00:00 0
+Size:             262144 kB
+Swap:             512000 kB
+7f0010000000-7f0020000000 r--p 00000000 00:00 0
+Size:             262144 kB
+Swap:             256000 kB
+7f0030000000-7f0040000000 r--p 00000000 00:00 0
+Size:             262144 kB
+Swap:                  0 kB
+7f0050000000-7f0060000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+Swap:             100000 kB
+";
+        let ranges = [
+            // Spans two split VMAs (512000 + 256000 = 768000 KiB swapped).
+            (0x7f00_0000_0000usize, 0x2000_0000usize),
+            // Clean resident mapping (0 KiB swapped).
+            (0x7f00_3000_0000usize, 0x1000_0000usize),
+        ];
+        assert_eq!(
+            parse_smaps_swapped_bytes(smaps_split, &ranges),
+            ResidentSwapScan {
+                total_swapped_bytes: 768_000 * 1024,
+                needs_refault: vec![true, false],
+            }
+        );
+
+        // Two adjacent mappings merged into one VMA by the kernel must count
+        // the VMA's Swap bytes once, never 2x, while marking both ranges for re-fault.
+        let smaps_merged = "\
+7f0000000000-7f0020000000 r--p 00000000 00:00 0
+Size:             524288 kB
+Swap:             512000 kB
+";
+        let adjacent = [
+            (0x7f00_0000_0000usize, 0x1000_0000usize),
+            (0x7f00_1000_0000usize, 0x1000_0000usize),
+        ];
+        assert_eq!(
+            parse_smaps_swapped_bytes(smaps_merged, &adjacent),
+            ResidentSwapScan {
+                total_swapped_bytes: 512_000 * 1024,
+                needs_refault: vec![true, true],
+            }
+        );
+
+        // When cgroup-clamped host RAM has headroom, only swapped mappings are
+        // re-faulted and clearing swap yields 0 remaining swapped bytes.
+        let mut smaps_calls = 0usize;
+        let mut populated = Vec::new();
+        let remaining = recover_resident_engram_swap_with(
+            &ranges,
+            || {
+                smaps_calls += 1;
+                if smaps_calls == 1 {
+                    Some(smaps_split.to_string())
+                } else {
+                    Some(
+                        "\
+7f0000000000-7f0020000000 r--p 00000000 00:00 0
+Swap:                  0 kB
+7f0030000000-7f0040000000 r--p 00000000 00:00 0
+Swap:                  0 kB
+"
+                        .to_string(),
+                    )
+                }
+            },
+            || Some(4 << 30),
+            |idx| populated.push(idx),
+        );
+        assert_eq!(populated, vec![0]);
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            engram_startup_swap_warning(0, remaining, 188 << 30, 0, ResidentSwapMode::FullRam, false),
+            None
+        );
+
+        // When cgroup-clamped host RAM lacks headroom, skip re-fault and emit
+        // one consolidated resident warning even with row cache disabled.
+        let mut skipped_populate = Vec::new();
+        let remaining = recover_resident_engram_swap_with(
+            &ranges,
+            || Some(smaps_split.to_string()),
+            || Some(256 << 20),
+            |idx| skipped_populate.push(idx),
+        );
+        assert!(skipped_populate.is_empty());
+        assert_eq!(remaining, 768_000 * 1024);
+        let full_ram_warning = engram_startup_swap_warning(
+            remaining,
+            remaining,
+            188 << 30,
+            0,
+            ResidentSwapMode::FullRam,
+            false,
+        )
+        .expect("expected resident Engram swap warning when headroom is insufficient");
+        assert!(full_ram_warning.contains("750 MiB"), "{full_ram_warning}");
+        assert!(
+            full_ram_warning.contains("--embedding-table-storage disk"),
+            "{full_ram_warning}"
+        );
+        assert!(!full_ram_warning.contains("--memory-limit"), "{full_ram_warning}");
+
+        // Promoted disk / resident-scales mode must not tell an operator already in
+        // disk mode to pass `--embedding-table-storage disk`, and consolidates any
+        // active row cache into the same single warning.
+        let disk_promoted_warning = engram_startup_swap_warning(
+            1536 << 20,
+            1536 << 20,
+            40 << 30,
+            8 << 30,
+            ResidentSwapMode::DiskPromotedOrScales,
+            false,
+        )
+        .expect("expected consolidated warning in promoted disk mode");
+        assert!(
+            !disk_promoted_warning.contains("--embedding-table-storage disk"),
+            "{disk_promoted_warning}"
+        );
+        assert!(
+            disk_promoted_warning.contains("--embedding-table-cache-size"),
+            "{disk_promoted_warning}"
+        );
+        assert!(
+            disk_promoted_warning.contains("--no-embedding-table-resident-scales"),
+            "{disk_promoted_warning}"
+        );
+        assert!(
+            disk_promoted_warning.contains("8192 MiB embedding row cache"),
+            "{disk_promoted_warning}"
+        );
+
+        // Integrated GPU warning includes --memory-limit reserve guidance.
+        let integrated_warning = engram_startup_swap_warning(
+            1536 << 20,
+            1536 << 20,
+            188 << 30,
+            0,
+            ResidentSwapMode::FullRam,
+            true,
+        )
+        .expect("expected integrated resident swap warning");
+        assert!(integrated_warning.contains("--memory-limit"), "{integrated_warning}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_proc_self_smaps_matches_anonymous_mapping_and_recovers_cleanly() {
+        let page = crate::os::page_size();
+        let len = page * 4;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        unsafe {
+            std::ptr::write_volatile(ptr as *mut u8, 0x5A);
+        }
+        let range = (ptr as usize, len);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let addr_prefix = format!("{:x}-", range.0);
+        assert!(
+            smaps.lines().any(|line| {
+                line.split_whitespace()
+                    .next()
+                    .and_then(|span| span.split_once('-'))
+                    .and_then(|(s, e)| {
+                        Some((
+                            usize::from_str_radix(s, 16).ok()?,
+                            usize::from_str_radix(e, 16).ok()?,
+                        ))
+                    })
+                    .is_some_and(|(s, e)| s <= range.0 && e >= range.0 + len)
+            }),
+            "live mapping {addr_prefix} should appear in /proc/self/smaps"
+        );
+        let remaining = unsafe { recover_resident_engram_swap(&[range]) };
+        assert_eq!(remaining, 0);
+        unsafe {
+            libc::munmap(ptr, len);
+        }
     }
 
     #[test]

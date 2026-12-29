@@ -43,9 +43,9 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
-    /// Preview single-host placement and memory for a local or cached core without serving.
+    /// Preview single-host placement and memory for a local, cached, or remote core without serving.
     #[command(
-        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan MODEL --memory-limit 30G --json\n\nUses local and cached cores only. Publisher checks may contact the Hub unless --offline is set.\nGraph upload and host memory limits can change the final concurrency and cache sizes.\nFor multi-host placement use flare orbit run CORE --dry-run.",
+        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan ORG/REPO --memory-limit 30G --json\n\nUses local and cached cores first, and reads signed metadata over HTTP Range for uncached Hugging Face repositories without downloading weights. Pass --offline to disable network access.\nGraph upload and host memory limits can change the final concurrency and cache sizes.\nFor multi-host placement use flare orbit run CORE --dry-run.",
         mut_arg("tensor_parallel", |a| a.value_name("N").help("Select a prepared tensor-parallel size.")),
         mut_arg("publisher_keys", |a| a.help("Additional publisher verification profiles (JSON). Planning never grants execution trust.")),
     )]
@@ -261,10 +261,11 @@ pub struct CacheArgs {
 pub enum CacheCommand {
     /// Search Hugging Face for published Flare cores.
     ///
-    /// Search up to 50 matching repositories ranked by downloads. With no
-    /// options, show single-GPU builds for the detected platform or all
-    /// matches if detection is ambiguous. Hub metadata cannot establish
-    /// publisher trust or memory fit.
+    /// Select up to 50 matches, balancing cores with positive download counts
+    /// against recently updated cores without tracking. Measured zeros fill
+    /// remaining places. With no options, show single-GPU builds for the detected
+    /// platform or all matches if detection is ambiguous. Hub metadata cannot
+    /// establish publisher trust or memory fit.
     #[command(visible_alias = "discover")]
     Search(ModelSearch),
     /// List local models, versions, and storage usage.
@@ -285,7 +286,7 @@ pub enum CacheCommand {
 
 #[derive(Debug, Args)]
 pub struct ModelSearch {
-    /// Match part of the repository ID, ignoring case. Omit to browse popular cores.
+    /// Match part of the repository ID, ignoring case. Omit to browse the catalog.
     pub query: Option<String>,
 
     /// Check builds for this GPU platform without probing local GPUs.
@@ -1218,7 +1219,7 @@ pub enum TrustCommand {
 #[derive(Debug, Args)]
 #[command(args_override_self = true)]
 pub struct PlanArgs {
-    /// Local core, MODEL[@VERSION], or cached Hugging Face repository.
+    /// Local core, MODEL[@VERSION], or Hugging Face repository.
     #[arg(value_name = "CORE")]
     core: PathBuf,
 
