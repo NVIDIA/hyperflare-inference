@@ -299,6 +299,15 @@ impl PreparedPool {
         }
         Ok(())
     }
+    pub(crate) fn wait_close(&mut self, timeout: std::time::Duration) -> Result<()> {
+        if let Some(client) = &mut self.client {
+            client.close()?;
+        }
+        if let Some(agent) = &mut self.agent {
+            agent.wait_close(timeout)?;
+        }
+        Ok(())
+    }
     pub fn attach(
         self,
         local: Option<Box<dyn crate::store::TierStore>>,

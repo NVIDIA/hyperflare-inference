@@ -309,11 +309,15 @@ impl Engine {
             .and_then(|m| m.region(spec.region()))
             .and_then(|r| r.bytes(spec.offset, spec.length))
             .ok_or_else(|| Error::new("window outside its region"))?;
-        let layout = super::super::slice::SliceLayout::new(&self.st.scope.geometry)?;
         let sums = match (&self.ranks, channel) {
-            (Some(_), true) => layout.packed_sums(0, bytes, spec.page_count, spec.row)?,
-            (Some(_), false) => layout.slice_sums(0, bytes, spec.page_count, spec.row)?,
-            (None, _) => layout.whole_sums(bytes, spec.page_count, spec.row)?,
+            (Some(ranks), true) => ranks
+                .layout
+                .packed_sums(0, bytes, spec.page_count, spec.row)?,
+            (Some(ranks), false) => ranks
+                .layout
+                .slice_sums(0, bytes, spec.page_count, spec.row)?,
+            (None, _) => super::super::slice::SliceLayout::new(&self.st.scope.geometry)?
+                .whole_sums(bytes, spec.page_count, spec.row)?,
         };
         Ok(sums)
     }

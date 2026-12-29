@@ -126,9 +126,10 @@ impl PrefixCacheOffload {
         self.pool.is_some() && self.memory_bytes.unwrap_or(0) == 0 && !self.disk_enabled()
     }
 
-    /// True when single-host pool-only mode needs a private registered capture slab
-    /// buffer (compressed records must be encoded before announcing `PackedOffer`
-    /// lengths; uncompressed single-host pool-only uses direct `PutSource::Gpu`).
+    /// True when pool-only mode requires a private registered capture slab buffer
+    /// (compressed single-process records must be encoded before announcing
+    /// `PackedOffer` lengths; uncompressed single-process and multi-host rank-0
+    /// pool-only sessions use direct `PutSource::Gpu` without a capture buffer).
     pub fn pool_only_uses_capture_buffer(&self) -> bool {
         self.pool_only() && self.compression != KvCompression::Off
     }
@@ -432,7 +433,7 @@ pub struct PrepareTimings {
     pub disk_scan: Option<Duration>,
 }
 
-/// Resolved single-process pool-only transport mode decided once during `prepare()`.
+/// Resolved pool-only transport mode decided once during `prepare()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolOnlyMode {
     None,
@@ -840,7 +841,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
             } else {
                 PoolOnlyMode::None
             }
-        } else if shard.is_none() || shard.is_some_and(|(rank, _)| rank == 0) {
+        } else if shard.is_none_or(|(rank, _)| rank == 0) {
             PoolOnlyMode::DirectGpu
         } else {
             PoolOnlyMode::None

@@ -443,10 +443,11 @@ impl Ranks {
     }
 
     /// Every open transfer, on any rank.
-    /// Tell every agent the pool is off for this instance.
+    /// Tell every agent the pool is off for this instance and flush the notice.
     pub(crate) fn close_all(&mut self) {
         for peer in &mut self.peers {
             let _ = peer.end.send_rank(Msg::Close);
+            let _ = peer.end.drain_outgoing(std::time::Duration::from_secs(2));
         }
     }
 

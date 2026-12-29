@@ -139,7 +139,7 @@ limit with no other tier reports `disabled` with the reason.
 | `> 0` | none | none | `MemoryStore`; retain checkpoints in host memory. |
 | `0` | enabled | none | `DiskStore`; stream through automatic intake. |
 | `> 0` | enabled | none | `CompositeStore`; retain warm records, spill under pressure. |
-| `0` | none | enabled | Single-process ranks capture via registered buffer; separate rank processes only restore. |
+| `0` | none | enabled | Uncompressed single-process and separate rank processes (`--rank`) publish directly from GPU VRAM (`PutSource::Gpu`); compressed single-process ranks capture via registered buffer, and compressed separate rank processes only restore. |
 | `> 0` | none | enabled | Warm memory, then pool on retirement. |
 | `0` | enabled | enabled | Local disk, then pool on retirement; automatic local intake. |
 | `> 0` | enabled | enabled | Warm memory, then local disk, then pool on retirement. |

@@ -1274,20 +1274,18 @@ impl Engine {
         if !self.put_window_still_running(id, window) {
             let ready = self.writer.puts.get_mut(&id).and_then(|put| {
                 let (spec, _) = put.windows.get(&window)?;
-                let host = matches!(put.source, Source::Host(_));
-                let host_sums = host.then(|| put.out.host_sums.remove(&window)).flatten();
-                Some((spec.clone(), put.via_channel, host, host_sums))
+                Some(match &put.source {
+                    Source::Host(_) => Ok(put.out.host_sums.remove(&window)),
+                    Source::Gpu { .. } => Err(spec.clone()),
+                })
             });
-            if let Some((spec, via_channel, host, host_sums)) = ready {
-                let sums = if host {
-                    Ok(host_sums)
-                } else {
-                    self.window_sums(spec, via_channel).map(Some)
-                };
-                match sums {
-                    Ok(sums) => self.window_filled(id, window, sums),
+            match ready {
+                Some(Ok(sums)) => self.window_filled(id, window, sums),
+                Some(Err(spec)) => match self.window_sums(spec, false) {
+                    Ok(sums) => self.window_filled(id, window, Some(sums)),
                     Err(error) => self.fail_put(id, error),
-                }
+                },
+                None => {}
             }
         }
         self.drive_put(id);

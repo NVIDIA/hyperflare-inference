@@ -168,6 +168,7 @@ pub struct RankAgent {
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     status: Arc<Mutex<PoolStatus>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
     thread: Option<JoinHandle<Result<()>>>,
     registered: Vec<RegisteredRegion>,
 }
@@ -247,14 +248,25 @@ impl RankAgent {
             worker: None,
             query_worker: None,
         };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("selene-rank-agent".into())
-            .spawn(move || run(agent))
+            .spawn(move || {
+                struct SignalOnDrop(std::sync::mpsc::Sender<()>);
+                impl Drop for SignalOnDrop {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(());
+                    }
+                }
+                let _signal = SignalOnDrop(done_tx);
+                run(agent)
+            })
             .map_err(|e| Error::caused_by("cannot start the rank agent thread", e))?;
         let mut agent = RankAgent {
             stop,
             wake,
             status,
+            done: Some(done_rx),
             thread: Some(thread),
             registered: Vec::new(),
         };
@@ -279,9 +291,19 @@ impl RankAgent {
         &self.registered
     }
 
+    /// Wait up to `timeout` for rank 0 to close the agent cleanly (via `Msg::Close`
+    /// or rank-link EOF) before falling back to forcing `close()`.
+    pub fn wait_close(&mut self, timeout: Duration) -> Result<()> {
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(timeout);
+        }
+        self.close()
+    }
+
     /// Stop, drain every transfer, attest it to the manager and end. `Err` means copies
     /// may still be running: the caller must keep the memory they touch.
     pub fn close(&mut self) -> Result<()> {
+        self.done = None;
         self.stop.store(true, Ordering::SeqCst);
         self.wake.notify_one();
         match self.thread.take() {
@@ -630,7 +652,7 @@ impl Agent {
         let mut backoff = FIRST_BACKOFF;
         let mut warned = false;
         loop {
-            if self.stopping() {
+            if self.stopping() || self.closing {
                 return Ok(());
             }
             if self.end.failed() {
@@ -669,12 +691,12 @@ impl Agent {
             if !self.drain().await {
                 return Err(Error::new("the rank agent could not drain its transfers"));
             }
-            if self.att.take().is_some() {
+            if self.att.take().is_some() && !self.closing {
                 self.send_rank_or_fail(Msg::Detached {
                     reason: "the manager attachment ended".into(),
                 });
             }
-            if self.stopping() {
+            if self.stopping() || self.closing {
                 return Ok(());
             }
             if self.end.failed() {
@@ -684,7 +706,8 @@ impl Agent {
             }
             self.set_status(PoolStatus::Local);
             let until = Instant::now() + backoff;
-            while Instant::now() < until && !self.stopping() && !self.end.failed() {
+            while Instant::now() < until && !self.stopping() && !self.closing && !self.end.failed()
+            {
                 self.events();
                 let _ = tokio::time::timeout(IDLE_TICK, self.wake.notified()).await;
             }
@@ -1050,7 +1073,7 @@ impl Agent {
     async fn attached_loop(&mut self, stream: &mut tonic::Streaming<wire::RankServerMessage>) {
         loop {
             self.events();
-            if self.stopping() || self.end.failed() {
+            if self.stopping() || self.closing || self.end.failed() {
                 self.wind_down(true).await;
                 return;
             }

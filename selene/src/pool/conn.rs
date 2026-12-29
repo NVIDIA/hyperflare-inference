@@ -337,6 +337,7 @@ async fn shutdown_with_timeout(engine: &mut Engine, link: &Link, timeout: Durati
         tokio::time::sleep(BUSY_TICK).await;
     }
     if engine.quiet() && !engine.quarantined() {
+        engine.close_ranks();
         Ok(())
     } else {
         engine.quarantine();
