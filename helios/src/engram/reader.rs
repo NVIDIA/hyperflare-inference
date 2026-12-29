@@ -384,17 +384,10 @@ impl ResidentMapping {
         mapping.apply_thp_advice(thp)?;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
-        if !writable
-            && unsafe {
-                libc::madvise(
-                    address as *mut libc::c_void,
-                    nbytes,
-                    libc::MADV_POPULATE_READ,
-                )
-            } != 0
-        {
-            let error = std::io::Error::last_os_error();
-            return Err(format!("populate resident embedding page tables: {error}").into());
+        if !writable {
+            unsafe { populate_resident_range(address, nbytes) }.map_err(|error| {
+                format!("populate resident embedding page tables: {error}")
+            })?;
         }
         Ok(mapping)
     }
@@ -575,22 +568,131 @@ pub(super) enum SealPolicy {
     ResidentSealed,
 }
 
+/// Maximum bytes populated per `MADV_POPULATE_READ` call to bound Linux `mmap_lock` hold time.
 #[cfg(target_os = "linux")]
+const POPULATE_READ_CHUNK_BYTES: usize = 64 << 20;
+
+#[cfg(unix)]
+unsafe fn populate_read_volatile(address: usize, nbytes: usize, page_size: usize) {
+    if nbytes == 0 {
+        return;
+    }
+    let step = page_size.max(1);
+    let ptr = address as *const u8;
+    let mut offset = 0usize;
+    while offset < nbytes {
+        // SAFETY: `offset < nbytes` and `[address, address + nbytes)` is valid for reads.
+        let _ = unsafe { ptr.add(offset).read_volatile() };
+        offset = offset.saturating_add(step);
+    }
+    // SAFETY: `nbytes > 0`, so `nbytes - 1 < nbytes` touches any trailing partial page.
+    let _ = unsafe { ptr.add(nbytes - 1).read_volatile() };
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+unsafe fn populate_read_chunks_with<F>(
+    address: usize,
+    nbytes: usize,
+    chunk_bytes: usize,
+    page_size: usize,
+    mut advise_read: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(usize, usize) -> std::io::Result<()>,
+{
+    if nbytes == 0 {
+        return Ok(());
+    }
+    address.checked_add(nbytes).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "populate resident range overflow",
+        )
+    })?;
+    let page_size = page_size.max(1);
+    let chunk_bytes = chunk_bytes.max(page_size);
+    let mut offset = 0usize;
+    let mut use_volatile = false;
+    while offset < nbytes {
+        let step = (nbytes - offset).min(chunk_bytes);
+        let chunk_addr = address + offset;
+        if use_volatile {
+            unsafe { populate_read_volatile(chunk_addr, step, page_size) };
+            offset += step;
+            continue;
+        }
+        loop {
+            match advise_read(chunk_addr, step) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EPERM)
+                    ) =>
+                {
+                    unsafe { populate_read_volatile(chunk_addr, step, page_size) };
+                    use_volatile = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        offset += step;
+    }
+    Ok(())
+}
+
+/// Populate read-only resident page tables for `[address, address + nbytes)`.
+///
+/// On Linux, issues `MADV_POPULATE_READ` in `64 MiB` chunks, retrying `EINTR`
+/// and falling back to page-stride volatile reads when `MADV_POPULATE_READ` is
+/// unavailable (`EINVAL`, `ENOSYS`, or `EPERM`).
+///
+/// # Safety
+///
+/// When `nbytes > 0`, `[address, address + nbytes)` must be a valid readable
+/// mapping for the duration of the call.
+#[cfg(unix)]
 pub(crate) unsafe fn populate_resident_range(address: usize, nbytes: usize) -> std::io::Result<()> {
     if nbytes == 0 {
         return Ok(());
     }
-    let rc = unsafe {
-        libc::madvise(
-            address as *mut libc::c_void,
-            nbytes,
-            libc::MADV_POPULATE_READ,
-        )
-    };
-    if rc == 0 {
+    let page_size = crate::os::page_size().max(1);
+    #[cfg(target_os = "linux")]
+    {
+        unsafe {
+            populate_read_chunks_with(
+                address,
+                nbytes,
+                POPULATE_READ_CHUNK_BYTES.max(page_size),
+                page_size,
+                |chunk_addr, chunk_len| {
+                    let rc = libc::madvise(
+                        chunk_addr as *mut libc::c_void,
+                        chunk_len,
+                        libc::MADV_POPULATE_READ,
+                    );
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                },
+            )
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        address.checked_add(nbytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "populate resident range overflow",
+            )
+        })?;
+        unsafe { populate_read_volatile(address, nbytes, page_size) };
         Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -6524,6 +6626,69 @@ mod tests {
         assert_ne!(addr, 0);
         assert_eq!(len, page * 2);
         assert!(!resident.is_shared_memfd());
+        unsafe { populate_resident_range(addr, len) }.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn populate_read_chunks_splits_retries_eintr_falls_back_and_propagates_fatal_errors() {
+        let page = crate::os::page_size().max(4096);
+        let mapping = ResidentMapping::anonymous(page * 5, ThpAdvice::Default).unwrap();
+        mapping.make_read_only().unwrap();
+        let addr = mapping.address;
+        let len = mapping.nbytes;
+
+        // 1. Chunks cleanly at `2 * page` and retries `EINTR` without skipping any chunk.
+        let mut seen = Vec::new();
+        let mut eintr_left = 2usize;
+        unsafe {
+            populate_read_chunks_with(addr, len, page * 2, page, |chunk_addr, chunk_len| {
+                seen.push((chunk_addr - addr, chunk_len));
+                if chunk_addr == addr + page * 2 && eintr_left > 0 {
+                    eintr_left -= 1;
+                    return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+                }
+                Ok(())
+            })
+        }
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (0, page * 2),
+                (page * 2, page * 2),
+                (page * 2, page * 2),
+                (page * 2, page * 2),
+                (page * 4, page),
+            ]
+        );
+
+        // 2. `EINVAL`, `ENOSYS`, and `EPERM` fall back to page-stride volatile reads and stop
+        //    issuing failing `madvise` syscalls for subsequent chunks.
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::EPERM] {
+            let mut calls = 0usize;
+            unsafe {
+                populate_read_chunks_with(addr, len, page * 2, page, |_chunk_addr, _chunk_len| {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(errno))
+                })
+            }
+            .unwrap();
+            assert_eq!(calls, 1, "errno {errno} should switch remaining chunks to volatile fallback");
+        }
+
+        // 3. Fatal errors (`ENOMEM`, `EFAULT`) propagate immediately instead of being swallowed.
+        for errno in [libc::ENOMEM, libc::EFAULT] {
+            let err = unsafe {
+                populate_read_chunks_with(addr, len, page * 2, page, |_chunk_addr, _chunk_len| {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                })
+            }
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+
+        // 4. Live sealed read-only mapping population succeeds end-to-end.
         unsafe { populate_resident_range(addr, len) }.unwrap();
     }
 }
