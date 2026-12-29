@@ -7,7 +7,7 @@
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 import ctypes
 import errno
 import os
@@ -140,9 +140,14 @@ class RemoteWeightSession(DirectWeightSession):
                     raise
                 self.local_fds[identifier] = held
         except BaseException:
-            self._close_local_fds()
-            self._close_staging_buffers()
-            super()._close()
+            try:
+                try:
+                    self._close_local_fds()
+                finally:
+                    with suppress(OSError):
+                        self._close_staging_buffers()
+            finally:
+                super()._close()
             raise
 
     def _open_staging_buffers(self):
@@ -153,7 +158,8 @@ class RemoteWeightSession(DirectWeightSession):
             # Keep b12x's bounded bounce reader without writing every network block to NVMe.
             read_fd = os.open(f"/proc/self/fd/{write_fd}", os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
         except BaseException:
-            os.close(write_fd)
+            with suppress(OSError):
+                os.close(write_fd)
             raise
         self.buffer_write = write_fd
         self.buffer_read = read_fd
