@@ -1117,3 +1117,89 @@ fn int_filter_handles_whitespace_decimals_floats_defaults_and_bases() {
     assert_eq!(render("'bad'|int(7, -1)"), "7");
     assert_eq!(render("'bad'|int(7, 1)"), "7");
 }
+
+#[test]
+fn sort_and_dictsort_use_total_order_on_mixed_numeric_and_string_json() {
+    // Previously `10 < "2" < 3 < 10` formed a comparison cycle and panicked `driftsort`
+    // on slices large enough to enter partitioning.
+    let mut mixed = Vec::new();
+    let mut objects = Vec::new();
+    let mut map = serde_json::Map::new();
+    let cycle = [
+        json!(10),
+        json!("2"),
+        json!(3),
+        json!(true),
+        json!("10"),
+        json!(-5),
+        json!(2.5),
+        json!("b"),
+        json!("A"),
+        json!(null),
+    ];
+    for round in 0..5 {
+        for (i, value) in cycle.iter().enumerate() {
+            mixed.push(value.clone());
+            objects.push(json!({"v": value, "id": round * cycle.len() + i}));
+            map.insert(format!("k{:02}", round * cycle.len() + i), value.clone());
+        }
+    }
+    let context = json!({
+        "mixed": mixed,
+        "objects": objects,
+        "map": map,
+    });
+
+    let rendered = CompiledTemplate::compile("{{ mixed|sort|tojson }}")
+        .unwrap()
+        .render(context.as_object().unwrap(), &[])
+        .unwrap();
+    let sorted: Vec<serde_json::Value> = serde_json::from_str(&rendered.text).unwrap();
+    assert_eq!(sorted.len(), 50);
+    // Numbers partition before non-numbers in numeric order (`-5 < true(1) < 2.5 < 3 < 10`),
+    // followed by text-folded non-numbers (`"10" < "2" < "A" < "b" < None`).
+    assert_eq!(sorted[0..5], vec![json!(-5); 5]);
+    assert_eq!(sorted[5..10], vec![json!(true); 5]);
+    assert_eq!(sorted[10..15], vec![json!(2.5); 5]);
+    assert_eq!(sorted[15..20], vec![json!(3); 5]);
+    assert_eq!(sorted[20..25], vec![json!(10); 5]);
+    assert_eq!(sorted[25..30], vec![json!("10"); 5]);
+    assert_eq!(sorted[30..35], vec![json!("2"); 5]);
+    assert_eq!(sorted[35..40], vec![json!("A"); 5]);
+    assert_eq!(sorted[40..45], vec![json!("b"); 5]);
+    assert_eq!(sorted[45..50], vec![json!(null); 5]);
+
+    let reversed = CompiledTemplate::compile("{{ mixed|sort(reverse=true)|tojson }}")
+        .unwrap()
+        .render(context.as_object().unwrap(), &[])
+        .unwrap();
+    let rev_sorted: Vec<serde_json::Value> = serde_json::from_str(&reversed.text).unwrap();
+    assert_eq!(rev_sorted.len(), 50);
+    assert_eq!(rev_sorted[0..5], vec![json!(null); 5]);
+    assert_eq!(rev_sorted[45..50], vec![json!(-5); 5]);
+
+    let by_attr = CompiledTemplate::compile("{{ objects|sort(attribute='v',case_sensitive=true)|length }}")
+        .unwrap()
+        .render(context.as_object().unwrap(), &[])
+        .unwrap();
+    assert_eq!(by_attr.text, "50");
+
+    let dict_sorted = CompiledTemplate::compile("{{ map|dictsort(by='value')|tojson }}")
+        .unwrap()
+        .render(context.as_object().unwrap(), &[])
+        .unwrap();
+    let pairs: Vec<(String, serde_json::Value)> = serde_json::from_str(&dict_sorted.text).unwrap();
+    assert_eq!(pairs.len(), 50);
+    assert!(pairs[0..5].iter().all(|(_, v)| v == &json!(-5)));
+    assert!(pairs[20..25].iter().all(|(_, v)| v == &json!(10)));
+    assert!(pairs[45..50].iter().all(|(_, v)| v.is_null()));
+
+    let dict_rev = CompiledTemplate::compile("{{ map|dictsort(by='value',reverse=true)|tojson }}")
+        .unwrap()
+        .render(context.as_object().unwrap(), &[])
+        .unwrap();
+    let rev_pairs: Vec<(String, serde_json::Value)> = serde_json::from_str(&dict_rev.text).unwrap();
+    assert_eq!(rev_pairs.len(), 50);
+    assert!(rev_pairs[0..5].iter().all(|(_, v)| v.is_null()));
+    assert!(rev_pairs[45..50].iter().all(|(_, v)| v == &json!(-5)));
+}

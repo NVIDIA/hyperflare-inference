@@ -932,6 +932,54 @@ fn folded(text: &str, case_sensitive: bool) -> String {
     }
 }
 
+/// Canonical numeric sort key: normalizes `-0.0` to `+0.0` and all NaNs to one bit pattern
+/// so `Eq` and `Ord` agree and `slice::sort_by` always observes a strict total order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SortNumber(u64);
+
+impl SortNumber {
+    fn new(value: f64) -> Self {
+        let canonical = if value == 0.0 {
+            0.0
+        } else if value.is_nan() {
+            f64::NAN
+        } else {
+            value
+        };
+        Self(canonical.to_bits())
+    }
+}
+
+impl Ord for SortNumber {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        f64::from_bits(self.0).total_cmp(&f64::from_bits(other.0))
+    }
+}
+
+impl PartialOrd for SortNumber {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Total sort key for Jinja `sort` and `dictsort(by='value')`. Numbers partition before
+/// non-numbers so mixed numeric/string JSON values never form comparison cycles.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Number(SortNumber),
+    Text(String),
+}
+
+impl SortKey {
+    fn from_value(value: &Value<'_>, case_sensitive: bool) -> Self {
+        if let Some(number) = value.number() {
+            Self::Number(SortNumber::new(number))
+        } else {
+            Self::Text(folded(&value.text(), case_sensitive))
+        }
+    }
+}
+
 fn filter<'a>(
     name: &str,
     v: Value<'a>,
@@ -1094,7 +1142,7 @@ fn filter_value<'a>(
             Ok(Value::list(items))
         }
         "sort" => {
-            let mut items = v.iter()?;
+            let items = v.iter()?;
             let attr = kw
                 .iter()
                 .find(|(k, _)| *k == "attribute")
@@ -1109,17 +1157,15 @@ fn filter_value<'a>(
                 .iter()
                 .find(|(k, _)| *k == "case_sensitive")
                 .is_some_and(|(_, v)| v.truthy());
-            items.sort_by(|a, b| {
-                let a = attr.map_or_else(|| a.clone(), |k| a.attr(k));
-                let b = attr.map_or_else(|| b.clone(), |k| b.attr(k));
-                let order = if let (Some(a), Some(b)) = (a.number(), b.number()) {
-                    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
-                } else {
-                    folded(&a.text(), case_sensitive).cmp(&folded(&b.text(), case_sensitive))
-                };
-                if reverse { order.reverse() } else { order }
-            });
-            Ok(Value::list(items))
+            let mut keyed: Vec<(SortKey, Value<'a>)> = items
+                .into_iter()
+                .map(|item| {
+                    let target = attr.map_or_else(|| item.clone(), |k| item.attr(k));
+                    (SortKey::from_value(&target, case_sensitive), item)
+                })
+                .collect();
+            keyed.sort_by(|(a, _), (b, _)| if reverse { b.cmp(a) } else { a.cmp(b) });
+            Ok(Value::list(keyed.into_iter().map(|(_, item)| item).collect()))
         }
         "dictsort" => {
             if !args.is_empty() {
@@ -1136,23 +1182,23 @@ fn filter_value<'a>(
                 },
             };
             let reverse = option("reverse").is_some_and(|v| v.truthy());
-            let mut pairs = v.pairs()?;
-            pairs.sort_by(|(ak, av), (bk, bv)| {
-                let order = if by_value {
-                    if let (Some(a), Some(b)) = (av.number(), bv.number()) {
-                        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+            let mut keyed: Vec<(SortKey, (Value<'a>, Value<'a>))> = v
+                .pairs()?
+                .into_iter()
+                .map(|pair| {
+                    let key = if by_value {
+                        SortKey::from_value(&pair.1, case_sensitive)
                     } else {
-                        folded(&av.text(), case_sensitive).cmp(&folded(&bv.text(), case_sensitive))
-                    }
-                } else {
-                    folded(&ak.text(), case_sensitive).cmp(&folded(&bk.text(), case_sensitive))
-                };
-                if reverse { order.reverse() } else { order }
-            });
+                        SortKey::Text(folded(&pair.0.text(), case_sensitive))
+                    };
+                    (key, pair)
+                })
+                .collect();
+            keyed.sort_by(|(a, _), (b, _)| if reverse { b.cmp(a) } else { a.cmp(b) });
             Ok(Value::list(
-                pairs
+                keyed
                     .into_iter()
-                    .map(|(k, v)| Value::list(vec![k, v]))
+                    .map(|(_, (k, v))| Value::list(vec![k, v]))
                     .collect(),
             ))
         }
@@ -1473,4 +1519,55 @@ fn format_string<'a>(
     }
     flush(literal_start, bytes.len(), &mut out, &mut notes);
     Ok(Value::annotated(out, notes))
+}
+
+#[cfg(test)]
+mod sort_key_tests {
+    use super::*;
+
+    #[test]
+    fn sort_key_implements_strict_total_order_across_floats_nans_and_strings() {
+        let keys = [
+            SortKey::from_value(&Value::Float(f64::NEG_INFINITY), false),
+            SortKey::from_value(&Value::Int(-10), false),
+            SortKey::from_value(&Value::Float(-0.0), false),
+            SortKey::from_value(&Value::Float(0.0), false),
+            SortKey::from_value(&Value::Bool(true), false),
+            SortKey::from_value(&Value::Int(3), false),
+            SortKey::from_value(&Value::Int(10), false),
+            SortKey::from_value(&Value::Float(f64::INFINITY), false),
+            SortKey::from_value(&Value::Float(f64::NAN), false),
+            SortKey::from_value(&Value::Float(-f64::NAN), false),
+            SortKey::from_value(&Value::Str("10"), false),
+            SortKey::from_value(&Value::Str("2"), false),
+            SortKey::from_value(&Value::Str("3"), false),
+            SortKey::from_value(&Value::None, false),
+        ];
+        // Verify reflexivity, antisymmetry, Eq/Ord agreement, and transitivity on all triples.
+        for a in &keys {
+            assert_eq!(a.cmp(a), std::cmp::Ordering::Equal);
+            for b in &keys {
+                let ab = a.cmp(b);
+                let ba = b.cmp(a);
+                assert_eq!(ab, ba.reverse());
+                assert_eq!(ab == std::cmp::Ordering::Equal, a == b);
+                for c in &keys {
+                    if ab != std::cmp::Ordering::Greater
+                        && b.cmp(c) != std::cmp::Ordering::Greater
+                    {
+                        assert_ne!(a.cmp(c), std::cmp::Ordering::Greater);
+                    }
+                }
+            }
+        }
+        // Negative zero and positive zero, as well as differently signed NaNs, compare equal.
+        assert_eq!(
+            SortKey::from_value(&Value::Float(-0.0), false),
+            SortKey::from_value(&Value::Float(0.0), false)
+        );
+        assert_eq!(
+            SortKey::from_value(&Value::Float(f64::NAN), false),
+            SortKey::from_value(&Value::Float(-f64::NAN), false)
+        );
+    }
 }
