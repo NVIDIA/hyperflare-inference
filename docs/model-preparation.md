@@ -116,8 +116,8 @@ when Inductor uses subprocess pools, while discrete GPUs, Windows hosts, and
 Linux `<= 16 GiB` integrated SoCs keep `compile_threads=1`; Linux `<= 16 GiB`
 integrated SoCs use a 128 MiB OS floor,
 2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
-growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
-tuning into memory-bounded jobs. `--compile-gpus LIST` (local preparation only;
+growth reserve, bounded by cgroup-v2 limits). Linux `<= 16 GiB` integrated SoCs
+split kernel tuning into memory-bounded jobs. `--compile-gpus LIST` (local preparation only;
 indices relative to `CUDA_VISIBLE_DEVICES` when set, otherwise NVML indices)
 shards `CompilePool` forward compilation across homogeneous local GPUs without
 changing serving tensor parallelism: every helper GPU is validated fail-closed

@@ -21,13 +21,15 @@ from b12x.preparation import (
     declaration_key, iter_plans,
 )
 
+from . import host_memory
 from .scratch import ScratchArena
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
 from .host_memory import candidate_scratch_limit, cpu_workers, release_unused, tuning_limits
 
 
-# Requests per tuning job on an integrated GPU: collective declarations with a coordinator,
-# otherwise all requests. Each job's compiler processes then stay within about a gigabyte.
+# Requests per tuning job on a <= 16 GiB Linux integrated GPU: collective declarations
+# with a coordinator, otherwise all requests. Larger unified-memory hosts keep one
+# persistent compiler pool per session and rely on per-job program eviction.
 _COLLECTIVES_PER_JOB = 96
 _REQUESTS_PER_JOB = 192
 
@@ -195,15 +197,26 @@ class RecordedPreparationSession(PreparationSession):
 
         return torch.cuda.get_device_properties(self.device.ordinal).is_integrated
 
-    def _jobs(self, requests):
-        """Split tuning into jobs on an integrated GPU, whose compiler processes share system memory.
-
-        b12x's compiler processes keep every program they compile, about 2.4 MB each, and
-        last for one job; across a catalog the size of GLM's they would exhaust GB10's memory.
-        Jobs keep dependency groups whole. With a coordinator, every job ends after the same
-        collective declarations on every rank, so ranks enter matching jobs together.
-        """
+    @property
+    def _split_tuning_jobs(self):
         if not self._integrated:
+            return False
+        _, total_bytes = host_memory.device_memory_info(self.device.ordinal)
+        return host_memory.is_small_integrated_memory(int(total_bytes))
+
+    def _jobs(self, requests, *, split=None):
+        """Split tuning into jobs on <= 16 GiB Linux integrated GPUs sharing tight system RAM.
+
+        On discrete GPUs and > 16 GiB unified-memory hosts (such as 128 GiB GB10), b12x's
+        offline compiler workers evict each program after compilation and plateau well within
+        the host worker budget, so keeping one job avoids repeated CompilePool respawns and
+        job-boundary barriers. Jobs keep dependency groups whole. With a coordinator, every
+        job ends after the same collective declarations on every rank, so ranks enter
+        matching jobs together.
+        """
+        if split is None:
+            split = self._split_tuning_jobs if hasattr(self, "_split_tuning_jobs") else self._integrated
+        if not split:
             return (requests,)
         names = {request.name: index for index, request in enumerate(requests)}
         parent = list(range(len(requests)))
@@ -531,11 +544,18 @@ class RecordedPreparationSession(PreparationSession):
                 pools=pools, headroom_bytes=self.headroom_bytes, race_budget=self.race_budget)
             if self._integrated and self.compile_workers:
                 # Compiling in this process would keep every program it compiles through serving;
-                # one compiler process returns its memory at the end of each tuning job.
+                # one compiler process returns its memory at the end of tuning.
                 bounded = max(1, bounded)
             if bounded < self.compile_workers:
                 self.configure_compile_workers(bounded)
-            jobs = self._jobs(requests)
+            local_split = self._split_tuning_jobs
+            split_jobs = local_split
+            if self._replica_coordinator is not None:
+                split_jobs = any(self._replica_coordinator.gather(split_jobs))
+            elif self._coordinator is not None:
+                same = self._coordinator.same_on_every_rank(split_jobs)
+                split_jobs = split_jobs or not same
+            jobs = self._jobs(requests) if split_jobs == local_split else self._jobs(requests, split=split_jobs)
             with self._tuning_clocks():
                 for index, job in enumerate(jobs, 1):
                     batches = self._mixed_tuning_batches(job) if partial_shards else ((job, "ordinary"),)
@@ -569,7 +589,7 @@ class RecordedPreparationSession(PreparationSession):
                     if shard_ranks is not None:
                         self.configure_tuning_shard(0, (0,))
                     try:
-                        for job in self._jobs(requests):
+                        for job in jobs:
                             plans = {plan for request in job for plan in iter_plans(request)}
                             results.append(self._coordinator.prepare(self, job, progress=progress,
                                 autotune=self.autotune,
