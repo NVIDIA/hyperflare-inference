@@ -523,7 +523,16 @@ DeepSeek-V4.1-Flash TP4 (default `--roce-ring` ConnectX-7 hardware hairpin
 with `128 KiB` multi-hop pacing in `mode legacy` using an out-of-band
 multi-hop TX Ethertype tagger and Global Pause, zero intermediate
 `rx_out_of_buffer` or RDMA errors); and on two DGX Sparks (GB10 + ConnectX-7
-RoCEv2): dual-ABI serving of both exported legacy ABI 14 TP2 collective cores
+RoCEv2): Qwen4-35B-A3B-NVFP4 TP2 (zero intermediate transit hops) under both
+`--roce-ring` and `--roce-chain` with default hardware hairpin
+(`Shape::HairpinRing` / `Shape::HairpinChain`) and `--roce-proxy`
+(`Shape::Ring` / `Shape::Chain`) on the pure-Rust `roce_proxy`, covering
+preparation via `ignition.components.roce` and `flare_heliopause.RoceProxy`,
+fabric TCP checkpoint and export transfer, signed-core verification on both
+ranks, native `flare run` serving including single and four-way concurrent
+completions, pre-replay shape-mismatch rejection (`--roce-chain` against
+`--roce-ring`), and coordinated `SIGTERM` shutdown; plus dual-ABI serving of
+both exported legacy ABI 14 TP2 collective cores
 (including eight consecutive coordinated between-frame sequence rollovers using
 a temporary threshold-10 qualification build, plus 105 collectives with zero
 spurious rollovers on the unmodified `1 << 30` threshold; the `2^30` count
@@ -544,8 +553,9 @@ serving matching pre-sleep greedy output across two sleep/wake cycles (2/2 Orbit
 prompts token-exact; 2/3 HTTP prompts bit-exact, with the third diverging after
 >160 characters at a single TP2 BF16 tie-break)). Not qualified: other recipes,
 other rank counts, discrete-GPU multi-host physical RoCE level-1 sleep and wake
-(host RAM weight backup and H2D restore), live physical
-`--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
+(host RAM weight backup and H2D restore), live
+physical 3+/4-node `--roce-chain` with intermediate transit hops (multi-hop
+`Shape::HairpinChain` is covered by route-planning unit tests),
 3+/4-node hardware runs of per-egress-HCA multi-peer pacing, over-budget
 `KIND_ONESHOT` hairpin pacing, multi-hop ring/relay sequence rollover, and
 3+/4-node multi-hop ABI 15 ring/relay collectives (covered by the Rust

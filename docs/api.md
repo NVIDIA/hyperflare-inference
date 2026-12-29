@@ -649,21 +649,22 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
   DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
-  Qwen/ChatML, GLM, TMLv0, and `DELIMITED_ARGS_JSON` constrain required and
-  named calls during generation even for non-strict tools. Non-strict arguments
-  still stream without schema validation. With DSML and `DELIMITED_ARGS_JSON`,
-  optional reasoning and whitespace may precede a forced call, but prose and
-  EOS cannot. In `"auto"` mode, prose may introduce a call without an answer
-  constraint; with `DELIMITED_ARGS_JSON`, Lark-constrained prose may also
-  precede a call (as well as tool-only and answer-only turns), while JSON
-  answers (`json_object` or `json_schema`) remain terminal. A forced choice
-  alone does not add a grammar for assistant continuations, custom token stops,
-  `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content` or
-  `OutputStart::ToolBody`), pre-opened DSML blocks (`OutputStart::ToolBody`),
-  Lark answers on DSML, Qwen/ChatML, and GLM, or DSML selected tool names
-  outside the wire identifier set (quotes, angle brackets, `&`, `\`, `｜`,
-  whitespace, control characters, or >256 bytes), which fall back to
-  unconstrained generation with post-completion validation.
+  Qwen/ChatML, GLM, TMLv0, ATEM, and `DELIMITED_ARGS_JSON` constrain required
+  and named calls during generation even for non-strict tools. Non-strict
+  arguments still stream without schema validation (ATEM enforces closed
+  `<atem:parameter>` tags while leaving parameter values unconstrained). With
+  DSML and `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede
+  a forced call, but prose and EOS cannot. In `"auto"` mode, prose may
+  introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
+  Lark-constrained prose may also precede a call (as well as tool-only and
+  answer-only turns), while JSON answers (`json_object` or `json_schema`)
+  remain terminal. A forced choice alone does not add a grammar for assistant
+  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
+  starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
+  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM,
+  or DSML selected tool names outside the wire identifier set (quotes, angle
+  brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
+  which fall back to unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
@@ -1303,11 +1304,17 @@ questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Questions run sequentially after a shared state message
-(reusing prefix) with thinking disabled where supported, an `Answer:` cue, and
-verified single-token labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via
-one-token `logprob_token_ids` (requires explicit-ID logprob inputs). PNG/JPEG
-image assets require `TypeSafe-Danger-Zone-Images: true`, a vision core, and
+unsupported cores). Decision scoring requires explicit-ID generation logprobs:
+a core whose manifest declares `logprob_token_ids` (non-zero
+`logprob_token_id_capacity`). Standard exported text cores include
+`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
+adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
+HTTP 400.
+Questions run sequentially after a shared state message (reusing prefix) with
+thinking disabled where supported, an `Answer:` cue, and verified single-token
+labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
+`logprob_token_ids`. PNG/JPEG image assets require
+`TypeSafe-Danger-Zone-Images: true`, a vision core, and
 base64 or uncompressed `multipart/form-data` (`request` JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
 `data_base64`; unused assets are rejected; compressed multipart returns
@@ -1326,7 +1333,11 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
-non-special token.
+non-special token. Decision scoring requires the same explicit-ID generation
+logprob capability as `POST /v1/systemone`: a core whose manifest declares
+`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
+exported text cores include by default. `--prompt-logprobs` is not required,
+and cores without `logprob_token_ids` return HTTP 400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 
