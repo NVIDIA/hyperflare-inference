@@ -33,8 +33,12 @@ def _apply_auto_functionalized_patterns(graph_pass, graph):
         graph.owning_module, "pattern_matcher", graph_pass.subsystem
     ):
         for node in sorted(nodes, reverse=True):
-            if pm.fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=False):
-                continue
+            # Do not skip nodes that torch lowers as fallbacks (complex, meta,
+            # sparse, or float8 where Triton cannot compile the dtype). A
+            # skipped node would remain and fail the pass's remaining-node
+            # check. For a custom op the decomposition keeps the op call and
+            # adds only clones and views of its bases, which torch lowers as
+            # fallbacks; an out variant allocates fresh outputs instead.
             for entry in graph_pass.patterns[(node.op, node.target)]:
                 if node._erased:
                     break
