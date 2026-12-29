@@ -256,13 +256,56 @@ impl Drop for Screen {
     }
 }
 
+fn run_dashboard_scope<P, D, S>(
+    orbit: &mut OrbitView,
+    poll_fn: P,
+    draw_fn: D,
+    mut spawn_worker: S,
+) -> Result<(), Failure>
+where
+    P: Fn(&Node, usize, mpsc::Sender<Update>, &AtomicBool) + Sync,
+    D: FnOnce(&mut OrbitView, &mpsc::Receiver<Update>) -> Result<(), Failure>,
+    S: for<'scope, 'env> FnMut(
+        &'scope thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'env>,
+    ) -> io::Result<thread::ScopedJoinHandle<'scope, ()>>,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let nodes = orbit.nodes.clone();
+    let poll_fn = &poll_fn;
+    thread::scope(|scope| -> Result<(), Failure> {
+        let (sender, receiver) = mpsc::channel::<Update>();
+        for (index, node) in nodes.iter().enumerate() {
+            let sender = sender.clone();
+            let stop_worker = stop.clone();
+            if let Err(error) = spawn_worker(
+                scope,
+                index,
+                Box::new(move || poll_fn(node, index, sender, &stop_worker)),
+            ) {
+                stop.store(true, Ordering::Relaxed);
+                drop(receiver);
+                return Err(format!(
+                    "failed to spawn orbit poll worker for {}: {error}",
+                    node.name
+                )
+                .into());
+            }
+        }
+        drop(sender);
+        let result = draw_fn(orbit, &receiver);
+        stop.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
 /// Poll every node of `cluster` and draw the orbit dashboard until the operator leaves.
 pub fn run(controller: &Controller, cluster: Option<&str>) -> Result<(), Failure> {
     if !io::stderr().is_terminal() || std::env::var("TERM").is_ok_and(|term| term == "dumb") {
         return Err("the orbit dashboard needs a terminal on stderr".into());
     }
     let (cluster, nodes) = controller.cluster_nodes(cluster)?;
-    let (sender, receiver) = mpsc::channel::<Update>();
     let mut orbit = OrbitView {
         cluster,
         views: nodes.iter().map(|_| NodeView::default()).collect(),
@@ -271,19 +314,16 @@ pub fn run(controller: &Controller, cluster: Option<&str>) -> Result<(), Failure
         selected: 0,
         start: Instant::now(),
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let nodes = orbit.nodes.clone();
-    thread::scope(|scope| -> Result<(), Failure> {
-        for (index, node) in nodes.iter().enumerate() {
-            let sender = sender.clone();
-            let stop = stop.clone();
-            scope.spawn(move || poll_node(controller, node, index, sender, &stop));
-        }
-        drop(sender);
-        let result = draw(&mut orbit, &receiver);
-        stop.store(true, Ordering::Relaxed);
-        result
-    })
+    run_dashboard_scope(
+        &mut orbit,
+        |node, index, sender, stop| poll_node(controller, node, index, sender, stop),
+        draw,
+        |scope, index, job| {
+            thread::Builder::new()
+                .name(format!("orbit-poll-{index}"))
+                .spawn_scoped(scope, job)
+        },
+    )
 }
 
 fn poll_node(
@@ -959,5 +999,59 @@ mod tests {
             assert!(text.contains("ds41"), "{width}x{height}");
             assert!(text.contains("gpu0"), "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn run_dashboard_scope_stops_started_workers_and_returns_error_on_spawn_failure() {
+        let mut view = orbit(&["node-a", "node-b"]);
+        let started = Arc::new(AtomicBool::new(false));
+        let saw_stop = Arc::new(AtomicBool::new(false));
+        let draw_called = Arc::new(AtomicBool::new(false));
+
+        let started_worker = Arc::clone(&started);
+        let saw_stop_worker = Arc::clone(&saw_stop);
+        let draw_called_flag = Arc::clone(&draw_called);
+        let err = run_dashboard_scope(
+            &mut view,
+            move |_node, _index, sender, stop| {
+                started_worker.store(true, Ordering::Relaxed);
+                while !stop.load(Ordering::Relaxed) {
+                    if sender
+                        .send(Update {
+                            node: 0,
+                            result: Err("polling".into()),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                saw_stop_worker.store(stop.load(Ordering::Relaxed), Ordering::Relaxed);
+            },
+            move |_orbit, _updates| {
+                draw_called_flag.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            |scope, index, job| {
+                if index == 0 {
+                    thread::Builder::new().spawn_scoped(scope, job)
+                } else {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("node-b"), "unexpected error: {err}");
+        assert!(started.load(Ordering::Relaxed), "worker 0 must have started");
+        assert!(
+            saw_stop.load(Ordering::Relaxed),
+            "worker 0 must observe stop flag after worker 1 spawn fails"
+        );
+        assert!(
+            !draw_called.load(Ordering::Relaxed),
+            "dashboard draw must not enter raw mode when worker spawning fails"
+        );
     }
 }
