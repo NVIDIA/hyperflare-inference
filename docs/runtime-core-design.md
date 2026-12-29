@@ -784,7 +784,8 @@ its physical allocation. Growing creates one physical allocation per chunk,
 maps it behind every alias at offset zero, grants device and peer access, and
 zeroes it through the KV mapping; a grow that runs out of device memory
 unmaps every staged alias and leaves the pool unchanged, and any other CUDA
-failure poisons the controller. When the minimum capacity equals the startup
+failure poisons the controller (retaining staged peer mappings on an
+unconfirmed drain). When the minimum capacity equals the startup
 page count, no chunk can be unmapped. Such layouts, integrated GPUs, and
 multi-host clusters report `supported: false` for `GET /v1/cache/capacity`
 and reject live resizing. The scheduler withholds the hole's pages and every

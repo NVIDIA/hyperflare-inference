@@ -684,8 +684,9 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   `invalid_request`), as do targets above the startup device KV capacity. A
   grow that runs out of device memory unmaps what it had mapped on every rank,
   keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`); any
-  other CUDA failure while unmapping or mapping poisons the VMM controller and
-  returns HTTP 500. Resize requests serialize with sleep, wake, and other
+  other CUDA failure while unmapping or mapping poisons the VMM controller
+  (with staged peer mappings retained on an unconfirmed drain) and returns
+  HTTP 500. Resize requests serialize with sleep, wake, and other
   administration requests. As with `POST /v1/sleep`, a body read failure
   (HTTP 400), read timeout (HTTP 408), or oversized body (HTTP 413) returns
   `{"error": {"message": "...", "type": "invalid_request_error"}}` without

@@ -1405,6 +1405,16 @@ impl RankVmmState {
         self.release_physical_handles(chunks.drain(..).map(|c| c.host_handle));
     }
 
+    /// Release raw `cuMemCreate` Host-VMM handles directly without switching the caller thread's
+    /// CUDA context, used as a spawn-failure fallback so unconsumed handles never leak until exit.
+    fn release_raw_host_vmm_handles(&self, chunks: &mut Vec<HostVmmBackupChunk>) {
+        for chunk in chunks.drain(..) {
+            unsafe {
+                let _ = (self.driver.physical_release)(chunk.host_handle);
+            }
+        }
+    }
+
     /// Preflight free VRAM for the first pending chunk before pausing background workers so
     /// persistent VRAM shortfalls avoid tearing down and respawning worker threads.
     fn preflight_promotion_vram_for_budget(&self, budget_bytes: usize) -> Result<()> {
@@ -4501,45 +4511,30 @@ impl ModelSleepController {
                 ));
             }
             let prepared = prep_res?;
-            let commit_results: Vec<Result<SleepOutcome>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .zip(prepared)
-                    .map(|(guard, extracted)| {
-                        let state: &mut RankVmmState = &mut *guard;
-                        scope.spawn(move || state.commit_downgrade_to_level2(extracted))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().map_err(|_| {
-                            Error::execution(
-                                ExecutionError::Worker,
-                                "VMM level-1 -> level-2 downgrade commit thread panicked",
-                            )
-                        })
-                    })
-                    .collect()
-            });
-            let mut outcomes = Vec::with_capacity(commit_results.len());
-            let mut first_panic = None;
-            for res in commit_results {
-                match res {
-                    Ok(outcome) => outcomes.push(outcome),
-                    Err(err) => {
-                        if first_panic.is_none() {
-                            first_panic = Some(err);
-                        }
+            let outcomes = {
+                let mut rank_refs: Vec<&mut RankVmmState> =
+                    states.iter_mut().map(|guard| &mut **guard).collect();
+                let mut payloads: Vec<Option<Vec<TuningBackupEntry>>> =
+                    prepared.into_iter().map(Some).collect();
+                run_payloads_across_ranks_with(
+                    &mut rank_refs,
+                    &mut payloads,
+                    "flare-vmm-l2-commit",
+                    |state, extracted| Ok(state.commit_downgrade_to_level2(extracted)),
+                    |_rank_idx, name, scope, f| {
+                        std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                    },
+                )
+            };
+            let outcomes = match outcomes {
+                Ok(outcomes) => outcomes,
+                Err(err) => {
+                    for state in &mut states {
+                        state.poisoned = true;
                     }
+                    return Err(err);
                 }
-            }
-            if let Some(err) = first_panic {
-                for state in &mut states {
-                    state.poisoned = true;
-                }
-                return Err(err);
-            }
+            };
             let mut reclaimed_bytes = self.codec_reclaimed_bytes.load(Ordering::Acquire);
             let mut kept_mapped_bytes = 0u64;
             for outcome in outcomes {
@@ -4984,16 +4979,25 @@ impl ModelSleepController {
             let rollback_result = {
                 let mut rank_refs: Vec<&mut RankVmmState> =
                     states.iter_mut().map(|guard| &mut **guard).collect();
-                rollback_staged_ranks_with(
+                let res = rollback_staged_ranks_with(
                     &mut rank_refs,
-                    staged_per_rank,
+                    &mut staged_per_rank,
+                    "flare-vmm-wake-rollback",
                     |state, staged| {
                         staged.rollback(&state.driver, state.context, &mut state.active_mappings)
                     },
                     |_rank_idx, name, scope, f| {
                         std::thread::Builder::new().name(name).spawn_scoped(scope, f)
                     },
-                )
+                );
+                // If thread spawning failed for any rank, release its unconsumed Host-VMM
+                // physical handles directly so they never leak until process exit.
+                for (state, remaining) in rank_refs.iter().zip(staged_per_rank.iter_mut()) {
+                    if let Some(staged) = remaining.as_mut() {
+                        state.release_raw_host_vmm_handles(&mut staged.created_host_vmm);
+                    }
+                }
+                res
             };
             let codec_rollback_result = match &self.codecs {
                 Some(codecs) => run_on_scoped_thread(|| codecs.release_device_buffers().map(|_| ())),
@@ -5029,56 +5033,70 @@ impl ModelSleepController {
         if let Err(err) = run_across_ranks(&mut states, |state| state.wake_workers_and_tuning()) {
             // Release any newly created temporary host-VMM creation handles on scoped rank threads
             // without unmapping live VAs that workers/tuning graphs may still be touching.
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .zip(staged_per_rank.iter_mut())
-                    .filter_map(|(guard, staged)| {
-                        let staged = staged.as_mut()?;
-                        if staged.created_host_vmm.is_empty() {
-                            return None;
-                        }
-                        let state: &mut RankVmmState = &mut *guard;
-                        Some(scope.spawn(move || {
-                            state.release_created_host_vmm_handles(&mut staged.created_host_vmm);
-                        }))
+            let mut host_vmm_per_rank: Vec<Option<Vec<HostVmmBackupChunk>>> = staged_per_rank
+                .into_iter()
+                .map(|staged| {
+                    staged.and_then(|st| {
+                        (!st.created_host_vmm.is_empty()).then_some(st.created_host_vmm)
                     })
-                    .collect();
-                for h in handles {
-                    let _ = h.join();
+                })
+                .collect();
+            {
+                let mut rank_refs: Vec<&mut RankVmmState> =
+                    states.iter_mut().map(|guard| &mut **guard).collect();
+                let _ = rollback_staged_ranks_with(
+                    &mut rank_refs,
+                    &mut host_vmm_per_rank,
+                    "flare-vmm-wake-cleanup",
+                    |state, mut created_host_vmm| {
+                        state.release_created_host_vmm_handles(&mut created_host_vmm);
+                        Ok(())
+                    },
+                    |_rank_idx, name, scope, f| {
+                        std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                    },
+                );
+                // Fall back to releasing raw physical handles directly for any rank whose
+                // cleanup thread failed to spawn.
+                for (state, remaining) in rank_refs.iter().zip(host_vmm_per_rank.iter_mut()) {
+                    if let Some(chunks) = remaining.as_mut() {
+                        state.release_raw_host_vmm_handles(chunks);
+                    }
                 }
-            });
+            }
             self.poison_failed_transition(&mut states);
             return Err(err);
         }
         // Phase 3: commit wake across all ranks on scoped threads so caller-thread CUDA context
         // is never clobbered when releasing blocking-wake Host-VMM handles or staging VA.
-        let commit_ok = std::thread::scope(|scope| {
-            let handles: Vec<_> = states
-                .iter_mut()
-                .zip(staged_per_rank)
-                .map(|(guard, staged)| {
-                    let state: &mut RankVmmState = &mut *guard;
-                    let staged = staged.unwrap_or_else(StagedWake::empty);
-                    scope.spawn(move || state.commit_wake_with_staged(staged))
-                })
-                .collect();
-            let mut all_ok = true;
-            for handle in handles {
-                if handle.join().is_err() {
-                    all_ok = false;
+        let mut commit_payloads: Vec<Option<StagedWake>> = staged_per_rank
+            .into_iter()
+            .map(|staged| Some(staged.unwrap_or_else(StagedWake::empty)))
+            .collect();
+        let commit_res = {
+            let mut rank_refs: Vec<&mut RankVmmState> =
+                states.iter_mut().map(|guard| &mut **guard).collect();
+            run_payloads_across_ranks_with(
+                &mut rank_refs,
+                &mut commit_payloads,
+                "flare-vmm-wake-commit",
+                |state, staged| {
+                    state.commit_wake_with_staged(staged);
+                    Ok(())
+                },
+                |_rank_idx, name, scope, f| {
+                    std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                },
+            )
+        };
+        if let Err(err) = commit_res {
+            for (state, remaining) in states.iter_mut().zip(commit_payloads.iter_mut()) {
+                if let Some(staged) = remaining.as_mut() {
+                    state.release_raw_host_vmm_handles(&mut staged.created_host_vmm);
                 }
-            }
-            all_ok
-        });
-        if !commit_ok {
-            for state in &mut states {
                 state.poisoned = true;
             }
-            return Err(Error::execution(
-                ExecutionError::Worker,
-                "VMM wake commit rank worker thread panicked",
-            ));
+            return Err(err);
         }
         self.codec_reclaimed_bytes.store(0, Ordering::Release);
         Ok(WakeOutcome {
@@ -5320,42 +5338,20 @@ impl SleepController for ModelSleepController {
         if aligned < current_pages {
             // Shrink across all local ranks on scoped threads so the serving thread's CUDA
             // context is never clobbered.
-            let results: Vec<Result<u64>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .map(|guard| {
-                        let state: &mut RankVmmState = &mut **guard;
-                        scope.spawn(move || {
-                            state.balloon_shrink_rank(aligned, aligned_hole, balloonable_end)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(Error::execution(
-                                ExecutionError::Worker,
-                                "KV cache shrink thread panicked",
-                            ))
-                        })
-                    })
-                    .collect()
-            });
-            let mut first_err: Option<Error> = None;
-            for res in results {
-                match res {
-                    Ok(bytes) => reclaimed_bytes = reclaimed_bytes.saturating_add(bytes),
-                    Err(err) => {
-                        first_err.get_or_insert(err);
+            match run_across_ranks_collect(&mut states, |state| {
+                state.balloon_shrink_rank(aligned, aligned_hole, balloonable_end)
+            }) {
+                Ok(bytes_per_rank) => {
+                    for bytes in bytes_per_rank {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
                     }
                 }
-            }
-            if let Some(err) = first_err {
-                for state in &mut states {
-                    state.poisoned = true;
+                Err(err) => {
+                    for state in &mut states {
+                        state.poisoned = true;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
             if let Err(err) = run_across_ranks(&mut states, |state| state.resume_workers()) {
                 for state in &mut states {
@@ -5364,84 +5360,41 @@ impl SleepController for ModelSleepController {
                 return Err(err);
             }
         } else if aligned > current_pages {
-            // Grow across all local ranks on scoped threads with atomic OOM rollback.
-            let results: Vec<Result<(u64, Vec<(usize, String, u64, usize)>)>> =
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = states
-                        .iter_mut()
-                        .map(|guard| {
-                            let state: &mut RankVmmState = &mut **guard;
-                            scope.spawn(move || state.balloon_grow_rank_staged(aligned_hole))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                Err(Error::execution(
-                                    ExecutionError::Worker,
-                                    "KV cache growth thread panicked",
-                                ))
-                            })
-                        })
-                        .collect()
-                });
-            let mut first_non_retryable_err: Option<Error> = None;
-            let mut first_admission_err: Option<Error> = None;
-            let mut staged_per_rank: Vec<Option<Vec<(usize, String, u64, usize)>>> =
-                Vec::with_capacity(states.len());
-            for res in results {
-                match res {
-                    Ok((bytes, staged)) => {
-                        restored_bytes = restored_bytes.saturating_add(bytes);
-                        staged_per_rank.push(Some(staged));
-                    }
-                    Err(err) => {
-                        staged_per_rank.push(None);
-                        if matches!(err, Error::Admission(_)) {
-                            first_admission_err.get_or_insert(err);
-                        } else {
-                            first_non_retryable_err.get_or_insert(err);
-                        }
-                    }
-                }
-            }
-            let first_err = first_non_retryable_err.or(first_admission_err);
-            if let Some(err) = first_err {
-                let rollback_ok = std::thread::scope(|scope| {
-                    let handles: Vec<_> = states
-                        .iter_mut()
-                        .zip(staged_per_rank.iter())
-                        .filter_map(|(guard, staged)| {
-                            let staged = staged.as_deref()?;
-                            let state: &mut RankVmmState = &mut **guard;
-                            Some(scope.spawn(move || state.rollback_balloon_grow(staged)))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .all(|h| h.join().ok().is_some_and(|r| r.is_ok()))
-                });
-                let any_poisoned = states.iter().any(|s| s.poisoned);
-                if !rollback_ok || any_poisoned || !matches!(err, Error::Admission(_)) {
-                    self.poison_failed_transition(&mut states);
-                    if matches!(err, Error::Admission(_)) {
-                        return Err(invalid(format!(
-                            "KV cache growth failed ({err}) and partial rollback could not restore consistent VMM state across all ranks"
-                        )));
-                    }
-                    return Err(err);
-                }
-                if let Err(resume_err) =
-                    run_across_ranks(&mut states, |state| state.resume_workers())
-                {
-                    for state in &mut states {
-                        state.poisoned = true;
-                    }
-                    return Err(resume_err);
-                }
-                return Err(err);
-            }
+            // Grow across all local ranks on fallible scoped threads with atomic OOM rollback.
+            let results: Vec<Result<(u64, Vec<(usize, String, u64, usize)>)>> = {
+                let mut rank_refs: Vec<&mut RankVmmState> =
+                    states.iter_mut().map(|guard| &mut **guard).collect();
+                run_indexed_across_ranks(
+                    &mut rank_refs,
+                    "flare-vmm-balloon-grow",
+                    |state| state.balloon_grow_rank_staged(aligned_hole),
+                    |_rank_idx, name, scope, f| {
+                        std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                    },
+                )
+            };
+            let (grown_bytes, staged_per_rank) = finalize_balloon_grow_results(
+                &mut states,
+                results,
+                |state| state.undrained_wake_work,
+                |state| state.poisoned,
+                |states| self.poison_failed_transition(states),
+                |states, mut staged_per_rank| {
+                    let mut rank_refs: Vec<&mut RankVmmState> =
+                        states.iter_mut().map(|guard| &mut **guard).collect();
+                    rollback_staged_ranks_with(
+                        &mut rank_refs,
+                        &mut staged_per_rank,
+                        "flare-vmm-balloon-rollback",
+                        |state, staged| state.rollback_balloon_grow(&staged),
+                        |_rank_idx, name, scope, f| {
+                            std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                        },
+                    )
+                },
+                |states| run_across_ranks(states, |state| state.resume_workers()),
+            )?;
+            restored_bytes = restored_bytes.saturating_add(grown_bytes);
             for (state, staged) in states.iter_mut().zip(staged_per_rank.iter()) {
                 if let Some(staged) = staged.as_deref() {
                     state.commit_balloon_grow_staged(aligned, staged);
@@ -5791,14 +5744,188 @@ where
     })
 }
 
-/// Roll back staged mappings across every rank with `Some(staged)` on fallible scoped threads,
-/// joining all already-started rollback threads and returning the first spawn, panic, or unmap
-/// error if any rank could not be rolled back cleanly.
-fn rollback_staged_ranks_with<S, Staged, Op, Spawn>(
+/// Classify staged balloon-grow results across ranks, guarding peer-accessible mappings whenever
+/// any rank left GPU zeroing writes undrained before attempting any rollback.
+fn finalize_balloon_grow_results<S, Staged>(
     states: &mut [S],
-    staged_per_rank: Vec<Option<Staged>>,
+    results: Vec<Result<(u64, Staged)>>,
+    is_undrained: impl Fn(&S) -> bool,
+    is_poisoned: impl Fn(&S) -> bool,
+    mut poison_all: impl FnMut(&mut [S]),
+    mut rollback: impl FnMut(&mut [S], Vec<Option<Staged>>) -> Result<()>,
+    mut resume: impl FnMut(&mut [S]) -> Result<()>,
+) -> Result<(u64, Vec<Option<Staged>>)> {
+    let mut restored_bytes = 0u64;
+    let mut first_undrained_rank_err: Option<Error> = None;
+    let mut first_poisoned_rank_err: Option<Error> = None;
+    let mut first_non_retryable_err: Option<Error> = None;
+    let mut first_admission_err: Option<Error> = None;
+    let mut staged_per_rank: Vec<Option<Staged>> = Vec::with_capacity(states.len());
+    for (rank_idx, res) in results.into_iter().enumerate() {
+        match res {
+            Ok((bytes, staged)) => {
+                restored_bytes = restored_bytes.saturating_add(bytes);
+                staged_per_rank.push(Some(staged));
+            }
+            Err(err) => {
+                staged_per_rank.push(None);
+                if is_undrained(&states[rank_idx]) {
+                    first_undrained_rank_err.get_or_insert(err);
+                } else if is_poisoned(&states[rank_idx]) {
+                    first_poisoned_rank_err.get_or_insert(err);
+                } else if matches!(err, Error::Admission(_)) {
+                    first_admission_err.get_or_insert(err);
+                } else {
+                    first_non_retryable_err.get_or_insert(err);
+                }
+            }
+        }
+    }
+    let first_err = first_undrained_rank_err
+        .or(first_poisoned_rank_err)
+        .or(first_non_retryable_err)
+        .or(first_admission_err);
+    if let Some(err) = first_err {
+        // A rank that failed after DMA zeroing started may still have GPU writes in flight;
+        // retain every peer's staged mappings instead of unmapping them.
+        if states.iter().any(&is_undrained) {
+            poison_all(states);
+            return Err(err);
+        }
+        let rollback_ok = rollback(states, staged_per_rank).is_ok();
+        let any_poisoned = states.iter().any(&is_poisoned);
+        if !rollback_ok || any_poisoned || !matches!(err, Error::Admission(_)) {
+            poison_all(states);
+            if matches!(err, Error::Admission(_)) {
+                return Err(invalid(format!(
+                    "KV cache growth failed ({err}) and partial rollback could not restore consistent VMM state across all ranks"
+                )));
+            }
+            return Err(err);
+        }
+        if let Err(resume_err) = resume(states) {
+            poison_all(states);
+            return Err(resume_err);
+        }
+        return Err(err);
+    }
+    Ok((restored_bytes, staged_per_rank))
+}
+
+/// Run `op` across every rank whose payload slot is `Some(...)` on fallible scoped threads.
+/// Each slot is taken inside the closure only after `spawn_rank` succeeds, so any rank that
+/// fails to spawn (or is skipped when `stop_on_spawn_error` is true) retains `Some(payload)`
+/// for direct caller cleanup. Joins all started threads before returning.
+fn run_optional_payloads_across_ranks_with<S, P, T, Op, Spawn>(
+    states: &mut [S],
+    payloads: &mut [Option<P>],
+    thread_prefix: &str,
+    stop_on_spawn_error: bool,
     op: Op,
     mut spawn_rank: Spawn,
+) -> Result<Vec<T>>
+where
+    S: Send,
+    P: Send,
+    T: Send,
+    Op: Fn(&mut S, P) -> Result<T> + Sync,
+    Spawn: for<'scope, 'env> FnMut(
+        usize,
+        String,
+        &'scope std::thread::Scope<'scope, 'env>,
+        Box<dyn FnOnce() -> Result<T> + Send + 'scope>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<T>>>,
+{
+    debug_assert_eq!(states.len(), payloads.len());
+    std::thread::scope(|scope| {
+        let op = &op;
+        let mut handles = Vec::with_capacity(states.len());
+        let mut first_err: Option<Error> = None;
+        for (rank_idx, (state, slot)) in states.iter_mut().zip(payloads.iter_mut()).enumerate() {
+            if slot.is_none() {
+                continue;
+            }
+            let name = format!("{thread_prefix}-{rank_idx}");
+            match spawn_rank(
+                rank_idx,
+                name,
+                scope,
+                Box::new(move || {
+                    let payload = slot.take().expect("payload slot checked Some before spawn");
+                    op(state, payload)
+                }),
+            ) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    first_err.get_or_insert_with(|| {
+                        Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "failed to spawn {thread_prefix} worker thread for rank {rank_idx}: {err}"
+                            ),
+                        )
+                    });
+                    if stop_on_spawn_error {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let outcome = handle.join().unwrap_or_else(|_| {
+                Err(Error::execution(
+                    ExecutionError::Worker,
+                    format!("{thread_prefix} rank worker thread panicked"),
+                ))
+            });
+            match outcome {
+                Ok(value) => results.push(value),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(results),
+        }
+    })
+}
+
+/// Spawn one fallible scoped thread per `(state, payload)` pair, stopping on the first spawn
+/// error and leaving unspawned slots as `Some(payload)` for direct caller cleanup.
+fn run_payloads_across_ranks_with<S, P, T, Op, Spawn>(
+    states: &mut [S],
+    payloads: &mut [Option<P>],
+    thread_prefix: &str,
+    op: Op,
+    spawn_rank: Spawn,
+) -> Result<Vec<T>>
+where
+    S: Send,
+    P: Send,
+    T: Send,
+    Op: Fn(&mut S, P) -> Result<T> + Sync,
+    Spawn: for<'scope, 'env> FnMut(
+        usize,
+        String,
+        &'scope std::thread::Scope<'scope, 'env>,
+        Box<dyn FnOnce() -> Result<T> + Send + 'scope>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<T>>>,
+{
+    run_optional_payloads_across_ranks_with(states, payloads, thread_prefix, true, op, spawn_rank)
+}
+
+/// Roll back staged mappings across every rank with `Some(staged)` on fallible scoped threads,
+/// attempting every remaining rank even if one fails to spawn, joining all started threads, and
+/// leaving unspawned slots as `Some(staged)` for direct caller cleanup.
+fn rollback_staged_ranks_with<S, Staged, Op, Spawn>(
+    states: &mut [S],
+    staged_per_rank: &mut [Option<Staged>],
+    thread_prefix: &str,
+    op: Op,
+    spawn_rank: Spawn,
 ) -> Result<()>
 where
     S: Send,
@@ -5811,45 +5938,15 @@ where
         Box<dyn FnOnce() -> Result<()> + Send + 'scope>,
     ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<()>>>,
 {
-    std::thread::scope(|scope| {
-        let op = &op;
-        let mut handles = Vec::new();
-        let mut first_err: Option<Error> = None;
-        for (rank_idx, (state, staged)) in states.iter_mut().zip(staged_per_rank).enumerate() {
-            let Some(staged) = staged else {
-                continue;
-            };
-            let name = format!("flare-vmm-wake-rollback-{rank_idx}");
-            match spawn_rank(rank_idx, name, scope, Box::new(move || op(state, staged))) {
-                Ok(handle) => handles.push(handle),
-                Err(err) => {
-                    first_err.get_or_insert_with(|| {
-                        Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "failed to spawn VMM wake rollback worker thread for rank {rank_idx}: {err}"
-                            ),
-                        )
-                    });
-                }
-            }
-        }
-        for handle in handles {
-            let outcome = handle.join().unwrap_or_else(|_| {
-                Err(Error::execution(
-                    ExecutionError::Worker,
-                    "VMM wake rollback rank worker thread panicked",
-                ))
-            });
-            if let Err(err) = outcome {
-                first_err.get_or_insert(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    })
+    let _ = run_optional_payloads_across_ranks_with(
+        states,
+        staged_per_rank,
+        thread_prefix,
+        false,
+        op,
+        spawn_rank,
+    )?;
+    Ok(())
 }
 
 fn run_across_ranks(
@@ -6475,7 +6572,8 @@ mod tests {
         // Phase 1b rollback must clean up rank 0's staged state cleanly.
         rollback_staged_ranks_with(
             &mut ranks,
-            staged_per_rank,
+            &mut staged_per_rank,
+            "flare-vmm-wake-rollback",
             |r, staged| {
                 assert_eq!(staged, vec![0]);
                 r.rolled_back = true;
@@ -6487,17 +6585,20 @@ mod tests {
         )
         .unwrap();
         assert!(ranks[0].rolled_back);
+        assert!(staged_per_rank.iter().all(Option::is_none));
 
-        // If rollback thread spawning itself fails, rollback returns an explicit error
-        // while still rolling back any rank whose rollback thread started.
+        // If rollback thread spawning itself fails, rollback returns an explicit error,
+        // still rolls back any rank whose rollback thread started, and preserves the unspawned
+        // rank's payload slot so the caller can release raw VMM handles directly.
         let mut rb_ranks = vec![
             FakeRank { id: 0, staged: true, rolled_back: false },
             FakeRank { id: 1, staged: true, rolled_back: false },
         ];
-        let rb_staged = vec![Some(vec![0usize]), Some(vec![1usize])];
+        let mut rb_staged = vec![Some(vec![0usize]), Some(vec![1usize])];
         let rb_err = rollback_staged_ranks_with(
             &mut rb_ranks,
-            rb_staged,
+            &mut rb_staged,
+            "flare-vmm-wake-rollback",
             |r, _| {
                 r.rolled_back = true;
                 Ok(())
@@ -6512,7 +6613,219 @@ mod tests {
         .unwrap_err();
         assert!(rb_ranks[0].rolled_back);
         assert!(!rb_ranks[1].rolled_back);
+        assert_eq!(rb_staged, vec![None, Some(vec![1usize])]);
         assert!(rb_err.to_string().contains("injected rollback EAGAIN on rank 1"));
+    }
+
+    #[test]
+    fn balloon_grow_retains_peer_mappings_when_any_rank_has_undrained_zeroing() {
+        #[derive(Default)]
+        struct FakeGrowRank {
+            poisoned: bool,
+            undrained: bool,
+            unmapped: usize,
+        }
+
+        // Case 1: rank 0 stages cleanly and rank 1 fails after DMA zeroing started;
+        // rollback must NOT unmap rank 0's peer-accessible mappings, and all ranks must be
+        // poisoned with undrained_wake_work propagated.
+        let mut ranks = vec![
+            FakeGrowRank::default(),
+            FakeGrowRank {
+                poisoned: true,
+                undrained: true,
+                unmapped: 0,
+            },
+        ];
+        let mut rollback_calls = 0usize;
+        let mut resume_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Ok((2 << 20, vec![0usize])),
+                Err(invalid("cuCtxSynchronize(KV cache growth) failed")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                let any_undrained = rs.iter().any(|r| r.undrained);
+                for r in rs {
+                    r.poisoned = true;
+                    r.undrained = any_undrained;
+                }
+            },
+            |rs, staged| {
+                rollback_calls += 1;
+                for (r, s) in rs.iter_mut().zip(staged) {
+                    if s.is_some() {
+                        r.unmapped += 1;
+                    }
+                }
+                Ok(())
+            },
+            |_| {
+                resume_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cuCtxSynchronize"), "{err}");
+        assert_eq!(rollback_calls, 0, "undrained DMA failure must not unmap peers");
+        assert_eq!(resume_calls, 0, "undrained DMA failure must not resume workers");
+        assert_eq!(ranks[0].unmapped, 0);
+        assert!(ranks.iter().all(|r| r.poisoned && r.undrained));
+
+        // Case 2: rank 0 hits retryable OOM and rank 2 hits undrained zeroing failure;
+        // the undrained failure outranks the admission error and blocks rollback of rank 1.
+        let mut ranks = vec![
+            FakeGrowRank::default(),
+            FakeGrowRank::default(),
+            FakeGrowRank {
+                poisoned: true,
+                undrained: true,
+                unmapped: 0,
+            },
+        ];
+        let mut rollback_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Err(Error::admission(AdmissionError::Capacity, "rank 0 OOM")),
+                Ok((2 << 20, vec![1usize])),
+                Err(invalid("rank 2 cuMemsetD8_v2 failed")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                let any_undrained = rs.iter().any(|r| r.undrained);
+                for r in rs {
+                    r.poisoned = true;
+                    r.undrained = any_undrained;
+                }
+            },
+            |_, _| {
+                rollback_calls += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cuMemsetD8_v2"), "{err}");
+        assert_eq!(rollback_calls, 0);
+        assert!(ranks.iter().all(|r| r.poisoned && r.undrained));
+
+        // Case 3: clean OOM before DMA zeroing rolls back peer mappings and resumes workers
+        // without poisoning any rank.
+        let mut ranks = vec![FakeGrowRank::default(), FakeGrowRank::default()];
+        let mut resume_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Ok((2 << 20, vec![0usize])),
+                Err(Error::admission(AdmissionError::Capacity, "rank 1 OOM")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                for r in rs {
+                    r.poisoned = true;
+                }
+            },
+            |rs, staged| {
+                for (r, s) in rs.iter_mut().zip(staged) {
+                    if s.is_some() {
+                        r.unmapped += 1;
+                    }
+                }
+                Ok(())
+            },
+            |_| {
+                resume_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
+        assert_eq!(ranks[0].unmapped, 1);
+        assert_eq!(resume_calls, 1);
+        assert!(ranks.iter().all(|r| !r.poisoned && !r.undrained));
+
+        // Case 4: rollback failure on OOM poisons all ranks and skips worker resume.
+        let mut ranks = vec![FakeGrowRank::default(), FakeGrowRank::default()];
+        let mut resume_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Ok((2 << 20, vec![0usize])),
+                Err(Error::admission(AdmissionError::Capacity, "rank 1 OOM")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                for r in rs {
+                    r.poisoned = true;
+                }
+            },
+            |_, _| Err(Error::execution(ExecutionError::Worker, "rollback spawn EAGAIN")),
+            |_| {
+                resume_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("partial rollback"), "{err}");
+        assert_eq!(resume_calls, 0);
+        assert!(ranks.iter().all(|r| r.poisoned && !r.undrained));
+    }
+
+    #[test]
+    fn payload_rank_fanout_returns_spawn_error_without_panicking() {
+        let mut ranks = vec![0usize, 0usize, 0usize];
+        let mut payloads = vec![Some(10usize), Some(20usize), Some(30usize)];
+        let outputs = run_payloads_across_ranks_with(
+            &mut ranks,
+            &mut payloads,
+            "flare-vmm-commit",
+            |state, payload| {
+                *state = payload;
+                Ok(payload + 1)
+            },
+            |_rank_idx, name, scope, f| {
+                std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+            },
+        )
+        .unwrap();
+        assert_eq!(ranks, vec![10, 20, 30]);
+        assert_eq!(outputs, vec![11, 21, 31]);
+        assert!(payloads.iter().all(Option::is_none));
+
+        // Inject a spawn failure on rank 1: rank 0 joins cleanly and consumes its payload,
+        // rank 1 & 2 do not run and retain Some(payload) so the caller can release raw VMM
+        // handles directly without leaking, and an ExecutionError::Worker is returned.
+        let mut ranks = vec![0usize, 0usize, 0usize];
+        let mut payloads = vec![Some(10usize), Some(20usize), Some(30usize)];
+        let err = run_payloads_across_ranks_with(
+            &mut ranks,
+            &mut payloads,
+            "flare-vmm-commit",
+            |state, payload| {
+                *state = payload;
+                Ok(payload)
+            },
+            |rank_idx, name, scope, f| {
+                if rank_idx == 1 {
+                    return Err(std::io::Error::other("injected EAGAIN on rank 1"));
+                }
+                std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(ranks, vec![10, 0, 0]);
+        assert_eq!(payloads, vec![None, Some(20), Some(30)]);
+        assert!(
+            err.to_string().contains("injected EAGAIN on rank 1"),
+            "{err}"
+        );
     }
 
     fn base_validation_input(level: SleepLevel) -> SleepValidationInput {
