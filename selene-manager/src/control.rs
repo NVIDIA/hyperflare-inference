@@ -680,100 +680,15 @@ pub fn serve_with_observer(
                     }
                 };
                 Some(tokio::spawn(async move {
-                    let mut streams = TcpListenerStream::new(listener);
-                    let (accepted, incoming) = mpsc::channel(64);
-                    let handshake_permits = Arc::new(tokio::sync::Semaphore::new(64));
-                    let mut handshakes = tokio::task::JoinSet::new();
-                    let accept = async move {
-                        while let Some(stream) = streams.next().await {
-                            let stream = match stream.and_then(|stream| {
-                                stream.set_nodelay(true)?;
-                                Ok(stream)
-                            }) {
-                                Ok(stream) => stream,
-                                Err(error) => {
-                                    if accepted.send(Err(error)).await.is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                            };
-                            let Ok(permit) = handshake_permits.clone().acquire_owned().await else {
-                                break;
-                            };
-                            let (tls, accepted) = (tls.clone(), accepted.clone());
-                            handshakes.spawn(async move {
-                                let _permit = permit;
-                                let conn = match tls {
-                                    Some(config) => {
-                                        // Best-effort duplicate socket handle across the handshake
-                                        // so a rejected TLS 1.3 client certificate can half-close
-                                        // cleanly (FIN) instead of sending a TCP RST that discards
-                                        // the fatal alert when the client already piped HTTP/2.
-                                        // If duplication fails (e.g. under fd pressure), retain the
-                                        // original socket and run the TLS handshake normally.
-                                        let linger = {
-                                            use std::os::fd::AsFd;
-                                            stream
-                                                .as_fd()
-                                                .try_clone_to_owned()
-                                                .ok()
-                                                .map(std::net::TcpStream::from)
-                                                .and_then(|s| {
-                                                    s.set_nonblocking(true).ok()?;
-                                                    tokio::net::TcpStream::from_std(s).ok()
-                                                })
-                                        };
-                                        match tokio::time::timeout(
-                                            Duration::from_secs(5),
-                                            tokio_rustls::TlsAcceptor::from(config).accept(stream),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(stream)) => {
-                                                drop(linger);
-                                                Some(Ok(Box::new(stream)
-                                                    as Box<dyn crate::data::channel::Conn>))
-                                            }
-                                            // Drop failed or timed-out TLS handshakes (including
-                                            // rejected mTLS client certs) without forwarding io::Error
-                                            // to tonic's accept loop, which sleeps 1 s on unknown errors.
-                                            Ok(Err(_)) => {
-                                                if let Some(mut linger) = linger {
-                                                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                                                    let _ = linger.shutdown().await;
-                                                    let _ = tokio::time::timeout(
-                                                        Duration::from_millis(100),
-                                                        async {
-                                                            let mut buf = [0u8; 512];
-                                                            let mut drained = 0usize;
-                                                            while drained < 4096 {
-                                                                match linger.read(&mut buf).await {
-                                                                    Ok(0) | Err(_) => break,
-                                                                    Ok(n) => drained += n,
-                                                                }
-                                                            }
-                                                        },
-                                                    )
-                                                    .await;
-                                                }
-                                                None
-                                            }
-                                            Err(_) => None,
-                                        }
-                                    }
-                                    None => Some(Ok(
-                                        Box::new(stream) as Box<dyn crate::data::channel::Conn>
-                                    )),
-                                };
-                                if let Some(conn) = conn {
-                                    let _ = accepted.send(conn).await;
-                                }
-                            });
-                            while handshakes.try_join_next().is_some() {}
-                        }
-                        Ok::<_, io::Error>(())
-                    };
+                    let (accepted, incoming) =
+                        mpsc::channel::<io::Result<Box<dyn crate::data::channel::Conn>>>(64);
+                    let accept = accept_network_streams(
+                        TcpListenerStream::new(listener),
+                        accepted,
+                        tls,
+                        NETWORK_ACCEPT_BACKOFF,
+                        |stream| stream.set_nodelay(true),
+                    );
                     let server = builder
                         .add_service(service)
                         .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming));
@@ -897,6 +812,151 @@ fn rdma_device(
     _: std::net::IpAddr,
 ) -> Result<Option<Arc<dyn crate::data::channel::Rdma>>> {
     Ok(None)
+}
+
+const NETWORK_ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const NETWORK_ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetworkAcceptAction {
+    /// Per-connection or interrupted accept error: retry immediately without stalling peers.
+    Retry,
+    /// Listener resource pressure or unexpected accept error: log (rate-limited) and back off
+    /// without forwarding to tonic (which sleeps 1 s per error) or terminating live sessions.
+    Backoff,
+}
+
+fn classify_network_accept_error(error: &io::Error) -> NetworkAcceptAction {
+    match error.kind() {
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::WouldBlock => NetworkAcceptAction::Retry,
+        _ => NetworkAcceptAction::Backoff,
+    }
+}
+
+async fn accept_network_streams<S, F>(
+    mut streams: S,
+    accepted: mpsc::Sender<io::Result<Box<dyn crate::data::channel::Conn>>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    backoff: Duration,
+    mut configure_stream: F,
+) -> io::Result<()>
+where
+    S: tokio_stream::Stream<Item = io::Result<tokio::net::TcpStream>> + Unpin,
+    F: FnMut(&tokio::net::TcpStream) -> io::Result<()>,
+{
+    let handshake_permits = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut handshakes = tokio::task::JoinSet::new();
+    let mut last_warn: Option<Instant> = None;
+    while let Some(next) = streams.next().await {
+        if accepted.is_closed() {
+            break;
+        }
+        let stream = match next {
+            Ok(stream) => {
+                // Drop a socket that failed configuration (for example, a peer reset before
+                // TCP_NODELAY) without forwarding io::Error to tonic's 1 s accept backoff.
+                if configure_stream(&stream).is_err() {
+                    continue;
+                }
+                stream
+            }
+            Err(error) => {
+                match classify_network_accept_error(&error) {
+                    NetworkAcceptAction::Retry => {}
+                    NetworkAcceptAction::Backoff => {
+                        let now = Instant::now();
+                        if last_warn.is_none_or(|prev| {
+                            now.duration_since(prev) >= NETWORK_ACCEPT_WARN_INTERVAL
+                        }) {
+                            eprintln!(
+                                "selene: warning: the network control listener could not accept: {error}"
+                            );
+                            last_warn = Some(now);
+                        }
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+                continue;
+            }
+        };
+        let Ok(permit) = handshake_permits.clone().acquire_owned().await else {
+            break;
+        };
+        let (tls, accepted) = (tls.clone(), accepted.clone());
+        handshakes.spawn(async move {
+            let _permit = permit;
+            let conn = match tls {
+                Some(config) => {
+                    // Best-effort duplicate socket handle across the handshake
+                    // so a rejected TLS 1.3 client certificate can half-close
+                    // cleanly (FIN) instead of sending a TCP RST that discards
+                    // the fatal alert when the client already piped HTTP/2.
+                    // If duplication fails (e.g. under fd pressure), retain the
+                    // original socket and run the TLS handshake normally.
+                    let linger = {
+                        use std::os::fd::AsFd;
+                        stream
+                            .as_fd()
+                            .try_clone_to_owned()
+                            .ok()
+                            .map(std::net::TcpStream::from)
+                            .and_then(|s| {
+                                s.set_nonblocking(true).ok()?;
+                                tokio::net::TcpStream::from_std(s).ok()
+                            })
+                    };
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio_rustls::TlsAcceptor::from(config).accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => {
+                            drop(linger);
+                            Some(Ok(Box::new(stream) as Box<dyn crate::data::channel::Conn>))
+                        }
+                        // Drop failed or timed-out TLS handshakes (including
+                        // rejected mTLS client certs) without forwarding io::Error
+                        // to tonic's accept loop, which sleeps 1 s on unknown errors.
+                        Ok(Err(_)) => {
+                            if let Some(mut linger) = linger {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let _ = linger.shutdown().await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(100),
+                                    async {
+                                        let mut buf = [0u8; 512];
+                                        let mut drained = 0usize;
+                                        while drained < 4096 {
+                                            match linger.read(&mut buf).await {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(n) => drained += n,
+                                            }
+                                        }
+                                    },
+                                )
+                                .await;
+                            }
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                }
+                None => Some(Ok(Box::new(stream) as Box<dyn crate::data::channel::Conn>)),
+            };
+            if let Some(conn) = conn {
+                let _ = accepted.send(conn).await;
+            }
+        });
+        while handshakes.try_join_next().is_some() {}
+    }
+    if !accepted.is_closed() {
+        while handshakes.join_next().await.is_some() {}
+    }
+    Ok(())
 }
 
 /// One TLS identity (and optional mTLS client CA) for the session listener and data channel,
@@ -1026,6 +1086,132 @@ mod tests {
         ] {
             assert!(compose.lines().any(|l| l.trim() == "stop_grace_period: 5m"));
         }
+    }
+
+    #[tokio::test]
+    async fn network_accept_drops_nodelay_errors_and_backs_off_without_forwarding_to_tonic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert_eq!(
+                classify_network_accept_error(&io::Error::new(kind, "transient")),
+                NetworkAcceptAction::Retry,
+                "{kind:?} must retry immediately"
+            );
+        }
+        for raw in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS] {
+            assert_eq!(
+                classify_network_accept_error(&io::Error::from_raw_os_error(raw)),
+                NetworkAcceptAction::Backoff,
+                "errno {raw} must back off instead of busy-spinning"
+            );
+        }
+        assert_eq!(
+            classify_network_accept_error(&io::Error::new(io::ErrorKind::OutOfMemory, "oom")),
+            NetworkAcceptAction::Backoff
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (bad_client, bad_server) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept(),
+        );
+        let mut bad_client = bad_client.unwrap();
+        let (bad_server, _) = bad_server.unwrap();
+
+        let (good_client, good_server) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept(),
+        );
+        let mut good_client = good_client.unwrap();
+        let (good_server, _) = good_server.unwrap();
+
+        let (accepted, mut incoming) =
+            mpsc::channel::<io::Result<Box<dyn crate::data::channel::Conn>>>(64);
+        let items = vec![
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "peer reset during accept",
+            )),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Ok(bad_server),
+            Ok(good_server),
+        ];
+        let mut configured = 0usize;
+        let backoff = Duration::from_millis(20);
+        let started = Instant::now();
+        accept_network_streams(
+            tokio_stream::iter(items),
+            accepted,
+            None,
+            backoff,
+            |stream| {
+                configured += 1;
+                if configured == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+                }
+                stream.set_nodelay(true)
+            },
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(15),
+            "EMFILE accept error must back off rather than busy-spinning (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "accept errors must not stall behind tonic's 1 s error sleep (elapsed={elapsed:?})"
+        );
+        assert_eq!(configured, 2);
+
+        // The socket whose set_nodelay failed must have been dropped without reaching tonic.
+        let mut bad_buf = [0u8; 8];
+        let n = bad_client.read(&mut bad_buf).await.unwrap();
+        assert_eq!(n, 0, "dropped socket must close cleanly");
+
+        // Only the healthy connection must arrive on tonic's incoming channel — zero Err items.
+        let mut delivered = incoming
+            .recv()
+            .await
+            .expect("healthy connection delivered")
+            .expect("no accept/set_nodelay error forwarded to tonic");
+        assert!(
+            incoming.recv().await.is_none(),
+            "no unexpected error or extra connection forwarded to tonic"
+        );
+        good_client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        delivered.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // Closing the receiver must stop the accept loop promptly without sleeping on EMFILE.
+        let (closed_tx, closed_rx) =
+            mpsc::channel::<io::Result<Box<dyn crate::data::channel::Conn>>>(1);
+        drop(closed_rx);
+        let closed_start = Instant::now();
+        accept_network_streams(
+            tokio_stream::iter(vec![Err(io::Error::from_raw_os_error(libc::EMFILE))]),
+            closed_tx,
+            None,
+            Duration::from_secs(5),
+            |stream| stream.set_nodelay(true),
+        )
+        .await
+        .unwrap();
+        assert!(
+            closed_start.elapsed() < Duration::from_millis(200),
+            "closed receiver must exit immediately without waiting for backoff"
+        );
     }
 
     #[tokio::test]
