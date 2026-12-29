@@ -1188,7 +1188,6 @@ impl Incoming {
             && self
                 .device_pin_wait_deadline
                 .is_some_and(|deadline| now >= deadline)
-            && !self.is_group_follower()
         {
             self.blocked = None;
         }
@@ -7048,9 +7047,11 @@ impl<'a> Worker<'a> {
         }
         if !self.pending_handoff_puts.is_empty() {
             let mut kept = VecDeque::with_capacity(self.pending_handoff_puts.len());
+            let mut handoff_unpinned = false;
             while let Some(entry) = self.pending_handoff_puts.pop_front() {
                 if entry.cancelled.load(Ordering::Acquire) || entry.reply.is_closed() {
                     let _ = self.scheduler.unpin_checkpoint(entry.checkpoint);
+                    handoff_unpinned = true;
                     if entry.options.ephemeral {
                         let _ = self
                             .scheduler
@@ -7063,6 +7064,9 @@ impl<'a> Worker<'a> {
                 }
             }
             self.pending_handoff_puts = kept;
+            if handoff_unpinned {
+                Self::clear_pin_release_blocks(&mut self.pending, &mut self.parked);
+            }
         }
         if let Some(omni) = self.omni.as_mut() {
             reaped |= super::diffusion_runtime::reap_cancelled_diffusion(
@@ -7074,6 +7078,23 @@ impl<'a> Worker<'a> {
             );
         }
         Ok(std::ops::ControlFlow::Continue((progress || reaped, reaped)))
+    }
+
+    fn clear_pin_release_blocks(
+        pending: &mut VecDeque<Incoming>,
+        parked: &mut VecDeque<(Incoming, Parked<'a>)>,
+    ) {
+        for incoming in pending
+            .iter_mut()
+            .chain(parked.iter_mut().map(|(incoming, _)| incoming))
+        {
+            if matches!(
+                incoming.blocked,
+                Some(AdmissionBlock::Capacity(_) | AdmissionBlock::DevicePinWait(..))
+            ) {
+                incoming.blocked = None;
+            }
+        }
     }
 
     fn clear_kv_migration_blocks(&mut self) {
@@ -10524,18 +10545,7 @@ impl<'a> Worker<'a> {
             store.evictions_lost();
         }
         if handoff_unpinned {
-            for incoming in self
-                .pending
-                .iter_mut()
-                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
-            {
-                if matches!(
-                    incoming.blocked,
-                    Some(AdmissionBlock::Capacity(_) | AdmissionBlock::DevicePinWait(..))
-                ) {
-                    incoming.blocked = None;
-                }
-            }
+            Self::clear_pin_release_blocks(&mut self.pending, &mut self.parked);
         }
         if had_device_pin_waiter {
             // Defer new outbound copy-outs while a VRAM-fitting request is waiting on

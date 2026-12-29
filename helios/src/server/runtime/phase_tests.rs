@@ -31706,3 +31706,111 @@ fn source_released_demotes_offload_gate_urgency_during_host_only_compression() {
     );
     assert_eq!(*transitions.lock().unwrap(), vec![true, false]);
 }
+
+#[test]
+fn cancelled_pending_handoff_put_in_drain_and_reap_wakes_device_pin_waiter() {
+    use flare_selene::{StoreOutcome, StoreReason};
+    let mut fixture = Fixture::new();
+    // 16 total pages: [0..8) device VRAM, [8..16) host VMM.
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pool_ready = true;
+    store.scope_id = Some([0x77; 32]);
+    // Defer the handoff put so it stays queued in `pending_handoff_puts` with a GPU pin.
+    store
+        .store_outcomes
+        .push_back(StoreOutcome::Retry(StoreReason::Queue));
+    worker.attach_store(Some(Box::new(store)));
+
+    // Run a non-ephemeral 6-page (384-token) prefill handoff request so its published checkpoint
+    // pins 6 device-VRAM pages in `pending_handoff_puts`, leaving 2 free device pages.
+    let handoff_tokens: Vec<u32> = (1..=384).collect();
+    let (mut handoff_inc, _handoff_gen) = fixture.incoming_for(
+        handoff_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..handoff_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; handoff_tokens.len()],
+            ..Default::default()
+        },
+    );
+    handoff_inc.prompt.prefill_only = true;
+    handoff_inc.prompt.preserve_message_anchor = true;
+    handoff_inc.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    handoff_inc.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: false,
+    });
+    let (reply_tx, reply_rx) = oneshot::channel();
+    *handoff_inc.handoff_reply.lock().unwrap() = Some(reply_tx);
+    worker.pending.push_back(handoff_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    let mut fence = 1u64;
+    while let Some(step) = worker.plan().unwrap().0 {
+        advance(&mut worker, step.kind, fence, None);
+        worker.publish().unwrap();
+        fence += 1;
+        assert!(fence < 64, "prefill_only handoff request must terminate");
+    }
+    let _ = worker.service_store().unwrap();
+    assert_eq!(worker.pending_handoff_puts.len(), 1);
+    let cp_handoff = worker.pending_handoff_puts[0].checkpoint;
+    assert_eq!(pins(&worker, cp_handoff), 1);
+    let free_device_before = worker.scheduler.free_device_page_count();
+    assert_eq!(free_device_before, 2);
+
+    // An arriving 4-page request fits in device VRAM (4 <= 8) but cannot allocate its tail
+    // without demoting `cp_handoff`, so it parks in `AdmissionBlock::DevicePinWait`.
+    let (incoming, _generation) = fixture.incoming(vec![9; 192], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+
+    // Cancel the non-ephemeral pending handoff put by closing its reply channel, then run
+    // `drain_and_reap()` (which executes ahead of `service_store()` in `Worker::run`).
+    drop(reply_rx);
+    assert_eq!(
+        worker.drain_and_reap().unwrap(),
+        ControlFlow::Continue((true, false))
+    );
+    assert!(worker.pending_handoff_puts.is_empty());
+    assert_eq!(pins(&worker, cp_handoff), 0);
+    // Because the handoff was non-ephemeral, free device pages did not change, yet
+    // `drain_and_reap()` must immediately clear `AdmissionBlock::DevicePinWait`.
+    assert_eq!(
+        worker.scheduler.free_device_page_count(),
+        free_device_before
+    );
+    assert!(
+        worker.pending[0].blocked.is_none(),
+        "drain_and_reap must wake DevicePinWait waiters when unpinning a cancelled pending handoff put"
+    );
+
+    // Subsequent `service_store()` and `admit_waiting()` immediately demote `cp_handoff` and
+    // admit the waiting request in device VRAM without waiting for `DEVICE_PIN_WAIT_TIMEOUT`.
+    let _ = worker.service_store().unwrap();
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let admitted = worker.active.iter().flatten().next().unwrap().request;
+    advance(&mut worker, GraphKind::Init, fence, None);
+    advance(&mut worker, GraphKind::Prefill, fence + 1, Some(1));
+    let allocated: Vec<_> = worker.scheduler.request(admitted).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "admitted request must allocate device-VRAM pages immediately after handoff cancellation: {allocated:?}"
+    );
+}

@@ -1958,6 +1958,21 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::cancelled_pending_handoff_put_in_drain_and_reap_wakes_device_pin_waiter",
+                [
+                    ("drain_and_reap unpins cancelled pending_handoff_puts without waking DevicePinWait waiters",
+                     "            self.pending_handoff_puts = kept;\n"
+                     "            if handoff_unpinned {\n"
+                     "                Self::clear_pin_release_blocks(&mut self.pending, &mut self.parked);\n"
+                     "            }",
+                     "            self.pending_handoff_puts = kept;\n"
+                     "            let _ = handoff_unpinned;",
+                     "drain_and_reap must wake DevicePinWait waiters when unpinning a cancelled pending handoff put"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/execution/manifest.rs",
                 "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
                 [

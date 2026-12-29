@@ -726,9 +726,9 @@ accepts, so rejected requests never mutate VRAM:
   tail demand (`demand.tail_pages <= device_capacity` and
   `!unpinned_device_vram_covers_tail(demand.hit_checkpoint, demand.tail_pages)`)
   because active outbound
-  host-store copies or pool exports exclusively hold the GPU pins on
-  device-resident checkpoints outside the candidate's hit chain (so releasing
-  them will make those checkpoints demotable),
+  host-store copies, pool exports, or prefill handoff puts exclusively hold the
+  GPU pins on device-resident checkpoints outside the candidate's hit chain (so
+  releasing them will make those checkpoints demotable),
   `prepare_async_kv_migration_for_admission` returns
   `AsyncKvMigrationStep::WaitForPins`, parks the candidate in
   `AdmissionBlock::DevicePinWait` (raising offload copy urgency, refusing new
