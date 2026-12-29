@@ -387,6 +387,7 @@ fn build_plan(
             &profile.ranks,
             false,
             cap,
+            profile.shared_ceiling,
             if pinned { None } else { topology },
         )?;
         used_nvlink_clique = placement.used_nvlink_clique;
@@ -417,6 +418,7 @@ fn build_plan(
     let estimate = profile.estimate(&devices, selection.host_ram.unwrap_or_default(), &options)?;
     let unified_budget = policy::ServingMemoryBudget::for_unified_host(
         options.memory_limit,
+        profile.shared_ceiling,
         devices.iter().map(|d| (d.memory_class, d.memory)),
     );
     let ranks = devices
@@ -1040,6 +1042,93 @@ mod tests {
         std::fs::write(&profile, "[]").unwrap();
         assert!(plan(unverified, &config, vec![device([12, 0], false)]).is_err());
         assert!(!dir.join("trust.toml").exists());
+    }
+
+    #[test]
+    fn shared_workstation_plan_and_authorized_core_keep_the_first_resident_budget() {
+        use flare_helios::core::{export::{PublishDeployment, PublishRank}, schema::wire::Allocation};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile, publisher, _) =
+            crate::hub::tests::publish_fixture(dir, "fixed", "sm121", "org/test", |request| {
+                let fixed = &mut request.deployments[0];
+                fixed.body.architecture = vec![12, 1];
+                configure_caches(fixed, 4);
+                fixed.body.contract.as_mut().unwrap().max_sequence_tokens = 262_144;
+                let mut body = fixed.body.clone();
+                body.deployment_id = "pooled".into();
+                let rank = &mut fixed.ranks[0];
+                let mut rank_body = rank.body.clone();
+                rank_body.deployment_id = body.deployment_id.clone();
+                rank_body.allocations.push(Allocation {
+                    name: "pool".into(),
+                    alignment: 65536,
+                    address: Some(0x400000000),
+                    sizing: Some(wire::Sizing {
+                        capacity: wire::Capacity::DevicePool as i32,
+                        unit_bytes: 65536,
+                        minimum: 1,
+                        maximum: 16384,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                rank.body.allocations.push(Allocation {
+                    name: "fixed-storage".into(),
+                    nbytes: 8 << 30,
+                    alignment: 65536,
+                    address: Some(0x400000000),
+                    ..Default::default()
+                });
+                let mut payloads = rank.payloads.clone();
+                payloads[0].relative = "weights/pooled.safetensors".into();
+                let resources = rank.resources.clone();
+                request.deployments.push(PublishDeployment {
+                    body,
+                    ranks: vec![PublishRank {
+                        body: rank_body,
+                        payloads,
+                        resources,
+                    }],
+                    payloads: vec![],
+                });
+            });
+        let config = Configuration::default();
+        let shared = DeviceCapability {
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            ..device([12, 1], true)
+        };
+        let preview = |flags: &[&str]| {
+            plan(arguments(dir, &core, &profile, &config, flags), &config, vec![shared])
+        };
+        // Half of 16 GiB and 70% of 12 GiB free both miss the 8 GiB plus context overhead.
+        let report = preview(&[]).unwrap();
+        assert_eq!(report.deployment.as_deref(), Some("fixed"));
+        assert_eq!(report.ranks[0].occupied_limit_bytes, Some(9 << 30));
+        assert_eq!(report.memory_limit, None);
+        assert!(report.to_string().contains("75% of free unified memory"));
+        let estimates = report.estimates.unwrap();
+        assert!(estimates.device_kv_tokens >= 131_072);
+        assert_eq!(estimates.effective_kv_limit.as_deref(), Some("shared"));
+        assert!(estimates.memory.host_reserve_bytes > 0);
+        assert!(estimates.memory.device_headroom_bytes > 0);
+        let capped = preview(&["--memory-limit", "0.5"]).unwrap();
+        assert_eq!(capped.deployment.as_deref(), Some("pooled"));
+        assert_eq!(capped.ranks[0].occupied_limit_bytes, Some(8 << 30));
+
+        let selection = CapabilitySelection {
+            devices: vec![shared],
+            host_ram: Some(shared.memory),
+            ..Default::default()
+        };
+        let (verified, _) = VerifiedCore::open_for_capabilities(
+            &core, &[publisher], &selection, None, None,
+        ).unwrap();
+        let authorized = verified.authorize("local-development", false).unwrap();
+        let (_, _, budget) = policy::ServingMemoryBudget::for_unified_host(
+            None, authorized.shared_ceiling(), [(shared.memory_class, shared.memory)],
+        ).unwrap();
+        assert_eq!(budget.occupied, Some(9 << 30));
     }
 
     #[test]

@@ -601,6 +601,7 @@ mod tests {
         assert_eq!(topo.gpus[1].architecture, [8, 6]);
 
         let cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp1".into(),
             tensor_parallel: 1,
             architecture: [12, 0],

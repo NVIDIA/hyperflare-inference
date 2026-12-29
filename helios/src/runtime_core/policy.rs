@@ -176,8 +176,10 @@ pub struct DeploymentCandidate {
     pub id: String,
     pub tensor_parallel: u32,
     pub architecture: [i32; 2],
-    /// True when the deployment keeps weights resident without `DEVICE_POOL`/`async_transfers`.
+    /// True when the deployment keeps weights resident on the device.
     pub resident: bool,
+    /// Automatic workstation ceiling selected with this deployment.
+    pub shared_ceiling: SharedMemoryCeiling,
     /// Minimum per-GPU bytes needed to load fixed weights, mandatory pools, and minimum KV.
     pub min_per_gpu_bytes: u64,
 }
@@ -234,9 +236,31 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
+/// Automatic shared-workstation budget selected before CUDA context creation.
+/// Only a resident deployment that avoids weight offload may exceed half of total DRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedMemoryCeiling {
+    pub(super) free_percent: Option<u8>,
+}
+
+impl SharedMemoryCeiling {
+    pub(super) fn resident_trials() -> impl Iterator<Item = Self> {
+        (55..=80).step_by(5).map(|percent| Self {
+            free_percent: Some(percent),
+        })
+    }
+
+    fn occupied(self, memory: MemorySnapshot) -> u64 {
+        let Some(percent) = self.free_percent else {
+            return memory.total / 2;
+        };
+        let free = memory.free.min(memory.total);
+        (u128::from(free) * u128::from(percent) / 100) as u64
+    }
+}
+
 /// Resolved per-device serving memory budget combining explicit user limits with device-class
-/// defaults. Only numeric overrides replace the core, driver, and unified host reserves; the
-/// shared unified-memory 50% ceiling and available memory after reserves are independent bounds.
+/// defaults. Only numeric overrides replace the core, driver, and unified host reserves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServingMemoryBudget {
     pub(super) numeric: Option<NumericMemoryLimit>,
@@ -250,10 +274,26 @@ impl ServingMemoryBudget {
         memory_class: DeviceMemoryClass,
         total: u64,
     ) -> Self {
+        Self::for_snapshot(
+            limit,
+            memory_class,
+            MemorySnapshot { free: total, total },
+            Default::default(),
+        )
+    }
+
+    fn for_snapshot(
+        limit: Option<MemoryLimit>,
+        memory_class: DeviceMemoryClass,
+        memory: MemorySnapshot,
+        shared_ceiling: SharedMemoryCeiling,
+    ) -> Self {
         let numeric = limit.and_then(MemoryLimit::numeric);
         let occupied = match (limit, numeric) {
-            (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => Some(total / 2),
-            (_, Some(limit)) => limit.occupied_bytes(total),
+            (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => {
+                Some(shared_ceiling.occupied(memory))
+            }
+            (_, Some(limit)) => limit.occupied_bytes(memory.total),
             _ => None,
         };
         Self { numeric, occupied }
@@ -264,8 +304,17 @@ impl ServingMemoryBudget {
     /// `free` and `total` snapshots.
     pub fn for_unified_host(
         limit: Option<MemoryLimit>,
+        shared_ceiling: SharedMemoryCeiling,
         devices: impl IntoIterator<Item = (DeviceMemoryClass, MemorySnapshot)>,
     ) -> Option<(DeviceMemoryClass, MemorySnapshot, Self)> {
+        let (unified_class, memory) = Self::unified_snapshot(devices)?;
+        let budget = Self::for_snapshot(limit, unified_class, memory, shared_ceiling);
+        Some((unified_class, memory, budget))
+    }
+
+    pub(super) fn unified_snapshot(
+        devices: impl IntoIterator<Item = (DeviceMemoryClass, MemorySnapshot)>,
+    ) -> Option<(DeviceMemoryClass, MemorySnapshot)> {
         let mut iter = devices.into_iter().filter(|(class, _)| class.is_unified());
         let (mut unified_class, mut memory) = iter.next()?;
         for (class, snap) in iter {
@@ -273,8 +322,7 @@ impl ServingMemoryBudget {
             memory.free = memory.free.min(snap.free);
             memory.total = memory.total.min(snap.total);
         }
-        let budget = Self::for_device(limit, unified_class, memory.total);
-        Some((unified_class, memory, budget))
+        Some((unified_class, memory))
     }
 
     pub fn shared_unified_ceiling(self) -> bool {
@@ -283,7 +331,7 @@ impl ServingMemoryBudget {
 
     pub(super) fn ceiling_hint(self, required: u64) -> &'static str {
         if self.shared_unified_ceiling() && self.occupied.is_some_and(|cap| required > cap) {
-            ". Use --memory-limit greedy to remove the 50% shared unified-memory ceiling"
+            ". Use --memory-limit greedy to remove the shared unified-memory ceiling"
         } else {
             ""
         }
@@ -298,20 +346,19 @@ impl ServingMemoryBudget {
 }
 
 impl VisibleGpu {
-    fn serving_budget(&self, limit: Option<MemoryLimit>) -> ServingMemoryBudget {
-        ServingMemoryBudget::for_device(limit, self.memory_class, self.total_bytes)
+    fn serving_budget(
+        &self,
+        limit: Option<MemoryLimit>,
+        shared_ceiling: SharedMemoryCeiling,
+        free: u64,
+    ) -> ServingMemoryBudget {
+        ServingMemoryBudget::for_snapshot(
+            limit,
+            self.memory_class,
+            MemorySnapshot { free, total: self.total_bytes },
+            shared_ceiling,
+        )
     }
-}
-
-/// Effective per-GPU upper ceiling from total memory and optional `--memory-limit`.
-fn effective_gpu_capacity(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    gpu.serving_budget(limit).bound(gpu.total_bytes)
-}
-
-/// Effective available memory on `gpu` right now under optional `--memory-limit`.
-fn effective_gpu_free(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    gpu.serving_budget(limit)
-        .bound(gpu.free_bytes.min(gpu.total_bytes))
 }
 
 /// Enumerate all `k`-combinations of `items` in ascending lexicographical order.
@@ -375,10 +422,15 @@ pub fn select_deployment_and_gpus(
         });
     }
 
-    let ceiling_hint = |indices: &[usize], required: u64| {
+    let effective_gpu_free = |gpu: &VisibleGpu, cand: &DeploymentCandidate| {
+        gpu.serving_budget(memory_limit, cand.shared_ceiling, gpu.free_bytes)
+            .bound(gpu.free_bytes.min(gpu.total_bytes))
+    };
+    let ceiling_hint = |indices: &[usize], cand: &DeploymentCandidate| {
+        let required = cand.min_per_gpu_bytes;
         indices.iter().find_map(|&index| {
             let gpu = &topology.gpus[index];
-            let policy = gpu.serving_budget(memory_limit);
+            let policy = gpu.serving_budget(memory_limit, cand.shared_ceiling, gpu.total_bytes);
             let hint = policy.ceiling_hint(required);
             (required <= gpu.total_bytes && !hint.is_empty()).then_some(hint)
         }).unwrap_or("")
@@ -423,7 +475,7 @@ pub fn select_deployment_and_gpus(
             }
             let fits_free = selected_indices
                 .iter()
-                .all(|&idx| effective_gpu_free(&topology.gpus[idx], memory_limit) >= cand.min_per_gpu_bytes);
+                .all(|&idx| effective_gpu_free(&topology.gpus[idx], cand) >= cand.min_per_gpu_bytes);
             if fits_free {
                 return Ok(GpuDeploymentSelection {
                     deployment_id: cand.id.clone(),
@@ -436,7 +488,7 @@ pub fn select_deployment_and_gpus(
                 "deployment {} needs {:.2} GiB per GPU{}",
                 cand.id,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
-                ceiling_hint(&selected_indices, cand.min_per_gpu_bytes),
+                ceiling_hint(&selected_indices, cand),
             );
         }
         return Err(PlacementError::Infeasible {
@@ -492,7 +544,9 @@ pub fn select_deployment_and_gpus(
             .into_iter()
             .filter(|subset| {
                 subset.iter().all(|&idx| {
-                    effective_gpu_capacity(&topology.gpus[idx], memory_limit)
+                    let gpu = &topology.gpus[idx];
+                    gpu.serving_budget(memory_limit, cand.shared_ceiling, gpu.total_bytes)
+                        .bound(gpu.total_bytes)
                         >= cand.min_per_gpu_bytes
                 })
             })
@@ -503,7 +557,7 @@ pub fn select_deployment_and_gpus(
                 cand.id,
                 cand.tensor_parallel,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
-                ceiling_hint(&compatible, cand.min_per_gpu_bytes),
+                ceiling_hint(&compatible, cand),
             );
             continue;
         }
@@ -523,12 +577,12 @@ pub fn select_deployment_and_gpus(
         // Fail closed if any GPU in the target lower-ordinal subset is occupied by another job
         // rather than silently migrating to higher ordinals or silently shrinking TP/offload.
         if let Some(&busy_idx) = target_subset.iter().find(|&&idx| {
-            effective_gpu_free(&topology.gpus[idx], memory_limit) < cand.min_per_gpu_bytes
+            effective_gpu_free(&topology.gpus[idx], cand) < cand.min_per_gpu_bytes
         }) {
             let gpu = &topology.gpus[busy_idx];
             return Err(PlacementError::BusyCompatibleGpu {
                 ordinal: gpu.ordinal,
-                free_bytes: effective_gpu_free(gpu, memory_limit),
+                free_bytes: effective_gpu_free(gpu, cand),
                 required_bytes: cand.min_per_gpu_bytes,
             });
         }
@@ -806,7 +860,7 @@ pub fn effective_kv_limit_label(
 ///   minimum floor.
 /// - `UnifiedShared` (`--memory-limit` omitted): `KvCacheLimit::Auto` caps growth at
 ///   `context + (active - 1) * min(context, 32,768)` tokens (`+ active * draft_pages`) so small
-///   models do not pin the entire 50% shared unified-memory ceiling at startup, while retaining
+///   models do not pin the entire shared unified-memory budget at startup, while retaining
 ///   the `8,192`-token/request progressive-concurrency floor (clamped when `context < 8,192`).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_kv_cache_limit(
@@ -1311,6 +1365,7 @@ pub struct UnifiedMemoryRequest {
     /// Pre-allocation unified DRAM snapshot (`free` still includes `fixed_model_bytes`).
     pub memory: MemorySnapshot,
     pub memory_limit: Option<MemoryLimit>,
+    pub shared_ceiling: SharedMemoryCeiling,
     pub default_headroom: u64,
     pub fixed_model_bytes: u64,
     pub min_device_pool_bytes: u64,
@@ -1342,10 +1397,11 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
     let budget_after_fixed = limited_budget(
         req.memory,
         0,
-        ServingMemoryBudget::for_device(
+        ServingMemoryBudget::for_snapshot(
             req.memory_limit,
             req.memory_class,
-            req.memory.total,
+            req.memory,
+            req.shared_ceiling,
         ),
         req.default_headroom,
         true,
@@ -1699,7 +1755,9 @@ mod tests {
                     device.memory_class = memory_class;
                     let total = device.total_bytes;
                     let shared = memory_class == DeviceMemoryClass::UnifiedShared;
-                    let resolve = |limit| device.serving_budget(limit);
+                    let resolve = |limit| {
+                        device.serving_budget(limit, Default::default(), device.free_bytes)
+                    };
                     let auto = resolve(None);
                     assert_eq!(auto.shared_unified_ceiling(), shared);
                     assert_eq!(auto.occupied, shared.then_some(total / 2));
@@ -1752,6 +1810,7 @@ mod tests {
         assert_eq!(most_conservative_memory_class([]), DeviceMemoryClass::Discrete);
         let (class, snap, budget) = ServingMemoryBudget::for_unified_host(
             None,
+            Default::default(),
             [
                 (
                     DeviceMemoryClass::Discrete,
@@ -1789,6 +1848,7 @@ mod tests {
         assert!(
             ServingMemoryBudget::for_unified_host(
                 None,
+                Default::default(),
                 [(
                     DeviceMemoryClass::Discrete,
                     MemorySnapshot {
@@ -1799,6 +1859,32 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn resident_budget_uses_initial_host_free_memory_and_preserves_reserves() {
+        let initial = MemorySnapshot { free: 100 * GIB, total: 128 * GIB };
+        let shared = DeviceMemoryClass::UnifiedShared;
+        let other = MemorySnapshot { free: 108 * GIB, ..initial };
+        let trials = SharedMemoryCeiling::resident_trials();
+        let mut caps = Vec::new();
+        for step in trials {
+            let resolve = |limit| {
+                ServingMemoryBudget::for_unified_host(limit, step, [(shared, other), (shared, initial)])
+                    .unwrap().2
+            };
+            let budget = resolve(None);
+            caps.push(budget.occupied.unwrap());
+            assert_eq!(budget.numeric, None);
+            assert_eq!(resolve(Some(MemoryLimit::Fraction(0.5))).occupied, Some(64 * GIB));
+            assert_eq!(resolve(Some(MemoryLimit::Greedy)).occupied, None);
+            let live = MemorySnapshot { free: 30 * GIB, ..initial };
+            let available = limited_budget(live, 70 * GIB, budget, GIB, true, GIB);
+            if budget.occupied == Some(80 * GIB) {
+                assert_eq!(available.unwrap(), 9 * GIB);
+            }
+        }
+        assert_eq!(caps, [55, 60, 65, 70, 75, 80].map(|pct| pct * GIB));
     }
 
     #[test]
@@ -1923,6 +2009,7 @@ mod tests {
             tensor_parallel: tp,
             architecture: arch,
             resident,
+            shared_ceiling: Default::default(),
             min_per_gpu_bytes: min_gib * GIB,
         }
     }
@@ -2504,6 +2591,7 @@ mod tests {
 
         // Case 1: Ample surplus above concurrency*context KV -> promotes full Ram.
         let request = UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: None,
@@ -2536,6 +2624,7 @@ mod tests {
 
         // The automatic budget charges fixed weights before promotion.
         let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 60 * GIB,
@@ -2557,6 +2646,7 @@ mod tests {
 
         // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Disk with promotion budget!
         let promoted = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(80 * GIB)),
@@ -2577,6 +2667,7 @@ mod tests {
 
         // Case 3: Tight --memory-limit 74G leaves only 2 GiB (< 3 GiB table) -> Disk (capped, scales on disk)!
         let disk = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(74 * GIB)),

@@ -1691,8 +1691,9 @@ pub struct CoreOptions {
 
     /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
     /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
-    /// on Windows uses at most 50% of unified memory. Greedy removes that ceiling and keeps
-    /// the usual reserves on all GPUs. Numeric limits replace those reserves.
+    /// on Windows starts at 50% of total unified memory and can raise the budget in steps
+    /// up to 80% of free memory to avoid weight offload. Greedy removes the ceiling and
+    /// keeps the usual reserves on all GPUs. Numeric limits replace those reserves.
     #[arg(
         long,
         allow_hyphen_values = true,
@@ -2236,6 +2237,7 @@ impl ServingOptions {
             kv_cache_limit: self.kv_cache_limit,
             kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
             memory_limit: self.memory_limit,
+            shared_ceiling: Default::default(),
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
             embedding_table_storage: self

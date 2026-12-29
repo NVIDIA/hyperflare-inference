@@ -46,6 +46,7 @@ use super::{
         size_device_pool_step,
     },
     protobuf::wire as rwire,
+    policy::SharedMemoryCeiling,
 };
 
 /// Static host-memory geometry of a deployment's Engram embedding tables.
@@ -177,6 +178,7 @@ pub struct RankCapability {
 pub struct SelectedDeployment {
     pub index: usize,
     pub deployment_id: String,
+    pub(super) shared_ceiling: SharedMemoryCeiling,
     /// Short human-readable summary of why this deployment was selected among multiple candidates.
     pub summary: String,
 }
@@ -755,6 +757,14 @@ impl DeploymentCapabilities {
             (false, true, _, _) => "async",
             (false, false, true, _) => "external extents",
         }
+    }
+
+    /// Auxiliary embedding tables are tiered independently of weight residency.
+    pub fn offloads_weights(&self) -> bool {
+        self.has_device_pool
+            || self.has_async_transfers
+            || self.has_mapped_host_weights
+            || self.has_external_extents
     }
 
     /// Return `Ok(())` when this deployment satisfies the requested serving capabilities in
@@ -1972,6 +1982,7 @@ fn evaluate_memory(
         let (unified_class, memory, policy) =
             super::policy::ServingMemoryBudget::for_unified_host(
                 options.memory_limit,
+                options.shared_ceiling,
                 selected_ranks
                     .iter()
                     .zip(devices.iter())
@@ -2547,6 +2558,7 @@ fn select_from_matching<'a>(
         }
         let selected = SelectedDeployment {
             index: only.index,
+            shared_ceiling: Default::default(),
             deployment_id: only.deployment_id.clone(),
             summary: format!("{} ({})", only.deployment_id, only.mode_label()),
         };
@@ -2578,15 +2590,9 @@ fn select_from_matching<'a>(
     // concurrency is enabled, prefer a resident deployment that achieves the 128 Ki KV target at
     // reduced concurrency (`C >= 2`) over falling back to weight offloading, while keeping 1-slot
     // survival retries behind multi-slot deployments.
-    let has_offload_alternative = capable.iter().any(|cap| {
-        cap.has_device_pool
-            || cap.has_async_transfers
-            || cap.has_mapped_host_weights
-            || cap.has_external_extents
-    });
-    let mut feasible = Vec::new();
-    let mut mem_rejections = Vec::new();
-    for cand in capable {
+    let has_offload_alternative = capable.iter().any(|cap| cap.offloads_weights());
+    let mut fit = |cand: &DeploymentCapabilities, shared_ceiling: SharedMemoryCeiling| -> Result<_> {
+        let require_target = shared_ceiling.free_percent.is_some();
         let cand_pref = match options.kv_cache_limit {
             KvCacheLimit::Tokens(tokens) => Some(tokens.get()),
             _ if has_offload_alternative && options.pool_vram_limit.is_none() => {
@@ -2600,23 +2606,23 @@ fn select_from_matching<'a>(
             if c_max > super::policy::PREFERRED_MIN_CONCURRENCY {
                 trials.push(super::policy::PREFERRED_MIN_CONCURRENCY);
             }
-            if c_max > 1 {
+            if c_max > 1 && !require_target {
                 trials.push(1);
             }
         }
         let mut best: Option<(bool, bool, bool)> = None;
         let mut rejection = None;
         for trial_c in trials {
-            let trial_opts = if options.max_concurrency.is_some() {
-                options.clone()
-            } else {
-                LoadOptions {
-                    max_concurrency: Some(trial_c as usize),
-                    ..options.clone()
-                }
+            let trial_opts = LoadOptions {
+                shared_ceiling,
+                max_concurrency: Some(trial_c as usize),
+                ..options.clone()
             };
             let misses_target =
                 cand_pref.is_some() && check(cand, &trial_opts, cand_pref)?.is_some();
+            if require_target && misses_target {
+                continue;
+            }
             if misses_target || cand_pref.is_none() {
                 if let Some(reason) = check(cand, &trial_opts, None)? {
                     rejection = Some(reason);
@@ -2633,28 +2639,15 @@ fn select_from_matching<'a>(
                 break;
             }
         }
-        if let Some(score) = best {
-            feasible.push((score, cand));
-        } else if let Some(reason) = rejection {
-            decisions.push(cand.decision("infeasible", &reason));
-            mem_rejections.push(format!("{}: {reason}", cand.deployment_id));
-        }
-    }
-    if feasible.is_empty() {
-        let mut all_reasons = cap_rejections;
-        all_reasons.extend(mem_rejections);
-        return Err(invalid(format!(
-            "no deployment fits the {target_label} and serving limits ({})",
-            all_reasons.join("; ")
-        )));
-    }
+        Ok((best, rejection))
+    };
 
     // Prefer multi-slot deployments (`single_slot_only == false`) that meet the 128 Ki KV floor
     // (`misses_target == false`), then resident weights over offloaded weights (`structural_rank`),
     // then full automatic concurrency (`reduced_from_c_max == false`), then widest feasible
     // tensor-parallel size, broken deterministically by `deployment_id`.
-    feasible.sort_by_key(
-        |&((single_slot_only, misses_target, reduced_from_c_max), cap)| {
+    let priority =
+        |&((single_slot_only, misses_target, reduced_from_c_max), cap): &(_, &'a DeploymentCapabilities)| {
             let (ext, async_t, pool_dev, mapped, id) = cap.structural_rank();
             (
                 single_slot_only,
@@ -2667,8 +2660,55 @@ fn select_from_matching<'a>(
                 std::cmp::Reverse(cap.tensor_parallel),
                 id,
             )
-        },
-    );
+        };
+    let mut shared_ceiling = SharedMemoryCeiling::default();
+    let mut feasible = Vec::new();
+    let mut rejected = Vec::new();
+    for &cand in &capable {
+        match fit(cand, shared_ceiling)? {
+            (Some(score), _) => feasible.push((score, cand)),
+            (None, Some(reason)) => rejected.push((cand, reason)),
+            (None, None) => unreachable!("each default trial reports a fit or a rejection"),
+        }
+    }
+    // Only raise the local workstation budget to avoid an actual offload choice.
+    // Evaluate all resident alternatives at each step before spending more DRAM.
+    if host_class == DeviceMemoryClass::UnifiedShared
+        && options.memory_limit.is_none()
+        && feasible.iter().min_by_key(|entry| priority(entry))
+            .is_some_and(|(_, cap)| cap.cluster_world.is_none() && cap.offloads_weights())
+    {
+        for ceiling in SharedMemoryCeiling::resident_trials() {
+            for &cand in &capable {
+                if cand.offloads_weights() || cand.cluster_world.is_some() || cand.page_tokens == 0 {
+                    continue;
+                }
+                if let (Some(score), _) = fit(cand, ceiling)? {
+                    shared_ceiling = ceiling;
+                    rejected.retain(|(other, _)| other.index != cand.index);
+                    feasible.retain(|(_, other)| other.index != cand.index);
+                    feasible.push((score, cand));
+                }
+            }
+            if shared_ceiling == ceiling {
+                break;
+            }
+        }
+    }
+    let mut mem_rejections = Vec::new();
+    for (cand, reason) in rejected {
+        decisions.push(cand.decision("infeasible", &reason));
+        mem_rejections.push(format!("{}: {reason}", cand.deployment_id));
+    }
+    if feasible.is_empty() {
+        let mut all_reasons = cap_rejections;
+        all_reasons.extend(mem_rejections);
+        return Err(invalid(format!(
+            "no deployment fits the {target_label} and serving limits ({})",
+            all_reasons.join("; ")
+        )));
+    }
+    feasible.sort_by_key(priority);
     let ((chosen_single, missed, reduced), chosen) = feasible[0];
     for &((cand_single, below, lower), candidate) in &feasible {
         let decision = if candidate.deployment_id == chosen.deployment_id {
@@ -2677,6 +2717,10 @@ fn select_from_matching<'a>(
                 (true, false) => "fits after reducing automatic concurrency",
                 (false, true) => "fits at the minimum KV capacity",
                 (false, false) => "best fit for the requested limits",
+            };
+            let reason = match shared_ceiling.free_percent {
+                Some(percent) => format!("{reason} with {percent}% of free unified memory to avoid weight offload"),
+                None => reason.to_owned(),
             };
             candidate.decision("selected", reason)
         } else {
@@ -2704,6 +2748,9 @@ fn select_from_matching<'a>(
         decisions.push(decision);
     }
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
+    if let Some(percent) = shared_ceiling.free_percent {
+        summary.push_str(&format!("; {percent}% of free unified memory to avoid weight offload"));
+    }
     if !mem_rejections.is_empty() {
         summary.push_str(&format!("; skipped {}", mem_rejections.join(", ")));
     } else if !cap_rejections.is_empty() {
@@ -2711,6 +2758,7 @@ fn select_from_matching<'a>(
     }
     let selected = SelectedDeployment {
         index: chosen.index,
+        shared_ceiling,
         deployment_id: chosen.deployment_id.clone(),
         summary,
     };
@@ -3657,7 +3705,7 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.deployment_id, "gb202-tp1-pooled");
 
-        // A 69 GiB model fits physical DRAM on `UnifiedDedicated` but exceeds the 50% ceiling on `UnifiedShared`.
+        // 60% of 112 GiB free falls short of the resident footprint. 65% fits.
         res.ranks[0].fixed_device_bytes = 69 * GIB;
         let candidates = [res, pooled];
         let choose = |memory_class, memory_limit| {
@@ -3680,8 +3728,9 @@ mod tests {
             "gb202-tp1-fixed"
         );
         let auto = choose(DeviceMemoryClass::UnifiedShared, None);
-        assert_eq!(auto.deployment_id, "gb202-tp1-pooled");
-        assert!(auto.summary.contains("--memory-limit greedy"), "{}", auto.summary);
+        assert_eq!(auto.deployment_id, "gb202-tp1-fixed");
+        assert_eq!(auto.shared_ceiling.free_percent, Some(65));
+        assert!(auto.summary.contains("65% of free unified memory"), "{}", auto.summary);
         assert_eq!(
             choose(
                 DeviceMemoryClass::UnifiedShared,
@@ -3698,6 +3747,66 @@ mod tests {
             .deployment_id,
             "gb202-tp1-pooled"
         );
+    }
+
+    #[test]
+    fn shared_workstation_retries_only_to_avoid_weight_offload_at_the_kv_target() {
+        let mut resident = qwen38_resident(0);
+        let mut pooled = qwen38_pooled(1);
+        for cap in [&mut resident, &mut pooled] {
+            cap.architecture = [12, 1];
+            cap.ranks[0].kv_planes[0].unit_bytes = 4 * MIB;
+        }
+        let select = |resident: &DeploymentCapabilities, free, options| {
+            let memory = ram(free * GIB, 128 * GIB);
+            let selection = CapabilitySelection {
+                devices: vec![DeviceCapability {
+                    architecture: [12, 1],
+                    memory_class: DeviceMemoryClass::UnifiedShared,
+                    memory,
+                    multi_processor_count: Some(40),
+                }],
+                host_ram: Some(memory),
+                options,
+            };
+            let (chosen, decisions) = select_deployment_with_decisions(
+                &[resident.clone(), pooled.clone()], Some(1), None, &selection,
+            ).unwrap();
+            assert_eq!(decisions.len(), 2);
+            assert_eq!(decisions.iter().filter(|d| d.outcome == "selected").count(), 1);
+            (chosen.index, chosen.shared_ceiling.free_percent)
+        };
+        let auto = |cap: &DeploymentCapabilities, free| select(cap, free, LoadOptions::default());
+
+        // The resident deployment needs 69 GiB plus 8 GiB of KV and startup costs.
+        // At 96 GiB free its minimum fits, but 80% cannot hold the 128 Ki target.
+        assert_eq!(auto(&resident, 128), (0, Some(65)));
+        assert_eq!(auto(&resident, 100), (0, Some(80)));
+        assert_eq!(auto(&resident, 96), (1, None));
+        assert_eq!(auto(&resident, 80), (1, None));
+        let explicit = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Tokens(NonZeroU64::new(262_144).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(select(&resident, 100, explicit), (1, None));
+
+        // With 1 GiB rows, two slots fit at 80% and four do not.
+        resident.ranks[0].state_row_unit_bytes = GIB;
+        assert_eq!(auto(&resident, 100), (0, Some(80)));
+        let fixed = LoadOptions { max_concurrency: Some(4), ..Default::default() };
+        assert_eq!(select(&resident, 100, fixed), (1, None));
+        assert_eq!(auto(&resident, 99), (1, None));
+
+        resident.ranks[0].fixed_device_bytes = 48 * GIB;
+        assert_eq!(auto(&resident, 128), (0, None));
+        resident.ranks[0].fixed_device_bytes = 60 * GIB;
+        // Half of total memory holds the minimum cache but misses the comparison target.
+        assert_eq!(auto(&resident, 128), (0, Some(60)));
+        resident.ranks[0].min_compute_sms = 48;
+        assert_eq!(auto(&resident, 128), (1, None));
+        resident.ranks[0].min_compute_sms = 0;
+        resident.has_mapped_host_weights = true;
+        assert_eq!(auto(&resident, 128), (1, None));
     }
 
     #[test]
@@ -5637,6 +5746,7 @@ mod tests {
             ..Default::default()
         };
         let profile = plan::ServingProfile {
+            shared_ceiling: Default::default(),
             contract: &rwire::ServingContract::default(),
             candidates: &[],
             ranks: vec![RankNeeds {
@@ -6688,6 +6798,7 @@ mod tests {
             ..Default::default()
         });
         let profile = plan::ServingProfile {
+            shared_ceiling: Default::default(),
             contract: &rwire::ServingContract::default(),
             candidates: &[],
             ranks: vec![RankNeeds {
@@ -6735,6 +6846,7 @@ mod tests {
             ..Default::default()
         });
         let profile = plan::ServingProfile {
+            shared_ceiling: Default::default(),
             contract: &rwire::ServingContract::default(),
             candidates: &[],
             ranks: vec![RankNeeds {
@@ -6791,6 +6903,7 @@ mod tests {
             ..Default::default()
         });
         let profile = plan::ServingProfile {
+            shared_ceiling: Default::default(),
             contract: &rwire::ServingContract::default(),
             candidates: &[],
             ranks: vec![RankNeeds {
@@ -7008,6 +7121,7 @@ mod tests {
             ..Default::default()
         });
         let profile = plan::ServingProfile {
+            shared_ceiling: Default::default(),
             contract: &serving_contract,
             candidates: &[],
             ranks: vec![RankNeeds {

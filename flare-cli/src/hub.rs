@@ -231,7 +231,7 @@ pub fn refresh_model(
 #[path = "hub_fixtures.rs"]
 pub(crate) mod tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub fn remember_download(
     root: &Path,
     repository: &str,

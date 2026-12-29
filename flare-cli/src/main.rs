@@ -987,6 +987,7 @@ fn select_core_gpus(
     needs: &[flare_helios::runtime_core::RankNeeds],
     is_cluster: bool,
     caps: Option<&flare_helios::runtime_core::DeploymentCapabilities>,
+    shared_ceiling: flare_helios::runtime_core::policy::SharedMemoryCeiling,
     probed_topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
 ) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
     let local_ranks = if is_cluster { 1 } else { needs.len() };
@@ -1015,8 +1016,7 @@ fn select_core_gpus(
                     host_snap,
                     fallback_fixed_bytes,
                 )?;
-                let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
-                (is_resident, min_bytes)
+                (!caps.offloads_weights(), min_bytes)
             }
             None => (true, fallback_fixed_bytes),
         };
@@ -1025,6 +1025,7 @@ fn select_core_gpus(
             tensor_parallel: needs.len() as u32,
             architecture: needs[0].architecture,
             resident,
+            shared_ceiling,
             min_per_gpu_bytes,
         })
     } else {
@@ -1052,8 +1053,9 @@ fn configure_core_devices(
         } else {
             core.deployment_capabilities()?
         };
-        args.serving.gpus =
-            select_core_gpus(args, &needs, is_cluster, caps.as_ref(), probed_topology)?.gpus;
+        args.serving.gpus = select_core_gpus(
+            args, &needs, is_cluster, caps.as_ref(), core.shared_ceiling(), probed_topology,
+        )?.gpus;
         progress.with_animation_paused(|| environment::configure(&args.gpus))?;
     }
     Ok(())
@@ -1948,6 +1950,7 @@ mod tests {
             nvlink_pairs: vec![],
         };
         let tp2_candidate = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp2".into(),
             tensor_parallel: 2,
             architecture: [12, 0],
@@ -1955,6 +1958,7 @@ mod tests {
             min_per_gpu_bytes: 20 * gib,
         };
         let huge_tp1_candidate = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp1".into(),
             tensor_parallel: 1,
             architecture: [12, 0],
@@ -2096,6 +2100,7 @@ mod tests {
         .unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: caps.deployment_id.clone(),
             tensor_parallel: 1,
             architecture: [12, 1],
@@ -2201,6 +2206,7 @@ mod tests {
 
         let gib = 1u64 << 30;
         let cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "tp2".into(),
             tensor_parallel: 2,
             architecture: [12, 0],

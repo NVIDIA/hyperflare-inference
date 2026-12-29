@@ -600,9 +600,15 @@ Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
 and any unified-memory host reserves across three probed device memory classes
 (`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
 hosts ([Windows RTX Spark](windows.md)), automatic sizing without
-`--memory-limit` caps combined host and device usage at half of CUDA-visible
-memory across the host's integrated ranks, caps automatic concurrency at 4
-(versus 8 on `unified_dedicated` and `max_active` on `discrete`), and bounds
+`--memory-limit` initially caps combined host and device usage at half of
+CUDA-visible memory across the host's integrated ranks. When single-host
+selection would offload weights, Helios retries resident deployments at
+increasing fractions of free unified memory up to 80%. The first fraction
+that meets the preferred KV target applies to placement, embedding tiering,
+and cache sizing. The loader computes the ceiling from free memory before
+context creation and charges observed allocations against it. Both the
+default and raised budgets cap automatic concurrency at 4
+(versus 8 on `unified_dedicated` and `max_active` on `discrete`) and bound
 `--kv-cache-limit auto` to `max_sequence_tokens + (active - 1) *
 min(max_sequence_tokens, 32,768)` tokens plus draft pages. Automatic concurrency
 sheds down to 2 slots to preserve full sequence length (or 131,072 KV tokens on

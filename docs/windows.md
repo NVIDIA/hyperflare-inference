@@ -182,12 +182,16 @@ capacity before deployment selection. CPU-visible RAM bounds compiler and
 tuning workers.
 
 On RTX Spark (Windows integrated SM121, classified as `unified_shared`), the CLI
-and desktop default to at most half the combined capacity for serving—including
-the model, graphs, caches, and host allocations that share the same DRAM—cap
-automatic concurrency at 4, and cap `--kv-cache-limit auto` at one full context
+and desktop start with half the combined capacity for the model, graphs, caches,
+and host allocations. If automatic single-host selection would offload weights,
+Flare tries resident deployments at 55% of initially free unified memory,
+then increases the ceiling by 5 percentage points at a time up to 80%.
+It keeps the first fit at the preferred KV target
+or retains the original offload plan. Both budgets cap automatic concurrency at
+4 and cap `--kv-cache-limit auto` at one full context
 plus up to 32,768 tokens per additional slot. Use
 `flare run CORE --memory-limit greedy` or select **Greedy (keep reserves)** in
-the desktop app to remove the 50% ceiling while retaining the usual reserves
+the desktop app to remove the ceiling while retaining the usual reserves
 and promoting automatic concurrency and KV sizing to `unified_dedicated` (up to
 8 concurrent requests and `memory` KV growth). A numeric limit replaces the
 reserves as well as the ceiling. Other GPUs default to available memory after

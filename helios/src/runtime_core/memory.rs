@@ -3821,6 +3821,24 @@ pub(super) fn capacities(
 }
 
 impl NativeModel {
+    // Apply percentages to the pre-context snapshot throughout loading. Live free memory
+    // already excludes the weights and graph allocations charged against this ceiling.
+    fn initial_unified_budget(
+        &self,
+        options: &LoadOptions,
+        initial: &[MemorySnapshot],
+    ) -> Option<ServingMemoryBudget> {
+        ServingMemoryBudget::for_unified_host(
+            options.memory_limit,
+            options.shared_ceiling,
+            self.ranks
+                .iter()
+                .zip(initial)
+                .map(|(rank, &mem)| (rank.memory_class, mem)),
+        )
+        .map(|(_, _, budget)| budget)
+    }
+
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
         &self,
@@ -3830,14 +3848,7 @@ impl NativeModel {
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
     ) -> Result<()> {
-        let unified_policy = ServingMemoryBudget::for_unified_host(
-            options.memory_limit,
-            self.ranks
-                .iter()
-                .zip(initial)
-                .map(|(rank, &mem)| (rank.memory_class, mem)),
-        )
-        .map(|(_, _, budget)| budget);
+        let unified_policy = self.initial_unified_budget(options, initial);
         for ((rank, core), &memory) in self.ranks.iter().zip(cores).zip(initial) {
             let policy = if rank.is_unified() {
                 unified_policy.unwrap()
@@ -3990,15 +4001,14 @@ impl NativeModel {
             }
         }
         let integrated = self.ranks.iter().filter(|rank| rank.is_unified()).count() as u64;
-        let unified_host = ServingMemoryBudget::for_unified_host(
-            options.memory_limit,
+        let unified_host = ServingMemoryBudget::unified_snapshot(
             observations
                 .iter()
                 .zip(&self.ranks)
                 .map(|(&mem, rank)| (rank.memory_class, mem)),
         );
         let integrated_state = unified_host
-            .map(|(_, memory, _)| -> Result<(MemorySnapshot, u64, u64)> {
+            .map(|(_, memory)| -> Result<(MemorySnapshot, u64, u64)> {
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
@@ -4023,16 +4033,9 @@ impl NativeModel {
             .transpose()?;
         let integrated_memory = integrated_state.map(|(memory, _, _)| memory.total);
         let host_class = self.host_memory_class();
-        let policy = unified_host.map_or_else(
-            || {
-                ServingMemoryBudget::for_device(
-                    options.memory_limit,
-                    host_class,
-                    observations[0].total,
-                )
-            },
-            |(_, _, budget)| budget,
-        );
+        let policy = self.initial_unified_budget(options, initial).unwrap_or_else(|| {
+            ServingMemoryBudget::for_device(options.memory_limit, host_class, observations[0].total)
+        });
         let host_budget_for = |future: u64| -> Result<u64> {
             match integrated_state {
                 Some((memory, loaded, deferred)) => Ok(integrated_offload_host_budget(
@@ -4212,7 +4215,7 @@ impl NativeModel {
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
             let (memory, loaded, future, share, rank_policy) = if rank.is_unified() {
-                let (_, memory, unified_policy) = unified_host.unwrap();
+                let (_, memory) = unified_host.unwrap();
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
@@ -4233,7 +4236,7 @@ impl NativeModel {
                     other_future,
                     embedding_memory,
                 )?;
-                (memory, loaded, future, integrated, unified_policy)
+                (memory, loaded, future, integrated, policy)
             } else {
                 (
                     observations[index],
@@ -4944,7 +4947,11 @@ impl NativeModel {
             gib(&available),
         );
         if policy.shared_unified_ceiling() {
-            summary.push_str(" · shared unified limit 50% of GPU memory");
+            if let Some(percent) = options.shared_ceiling.free_percent {
+                summary.push_str(&format!(" · shared unified limit {percent}% of initially free memory"));
+            } else {
+                summary.push_str(" · shared unified limit 50% of GPU memory");
+            }
         } else if options.memory_limit == Some(MemoryLimit::Greedy) {
             summary.push_str(" · greedy");
         }
@@ -7908,6 +7915,7 @@ SwapTotal:              0 kB
         //     row cache to 1 GiB unified cap, defers row cache, and reports exact next threshold
         //     including scales (31 GiB).
         let uni_partial = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 90 * gib_u64,
@@ -7966,6 +7974,7 @@ SwapTotal:              0 kB
         // 1b. Tight surplus (4 GiB < 10.5 GiB smallest table): 0/2 promoted, 1 GiB capped row
         //     cache, next threshold is 10.5 GiB.
         let uni_small = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 76 * gib_u64,
@@ -8016,6 +8025,7 @@ SwapTotal:              0 kB
         let mut auto_explicit_all = LoadOptions::default();
         auto_explicit_all.embedding_table_cache_bytes = Some(32 * gib_u64);
         let uni_explicit_all = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 76 * gib_u64,

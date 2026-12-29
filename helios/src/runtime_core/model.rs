@@ -636,6 +636,7 @@ impl LoadCatalog {
         authorized.require_loadable()?;
         let core_envelope_digest = authorized.envelope_digest();
         let mut options = options.clone();
+        options.shared_ceiling = authorized.shared_ceiling();
         if let Some(reason) = options.embedding_share_requirement(false) {
             if !options.embedding_table_share_from_config {
                 return Err(invalid(reason));
@@ -1767,6 +1768,7 @@ impl NativeModel {
                         total: min_total,
                     },
                     memory_limit: options.memory_limit,
+                    shared_ceiling: options.shared_ceiling,
                     default_headroom,
                     fixed_model_bytes,
                     min_device_pool_bytes,
@@ -6073,6 +6075,7 @@ mod identity_tests {
             staging_and_queue_bytes: 64 * mib,
         };
         let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,
@@ -6145,6 +6148,7 @@ mod identity_tests {
         );
         assert_eq!(mtp_doomed, u64::MAX);
         let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,

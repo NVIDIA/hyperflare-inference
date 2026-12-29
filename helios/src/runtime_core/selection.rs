@@ -32,6 +32,8 @@ pub struct LoadOptions {
     /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
     pub kv_cache_extend: super::KvCacheExtend,
     pub memory_limit: Option<super::MemoryLimit>,
+    /// Set by automatic deployment selection for a shared-memory workstation.
+    pub shared_ceiling: super::policy::SharedMemoryCeiling,
     /// Optional per-device budget for runtime-sized `Capacity::DEVICE_POOL` allocations.
     pub pool_vram_limit: Option<super::PoolMemoryLimit>,
     /// Optional per-host budget for `AsyncTransfer` pinned host RAM pools (`0` disables host pool).
