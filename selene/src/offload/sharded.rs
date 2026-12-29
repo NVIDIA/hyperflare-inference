@@ -393,6 +393,9 @@ pub fn join_rank_zero(
                 )));
             }
             prepared.pool_joined = true;
+            if prepared.pool_only_mode == super::PoolOnlyMode::DirectGpu {
+                return Ok(Some("pool only, direct GPU puts".into()));
+            }
             return Ok(Some("pool only, restores only".into()));
         }
         return Ok(None);

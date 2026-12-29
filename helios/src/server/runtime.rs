@@ -12170,7 +12170,7 @@ mod tests {
             Ok(vec![Vec::new(), vec![0]])
         })
         .unwrap();
-        assert_eq!(summary.as_deref(), Some("pool only, restores only"));
+        assert_eq!(summary.as_deref(), Some("pool only, direct GPU puts"));
 
         // After join_rank_zero: accepted for 1 peer, rejected for 2 peers.
         assert!(validate_rank_process_offload(Some(&peers_one), Some(&pool_binding)).is_ok());

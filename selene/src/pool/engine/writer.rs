@@ -160,6 +160,23 @@ impl Engine {
         };
         let (page_bytes, row_bytes) = (self.st.page_record_bytes(), self.st.row_record_bytes());
         let mut opened = Vec::new();
+        let (host, pages_wire, has_slot, slot_wire, chain_first) = match &put.source {
+            Source::Host(_) => (true, Vec::new(), false, 0, put.first_page),
+            Source::Gpu {
+                pages: gpu_pages,
+                slot,
+            } => {
+                let first = usize::try_from(put.first_page)
+                    .map_err(|_| "gpu put first_page overflows".to_owned())?;
+                let count = pages as usize;
+                let end = first
+                    .checked_add(count)
+                    .filter(|&end| end <= gpu_pages.len())
+                    .ok_or_else(|| "gpu put page range exceeds page list".to_owned())?;
+                let slice = gpu_pages[first..end].iter().map(|p| p.0).collect();
+                (false, slice, put.row, if put.row { slot.0 } else { 0 }, 0)
+            }
+        };
         let open = super::super::rank::Open {
             out: true,
             kind: wire::rank_fence::Kind::Put as i32,
@@ -171,10 +188,13 @@ impl Engine {
                 pages,
                 row: put.row,
             }],
+            pages: pages_wire,
+            has_slot,
+            slot: slot_wire,
             page_bytes,
             row_bytes,
-            host: true,
-            chain_first: put.first_page,
+            host,
+            chain_first,
             ..Default::default()
         };
         let result = ranks.open_peers(
@@ -218,9 +238,6 @@ impl Engine {
                 (bytes.min_first_page(), Source::Host(Arc::new(Mutex::new(bytes))))
             }
             PutSource::Gpu { pages, slot } => {
-                if self.ranks.is_some() {
-                    return fail(self, "direct gpu puts are single-host only");
-                }
                 if request.packed.is_some() {
                     return fail(self, "direct gpu puts do not carry packed offers");
                 }
@@ -1102,9 +1119,11 @@ impl Engine {
                     self.fail_put(id, Error::new("the host copy thread cannot start"));
                     return false;
                 }
-                let put = self.writer.puts.get_mut(&id).expect("present");
-                if let Err(error) = put.out.fan_out(self.ranks.as_mut(), spec.clone()) {
-                    self.fail_put(id, error);
+                if slot.is_none() {
+                    let put = self.writer.puts.get_mut(&id).expect("present");
+                    if let Err(error) = put.out.fan_out(self.ranks.as_mut(), spec.clone()) {
+                        self.fail_put(id, error);
+                    }
                 }
             }
             Source::Gpu {
@@ -1173,6 +1192,12 @@ impl Engine {
                         },
                     );
                 }
+                if slot.is_none() {
+                    let put = self.writer.puts.get_mut(&id).expect("present");
+                    if let Err(error) = put.out.fan_out(self.ranks.as_mut(), spec.clone()) {
+                        self.fail_put(id, error);
+                    }
+                }
             }
         }
         true
@@ -1234,14 +1259,36 @@ impl Engine {
 
     /// After a shared peer reported a window: finish the window if its other copies are in.
     pub(super) fn put_after_peer_window(&mut self, id: u64, window: u32) {
-        let Some(put) = self.writer.puts.get_mut(&id) else {
+        let Some(put) = self.writer.puts.get(&id) else {
             return;
         };
         if put.failed.is_some() {
             self.send_cancel(id);
-        } else if !put.out.running(window) && put.windows.contains_key(&window) {
-            let sums = put.out.host_sums.remove(&window);
-            self.window_filled(id, window, sums);
+            self.drive_put(id);
+            return;
+        }
+        if put.cancelled || put.refused.is_some() || put.stored.is_some() {
+            self.drive_put(id);
+            return;
+        }
+        if !self.put_window_still_running(id, window) {
+            let ready = self.writer.puts.get_mut(&id).and_then(|put| {
+                let (spec, _) = put.windows.get(&window)?;
+                let host = matches!(put.source, Source::Host(_));
+                let host_sums = host.then(|| put.out.host_sums.remove(&window)).flatten();
+                Some((spec.clone(), put.via_channel, host, host_sums))
+            });
+            if let Some((spec, via_channel, host, host_sums)) = ready {
+                let sums = if host {
+                    Ok(host_sums)
+                } else {
+                    self.window_sums(spec, via_channel).map(Some)
+                };
+                match sums {
+                    Ok(sums) => self.window_filled(id, window, sums),
+                    Err(error) => self.fail_put(id, error),
+                }
+            }
         }
         self.drive_put(id);
     }

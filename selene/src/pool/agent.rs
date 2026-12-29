@@ -1179,6 +1179,8 @@ impl Agent {
             }
         } else if expected.is_empty() || total != open.pages.len() as u64 {
             return self.reject(xfer, "the transfer's pages do not match its records");
+        } else if expected.iter().any(|r| r.row) && !open.has_slot {
+            return self.reject(xfer, "the transfer's row names no state slot");
         }
         if open.page_bytes != self.layout.page_record_bytes()
             || open.row_bytes != self.layout.row_record_bytes()
@@ -4594,5 +4596,57 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("abandoned agent3 read should finish once released")
         );
+    }
+
+    #[test]
+    fn on_open_rejects_gpu_row_transfer_without_state_slot() {
+        let (mut zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+        let (att_tx, _att_rx) = mpsc::channel(4);
+        agent.att = Some(Att {
+            incarnation: 1,
+            generation: 1,
+            mode: wire::RankMode::RankShared,
+            regions: None,
+            tx: att_tx,
+        });
+        let k = PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x2a; 16],
+        };
+        agent.on_open(rank::Open {
+            xfer: 1,
+            manager_incarnation: 1,
+            generation: 1,
+            out: true,
+            kind: wire::rank_fence::Kind::Put as i32,
+            fence_id: 1,
+            records: vec![wire::Record {
+                packed: None,
+                key: Some(codec::key_to(k)),
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            pages: vec![7],
+            has_slot: false,
+            slot: 0,
+            channel: None,
+            page_bytes: 8192,
+            row_bytes: 8192,
+            host: false,
+            chain_first: 0,
+        });
+        assert!(agent.xfers.is_empty());
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::Done {
+                xfer: 1,
+                ok: false,
+                ref error,
+                quarantined: false,
+                ..
+            }) if error.contains("no state slot")
+        ));
     }
 }

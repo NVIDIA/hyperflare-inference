@@ -551,10 +551,14 @@ impl Prepared {
                 details.join(", "),
             ));
         } else {
-            let mode = if self.shard_rank.is_some() {
+            let mode = if self.pool.is_some() && self.pool_only_mode == PoolOnlyMode::DirectGpu {
+                if self.shard_rank.is_some() {
+                    "pool only across rank processes: direct GPU puts"
+                } else {
+                    "pool only: direct GPU puts"
+                }
+            } else if self.shard_rank.is_some() {
                 "pool only across rank processes: restores only"
-            } else if self.pool.is_some() && self.pool_only_mode == PoolOnlyMode::DirectGpu {
-                "pool only: direct GPU puts"
             } else {
                 "no local prefix cache available: restores only"
             };
@@ -829,11 +833,17 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let input_memory = input_memory_bytes(memory_bytes, input_staging != 0);
     let checkpoint_memory = memory_bytes - input_memory;
     let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
-    let pool_only_mode = if local_pages.is_some() && effective.pool_only() {
+    let pool_only_mode = if effective.pool_only() {
         if effective.pool_only_uses_capture_buffer() {
-            PoolOnlyMode::CaptureBuffer
-        } else {
+            if local_pages.is_some() {
+                PoolOnlyMode::CaptureBuffer
+            } else {
+                PoolOnlyMode::None
+            }
+        } else if shard.is_none() || shard.is_some_and(|(rank, _)| rank == 0) {
             PoolOnlyMode::DirectGpu
+        } else {
+            PoolOnlyMode::None
         }
     } else {
         PoolOnlyMode::None
@@ -1012,8 +1022,9 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         pool.start_copies(&contexts, geometry.clone(), factory)?;
     }
     // Inside a composite the disk index owns the tree; memory nodes are flat.
-    // Uncompressed single-host pool-only mode copies directly from GPU VRAM into
-    // pool windows (`PutSource::Gpu`) without a private capture slab pool.
+    // Uncompressed pool-only mode (single-host or multi-host rank 0) copies
+    // directly from GPU VRAM into pool windows (`PutSource::Gpu`) without a
+    // private capture slab pool.
     let direct_gpu_put = pool.is_some() && pool_only_mode == PoolOnlyMode::DirectGpu;
     let capture = pool.is_some() && pool_only_mode == PoolOnlyMode::CaptureBuffer;
     let memory = memory_pool

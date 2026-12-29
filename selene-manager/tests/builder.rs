@@ -571,7 +571,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
         (summary, peer_handle.join().unwrap())
     });
 
-    assert_eq!(join_summary.as_deref(), Some("pool only, restores only"));
+    assert_eq!(join_summary.as_deref(), Some("pool only, direct GPU puts"));
     assert_eq!(peer_service.summary, "pool rank agent");
     assert!(!zero_binding.sharded());
     assert!(zero_binding.supports_rank_processes(1));
@@ -590,12 +590,20 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
             .is_some_and(|c| c.status() == PoolStatus::Ready)
     });
 
-    // 3. Open rank zero's restore-only PooledStore and restore the TP2 checkpoint.
+    // 3. Open rank zero's direct-GPU-put PooledStore and verify both deduped store and restore.
     let mut reader_store = offload::open(zero_binding.take().unwrap(), &zero_factory).unwrap();
     assert!(!zero_binding.supports_rank_processes(1));
 
-    // Restore-only: store() announces GPU state and returns Present without local copy-out.
-    assert_eq!(reader_store.store(&cp).unwrap(), StoreOutcome::Present);
+    // Uncompressed multi-host pool-only queues direct GPU puts; since `cp` is already in
+    // the manager, the manager answers Present and completes with `Ok(0)` bytes transferred.
+    assert_eq!(reader_store.store(&cp).unwrap(), StoreOutcome::Queued);
+    let mut put_events = Vec::new();
+    wait("pool-only multi-host deduped store", || {
+        reader_store.poll(&mut put_events).unwrap();
+        put_events
+            .iter()
+            .any(|event| matches!(event, StoreEvent::Stored { key, result: Ok(0), .. } if *key == cp_key))
+    });
 
     let hit = {
         let mut found = None;
