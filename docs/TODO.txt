@@ -513,8 +513,10 @@
     `libnvJitLink` discovery. Qualified so far: SM120 CAPMERC linker and
     device-execution parity tests with `libnvJitLink` 13.5.79 (plus an earlier
     gemma-4-e2b SM120 TP1 export that predated CAPMERC validation and
-    graph-set bucketing), and full-model SM121 TP1 export and live `flare run`
-    serving on GB10 (`Muse-Glimmer-1.5-30B-NVFP4` with DFlash2
+    graph-set bucketing), SM121 (GB10) CAPMERC linker and device-execution
+    parity tests with `libnvJitLink` 13.0.88 (zero-SMEM fat-cubin execution
+    plus `< 13.5` reserved-SMEM fallback), and full-model SM121 TP1 export and
+    live `flare run` serving on GB10 (`Muse-Glimmer-1.5-30B-NVFP4` with DFlash2
     `mtp-draft-tokens=7`, driver `580.196.07`, `libnvJitLink` 13.4), which
     linked `336` of `480` eligible stateless modules into `43` fat cubins (`71`
     unpaired standalone; `73` in `23` `sm_121a` Triton buckets fell back
