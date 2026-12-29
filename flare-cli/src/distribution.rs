@@ -12,7 +12,7 @@ use crate::{
     cluster::Membership,
     core_cache as cache,
     fabric::{self, Failure, Topology},
-    fabric_transport::{Endpoint, Relay},
+    fabric_transport::{AcceptDisposition, Endpoint, Relay, classify_accept_error},
     trust,
 };
 use flare_helios::core::cache::{self as core_cache, Entry, Root};
@@ -2593,13 +2593,19 @@ impl Source {
                                 ));
                             }));
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10))
-                        }
-                        Err(e) => {
-                            error = Some(e.into());
-                            break;
-                        }
+                        Err(e) => match classify_accept_error(&e) {
+                            AcceptDisposition::WouldBlock => {
+                                thread::sleep(Duration::from_millis(10))
+                            }
+                            AcceptDisposition::RetryImmediate => {}
+                            AcceptDisposition::RetryBackoff => {
+                                thread::sleep(Duration::from_millis(50))
+                            }
+                            AcceptDisposition::Fatal => {
+                                error = Some(e.into());
+                                break;
+                            }
+                        },
                     }
                 }
                 listener = None;

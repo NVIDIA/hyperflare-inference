@@ -1881,7 +1881,7 @@ pub(super) async fn content(
                     let to_read = remaining.min(VIDEO_STREAM_CHUNK_BYTES as u64) as usize;
                     let read_res = tokio::task::spawn_blocking(move || {
                         let mut buf = vec![0u8; to_read];
-                        let n = f.read(&mut buf)?;
+                        let n = read_chunk_retrying_eintr(&mut f, &mut buf)?;
                         buf.truncate(n);
                         Ok::<_, std::io::Error>((f, buf))
                     })
@@ -1918,6 +1918,15 @@ pub(super) async fn content(
             StatusCode::INTERNAL_SERVER_ERROR,
             "video content worker panicked",
         ),
+    }
+}
+
+fn read_chunk_retrying_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 
@@ -3269,5 +3278,31 @@ mod tests {
             assert!(is_valid_video_id(&id));
             assert!(seen.insert(id));
         }
+    }
+
+    #[test]
+    fn read_chunk_retrying_eintr_continues_past_interrupted_reads() {
+        struct FlakyReader<'a> {
+            interrupts: usize,
+            inner: std::io::Cursor<&'a [u8]>,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let mut reader = FlakyReader {
+            interrupts: 3,
+            inner: std::io::Cursor::new(b"mp4-video-chunk"),
+        };
+        let mut buf = [0u8; 32];
+        let n = read_chunk_retrying_eintr(&mut reader, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"mp4-video-chunk");
+        assert_eq!(reader.interrupts, 0);
     }
 }

@@ -2700,8 +2700,24 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
     let max_preauth_per_ip = agent.max_preauth_per_ip;
     #[cfg(not(test))]
     let max_preauth_per_ip = MAX_PREAUTH_PER_IP;
+    let mut last_accept_warning: Option<Instant> = None;
     for connection in listener.incoming() {
-        let Ok(stream) = connection else { continue };
+        let stream = match connection {
+            Ok(stream) => stream,
+            Err(error) => {
+                if agent_accept_error_requires_backoff(&error) {
+                    let now = Instant::now();
+                    if last_accept_warning
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5))
+                    {
+                        eprintln!("orbit agent accept error (backing off 50ms): {error}");
+                        last_accept_warning = Some(now);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+        };
         let Some(session_guard) = SlotGuard::try_acquire(&active_sessions, MAX_SESSIONS) else {
             let peer = stream
                 .peer_addr()
@@ -6099,6 +6115,15 @@ fn terminate_unreaped_process_group_and_reap(child: &mut std::process::Child) ->
 
 const MAX_PREPARE_LOG_LINE_BYTES: usize = 8192;
 
+fn agent_accept_error_requires_backoff(error: &std::io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 fn forward_bounded_lines<R: std::io::Read>(mut stream: R, tx: mpsc::SyncSender<String>) {
     let mut read_buf = [0u8; 4096];
     let mut line_buf = Vec::<u8>::new();
@@ -6112,8 +6137,10 @@ fn forward_bounded_lines<R: std::io::Read>(mut stream: R, tx: mpsc::SyncSender<S
     };
     loop {
         let n = match stream.read(&mut read_buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
         for &byte in &read_buf[..n] {
             if byte == b'\n' || byte == b'\r' {
@@ -9202,6 +9229,48 @@ exit 0
         assert_eq!(lines[1].len(), 17);
         assert_eq!(lines[2], "progress 50%");
         assert_eq!(lines[3], "progress 100%");
+    }
+
+    #[test]
+    fn forward_bounded_lines_retries_eintr_and_agent_accept_backoff_classifies_emfile() {
+        struct InterruptedReader<'a> {
+            interrupts: usize,
+            inner: std::io::Cursor<&'a [u8]>,
+        }
+        impl std::io::Read for InterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        let reader = InterruptedReader {
+            interrupts: 3,
+            inner: std::io::Cursor::new(b"first line\nsecond line\n"),
+        };
+        forward_bounded_lines(reader, tx);
+        let lines: Vec<String> = rx.into_iter().collect();
+        assert_eq!(lines, vec!["first line", "second line"]);
+
+        for kind in [
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(!agent_accept_error_requires_backoff(&std::io::Error::from(
+                kind
+            )));
+        }
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            assert!(agent_accept_error_requires_backoff(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
     }
 
     #[test]
