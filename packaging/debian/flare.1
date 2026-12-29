@@ -15,9 +15,11 @@ and tensor-parallel size are required for serving.
 Serve a local core, or download and serve a prepared core from Hugging Face.
 .TP
 .B plan
-Preview the deployment and GPU placement for a local or cached core on this
-host. Estimate concurrency and cache sizes without starting the server.
-Use \fB\-\-json\fR for machine-readable output.
+Preview the deployment and GPU placement for a local, cached, or uncached
+Hugging Face core on this host using signed metadata without downloading bulk
+weights or starting the server. Estimate concurrency and cache sizes. Use
+\fB\-\-offline\fR to require a local or cached core, \fB\-\-verify\-weights\fR
+to hash local stored payloads, and \fB\-\-json\fR for machine-readable output.
 .TP
 .B download
 Download a prepared core from the hardware's Hugging Face revision.

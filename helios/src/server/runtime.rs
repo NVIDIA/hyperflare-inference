@@ -5771,8 +5771,12 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             }
+            let request = self.scheduler.request(handle)?;
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                if let Some(tokens) = request.admission_gpu_prefix_tokens() {
+                    self.metrics.admission_gpu_prefix(tokens);
+                }
                 incoming.record.max_tokens = incoming.prompt.max_new_tokens
                     .saturating_add(incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
             }
@@ -5791,7 +5795,7 @@ impl<'a> Worker<'a> {
                 selected_images,
                 prepared_image: None,
                 carried: parked.carried,
-                checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+                checkpoint_accounting: request.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
@@ -6012,9 +6016,9 @@ impl<'a> Worker<'a> {
             ));
         }
         let mut prefill = 0;
-        let mut accepted = 0;
+        // Stage live prefixes until the scheduler validates the entire completion.
+        let mut drafts: Option<[(u16, u16); crate::execution::REQUEST_LANES]> = None;
         let mut draft_rounds = 0;
-        let mut verification_drafts = 0;
         let mut verification_rounds = 0;
         if matches!(
             kind,
@@ -6025,14 +6029,13 @@ impl<'a> Worker<'a> {
                 | GraphKind::Speculative
                 | GraphKind::Mixed
         ) {
-            let step = self.scheduler.submitted_step(completion.fence)?;
-            for (row, lane) in step.lanes.iter().enumerate() {
-                let kind = step.lane_kind(row);
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let kind = measured_step.lane_kind(row);
                 let Ok(live) = self.scheduler.request(lane.request) else {
                     continue;
                 };
                 let record = &completion.records[lane.request.slot as usize];
-                if !matches!(record.status, 1 | 2) {
+                if live.error_code.is_some() || !matches!(record.status, 1 | 2) {
                     continue;
                 }
                 if kind.is_prefill() {
@@ -6044,14 +6047,18 @@ impl<'a> Worker<'a> {
                     if let Some(vector) = record.vector.as_ref() {
                         let offered =
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
-                        verification_drafts += offered as u64;
                         if offered > 0 {
-                            let accepted_drafts =
-                                (vector.accepted_drafts as usize).min(offered) as u64;
-                            accepted += accepted_drafts;
+                            let accepted_drafts = (vector.accepted_drafts as usize).min(offered);
+                            let buf = drafts.get_or_insert_with(|| {
+                                [(0, 0); crate::execution::REQUEST_LANES]
+                            });
+                            buf[draft_rounds] = (
+                                u16::try_from(offered).unwrap_or(u16::MAX),
+                                u16::try_from(accepted_drafts).unwrap_or(u16::MAX),
+                            );
                             draft_rounds += 1;
                             if let Some(active) = self.active(lane.request) {
-                                active.incoming.record_drafts(offered as u64, accepted_drafts);
+                                active.incoming.record_drafts(offered as u64, accepted_drafts as u64);
                             }
                         }
                     }
@@ -6105,9 +6112,12 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.metrics
-            .progress(prefill, generated.len(), accepted, draft_rounds,
-                verification_drafts, verification_rounds);
+        self.metrics.progress(
+            prefill,
+            generated.len(),
+            verification_rounds,
+            drafts.as_ref().map_or(&[][..], |buf| &buf[..draft_rounds]),
+        );
         if kind.samples() {
             self.metrics.model_step(prefill + generated.len() as u64);
         }
@@ -6870,7 +6880,7 @@ impl<'a> Worker<'a> {
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                self.metrics.progress(0, injected.len(), 0, &[]);
                                 if !injected.is_empty() {
                                     request.incoming.record_generated(
                                         super::observation::monotonic_ns(),
@@ -9215,6 +9225,7 @@ fn admit_with_host_store(
                 metrics.host_lookup_cost(missing, transfer, saved);
             }
         };
+        let host_lookup_tokens = (spec.prompt.len() as u64).saturating_sub(plan.resident_tokens());
         let Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds)) = selected
         else {
             let handle = scheduler.admit_planned_with_checkpoint_accounting(
@@ -9224,9 +9235,9 @@ fn admit_with_host_store(
                 accounting.clone(),
             )?
             .handle;
-            // Lookups and cost histograms count once per admitted request, not per waiting probe.
+            // A scheduler assignment can still roll back during input setup.
             record_cost_samples(&cost_samples);
-            scheduler.record_host_lookup();
+            scheduler.record_host_lookup_tokens(host_lookup_tokens);
             return Ok(HostAdmission::Admitted(handle, Some(outcome)));
         };
         if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
@@ -9244,7 +9255,7 @@ fn admit_with_host_store(
             )?
             .handle;
             record_cost_samples(&cost_samples);
-            scheduler.record_host_lookup();
+            scheduler.record_host_lookup_tokens(host_lookup_tokens);
             return Ok(HostAdmission::Admitted(
                 handle,
                 Some(LookupOutcome::EnqueueRejected),
@@ -9281,7 +9292,7 @@ fn admit_with_host_store(
                     accounting.clone(),
                 )?;
                 record_cost_samples(&cost_samples);
-                scheduler.record_host_lookup();
+                scheduler.record_host_lookup_tokens(host_lookup_tokens);
                 return Ok(HostAdmission::Admitted(
                     handle,
                     Some(LookupOutcome::CapacityRejected),
@@ -9290,7 +9301,7 @@ fn admit_with_host_store(
             Err(error) => return Err(error),
         };
         record_cost_samples(&cost_samples);
-        scheduler.record_host_lookup();
+        scheduler.record_host_lookup_tokens(host_lookup_tokens);
         let Some(ticket) = admitted.ticket else {
             return Ok(HostAdmission::Admitted(
                 admitted.handle,
@@ -10770,7 +10781,7 @@ mod tests {
                 max_active: 1,
                 input_staging: 0,
                 shard: None,
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,
@@ -10908,7 +10919,7 @@ mod tests {
                 max_active: 1,
                 input_staging: 0,
                 shard: Some((0, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,

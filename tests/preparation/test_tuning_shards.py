@@ -186,8 +186,8 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
         def same_on_every_rank(self, value):
             return True
 
-        def share_selections(self, cache):
-            events.append(("share_selections", cache))
+        def share_selections(self, cache, *, device=None):
+            events.append(("share_selections", cache, device))
 
         def prepare(self, session, job, *, progress=None, autotune=None, selected_configs=None):
             events.append(("prepare", bool(selected_configs), shard_calls[-1] if shard_calls else None))
@@ -255,7 +255,7 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
 
     session.tune()
 
-    assert ("share_selections", "rank-cache") in events
+    assert ("share_selections", "rank-cache", DEVICE) in events
     assert ("reconcile_selections", 1) in events
     assert ("prepare", True, (0, (0,))) in events
     assert ("agree_selections", [{"width": 2}]) in events
@@ -554,8 +554,8 @@ def _gloo_agree_unequal_rotated_worker(rank, store_path, queue):
         coordinator.agree_selections(_selection_entries(reqs))
 
         # Case 2: rank 0 omits the rotated requests while ranks 1 and 2 disagree on both
-        # cohorts. agree_selections must flag the mismatch on ranks 1 and 2 instead of
-        # silently skipping because rank 0 lacks stage_a/stage_b.
+        # cohorts. agree_selections must flag the mismatch cooperatively on every rank
+        # (including rank 0) instead of stranding rank 0 at a later barrier.
         if rank == 0:
             other2 = request("other", 99)
             _set_plan_config(other2.plan, 3)
@@ -568,15 +568,12 @@ def _gloo_agree_unequal_rotated_worker(rank, store_path, queue):
             reqs2 = (req_a2, req_b2)
         configs2, changed2 = coordinator.reconcile_selections(reqs2)
         assert changed2 is True
-        if rank == 0:
+        try:
             coordinator.agree_selections(_selection_entries(reqs2))
+        except RuntimeError as exc:
+            assert "kernel selections differ across matching rank cohorts" in str(exc)
         else:
-            try:
-                coordinator.agree_selections(_selection_entries(reqs2))
-            except RuntimeError as exc:
-                assert "kernel selections differ across matching rank cohorts" in str(exc)
-            else:
-                raise AssertionError("agree_selections must not skip rotated cohorts when rank 0 omits them")
+            raise AssertionError("agree_selections must flag rotated cohort mismatch on every rank")
         for plan, cfg in configs2.items():
             _set_plan_config(plan, cfg)
         assert coordinator.reconcile_selections(reqs2) == ({}, False)
