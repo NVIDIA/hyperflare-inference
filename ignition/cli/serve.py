@@ -1078,7 +1078,11 @@ def _export_hosts(args, *, destination=None, weight_source=None):
         recorder = ModuleImages()
         with recorder:
             torch.cuda.set_device(0)
-            storage = CoreStorage(world=plan.world_size, local_ranks=1)
+            storage = CoreStorage(
+                world=plan.world_size,
+                local_ranks=1,
+                worker_sm_count=getattr(plan, "worker_sm_count", 0),
+            )
             with storage:
                 prepared = model.recipe.prepare(
                     model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
@@ -1166,7 +1170,10 @@ def _prepare(args, *, destination=None, weight_source=None):
                 from ignition.preparation.core_storage import CoreStorage
 
                 torch.cuda.set_device(0)
-                storage = CoreStorage(world=plan.world_size)
+                storage = CoreStorage(
+                    world=plan.world_size,
+                    worker_sm_count=getattr(plan, "worker_sm_count", 0),
+                )
                 preparation_options["core_storage"] = storage
                 with storage:
                     prepared = prepare_recipe(
@@ -1320,7 +1327,10 @@ def debug_serve(args) -> int:
         from ignition.preparation.core_storage import CoreStorage
 
         torch.cuda.set_device(0)
-        storage = CoreStorage(world=plan.world_size)
+        storage = CoreStorage(
+            world=plan.world_size,
+            worker_sm_count=getattr(plan, "worker_sm_count", 0),
+        )
         preparation_options["core_storage"] = storage
     elif rendezvous is not None:
         preparation_options["ranks"] = rendezvous
@@ -1364,6 +1374,17 @@ def _diagnostic_options(prepared, options):
     from ignition.components.capacity import request_capacity
 
     model = getattr(prepared, "model", prepared)
+    if model.server_config.get("pages", 0) == 0:
+        if model.server_config.get("state_rows", 0) == 0:
+            return {**options, "pages": 0, "snapshots": 0}
+        rows, _pages = model.buffers["memory_capacity"].cpu().tolist()
+        graphs = model.server_config["model_contract"]["graphs"]
+        execution_rows = request_capacity(model.max_active) * max(
+            graph["state_rows_per_request"] for graph in graphs
+        )
+        if rows <= execution_rows:
+            raise PreparationError("diagnostic backing cannot hold the prepared request concurrency")
+        return {**options, "pages": 0, "snapshots": 0}
     rows, pages = model.buffers["memory_capacity"].cpu().tolist()
     graphs = model.server_config["model_contract"]["graphs"]
     execution_rows = request_capacity(model.max_active) * max(graph["state_rows_per_request"] for graph in graphs)

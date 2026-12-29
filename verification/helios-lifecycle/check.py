@@ -964,6 +964,13 @@ def main():
                  "DiffusionDenoise must not chain an output_bindings graph"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::check_completion_deadline_reports_first_expired_pending_frame", [
+                ("completion deadline check ignores expiry",
+                 "        (elapsed > timeout).then_some((frame, elapsed))",
+                 "        false.then_some((frame, elapsed))",
+                 "expired pending frame must fail completion deadline check"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
                 "execution::threaded::protocol_tests::rank_outputs_agree_only_when_every_all_rank_copy_is_identical", [
                 ("differing all-rank output bytes agree",
                  "            || copy.bytes != output.bytes\n", "",
@@ -1107,6 +1114,56 @@ def main():
                  "                }",
                  "                let _ = migration_error;",
                  "close must report the drained KV migration error"),
+                ("threaded poll_ranks enforces deadline before draining completions",
+                 "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(completion) = self.local.poll()? {\n"
+                 "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
+                 "        }\n"
+                 "        self.drain_peer_replies()?;\n"
+                 "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
+                 "            let pending_count = self.pending.len();\n"
+                 "            if let Some(frame) = self.pending.front_mut() {\n"
+                 "                let now = self.watchdog_state.graph_now();\n"
+                 "                if frame\n"
+                 "                    .deadline\n"
+                 "                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "                {\n"
+                 "                    return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                        frame,\n"
+                 "                        self.local.manifest(),\n"
+                 "                        now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                        frame.deadline.stalled(now),\n"
+                 "                        pending_count,\n"
+                 "                    )));\n"
+                 "                }\n"
+                 "            }\n"
+                 "            return Ok(None);\n"
+                 "        };",
+                 "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        let pending_count = self.pending.len();\n"
+                 "        if let Some(frame) = self.pending.front_mut() {\n"
+                 "            let now = self.watchdog_state.graph_now();\n"
+                 "            if frame\n"
+                 "                .deadline\n"
+                 "                .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "            {\n"
+                 "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                    frame,\n"
+                 "                    self.local.manifest(),\n"
+                 "                    now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                    frame.deadline.stalled(now),\n"
+                 "                    pending_count,\n"
+                 "                )));\n"
+                 "            }\n"
+                 "        }\n"
+                 "        if let Some(completion) = self.local.poll()? {\n"
+                 "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
+                 "        }\n"
+                 "        self.drain_peer_replies()?;\n"
+                 "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
+                 "            return Ok(None);\n"
+                 "        };",
+                 "already-completed front frame must not time out"),
             ])
             check_mutations(
                 cargo,
@@ -1536,8 +1593,9 @@ def main():
                 ],
             )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
-                ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
-                 "_capacity: None,\n                admission: admitted,",
+                ("unread response admission",
+                 "_capacity: Some(capacity.clone()),\n                _handoff_pipeline: None,\n                admission: admitted,",
+                 "_capacity: None,\n                _handoff_pipeline: None,\n                admission: admitted,",
                  "retained output lost its admission reservation"),
                 ("unfinished producer admission", "_capacity: Some(capacity.clone()),\n                arrival_ns:",
                  "_capacity: None,\n                arrival_ns:",
@@ -1923,10 +1981,8 @@ def main():
                      "                }",
                      "released snapshot-aliased page must return directly to free_pages"),
                     ("reserved aliased page retained in free_pages",
-                     "                self.remove_free_page(PageId(page));\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
-                     "                let _ = page;\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                self.remove_free_page(PageId(page));\n",
+                     "",
                      "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
@@ -2099,6 +2155,51 @@ def main():
                      "                        return Err(error);\n"
                      "                    }",
                      "peer must exit to abandon immediately when wake tuning fails undrained"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::parallel_poll_ranks_harvests_completed_frame_past_timeout_and_refuses_expired_commit",
+                [
+                    ("parallel poll_ranks enforces deadline before draining completions",
+                     "        if let Some(completion) = self.local.poll()? {",
+                     "        if let Some(frame) = self.pending.front() {\n"
+                     "            let now = self.watchdog_state.graph_now();\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) {\n"
+                     "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                     "                    frame,\n"
+                     "                    self.local.manifest(),\n"
+                     "                    now.saturating_duration_since(frame.progress.deadline.dispatched),\n"
+                     "                    frame.progress.deadline.stalled(now),\n"
+                     "                    self.pending.len(),\n"
+                     "                )));\n"
+                     "            }\n"
+                     "        }\n"
+                     "        if let Some(completion) = self.local.poll()? {",
+                     "already-completed frame must be harvested after host pause"),
+                    ("parallel poll_ranks commits expired uncommitted frame",
+                     "            if !frame.completions.iter().all(Option::is_some)\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
+                     "            {\n"
+                     "                break;\n"
+                     "            }",
+                     "            if false {\n"
+                     "                break;\n"
+                     "            }",
+                     "expired uncommitted frame must not launch rank 0"),
+                    ("parallel poll_ranks commits tail behind expired incomplete head",
+                     "            if !frame.completions.iter().all(Option::is_some)\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
+                     "            {\n"
+                     "                break;\n"
+                     "            }\n"
+                     "            if frame.committed { continue; }\n"
+                     "            if !protocol::ready_to_commit(frame) { break; }",
+                     "            if frame.committed { continue; }\n"
+                     "            if !protocol::ready_to_commit(frame) { break; }\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) { break; }",
+                     "rank 0 must not launch Fence(2) behind expired incomplete Fence(1)"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

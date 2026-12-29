@@ -344,6 +344,26 @@ impl Header {
         Ok(self)
     }
 
+    pub(crate) fn with_packed_units(
+        self,
+        units: Vec<crate::shared::wire::PackedUnit>,
+    ) -> Result<Self> {
+        let first_page = self
+            .parent
+            .map_or(0, |p| p.consumed_tokens / self.page_tokens);
+        self.with_packed(PackedOffer { first_page, units })
+    }
+
+    pub(crate) fn into_raw(mut self) -> Result<Self> {
+        if self.packed.is_some() {
+            self.packed = None;
+            self.version = Self::version_for_sizes(&self.ranks);
+            self.row_checksum = 0;
+        }
+        self.set_replication(Default::default())?;
+        Ok(self)
+    }
+
     pub fn packed_metadata(&self) -> Result<Vec<u8>> {
         let layout = self
             .packed
@@ -357,7 +377,7 @@ impl Header {
     /// Return `Some(Ok(len))` for a v4 header with a valid directory length,
     /// `Some(Err(()))` for a v4 header whose directory length is zero or
     /// exceeds `packed::MAX_DIRECTORY`, and `None` for non-v4 headers.
-    fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
+    pub(crate) fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
         if header.len() >= 185
             && header[..8] == MAGIC
             && header[8..12] == packed::REVISION.to_le_bytes()

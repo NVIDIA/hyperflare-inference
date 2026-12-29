@@ -29,7 +29,27 @@ readiness, and graph replay begins only after every rank is ready. Each peer's `
 digest)` entry (40 bytes per binding, preceded by an 8-byte count word) so rank zero can
 verify cross-rank output agreement without shipping raw payloads over the control socket; the
 records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
-rank-control protocol version (`15`); packet-framing changes do not require core re-export. When idle (no
+rank-control protocol version (`16`); packet-framing changes do not require core re-export.
+
+A peer that sends `READY` waits up to 120 seconds for `COMMIT`. If an earlier frame
+is still executing on that peer, the wait starts when the earlier frame completes.
+This lets another peer defer `READY` until its outstanding frame releases the copy
+engine for offload. If a KV migration fails without draining after `READY`, the peer
+allows 120 seconds from the failure for `COMMIT` or `DRAIN`. Completing the earlier
+frame does not extend that bound.
+
+A frame's completion deadline starts at `COMMIT` or when the frame reaches the head
+of the queue, whichever is later. An uncommitted head frame waiting for `READY` is
+also bounded to 120 seconds. Wall time still includes preparation and queueing.
+For graphs that consume Engram (`Prefill`, including `TerminalPrefill` and
+`ScoredPrefill`, `Decode`, `Mixed`, and `Speculative`), only successful demand reads
+from disk renew the 120-second stall limit. Advisory cache warming does not count.
+The total completion budget is 600 seconds. Other graph kinds have a fixed 120-second
+limit. Ranks coalesce demand reads into `DISK_PROGRESS` (`25`) reports carrying the
+fence, graph index, and increasing report sequence. Rank zero relays progress to
+other waiting ranks. Reports do not acknowledge graph completion.
+
+When idle (no
 outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and
 wake over `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing
 local and peer CUDA streams before any rank unmaps physical VMM backing and re-creating
@@ -296,6 +316,12 @@ Key preparation constraints:
   execution-relevant `B12X_*` settings and excludes host-local cache directories, worker
   counts, RDMA device and traffic class selectors, and logging flags so distinct hosts share identical relative keys
   (see [tensor-parallel compilation](preparation-development.md#tensor-parallel-compilation)).
+- **Cross-host CuTe object exchange:** Each host keeps a local `B12X_COMPILE_CACHE_DIR`.
+  When `CollectivePreparation` spans multiple hosts, it streams missing winning and cached
+  CuTe `.o` objects over the subgroup Gloo control group in bounded 16 MiB chunks between
+  ranks with matching `b12x.preparation.artifacts.cute_artifact_compatibility_key` digests,
+  verifying SHA-256 and native object headers before atomic publication and falling back to
+  local compilation when a peer is incompatible or an object is unavailable.
 
 ## RoCE ring and chain transport
 
@@ -507,7 +533,18 @@ pipelined two-shot BF16, and one-shot FP32 (bit-exact on every frame), plus
 `ignition.components.roce` ABI 15 over `flare_heliopause.RoceProxy` across all
 collective kinds in mesh and ring modes and 64-bit sequence boundary graph
 replay crossing `INT32_MAX`, `UINT32_MAX`, and failing cleanly at
-`INT64_MAX + 1`. Not qualified: other recipes, other rank counts, live physical
+`INT64_MAX + 1`, plus coordinated two-host VMM level-2 GPU sleep and wake
+(`POST /v1/sleep`, `POST /v1/wake_up`, `flare orbit sleep`, `flare orbit wake`)
+on Qwen3.8-Flash-Next TP2 (non-`async_transfers`) over dual-rail ConnectX-7
+RoCEv2 (HTTP 400 level-1 rejection on integrated GB10, physical unified-DRAM
+reclamation on both hosts while retaining RDMA memory-region-backed allocations
+and RoCE device counters, HTTP 503 generation rejection and Orbit `sleeping L2`
+reporting across both ranks while sleeping, and repeated post-wake collective
+serving matching pre-sleep greedy output across two sleep/wake cycles (2/2 Orbit
+prompts token-exact; 2/3 HTTP prompts bit-exact, with the third diverging after
+>160 characters at a single TP2 BF16 tie-break)). Not qualified: other recipes,
+other rank counts, discrete-GPU multi-host physical RoCE level-1 sleep and wake
+(host RAM weight backup and H2D restore), live physical
 `--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
 3+/4-node hardware runs of per-egress-HCA multi-peer pacing, over-budget
 `KIND_ONESHOT` hairpin pacing, multi-hop ring/relay sequence rollover, and

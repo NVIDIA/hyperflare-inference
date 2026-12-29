@@ -425,6 +425,8 @@ enum ValueSource {
   AUDIO_FEATURE_SLOT = 51;
   // Valid sample count per channel in AUDIO_TENSOR.
   AUDIO_LENGTH = 52;
+  // Shared leading prefix token count across all active items in an ENCODE batch.
+  SHARED_PREFIX_LENGTH = 53;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -483,6 +485,7 @@ enum GraphOperation {
   DIFFUSION_DENOISE = 16;
   DIFFUSION_DECODE = 17;
   AUDIO_ENCODE = 18;
+  ENCODE = 19;
 }
 enum OutputKind {
   OUTPUT_KIND_UNSPECIFIED = 0;
@@ -495,6 +498,8 @@ enum OutputKind {
   LOGPROBS = 7;              // canonical Buffer.shape: [2, slots, T, fields], dtype int32 (completion_logprobs)
   PROMPT_LOGPROBS = 8;       // canonical Buffer.shape: [2, capacity, 43], dtype int32 (prompt_logprobs)
   VIDEO_NV12_U8 = 9;         // canonical Buffer.shape: [B, T, H * 3 / 2, W], dtype uint8 (BT.709 limited NV12)
+  EMBEDDING_F32 = 10;        // canonical Buffer.shape: [B, D], dtype float32
+  SCORE_F32 = 11;            // canonical Buffer.shape: [B, S], dtype float32
 }
 message OutputBinding {
   string buffer = 1;
@@ -618,6 +623,18 @@ message FrontendContract {
   ImageTokenLayout image_tokens = 10;
   SpeechFrontend speech = 11;
   EnumValues reasoning_effort = 12;
+  EncodeFrontendContract encode = 13;
+}
+// Recipe-owned framing tokens and options for stateless ENCODE cores (/v1/embeddings, /v1/rerank).
+message EncodeFrontendContract {
+  repeated uint32 single_prefix_tokens = 1;
+  repeated uint32 single_suffix_tokens = 2;
+  repeated uint32 pair_prefix_tokens = 3;
+  repeated uint32 pair_query_prefix_tokens = 4;
+  repeated uint32 pair_doc_prefix_tokens = 5;
+  repeated uint32 pair_suffix_tokens = 6;
+  string default_instruction = 7;
+  bool allow_pretokenized = 8;
 }
 // Accepted string values and the served default for an enumerated request option.
 message EnumValues {

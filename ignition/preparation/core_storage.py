@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 import json
 import mmap
+import operator
 import os
 
 from .runtime_core import _Cuda
@@ -44,6 +45,54 @@ class Mapping:
     kind: str
 
 
+_SINGLE_ROCE_TRANSPORT_ERROR = "a rank exports at most one RoCE transport"
+
+
+class _SingleTransportList(list):
+    """List of RoCE transports bound to one CoreStorage enforcing the single-transport export limit."""
+
+    def __init__(self, items=()):
+        items = list(items)
+        if len(items) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().__init__(items)
+
+    def append(self, value):
+        if len(self) >= 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().append(value)
+
+    def extend(self, values):
+        items = list(values)
+        if len(self) + len(items) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().extend(items)
+
+    def insert(self, index, value):
+        if len(self) >= 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        super().insert(index, value)
+
+    def __iadd__(self, values):
+        self.extend(values)
+        return self
+
+    def __imul__(self, count):
+        if len(self) and operator.index(count) > 1:
+            raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+        return super().__imul__(count)
+
+    def __setitem__(self, index, value):
+        if isinstance(index, slice):
+            items = list(value)
+            start, stop, step = index.indices(len(self))
+            replaced = len(range(start, stop, step))
+            if len(self) - replaced + len(items) > 1:
+                raise ValueError(_SINGLE_ROCE_TRANSPORT_ERROR)
+            value = items
+        super().__setitem__(index, value)
+
+
 class CoreStorage:
     """Back a PyTorch caching pool with CUDA VMM and own mapped host regions.
 
@@ -65,7 +114,8 @@ class CoreStorage:
     # Where sealing below the floor starts; a context's own storage lies above it.
     LOW_SCAN_START = 1 << 32
 
-    def __init__(self, *, rank=0, world=1, device=0, local_ranks=None, device_window=None):
+    def __init__(self, *, rank=0, world=1, device=0, local_ranks=None, device_window=None,
+                 worker_sm_count=0):
         """``device_window=(base, extent)`` places rank ``r``'s fixed device window at
         ``base + r * extent`` instead of the platform default ``(DEVICE_BASE, RESERVATION_BYTES)``.
         A GPU whose virtual address space ends below the default window needs one.
@@ -77,6 +127,9 @@ class CoreStorage:
         self.local_ranks = world if local_ranks is None else local_ranks
         if type(self.local_ranks) is not int or not 1 <= self.local_ranks <= world:
             raise ValueError("local preparation ranks must be positive and fit the rank group")
+        if type(worker_sm_count) is not int or not 0 <= worker_sm_count < (1 << 32):
+            raise ValueError("persistent worker SM count must be a nonnegative uint32 integer")
+        self.worker_sm_count = worker_sm_count
         if device_window is not None:
             base, extent = (int(value) for value in device_window)
             if base < self.EXTERNAL_FLOOR or extent <= 0:
@@ -166,12 +219,17 @@ class CoreStorage:
         self._hibernation_poisoned = False
         self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
         self.peer_storage = None
-        # RoCEnante runtimes whose regions this storage holds; export records them for native ranks.
-        self.transports = []
+        # RoCEnante runtime whose regions this storage holds; export records at most one per rank.
+        self.transports = _SingleTransportList()
         if world > 1:
             from .peer_storage import PeerStorage
 
             self.peer_storage = PeerStorage(self)
+
+    def register_transport(self, runtime):
+        """Register the rank's single RoCE transport for export, failing eagerly on a second one."""
+        self.transports.append(runtime)
+        return runtime
 
     def _reserve_low_window(self):
         """Keep library allocations outside the core above the addresses a serving context occupies.
@@ -748,11 +806,21 @@ class CoreStorage:
     def _codec_sm_budget_cm(self):
         from .core_snapshot import should_reserve_kv_codec_sms
 
-        if not should_reserve_kv_codec_sms():
+        reserve_codec = should_reserve_kv_codec_sms()
+        worker_sm_count = getattr(self, "worker_sm_count", 0)
+        if type(worker_sm_count) is not int or not 0 <= worker_sm_count < (1 << 32):
+            raise ValueError("persistent worker SM count must be a nonnegative uint32 integer")
+        if not reserve_codec and worker_sm_count == 0:
             return None
         from .kv_codec import reserve_codec_sm_budget
 
-        return reserve_codec_sm_budget(self.device)
+        if worker_sm_count == 0:
+            return reserve_codec_sm_budget(self.device)
+        return reserve_codec_sm_budget(
+            self.device,
+            worker_sm_count=worker_sm_count,
+            reserve_codec=reserve_codec,
+        )
 
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""

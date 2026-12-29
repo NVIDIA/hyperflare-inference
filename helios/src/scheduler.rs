@@ -227,7 +227,7 @@ pub struct SchedulerCapabilities {
 pub struct SchedulerStats {
     pub cache_lookups: u64,
     pub cache_hits: u64,
-    /// Prompt tokens of admitted requests offered to GPU prefix lookups.
+    /// Prompt tokens offered to GPU prefix lookups at scheduler slot assignment.
     pub cache_lookup_tokens: u64,
     pub reused_tokens: u64,
     pub snapshot_publications: u64,
@@ -527,6 +527,15 @@ impl LiveRequest {
     }
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
+    }
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn history(&self) -> &PrefixHistory {
+        &self.history
+    }
+    /// GPU match before a host restore. Prompt scoring skips the lookup.
+    #[cfg(feature = "server")]
+    pub(crate) fn admission_gpu_prefix_tokens(&self) -> Option<u64> {
+        (!self.prompt_logprobs).then_some(self.admission_reused_tokens - self.inbound_reused_tokens)
     }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
@@ -920,6 +929,11 @@ pub struct InboundRequest {
     /// `key`'s continuation row (`pages == 0`) and `finish_inbound` splits
     /// `split_child` in place without copying KV pages.
     pub split_child: Option<CheckpointId>,
+    /// True for consume-once disaggregated handoff restores (`Cache-Control: no-store`
+    /// or `ephemeral_prefix_cache = true`): permits `NoStore` admission while
+    /// publishing the restored GPU checkpoint with `offloadable = false` and
+    /// suppressing background host-store publication.
+    pub ephemeral: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -943,6 +957,7 @@ struct Ticket {
     demand_epoch: u64,
     role: RetentionRole,
     preserve_boundary: bool,
+    ephemeral: bool,
 }
 
 impl Ticket {
@@ -978,6 +993,8 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    /// Writable pages held by at least two reserved snapshots, including retiring ones.
+    shared_writable_snapshot_pages: usize,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
@@ -1099,6 +1116,7 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
@@ -2081,7 +2099,9 @@ impl RequestScheduler {
     /// first via `BTreeSet::pop_first`, so device VRAM pages are consumed first and host VMM
     /// pages absorb overflow and parked snapshot aliases.
     pub fn set_device_pages(&mut self, device_pages: u32) {
+        let previous_limit = self.writable_page_limit();
         self.device_pages = device_pages.min(self.limits.pages);
+        self.refresh_shared_pages(previous_limit);
         self.free_device_pages = if self.device_pages >= self.limits.pages {
             self.free_pages.len()
         } else {
@@ -2121,7 +2141,21 @@ impl RequestScheduler {
     /// allocations to `0..device_pages` so peer ranks never execute GPU writes into `PROT_READ`
     /// shared physical host-VMM mappings.
     pub fn set_shared_host_kv(&mut self, enabled: bool) {
+        let previous_limit = self.writable_page_limit();
         self.shared_host_kv = enabled;
+        self.refresh_shared_pages(previous_limit);
+    }
+
+    fn refresh_shared_pages(&mut self, previous_limit: usize) {
+        let limit = self.writable_page_limit();
+        if limit != previous_limit {
+            self.shared_writable_snapshot_pages = self
+                .page_snapshot_refs
+                .iter()
+                .take(limit)
+                .filter(|&&count| count > 1)
+                .count();
+        }
     }
 
     pub fn has_shared_host_kv(&self) -> bool {
@@ -2212,6 +2246,9 @@ impl RequestScheduler {
     ) -> bool {
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = inbound {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() && !inbound.ephemeral {
+                return false;
+            }
             let consumed = inbound.consumed_tokens;
             if inbound.key.consumed_tokens != consumed
                 || consumed <= plan.lookup.consumed_tokens
@@ -3226,8 +3263,9 @@ impl RequestScheduler {
                 prefix_state = None;
                 continue;
             }
-            // Defer admission while enough backing is already fenced for reclamation.
-            if self.pending_resources(pages, snapshots) {
+            // Pending pages reduce the eviction target but cannot be allocated yet.
+            let (projected, can_wait) = self.pending_capacity(pages, snapshots);
+            if can_wait {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "request resources are awaiting GPU retirement",
@@ -3248,6 +3286,7 @@ impl RequestScheduler {
                     ));
                 }
             }
+            let need_pages = pages.saturating_sub(projected);
             let evicted = self.evict_for_pressure_cached(
                 need_pages,
                 need_snapshots,
@@ -3341,11 +3380,12 @@ impl RequestScheduler {
                     prefix_state = None;
                     continue;
                 }
-                if self.pending_page_count() >= want {
+                let projected = self.pending_page_count();
+                if projected >= want {
                     break;
                 }
                 let evicted = self.evict_for_pressure_cached(
-                    want - self.free_writable_page_count(),
+                    want - projected,
                     0,
                     true,
                     &mut prefix_state,
@@ -3606,6 +3646,58 @@ impl RequestScheduler {
             .is_some_and(|ticket| ticket.split_child.is_some())
     }
 
+    /// True when the in-flight inbound restore for `key` is a consume-once
+    /// ephemeral handoff restore that must not be marked host-resident or
+    /// re-offloaded.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn is_ephemeral_inbound(&self, key: &PrefixKey) -> bool {
+        self.tickets
+            .get(key)
+            .is_some_and(|ticket| ticket.ephemeral)
+    }
+
+    /// Read-only O(1) check whether `key` already has a GPU-ready checkpoint in
+    /// the local prefix cache.
+    pub fn has_ready_prefix_key(&self, key: &PrefixKey) -> bool {
+        self.cache.ready_by_prefix(key).is_some()
+    }
+
+    /// Read-only check whether the exact full prompt endpoint already has a
+    /// GPU-ready checkpoint in the local prefix cache.
+    pub fn has_ready_full_prefix(
+        &self,
+        tokens: &[u32],
+        conditioning: &[ConditioningEvent],
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+    ) -> bool {
+        if tokens.is_empty() {
+            return false;
+        }
+        let parameters = &self.capabilities.core_parameters;
+        if core_parameters.len() != parameters.len()
+            || parameters
+                .iter()
+                .any(|parameter| !core_parameters.contains_key(parameter.name.as_str()))
+        {
+            return false;
+        }
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history =
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        if history.append(tokens, conditioning).is_err() {
+            return false;
+        }
+        history
+            .key_at(tokens.len() as u64)
+            .is_some_and(|key| self.cache.ready_by_prefix(&key).is_some())
+    }
+
     /// Probes compacted ancestors matching `history` strictly above
     /// `resident_tokens` and strictly below `before` in descending token order,
     /// returning the first non-`None` value produced by `accept`.
@@ -3678,12 +3770,12 @@ impl RequestScheduler {
             lookup,
             core_parameters,
         } = plan;
-        // Lookups count once per admitted request, not per attempt of a waiting one.
+        // Count slot assignments even if the worker later rolls one back during input setup.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = &inbound {
-            if !spec.cache_write_policy.allows_gpu_checkpoints() {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() && !inbound.ephemeral {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Invalid,
                     "no-store requests cannot perform inbound prefix-cache restores",
@@ -3831,6 +3923,7 @@ impl RequestScheduler {
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
                         preserve_boundary: false,
+                        ephemeral: inbound.ephemeral,
                     },
                 );
                 ticket = Some(InboundTicket {
@@ -3839,11 +3932,9 @@ impl RequestScheduler {
                     slot: self.snapshot_slot(snapshot),
                 });
             } else {
-                self.tickets
-                    .get_mut(&inbound.key)
-                    .unwrap()
-                    .waiters
-                    .push((handle, fresh_admission));
+                let existing = self.tickets.get_mut(&inbound.key).unwrap();
+                existing.waiters.push((handle, fresh_admission));
+                existing.ephemeral &= inbound.ephemeral;
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
@@ -3993,6 +4084,12 @@ impl RequestScheduler {
         if !success {
             return self.fail_ticket(ticket);
         }
+        // If all waiters on an ephemeral handoff restore cancelled or failed
+        // admission before `StoreEvent::Fetched` arrived, reclaim the pages and
+        // snapshot without publishing an unowned checkpoint into the GPU cache.
+        if ticket.ephemeral && ticket.waiters.is_empty() {
+            return self.fail_ticket(ticket);
+        }
         // A concurrent deeper split on `ticket.split_child` transfers shallower
         // compacted ancestors onto the newly inserted parent; resolve the
         // current holder along `chain(child_id)` while keeping the original
@@ -4017,6 +4114,7 @@ impl RequestScheduler {
         };
         let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
+        let offloadable = !ticket.ephemeral;
         let result = match resolved_split_child {
             Some(target_id) => self.cache.split_compacted_ancestor(
                 target_id,
@@ -4031,7 +4129,7 @@ impl RequestScheduler {
                 ticket.demand_epoch,
                 has_fresh_waiter,
                 cost,
-                true,
+                offloadable,
             ),
             None => {
                 let proposal = Publication {
@@ -4044,13 +4142,14 @@ impl RequestScheduler {
                     },
                     ready_after: self.completed,
                 };
-                self.cache.publish_with_retention_and_cost(
+                self.cache.publish_with_retention_cost_and_offloadable(
                     &ticket.history,
                     &proposal,
                     ticket.role,
                     ticket.demand_epoch,
                     has_fresh_waiter,
                     cost,
+                    offloadable,
                 )
             }
         };
@@ -4096,7 +4195,9 @@ impl RequestScheduler {
                 self.cache.touch(id, ticket.demand_epoch)?;
             }
         }
-        self.record_publication(id);
+        if offloadable {
+            self.record_publication(id);
+        }
         let snapshot = self.cache.checkpoint(id)?.snapshot();
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
@@ -4226,6 +4327,26 @@ impl RequestScheduler {
         } else {
             self.pending_reoffers.remove(&id)
         }
+    }
+
+    /// Marks a GPU checkpoint as already offered to the host store (for example,
+    /// after an explicit non-ephemeral disaggregated handoff put succeeded) so
+    /// subsequent descendants list it in `PublishedCheckpoint::ancestors` and
+    /// transfer only incremental delta pages without re-queuing a duplicate
+    /// background copy-out.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn mark_offered_publication(&mut self, id: CheckpointId) {
+        if self.cache.mark_offloadable(id).is_ok() {
+            self.offered_publications.insert(id);
+        }
+    }
+
+    /// Removes `id` from the pending background publication queue while keeping it
+    /// in `offered_publications` so pool-only restores that were just fetched from
+    /// Selene do not bounce a redundant `PutBegin -> Present` back to Selene.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn suppress_pending_publication(&mut self, id: CheckpointId) {
+        self.publications.retain(|&queued| queued != id);
     }
 
     fn record_publication(&mut self, id: CheckpointId) {
@@ -5136,7 +5257,7 @@ impl RequestScheduler {
                 self.cache.mark_used(prefix, fence)?;
             }
         }
-        self.note_ttft_round(step);
+        self.note_ttft_round(step, origin);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
@@ -6977,6 +7098,7 @@ mod tail_balance_tests {
             }],
             output_buffers: vec!["image".into()],
             audio_outputs: vec![None],
+            preview_outputs: std::collections::HashMap::new(),
             image_variant_count: 1,
             min_steps: 1,
             max_steps: 16,

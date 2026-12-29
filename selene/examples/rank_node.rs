@@ -402,6 +402,8 @@ fn restore(client: &mut PoolClient, world: usize, history: &TestHistory) {
             part,
             pages: SCRATCH.iter().map(|p| PageId(*p)).collect(),
             slot: Some(StateSlotId(9)),
+            consume_ephemeral: false,
+            direct_history: None,
         },
     };
     if let Err(error) = client.fetch(fetch) {

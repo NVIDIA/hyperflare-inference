@@ -2940,11 +2940,32 @@ impl Controller {
             vec![std::collections::BTreeSet::new(); ordered_nodes.len()];
         let mut expected_per_rank: Vec<BTreeMap<String, usize>> =
             vec![BTreeMap::new(); ordered_nodes.len()];
+        let mut devices_per_rank: Vec<BTreeMap<String, String>> =
+            vec![BTreeMap::new(); ordered_nodes.len()];
         let mut outgoing_per_rank = vec![0usize; ordered_nodes.len()];
         for rail in &plan.planned {
             let rip = rail.remote_ip.to_string();
             listen_ips_per_rank[rail.to_rank].insert(rip.clone());
-            *expected_per_rank[rail.to_rank].entry(rip).or_insert(0) += 1;
+            *expected_per_rank[rail.to_rank].entry(rip.clone()).or_insert(0) += 1;
+            match devices_per_rank[rail.to_rank].entry(rip) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(rail.remote_device.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(slot)
+                    if slot.get() != &rail.remote_device =>
+                {
+                    return Err(format!(
+                        "fabric check found conflicting HCAs ({} and {}) mapped to {} on r{} {}{write_note}",
+                        slot.get(),
+                        rail.remote_device,
+                        rail.remote_ip,
+                        rail.to_rank,
+                        rail.to_node,
+                    )
+                    .into());
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
             outgoing_per_rank[rail.from_rank] += 1;
         }
         let max_targets_per_rank = outgoing_per_rank.into_iter().max().unwrap_or(1);
@@ -2968,11 +2989,11 @@ impl Controller {
                 Ok(())
             });
         };
-        let listener_maps: Vec<BTreeMap<String, u16>> =
+        let listener_states: Vec<(BTreeMap<String, u16>, bool)> =
             match all(parallel(&ordered_nodes, |rank, node| {
                 let ips: Vec<String> = listen_ips_per_rank[rank].iter().cloned().collect();
                 if ips.is_empty() {
-                    return Ok(BTreeMap::new());
+                    return Ok((BTreeMap::new(), false));
                 }
                 let (mut session, _) = self.node_session(node)?;
                 let reply: Value = serde_json::from_slice(&session.request(
@@ -2982,14 +3003,17 @@ impl Controller {
                         "token": token,
                         "ips": ips,
                         "expected": expected_per_rank[rank],
+                        "devices": devices_per_rank[rank],
                         "timeout_secs": listener_timeout_secs,
+                        "rdma": true,
                     }),
                 )?)?;
                 let map: BTreeMap<String, u16> =
                     serde_json::from_value(reply["listeners"].clone())?;
-                Ok(map)
+                let rdma = reply["rdma"].as_bool().unwrap_or(false);
+                Ok((map, rdma))
             })) {
-                Ok(maps) => maps,
+                Ok(states) => states,
                 Err(error) => {
                     release_listeners();
                     return Err(error);
@@ -3000,7 +3024,8 @@ impl Controller {
             vec![Vec::new(); ordered_nodes.len()];
         for rail in &plan.planned {
             let rip = rail.remote_ip.to_string();
-            let Some(&port) = listener_maps[rail.to_rank].get(&rip) else {
+            let (listener_map, listener_rdma) = &listener_states[rail.to_rank];
+            let Some(&port) = listener_map.get(&rip) else {
                 probe_failures.push(format!(
                     "r{} {} -> r{} {} ({rip}): peer opened no probe listener",
                     rail.from_rank, rail.from_node, rail.to_rank, rail.to_node
@@ -3017,6 +3042,7 @@ impl Controller {
                 remote_device: rail.remote_device.clone(),
                 remote_ip: rip,
                 remote_port: port,
+                rdma: *listener_rdma,
             });
         }
 
@@ -3046,8 +3072,16 @@ impl Controller {
         for batch in probe_batches {
             for outcome in batch {
                 if outcome.ok {
+                    let timing = match (outcome.rdma_verified, outcome.rdma_latency_us) {
+                        (Some(true), Some(rdma_us)) => format!(
+                            "tcp {:.2} ms  rdma {:.2} ms",
+                            outcome.latency_us.unwrap_or(0) as f64 / 1000.0,
+                            rdma_us as f64 / 1000.0
+                        ),
+                        _ => format!("{:.2} ms", outcome.latency_us.unwrap_or(0) as f64 / 1000.0),
+                    };
                     println!(
-                        "  ok   r{} {} ({} {}) -> r{} {} ({} {})  {:.2} ms",
+                        "  ok   r{} {} ({} {}) -> r{} {} ({} {})  {timing}",
                         outcome.from_rank,
                         outcome.from_node,
                         outcome.local_device,
@@ -3056,12 +3090,15 @@ impl Controller {
                         outcome.to_node,
                         outcome.remote_device,
                         outcome.remote_ip,
-                        outcome.latency_us.unwrap_or(0) as f64 / 1000.0
                     );
                 } else {
                     let reason = outcome.error.as_deref().unwrap_or("probe failed");
+                    let tcp_note = outcome
+                        .latency_us
+                        .map(|us| format!(" (tcp {:.2} ms)", us as f64 / 1000.0))
+                        .unwrap_or_default();
                     println!(
-                        "  fail r{} {} ({} {}) -> r{} {} ({} {}): {reason}",
+                        "  fail r{} {} ({} {}) -> r{} {} ({} {}){tcp_note}: {reason}",
                         outcome.from_rank,
                         outcome.from_node,
                         outcome.local_device,
@@ -4187,19 +4224,32 @@ impl Controller {
                         }
                     }
                     Err(error) => {
-                        last_err = Some(
-                            format!(
-                                "update installed ({label}), but agent did not reconnect within {}s: {error}",
-                                timing.reconnect_timeout.as_secs()
-                            )
-                            .into(),
-                        );
-                        if Instant::now() >= deadline {
+                        let timed_out = Instant::now() >= deadline;
+                        let error_text = error.to_string();
+                        let deadline_cutoff = timed_out
+                            || error_text.contains("deadline exceeded")
+                            || error_text.contains("timed out");
+                        // Do not overwrite an earlier completed status or transport failure with
+                        // a poll attempt cut short by the outer reconnect deadline.
+                        if !(deadline_cutoff && last_err.is_some()) {
+                            last_err = Some(
+                                format!(
+                                    "update installed ({label}), but agent did not reconnect within {}s: {error}",
+                                    timing.reconnect_timeout.as_secs()
+                                )
+                                .into(),
+                            );
+                        }
+                        if timed_out {
                             return Err(last_err.unwrap());
                         }
                     }
                 }
-                thread::sleep(timing.reconnect_poll_interval);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    continue;
+                }
+                thread::sleep(timing.reconnect_poll_interval.min(remaining));
             }
         };
         let results = parallel(&eligible_to_update, |_, item| -> UpdateOutcome {
@@ -8516,6 +8566,9 @@ mod tests {
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: if pooled {
                     vec![runtime_core::DevicePoolBounds {
                         min_bytes: 338 * MIB_U64,
@@ -12217,6 +12270,8 @@ mod tests {
                             remote_ip: t.remote_ip.clone(),
                             ok: true,
                             latency_us: Some(100),
+                            rdma_verified: None,
+                            rdma_latency_us: None,
                             error: None,
                         })
                         .collect()
@@ -12239,6 +12294,8 @@ mod tests {
                             remote_ip: t.remote_ip.clone(),
                             ok: true,
                             latency_us: Some(100),
+                            rdma_verified: None,
+                            rdma_latency_us: None,
                             error: None,
                         })
                         .collect()
@@ -14017,6 +14074,9 @@ mod tests {
             fixed_device_bytes: 8 * GIB,
             fixed_mapped_host_bytes: 2 * GIB,
             uses_tma: false,
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            worker_sm_count: 0,
             device_pools: vec![runtime_core::DevicePoolBounds {
                 min_bytes: 256 * MIB,
                 max_bytes: 16 * GIB,
@@ -16084,7 +16144,7 @@ mod tests {
         post_update_polls.store(0, Ordering::SeqCst);
         omit_version_after_update.store(true, Ordering::SeqCst);
         let short_timeout = UpdateTiming {
-            reconnect_timeout: Duration::from_millis(150),
+            reconnect_timeout: Duration::from_millis(300),
             reconnect_initial_delay: Duration::from_millis(10),
             reconnect_poll_interval: Duration::from_millis(20),
             stop_peer_grace: Duration::from_millis(50),
@@ -17271,6 +17331,207 @@ mod tests {
             .to_string();
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(err.contains("lost UPDATE reply"), "got: {err}");
+
+        stop_agent.store(true, Ordering::Relaxed);
+        stop_http.store(true, Ordering::Relaxed);
+        agent_handle.join().unwrap();
+        http_handle.join().unwrap();
+    }
+
+    #[test]
+    fn orbit_update_reconnect_preserves_prior_mismatch_when_final_poll_hits_deadline() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{self, Hello, exchange_hello},
+            sha256, update,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let controller_key = Key::from_seed(&[106; 32]).unwrap();
+        let controllers_record = agent::tests::record(&controller_key);
+        let elf = update::tests::fake_elf("x86_64", b"flare-0.5.0-cutoff");
+        let tgz = update::tests::build_tgz(&[("flare/flare", &elf)]);
+        let digest = format!("sha256:{}", hex(&sha256(&tgz)));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        http_listener.set_nonblocking(true).unwrap();
+        let stop_http = Arc::new(AtomicBool::new(false));
+        let http_stop = Arc::clone(&stop_http);
+        let http_digest = digest.clone();
+        let http_len = tgz.len();
+        let http_handle = thread::spawn(move || {
+            while !http_stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = http_listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut req = [0u8; 4096];
+                let Ok(_) = stream.read(&mut req) else {
+                    continue;
+                };
+                let body = json!({
+                    "tag_name": "v0.5.0",
+                    "assets": [{
+                        "name": "flare-linux-amd64.tgz",
+                        "browser_download_url": format!("http://{http_addr}/dl/flare-linux-amd64.tgz"),
+                        "digest": http_digest,
+                        "size": http_len,
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let agent_key = Key::from_seed(&[107; 32]).unwrap();
+        let agent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let agent_addr = agent_listener.local_addr().unwrap().to_string();
+        agent_listener.set_nonblocking(true).unwrap();
+        let stop_agent = Arc::new(AtomicBool::new(false));
+        let update_received = Arc::new(AtomicBool::new(false));
+        let post_update_polls = Arc::new(AtomicUsize::new(0));
+
+        let s_stop = Arc::clone(&stop_agent);
+        let s_updated = Arc::clone(&update_received);
+        let s_polls = Arc::clone(&post_update_polls);
+        let s_key = Key::from_seed(&[107; 32]).unwrap();
+        let agent_handle = thread::spawn(move || {
+            let mut stalled_streams = Vec::new();
+            while !s_stop.load(Ordering::Relaxed) {
+                let Ok((stream, _)) = agent_listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                if s_updated.load(Ordering::SeqCst) {
+                    let poll = s_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if poll >= 2 {
+                        // Hold the second reconnect attempt open without replying so the
+                        // controller's handshake fails on the outer reconnect deadline.
+                        stalled_streams.push(stream);
+                        continue;
+                    }
+                }
+                let Ok(mut session) = Session::accept(stream, &s_key) else {
+                    continue;
+                };
+                let (advertised_inst, advertised_ver) = if s_updated.load(Ordering::SeqCst) {
+                    ("inst-new-missing-ver".to_owned(), None)
+                } else {
+                    ("inst-old".to_owned(), Some("0.5.0".to_owned()))
+                };
+                let hello = Hello {
+                    version: PROTOCOL_VERSION,
+                    kind: "node".into(),
+                    name: "cutoff-node".into(),
+                    public_key: s_key.public().to_hex(),
+                    controllers_revision: 1,
+                    free_bytes: 1 << 40,
+                    executable: Some("/home/test/.local/lib/flare-agent/flare".into()),
+                    download_progress: true,
+                    roce_hairpin: true,
+                    sleep: true,
+                    sparse_transfer: true,
+                    rendezvous_auth: true,
+                    self_update: true,
+                    cli_version: advertised_ver,
+                    os: Some("linux".into()),
+                    arch: Some("x86_64".into()),
+                    instance_id: Some(advertised_inst),
+                    roce_transport: false,
+                };
+                if exchange_hello(&mut session, &hello).is_err() {
+                    continue;
+                }
+                while let Ok((tag, _)) = session.read_frame() {
+                    match tag {
+                        frame::STATUS => {
+                            let reply = json!({
+                                "fingerprint": s_key.public().fingerprint(),
+                                "free_bytes": 1u64 << 40,
+                                "controllers_revision": 1,
+                                "group": null,
+                                "groups": [],
+                                "gpus": [],
+                                "cores": [],
+                                "supports_spec_digest": true,
+                            });
+                            let _ = session
+                                .write_frame(frame::OK, &serde_json::to_vec(&reply).unwrap());
+                        }
+                        frame::UPDATE => {
+                            s_updated.store(true, Ordering::SeqCst);
+                            let _ = session.write_frame(
+                                frame::OK,
+                                br#"{"tag":"v0.5.0","version":"0.5.0","restarting":true}"#,
+                            );
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            drop(stalled_streams);
+        });
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let orbit = Orbit {
+            controllers: Some(controllers_record),
+            node: vec![Node {
+                name: "cutoff-node".into(),
+                fingerprint: agent_key.public().fingerprint(),
+                public_key: agent_key.public().to_hex(),
+                address: agent_addr,
+            }],
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        orbit.save(&orbit_path).unwrap();
+        let mut controller = Controller::new(controller_key, orbit, orbit_path);
+        let api_base = format!("http://{http_addr}");
+        let defaults = crate::cli::Run::orbit_defaults();
+        let err = controller
+            .update_from_api_with_timing(
+                &api_base,
+                UpdateOptions {
+                    cluster: None,
+                    nodes: Vec::new(),
+                    version: None,
+                    stop: false,
+                    force: true,
+                    dry_run: false,
+                    config_memory_limit: None,
+                },
+                &defaults,
+                UpdateTiming {
+                    reconnect_timeout: Duration::from_millis(300),
+                    reconnect_initial_delay: Duration::from_millis(10),
+                    reconnect_poll_interval: Duration::from_millis(20),
+                    stop_peer_grace: Duration::from_millis(50),
+                    update_rpc_timeout: Duration::from_secs(5),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            post_update_polls.load(Ordering::SeqCst) >= 2,
+            "test must reach the stalled second reconnect poll"
+        );
+        assert!(
+            err.contains("still reported flare unknown"),
+            "deadline cutoff on a later poll must preserve prior mismatch, got: {err}"
+        );
 
         stop_agent.store(true, Ordering::Relaxed);
         stop_http.store(true, Ordering::Relaxed);

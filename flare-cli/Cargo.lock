@@ -1040,6 +1040,7 @@ dependencies = [
  "flare",
  "flare-code",
  "flare-helios",
+ "flare-selene-manager",
  "flate2",
  "libc",
  "libloading",
@@ -1168,6 +1169,25 @@ dependencies = [
  "twox-hash",
  "windows-sys 0.61.2",
  "zstd-safe",
+]
+
+[[package]]
+name = "flare-selene-manager"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "flare-eos",
+ "flare-selene",
+ "ibverbs-sys",
+ "libc",
+ "prost",
+ "rustls",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -3422,6 +3442,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

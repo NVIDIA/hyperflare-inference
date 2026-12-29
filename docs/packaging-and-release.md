@@ -22,9 +22,10 @@ releases. Each release also attaches `SHA256SUMS` covering all four archives,
 standalone installer). Each archive ships `LICENSE`, `NOTICE`,
 `THIRD_PARTY_NOTICES.md`, `licenses/`, and `third_party/`
 ([third-party notices](../THIRD_PARTY_NOTICES.md)).
-GitHub Releases exclude Debian packages (`#debian-package`), the
-[Selene manager](../selene-manager/README.md), the serving container
-(`#serving-container`), Ignition, Python, and model cores.
+GitHub Releases exclude Debian packages (`#debian-package`), the serving
+container (`#serving-container`), Ignition, Python, and model cores. Linux
+archives, Debian packages, and the serving container include `flare selene`
+(alias `flare cache-server`; see [Selene manager](../selene-manager/README.md)).
 
 ## Standalone installers and automatic updates
 
@@ -71,7 +72,8 @@ to overwrite an existing `bin/flare` entry that is not a symlink resolving
 inside the install directory.
 
 On installer-managed hosts, normal CLI invocations (and `flare-app.exe`
-launches on Windows, excluding `flare agent`, `flare update`, and `--offline`)
+launches on Windows, excluding `flare agent`, `flare selene`, `flare update`,
+and `--offline`)
 opportunistically spawn a detached background check at most once every 6 hours
 (with a 1-hour error backoff), strictly moving forward across stable
 `vMAJOR.MINOR.PATCH` releases verified against `SHA256SUMS`, ELF/PE headers,
@@ -99,8 +101,8 @@ Committed checkouts keep version `0.0.0` in `flare-cli/Cargo.toml`,
 `flare-winui/bridge/Cargo.toml`, `flare-winui/launcher/Cargo.toml`, and their
 lockfiles; never commit version bumps. Push a `vMAJOR.MINOR.PATCH` tag on an
 ancestor of the default branch: each job verifies the `0.0.0` baseline, applies
-the tag version via `scripts/set_release_version.py`, compiles with Rust 1.94.1
-and `--locked`, and fails publication if any target fails. `workflow_dispatch`
+the tag version via `scripts/set_release_version.py`, compiles with Rust 1.94.1,
+`--locked`, and `--profile dist` (ThinLTO, `codegen-units = 1`), and fails publication if any target fails. `workflow_dispatch`
 runs all builds and checks at `0.0.0` and uploads workflow artifacts without
 creating a release. Publication attaches all four archives, `SHA256SUMS`, `install.sh`, and
 `install.ps1` to a draft release before publishing (`gh release create --draft`
@@ -131,7 +133,7 @@ qualification lives in [Windows serving](windows.md),
 
 ## Serving container
 
-The root `Dockerfile` compiles `flare` with Helios into a Debian slim image
+The root `Dockerfile` compiles `flare` with Helios (`--profile dist`) into a Debian slim image
 with no CUDA toolkit, Python, Ignition, Heliopause, weights, or compiler.
 Helios loads host `libcuda.so.1` to replay a core prepared outside the
 container ([runtime cores](model-preparation.md#runtime-cores)). The host needs
@@ -220,7 +222,7 @@ in `/usr/share/doc/flare-inference/build-info`) with Docker Buildx:
 ./scripts/build_deb.sh --maintainer 'Release Maintainer <maintainer@example.org>'
 ```
 
-The builder compiles locked Cargo dependencies in Ubuntu 24.04 (Rust 1.94.1)
+The builder compiles locked Cargo dependencies with `--profile dist` in Ubuntu 24.04 (Rust 1.94.1)
 and writes the root-owned `.deb` with license notices under `dist/debian/`
 (`--output`, `--version` optional). Running compilation and `dpkg-shlibdeps`
 inside Ubuntu 24.04 prevents host NVIDIA OFED from raising minimum library

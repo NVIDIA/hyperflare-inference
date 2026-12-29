@@ -363,6 +363,19 @@ enum Source {
     },
 }
 
+fn units_ordered(units: &[crate::shared::wire::PackedUnit]) -> bool {
+    units.windows(2).all(|w| {
+        (w[0].kind, w[0].logical_index, w[0].stored_rank)
+            <= (w[1].kind, w[1].logical_index, w[1].stored_rank)
+    })
+}
+
+fn any_packet_unit(units: &[crate::shared::wire::PackedUnit]) -> bool {
+    units
+        .iter()
+        .any(|u| u.representation == crate::shared::wire::packed_unit::Representation::Packet as i32)
+}
+
 fn build_packed_write_pinned(
     disk: JobId,
     temporary: PathBuf,
@@ -372,7 +385,6 @@ fn build_packed_write_pinned(
     spans: Vec<(usize, usize)>,
     row: bool,
 ) -> Result<disk::Job> {
-    use crate::shared::wire::{PackedOffer, packed_unit::Representation};
     let expected_bytes: usize = units
         .iter()
         .try_fold(0usize, |acc, u| {
@@ -387,17 +399,8 @@ fn build_packed_write_pinned(
             "pinned packed payload spans total {actual_bytes} bytes; units expect {expected_bytes}"
         )));
     }
-    let ordered = units
-        .windows(2)
-        .all(|w| (w[0].kind, w[0].logical_index, w[0].stored_rank) <= (w[1].kind, w[1].logical_index, w[1].stored_rank));
-    let any_packet = units
-        .iter()
-        .any(|u| u.representation == Representation::Packet as i32);
-    if any_packet && ordered {
-        let first_page = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
-        let packed_header = header.with_packed(PackedOffer { first_page, units })?;
+    if any_packet_unit(&units) && units_ordered(&units) {
+        let packed_header = header.with_packed_units(units)?;
         let metadata = packed_header.packed_metadata()?;
         return Ok(disk::Job::WritePacked {
             id: disk,
@@ -437,21 +440,15 @@ fn build_packed_write(
     mut slots: Vec<crate::codec_copy::CaptureSlot>,
     row: bool,
 ) -> Result<disk::Job> {
-    use crate::shared::wire::{
-        PackedOffer,
-        packed_unit::{Kind, Representation},
-    };
+    use crate::shared::wire::packed_unit::{Kind, Representation};
     slots.sort_by_key(|s| (s.unit.kind, s.unit.logical_index, s.unit.stored_rank));
     crate::codec_copy::dedup_capture_slots(&mut slots);
     let any_packet = slots
         .iter()
         .any(|s| s.unit.representation == Representation::Packet as i32);
     if any_packet {
-        let first_page = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
         let units = slots.iter().map(|s| s.unit.clone()).collect();
-        let packed_header = header.with_packed(PackedOffer { first_page, units })?;
+        let packed_header = header.with_packed_units(units)?;
         let metadata = packed_header.packed_metadata()?;
         let payloads = disk::PackedPayload::Owned(slots.into_iter().map(|s| s.bytes).collect());
         return Ok(disk::Job::WritePacked {
@@ -471,8 +468,7 @@ fn build_packed_write(
             return Err(Error::carrying(crate::shared::packed::Checksum::Stored));
         }
     }
-    let mut raw_header = header;
-    raw_header.set_replication(Default::default())?;
+    let mut raw_header = header.into_raw()?;
     let ranks = raw_header.ranks.len();
     let tail = raw_header.tail_pages as usize;
     let (page_slots, row_slots): (Vec<_>, Vec<_>) = slots
@@ -2419,6 +2415,7 @@ pub struct DiskStore {
     stats: StoreStats,
     next_job: u64,
     geometry: Vec<CacheGeometry>,
+    rank_sizes: Vec<record::RankSizes>,
     layout: Layout,
     outbound: HashMap<JobId, Outbound>,
     inbound: HashMap<JobId, Inbound>,
@@ -2444,8 +2441,10 @@ pub struct DiskStore {
     /// Records held in place until their move ends, with the bytes freed when
     /// they go.
     held: HashMap<PrefixKey, u64>,
-    /// Records whose moves ended and that leave once nothing reads them.
-    finishing: Vec<PrefixKey>,
+    /// Retired records and page-only or failed remnants awaiting pins or maintenance slots.
+    finishing: HashSet<PrefixKey>,
+    /// Expired leaves and childless page-only ancestors waiting for maintenance headroom.
+    expiring: VecDeque<PrefixKey>,
     largest: u64,
     maintenance_progress: u64,
     /// Parked spills and streamed captures write to the same filesystem.
@@ -2453,7 +2452,13 @@ pub struct DiskStore {
     #[cfg(test)]
     pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
-    thinning: HashSet<PrefixKey>,
+    thinning: crate::shared::index::ThinningQueue,
+    /// When owned by `CompositeStore`, forward index branch collapses so both
+    /// tiers observe every `2 -> 1` collapse regardless of drain order.
+    composite_mode: bool,
+    composite_collapsed_parents: HashSet<PrefixKey>,
+    #[cfg(test)]
+    thinning_sort_count: std::cell::Cell<usize>,
     pub directory_lock: record::DirectoryLock,
 }
 
@@ -2576,6 +2581,7 @@ impl DiskStore {
             transport,
             stats: StoreStats::default(),
             next_job: 1,
+            rank_sizes: record::rank_sizes(&geometry),
             geometry,
             layout,
             outbound: HashMap::new(),
@@ -2594,13 +2600,24 @@ impl DiskStore {
             drain_eviction: None,
             retiring: Vec::new(),
             held: HashMap::new(),
-            finishing: Vec::new(),
+            finishing: HashSet::new(),
+            expiring: VecDeque::new(),
             largest: scanned.iter().map(|r| r.bytes).max().unwrap_or(0),
             maintenance_progress: 0,
             retry_after: None,
             #[cfg(test)]
             test_now: None,
-            thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
+            thinning: {
+                let mut queue = crate::shared::index::ThinningQueue::default();
+                for parent in scanned.iter().filter_map(|r| r.header.parent) {
+                    queue.queue(parent);
+                }
+                queue
+            },
+            composite_mode: false,
+            composite_collapsed_parents: HashSet::new(),
+            #[cfg(test)]
+            thinning_sort_count: std::cell::Cell::new(0),
             directory_lock,
         })
     }
@@ -2677,40 +2694,82 @@ impl DiskStore {
         })
     }
 
-    /// Release finished exports' pins and announce what changed.
+    /// Release finished exports' pins, advance deferred unlinks, and announce what changed.
     pub fn flush_announcements(&mut self) {
-        let Some(a) = self.announce.as_mut() else {
-            return;
-        };
-        for key in a.releases.drain() {
-            if self.index.unpin(&key).is_ok()
-                && self.index.node(&key).is_none_or(|node| !node.pinned())
-            {
-                self.stats.progress += 1;
-            }
-        }
-        for notice in a.view.drain() {
-            match notice.event {
-                NodeEvent::Ready | NodeEvent::RowDropped => {
-                    if let Some(node) = self
-                        .index
-                        .node(&notice.key)
-                        .filter(|n| !n.location.header.replicated())
-                    {
-                        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
-                            + if notice.row {
-                                self.layout.row_record_bytes
-                            } else {
-                                0
-                            };
-                        let packed = node.location.announced_packed(notice.row, raw_bytes);
-                        a.view.announce_packed(&notice, notice.parent, packed);
-                    }
+        if let Some(a) = self.announce.as_mut() {
+            for key in a.releases.drain() {
+                if self.index.unpin(&key).is_ok()
+                    && self.index.node(&key).is_none_or(|node| !node.pinned())
+                {
+                    self.stats.progress += 1;
                 }
-                NodeEvent::Gone => a.view.retire(&notice.key),
             }
         }
+        // Flush is best effort: unlink accounts for submission failures inline.
+        // Keep publishing index changes even on failure. A poisoned sharded
+        // transport reports its error on the next poll.
         let _ = self.finish_retired();
+        let _ = self.drain_expiring();
+        if let Some(a) = self.announce.as_mut() {
+            for notice in a.view.drain() {
+                match notice.event {
+                    NodeEvent::Ready | NodeEvent::RowDropped => {
+                        if let Some(node) = self
+                            .index
+                            .node(&notice.key)
+                            .filter(|n| !n.location.header.replicated())
+                        {
+                            let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+                                + if notice.row {
+                                    self.layout.row_record_bytes
+                                } else {
+                                    0
+                                };
+                            let packed = node.location.announced_packed(notice.row, raw_bytes);
+                            a.view.announce_packed(&notice, notice.parent, packed);
+                        }
+                    }
+                    NodeEvent::Gone => a.view.retire(&notice.key),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn maintenance_saturated(&self) -> bool {
+        self.maintenance.len() >= MAINTENANCE_IN_FLIGHT
+    }
+
+    /// Remove `key` and cascade through unpinned page-only ancestors only while
+    /// in-flight maintenance remains within [`MAINTENANCE_IN_FLIGHT`]. Zero-byte
+    /// nodes submit no transport job and cascade without consuming headroom; every
+    /// file-backed ancestor (`location.bytes > 0`, including quarantined or
+    /// failed-replacement remnants) consumes one maintenance slot and returns as
+    /// the deferred stop point when headroom reaches zero.
+    fn remove_within_maintenance(
+        &mut self,
+        key: &PrefixKey,
+    ) -> Result<(Vec<Node<DiskRecord>>, Option<PrefixKey>)> {
+        let leaf_cost = usize::from(
+            self.index
+                .node(key)
+                .is_some_and(|node| node.location.bytes > 0),
+        );
+        let remaining = std::cell::Cell::new(
+            MAINTENANCE_IN_FLIGHT.saturating_sub(self.maintenance.len() + leaf_cost),
+        );
+        let deferred = std::cell::Cell::new(None);
+        let removed = self.index.remove(key, |parent| {
+            if parent.location.bytes == 0 {
+                return false;
+            }
+            if remaining.get() == 0 {
+                deferred.set(Some(parent.key));
+                return true;
+            }
+            remaining.set(remaining.get() - 1);
+            false
+        })?;
+        Ok((removed, deferred.get()))
     }
 
     /// Pin the chain of complete record files ending at `key` for an export
@@ -2783,6 +2842,7 @@ impl DiskStore {
             row_bytes: self.layout.row_record_bytes,
             keys,
             releases: a.releases.clone(),
+            packed_reader: Default::default(),
         }))
     }
 
@@ -3198,6 +3258,16 @@ impl DiskStore {
         row: bool,
         excluded: Option<&HashSet<PrefixKey>>,
     ) -> Result<Option<StoreOutcome>> {
+        self.store_status_with_min_record_bytes_excluding(checkpoint, row, excluded, None)
+    }
+
+    pub(crate) fn store_status_with_min_record_bytes_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        row: bool,
+        excluded: Option<&HashSet<PrefixKey>>,
+        min_record_bytes: Option<u64>,
+    ) -> Result<Option<StoreOutcome>> {
         if checkpoint.tail_pages > checkpoint.chain_pages.len() {
             return Err(invalid("published checkpoint tail exceeds its chain"));
         }
@@ -3223,34 +3293,142 @@ impl DiskStore {
         if self.outbound.len() >= RECORDS_IN_FLIGHT {
             return Ok(Some(StoreOutcome::Retry(StoreReason::Queue)));
         }
-        let (parent, tail) = self.plan_record_excluding(checkpoint, excluded);
-        let header = Header::new(
-            &self.geometry,
-            self.identity,
-            self.fingerprint,
-            checkpoint.key,
-            parent,
-            checkpoint.bucket,
-            tail.len() as u32,
-            SystemTime::now(),
-        )?;
-        let mut footprint = header.length(row);
+        let (parent, tail_len) = self.plan_record_meta_excluding(checkpoint, excluded);
+        let record_bytes = if let Some(min_bytes) = min_record_bytes {
+            min_bytes
+        } else {
+            let header = Header::new(
+                &self.geometry,
+                self.identity,
+                self.fingerprint,
+                checkpoint.key,
+                parent,
+                checkpoint.bucket,
+                tail_len as u32,
+                SystemTime::now(),
+            )?;
+            header.length(row)
+        };
+        let footprint = record_bytes.saturating_add(self.protected_ancestor_footprint(parent));
+        Ok((footprint > self.limit).then_some(StoreOutcome::Oversize))
+    }
+
+    /// Protected on-disk byte footprint of `parent` and its ancestors.
+    pub(crate) fn protected_ancestor_footprint(&self, parent: Option<PrefixKey>) -> u64 {
+        let mut footprint = 0u64;
         let mut cursor = parent;
         while let Some(key) = cursor {
-            let node = &self.index[&key];
+            let Some(node) = self.index.node(&key) else {
+                break;
+            };
             // Admission pins the immediate parent. Older protected rows still count.
+            let protected = Some(key) == parent
+                || node.parent.is_none()
+                || node.location.header.capture_role() != crate::CaptureRole::Endpoint;
             let bytes = if Some(key) == parent && node.location.bytes != 0 {
                 node.location.bytes
+            } else if !node.ready && node.location.bytes != 0 {
+                // Parked reserved v4 records retain a raw v3 header until commit;
+                // bound their footprint by their actual reserved bytes.
+                node.location
+                    .bytes
+                    .min(node.location.header.length(node.row && protected))
             } else {
-                let protected = Some(key) == parent
-                    || node.parent.is_none()
-                    || node.location.header.capture_role() != crate::CaptureRole::Endpoint;
                 node.location.header.length(node.row && protected)
             };
             footprint = footprint.saturating_add(bytes);
             cursor = node.parent;
         }
-        Ok((footprint > self.limit).then_some(StoreOutcome::Oversize))
+        footprint
+    }
+
+    /// Exact uncompressed record file size `reserve_capture` will request for
+    /// `tail_pages`, `row`, and `replication`.
+    pub(crate) fn capture_bytes(
+        &self,
+        tail_pages: usize,
+        row: bool,
+        replication: crate::record::Replication,
+    ) -> u64 {
+        let checksum_bytes = (tail_pages as u64)
+            .saturating_mul(8)
+            .div_ceil(crate::geometry::BLOCK_BYTES)
+            .saturating_mul(crate::geometry::BLOCK_BYTES);
+        (record::HEADER_BYTES as u64)
+            .saturating_add(checksum_bytes)
+            .saturating_add(self.layout.record_bytes_with_replication(
+                tail_pages as u64,
+                row,
+                replication,
+            ))
+    }
+
+    /// Exact on-disk file length `reserve_capture_with_bytes` / `start_write`
+    /// will emit for a capture given its raw `replication` flags and optional
+    /// already-encoded `packed` directory (including the v4 directory and the
+    /// all-literal fallback to unreplicated raw v3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn planned_capture_bytes(
+        &self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+        packed: Option<&crate::memory::PackedMemory>,
+    ) -> Result<u64> {
+        let Some(packed) = packed else {
+            return Ok(self.capture_bytes(tail_pages, row, replication));
+        };
+        let has_row = row && packed.row.is_some();
+        let packet = crate::shared::wire::packed_unit::Representation::Packet as i32;
+        let any_packet = packed.pages.iter().any(|(u, _)| u.representation == packet)
+            || (has_row
+                && packed
+                    .row
+                    .as_ref()
+                    .is_some_and(|units| units.iter().any(|(u, _)| u.representation == packet)));
+        if !any_packet {
+            // All-literal fallback in `build_packed_write` emits unreplicated raw v3.
+            return Ok(self.capture_bytes(tail_pages, row, Default::default()));
+        }
+        let mut units = Vec::with_capacity(
+            packed.pages.len()
+                + if has_row {
+                    packed.row.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+        );
+        for (unit, _) in &packed.pages {
+            units.push(unit.clone());
+        }
+        if has_row && let Some(row_units) = &packed.row {
+            for (unit, _) in row_units {
+                units.push(unit.clone());
+            }
+        }
+        if !units_ordered(&units) {
+            units.sort_by_key(|u| (u.kind, u.logical_index, u.stored_rank));
+        }
+        let tail = u32::try_from(tail_pages)
+            .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
+        let packed_header = Header::from_sizes(
+            self.layout.page_tokens,
+            self.rank_sizes.clone(),
+            self.identity,
+            self.fingerprint,
+            key,
+            parent,
+            bucket,
+            tail,
+            0,
+        )?
+        .with_capture_role(capture_role)
+        .with_packed_units(units)?;
+        Ok(packed_header.length(has_row))
     }
 
     /// With `reserve=false`, index only uncharged metadata for a DRAM copy.
@@ -3261,6 +3439,7 @@ impl DiskStore {
     /// The parent is pinned while room is made, so eviction neither
     /// unlinks nor compacts it, and removing its other children never cascades
     /// into it, before the record names it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_capture(
         &mut self,
         key: PrefixKey,
@@ -3270,6 +3449,33 @@ impl DiskStore {
         row: bool,
         reserve: bool,
         capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+    ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        self.reserve_capture_with_bytes(
+            key,
+            parent,
+            bucket,
+            tail_pages,
+            row,
+            reserve,
+            capture_role,
+            replication,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_capture_with_bytes(
+        &mut self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        reserve: bool,
+        capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+        planned_bytes: Option<u64>,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
         if self.has_pending_reclaim(key) {
             return Ok(None);
@@ -3311,7 +3517,7 @@ impl DiskStore {
         }
         let tail = u32::try_from(tail_pages)
             .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
-        let header = Header::new(
+        let mut header = Header::new(
             &self.geometry,
             self.identity,
             self.fingerprint,
@@ -3322,7 +3528,18 @@ impl DiskStore {
             SystemTime::now(),
         )?
         .with_capture_role(capture_role);
-        let bytes = header.length(row);
+        let effective_replication = crate::record::Replication {
+            pages: replication.pages,
+            row: replication.row && row,
+        };
+        if effective_replication != crate::record::Replication::default() {
+            header.set_replication(effective_replication)?;
+        }
+        let bytes = if reserve {
+            planned_bytes.unwrap_or_else(|| header.length(row))
+        } else {
+            0
+        };
         if let Some(parent) = &parent {
             self.index.pin(parent)?;
         }
@@ -3349,7 +3566,6 @@ impl DiskStore {
         {
             return Ok(None);
         }
-        let bytes = if reserve { bytes } else { 0 };
         let path = self.directory().join(record::file_name(&key));
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
@@ -3456,7 +3672,7 @@ impl DiskStore {
             node.location.bytes = *bytes;
             node.row = node.location.header.row_present(*bytes);
             if let Some(parent) = node.parent {
-                self.thinning.insert(parent);
+                self.thinning.queue(parent);
             }
         }
         if let Some(old) = self.replacements.remove(&key) {
@@ -3466,6 +3682,11 @@ impl DiskStore {
             self.reserved_bytes -= reserved_bytes;
             let ready = if result.is_ok() {
                 self.thinning.remove(&key);
+                // Deferred removals belong to the prior file. The composite
+                // expiry queue rechecks the disk index's last-use timestamp.
+                self.finishing.remove(&key);
+                self.expiring.retain(|queued| *queued != key);
+                self.index.touch_ancestors(&key);
                 self.used -= old.location.bytes;
                 self.committed_records += 1;
                 self.committed_bytes += reserved_bytes;
@@ -3500,11 +3721,26 @@ impl DiskStore {
             };
             self.index.set_ready(&key, ready)?;
             self.index.unpin(&key)?;
+            if ready {
+                self.thinning.wake_writing(&key);
+                if self.index.node(&key).is_some_and(|n| n.row) {
+                    self.thinning
+                        .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+                }
+            } else {
+                self.thinning.remove(&key);
+            }
             if !prior_readable {
                 self.evicted.push(key);
-                if self.index.node(&key).unwrap().children() == 0 {
-                    let removed = self.index.remove(&key, |_| false)?;
-                    self.unlink_batch(removed)?;
+                let node = self.index.node(&key).unwrap();
+                if node.children() == 0 {
+                    if node.location.bytes > 0 && self.maintenance_saturated() {
+                        self.finishing.insert(key);
+                    } else {
+                        let (removed, deferred) = self.remove_within_maintenance(&key)?;
+                        self.finishing.extend(deferred);
+                        self.unlink_batch(removed)?;
+                    }
                 }
             }
             self.sync_budget();
@@ -3514,6 +3750,11 @@ impl DiskStore {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
                 self.index.unpin(&key)?;
+                self.thinning.wake_writing(&key);
+                if self.index.node(&key).is_some_and(|n| n.row) {
+                    self.thinning
+                        .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+                }
                 if bytes > 0 {
                     self.reserved_records -= 1;
                     self.reserved_bytes -= bytes;
@@ -3639,15 +3880,63 @@ impl DiskStore {
             .saturating_sub(self.used)
     }
 
+    pub(crate) fn set_composite_mode(&mut self, enabled: bool) {
+        self.composite_mode = enabled;
+    }
+
+    pub(crate) fn sync_thinning_from_index(&mut self) {
+        for key in self.index.drain_unpinned() {
+            self.thinning.wake_unpinned(&key);
+        }
+        let collapsed: Vec<PrefixKey> = self.index.drain_collapsed_parents().collect();
+        for parent in collapsed {
+            if self.composite_mode {
+                self.composite_collapsed_parents.insert(parent);
+            }
+            self.thinning.wake_collapsed_parent(
+                &self.index,
+                parent,
+                |node| {
+                    node.row
+                        && node.parent.is_some()
+                        && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                },
+                |node| node.ready && node.row,
+            );
+        }
+    }
+
+    pub(crate) fn drain_composite_collapsed_parents(
+        &mut self,
+    ) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.sync_thinning_from_index();
+        self.composite_collapsed_parents.drain()
+    }
+
+    pub(crate) fn pending_collapsed_parents(&self) -> impl Iterator<Item = &PrefixKey> {
+        self.composite_collapsed_parents
+            .iter()
+            .chain(self.index.collapsed_parents().iter())
+    }
+
     fn thin_rows_for(&mut self, headroom: u64) {
-        if self.free_retention_bytes() > headroom {
+        self.sync_thinning_from_index();
+        self.thinning.wake_drain_blocked();
+        if self.thinning.ready_is_empty()
+            || self.maintenance.len() >= MAINTENANCE_IN_FLIGHT
+            || self.free_retention_bytes() > headroom
+        {
             return;
         }
-        let mut queued = self.index.thinning_order(&mut self.thinning);
-        while self.maintenance.len() < MAINTENANCE_IN_FLIGHT {
-            let Some(key) = queued.next() else {
+        #[cfg(test)]
+        self.thinning_sort_count
+            .set(self.thinning_sort_count.get() + 1);
+        let mut queued = self.index.thinning_order(self.thinning.ready_mut());
+        for key in queued.by_ref() {
+            if self.maintenance.len() >= MAINTENANCE_IN_FLIGHT {
+                self.thinning.ready_mut().insert(key);
                 break;
-            };
+            }
             if self.index[&key].location.header.capture_role() != crate::CaptureRole::Endpoint
                 || !self.index.row_redundant(&key, true)
                 || !self.index[&key].row
@@ -3656,11 +3945,15 @@ impl DiskStore {
             }
             let node = &self.index[&key];
             if !self.index.has_row_below(&key, |n| n.ready && n.row) {
-                self.thinning.insert(key);
+                self.thinning.defer_waiting_row(key);
                 continue;
             }
-            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
-                self.thinning.insert(key);
+            if !node.ready {
+                self.thinning.defer_writing(key);
+            } else if node.pinned() {
+                self.thinning.defer_pinned(key);
+            } else if !self.drain_node_reclaimable(node) {
+                self.thinning.defer_drain_blocked(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
                 self.stats.rows_thinned[1] += 1;
@@ -3669,7 +3962,7 @@ impl DiskStore {
                 break;
             }
         }
-        self.thinning.extend(queued);
+        self.thinning.ready_mut().extend(queued);
     }
 
     /// Evict until `bytes` more fit under the limit; false when nothing
@@ -3696,7 +3989,14 @@ impl DiskStore {
             if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
-            // At the truncate cap, whole-record eviction can precede further row reclaim.
+            if self.maintenance_saturated() {
+                return Ok(false);
+            }
+            // Bound both outer eviction passes and single-pass page-only ancestor cascades
+            // so outstanding truncates and unlinks never exceed `MAINTENANCE_IN_FLIGHT`.
+            let ancestor_budget =
+                std::cell::Cell::new(MAINTENANCE_IN_FLIGHT - self.maintenance.len() - 1);
+            let deferred_unready = std::cell::Cell::new(None);
             let spill = self.spill;
             let announce = self.announce.as_ref();
             let drain = self.drain_eviction.as_ref();
@@ -3711,12 +4011,27 @@ impl DiskStore {
                                 == crate::CaptureRole::Endpoint))
                 },
                 |node| {
-                    drain.is_some_and(|d| {
+                    if drain.is_some_and(|d| {
                         node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
                     }) || (spill && announce.is_some_and(|a| a.view.contains(&node.key)))
+                    {
+                        return true;
+                    }
+                    if node.location.bytes == 0 {
+                        return false;
+                    }
+                    if ancestor_budget.get() == 0 {
+                        if !node.ready {
+                            deferred_unready.set(Some(node.key));
+                        }
+                        return true;
+                    }
+                    ancestor_budget.set(ancestor_budget.get() - 1);
+                    false
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
+                    self.finishing.extend(deferred_unready.get());
                     self.stats.dropped[3] += nodes.len() as u64;
                     self.unlink_batch(nodes)?;
                 }
@@ -3789,10 +4104,10 @@ impl DiskStore {
                 break;
             }
             let announce = self.announce.as_ref();
-            let Some(key) = self
-                .index
-                .candidate(false, |node| announce.is_some_and(|a| a.view.contains(&node.key)))
-            else {
+            let Some(key) = self.index.candidate(false, |node| {
+                announce.is_some_and(|a| a.view.contains(&node.key))
+                    && !self.finishing.contains(&node.key)
+            }) else {
                 break;
             };
             let Some(node) = self.index.node(&key) else {
@@ -3837,22 +4152,27 @@ impl DiskStore {
         self.stats.held[1] += u64::from(how == Retirement::Failed);
         self.stats.progress += 1;
         if how != Retirement::Failed {
-            self.finishing.push(*key);
+            self.finishing.insert(*key);
             self.finish_retired()?;
         }
         Ok(())
     }
 
     /// Unlink the records whose moves ended, once no export pin still reads
-    /// them. A record that gained a child meanwhile stays.
+    /// them and maintenance slots are available. A record that gained a child meanwhile stays.
     fn finish_retired(&mut self) -> Result<()> {
         let mut finishing = std::mem::take(&mut self.finishing);
+        let mut deferred_ancestors = Vec::new();
         let mut result = Ok(());
         finishing.retain(|key| {
-            if self.index.node(key).is_some_and(|node| node.pinned()) {
+            let Some(node) = self.index.node(key) else {
+                return false;
+            };
+            if node.pinned() || (node.location.bytes > 0 && self.maintenance_saturated()) {
                 return true;
             }
-            if let Ok(removed) = self.index.remove(key, |_| false) {
+            if let Ok((removed, deferred)) = self.remove_within_maintenance(key) {
+                deferred_ancestors.extend(deferred);
                 for node in removed {
                     if let Err(error) = self.unlink(node) {
                         result = Err(error);
@@ -3862,6 +4182,7 @@ impl DiskStore {
             }
             false
         });
+        finishing.extend(deferred_ancestors);
         self.finishing = finishing;
         result
     }
@@ -3954,7 +4275,10 @@ impl DiskStore {
     }
 
     pub(crate) fn expire(&mut self, key: PrefixKey) -> Result<()> {
-        let removed = self.index.remove(&key, |_| false)?;
+        let (removed, deferred) = self.remove_within_maintenance(&key)?;
+        if let Some(ancestor) = deferred {
+            self.expiring.push_front(ancestor);
+        }
         for node in &removed {
             if node.location.bytes == 0 {
                 self.evicted.push(node.key);
@@ -3963,6 +4287,27 @@ impl DiskStore {
             self.stats.expired[usize::from(node.ready)] += 1;
         }
         self.unlink_batch(removed)
+    }
+
+    pub(crate) fn drain_expiring(&mut self) -> Result<()> {
+        let now = SystemTime::now();
+        let max_age = self.index.max_age;
+        while !self.maintenance_saturated() {
+            let Some(key) = self.expiring.pop_front() else {
+                break;
+            };
+            let eligible = self.index.node(&key).is_some_and(|node| {
+                node.children() == 0
+                    && !node.pinned()
+                    && (!node.row
+                        || (!max_age.is_zero()
+                            && now.duration_since(node.last_used).unwrap_or_default() >= max_age))
+            });
+            if eligible {
+                self.expire(key)?;
+            }
+        }
+        Ok(())
     }
 
     /// Remove an uncharged, unready metadata node (such as an evicted DRAM-only entry)
@@ -4113,6 +4458,7 @@ impl DiskStore {
             row,
             true,
             checkpoint.capture_role,
+            crate::record::Replication::default(),
         )?
         else {
             self.stats.store_skipped += 1;
@@ -4199,6 +4545,7 @@ impl DiskStore {
         }
         let _ = self.index.set_ready(key, false);
         self.index.drop_row(key);
+        self.thinning.remove(key);
         if let Some(node) = self.index.node_mut(key) {
             node.location.failed = true;
         }
@@ -4223,7 +4570,8 @@ impl DiskStore {
         let _ = self.index.set_ready(key, false);
         self.used = self.used.saturating_sub(bytes);
         if children == 0 {
-            let removed = self.index.remove(key, |_| false)?;
+            let (removed, deferred) = self.remove_within_maintenance(key)?;
+            self.finishing.extend(deferred);
             self.unlink_batch(removed)?;
         } else {
             self.index.drop_row(key);
@@ -4629,9 +4977,11 @@ impl HostStore for DiskStore {
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
         self.poll_write_backoff();
-        for key in self.index.expired(|node| !node.pinned()) {
-            self.expire(key)?;
+        if self.expiring.is_empty() {
+            self.expiring
+                .extend(self.index.expired(|node| !node.pinned()));
         }
+        self.drain_expiring()?;
         self.reclaim_inputs();
         let mut completed = Vec::new();
         let polled = self.transport.poll(&mut completed);
@@ -5100,7 +5450,7 @@ mod tests {
     #[test]
     fn thinning_queue_keeps_only_resident_records_after_removal_and_eviction() {
         for removal in ["expire", "evict", "discard", "retire"] {
-            let (mut store, _) = store_with(Vec::new(), 1 << 30);
+            let (mut store, log) = store_with(Vec::new(), 1 << 30);
             let _announcer = announced(&mut store);
             for salt in 1..=64 {
                 let mut full = PrefixHistory::new(IDENTITY);
@@ -5121,6 +5471,7 @@ mod tests {
                                 true,
                                 true,
                                 crate::CaptureRole::Endpoint,
+                                crate::record::Replication::default(),
                             )
                             .unwrap()
                             .is_some()
@@ -5159,10 +5510,17 @@ mod tests {
                         store.thinning.iter().all(|key| store.index.contains(key)),
                         "stale thinning keys after chain {salt}, removal={removal}"
                     );
-                    assert!(store.thinning.len() <= store.index.len());
+                    assert!(store.thinning.total_len() <= store.index.len());
                 }
                 assert!(store.index.is_empty());
                 assert!(store.thinning.is_empty());
+                log.borrow_mut().events.extend(
+                    store
+                        .maintenance
+                        .keys()
+                        .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+                );
+                store.poll(&mut Vec::new()).unwrap();
             }
         }
     }
@@ -5392,6 +5750,342 @@ mod tests {
     }
 
     #[test]
+    fn serving_eviction_waits_for_maintenance_completions_across_leaves_and_chains() {
+        let maintenance_limit = crate::shard::BACKLOG / 2;
+
+        // Case A: many small independent leaves evicted for one large store (#1232).
+        let leaves = 150u64;
+        let histories: Vec<_> = (0..leaves)
+            .map(|i| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                let toks: Vec<u32> = (0..PAGE_TOKENS as u32)
+                    .map(|t| (i as u32).wrapping_mul(1_000_003).wrapping_add(t))
+                    .collect();
+                h.append(&toks, &[]).unwrap();
+                h
+            })
+            .collect();
+        let leaf_headers: Vec<_> = histories
+            .iter()
+            .map(|h| endpoint_header(&geometry(), h, PAGE_TOKENS, None))
+            .collect();
+        let small_bytes = leaf_headers[0].length_with_row();
+        let limit = leaves * small_bytes;
+        let recovered: Vec<_> = leaf_headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, true))
+            .collect();
+        let (mut store, log) = store_with(recovered, limit);
+        let budget = super::super::input::DiskBudget::new(limit, limit);
+        store.share_budget(budget);
+
+        let large_pages = 160u32;
+        let large_history = history(large_pages as u64 * PAGE_TOKENS + 1);
+        let mut ids = Ids::new();
+        let mut large = checkpoint(
+            &mut ids,
+            &large_history,
+            large_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..large_pages),
+            large_pages as usize,
+            StateSlotId(1),
+        );
+        large.prefill_saved_ns = 10_000_000_000;
+
+        assert_eq!(
+            store.store(&large).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(store.maintenance.len(), maintenance_limit);
+        assert_eq!(log.borrow().calls.len(), maintenance_limit);
+        assert_eq!(
+            store.store(&large).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(log.borrow().calls.len(), maintenance_limit);
+
+        let mut queued = false;
+        for _ in 0..10 {
+            log.borrow_mut().events.extend(
+                store
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(store.maintenance.len() <= maintenance_limit);
+            match store.store(&large).unwrap() {
+                StoreOutcome::Queued => {
+                    queued = true;
+                    break;
+                }
+                StoreOutcome::Retry(StoreReason::Budget) => {
+                    assert!(store.maintenance.len() <= maintenance_limit);
+                }
+                other => panic!("unexpected store outcome: {other:?}"),
+            }
+        }
+        assert!(queued, "large checkpoint must queue once unlinks drain");
+        drop((store, log));
+
+        // Case B: one deep page-only ancestor chain must not cascade more than
+        // `maintenance_limit` unlinks in a single `evict` pass.
+        let depth = 90u64;
+        let chain_history = history(depth * PAGE_TOKENS + 1);
+        let chain_headers: Vec<_> = (1..=depth)
+            .map(|i| {
+                endpoint_header(
+                    &geometry(),
+                    &chain_history,
+                    i * PAGE_TOKENS,
+                    (i > 1).then(|| (i - 1) * PAGE_TOKENS),
+                )
+            })
+            .collect();
+        let chain_recovered: Vec<_> = chain_headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, i + 1 == depth as usize))
+            .collect();
+        let chain_limit: u64 = chain_recovered.iter().map(|s| s.bytes).sum();
+        let (mut chain_store, chain_log) = store_with(chain_recovered, chain_limit);
+        chain_store.share_budget(super::super::input::DiskBudget::new(
+            chain_limit,
+            chain_limit,
+        ));
+
+        let mut other_history = PrefixHistory::new(IDENTITY);
+        let other_toks: Vec<u32> = (0..(depth * PAGE_TOKENS + 1) as u32)
+            .map(|t| t.wrapping_add(777_777))
+            .collect();
+        other_history.append(&other_toks, &[]).unwrap();
+        let replacement_pages = (depth - 5) as u32;
+        let mut big_branch = checkpoint(
+            &mut ids,
+            &other_history,
+            replacement_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..replacement_pages),
+            replacement_pages as usize,
+            StateSlotId(2),
+        );
+        big_branch.prefill_saved_ns = 10_000_000_000;
+
+        assert_eq!(
+            chain_store.store(&big_branch).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(chain_store.maintenance.len(), maintenance_limit);
+        assert_eq!(chain_log.borrow().calls.len(), maintenance_limit);
+        let kept_ancestor = chain_headers[(depth as usize) - maintenance_limit - 1].key;
+        let kept_node = chain_store
+            .index
+            .node(&kept_ancestor)
+            .expect("stopped cascade leaf");
+        assert!(kept_node.ready && !kept_node.row && kept_node.children() == 0);
+
+        let mut branch_queued = false;
+        for _ in 0..10 {
+            chain_log.borrow_mut().events.extend(
+                chain_store
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            chain_store.poll(&mut Vec::new()).unwrap();
+            match chain_store.store(&big_branch).unwrap() {
+                StoreOutcome::Queued => {
+                    branch_queued = true;
+                    break;
+                }
+                StoreOutcome::Retry(StoreReason::Budget) => {
+                    assert!(chain_store.maintenance.len() <= maintenance_limit);
+                }
+                other => panic!("unexpected outcome on chain eviction: {other:?}"),
+            }
+        }
+        assert!(
+            branch_queued,
+            "branch checkpoint must queue after cascaded chain unlinks drain"
+        );
+        drop((chain_store, chain_log));
+
+        // Case C: quarantined (`!ready`, `bytes > 0`) ancestor chains must also respect
+        // `maintenance_limit` and finish unlinking via `finishing` without stranding remnants.
+        let qdepth = 60u64;
+        let qhistory = history(qdepth * PAGE_TOKENS + 1);
+        let qheaders: Vec<_> = (1..=qdepth)
+            .map(|i| {
+                endpoint_header(
+                    &geometry(),
+                    &qhistory,
+                    i * PAGE_TOKENS,
+                    (i > 1).then(|| (i - 1) * PAGE_TOKENS),
+                )
+            })
+            .collect();
+        let qrecovered: Vec<_> = qheaders
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, true))
+            .collect();
+        let qlimit: u64 = qrecovered.iter().map(|s| s.bytes).sum();
+        let (mut qstore, qlog) = store_with(qrecovered, qlimit);
+        qstore.share_budget(super::super::input::DiskBudget::new(qlimit, qlimit));
+        for h in &qheaders[..(qdepth as usize - 1)] {
+            qstore.quarantine_corrupt(&h.key);
+            assert!(!qstore.index[&h.key].ready);
+            assert!(qstore.record(&h.key).unwrap().bytes > 0);
+        }
+
+        let mut qbranch = checkpoint(
+            &mut ids,
+            &other_history,
+            (qdepth - 2) as u64 * PAGE_TOKENS,
+            None,
+            pages(0..(qdepth - 2) as u32),
+            (qdepth - 2) as usize,
+            StateSlotId(3),
+        );
+        qbranch.prefill_saved_ns = 10_000_000_000;
+
+        assert_eq!(
+            qstore.store(&qbranch).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(qstore.maintenance.len(), maintenance_limit);
+        assert_eq!(qlog.borrow().calls.len(), maintenance_limit);
+
+        let mut qqueued = false;
+        for _ in 0..10 {
+            qlog.borrow_mut().events.extend(
+                qstore
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            qstore.poll(&mut Vec::new()).unwrap();
+            assert!(qstore.maintenance.len() <= maintenance_limit);
+            match qstore.store(&qbranch).unwrap() {
+                StoreOutcome::Queued => {
+                    qqueued = true;
+                    break;
+                }
+                StoreOutcome::Retry(StoreReason::Budget) => {
+                    assert!(qstore.maintenance.len() <= maintenance_limit);
+                }
+                other => panic!("unexpected outcome on quarantined chain eviction: {other:?}"),
+            }
+        }
+        assert!(
+            qqueued && qstore.index.len() == 1,
+            "quarantined ancestors must drain via finishing without stranding unready remnants"
+        );
+    }
+
+    #[test]
+    fn expiry_and_retirement_respect_maintenance_backlog_limit() {
+        let maintenance_limit = crate::shard::BACKLOG / 2;
+
+        // 1. Expiry sweep of 64 expired leaves submits at most `maintenance_limit` per wave.
+        let count = 64u64;
+        let histories: Vec<_> = (0..count)
+            .map(|i| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                let toks: Vec<u32> = (0..PAGE_TOKENS as u32)
+                    .map(|t| (i as u32).wrapping_mul(999_983).wrapping_add(t))
+                    .collect();
+                h.append(&toks, &[]).unwrap();
+                h
+            })
+            .collect();
+        let headers: Vec<_> = histories
+            .iter()
+            .map(|h| endpoint_header(&geometry(), h, PAGE_TOKENS, None))
+            .collect();
+        let recovered: Vec<_> = headers
+            .iter()
+            .map(|h| {
+                let mut s = scanned(&directory(), h.clone(), 0, true);
+                s.modified = SystemTime::now() - Duration::from_secs(10_800);
+                s
+            })
+            .collect();
+        let (mut store, log) = store_with(recovered, 1 << 30);
+        store.index_mut().max_age = Duration::from_secs(3600);
+
+        store.poll(&mut Vec::new()).unwrap();
+        assert_eq!(store.maintenance.len(), maintenance_limit);
+        assert_eq!(log.borrow().calls.len(), maintenance_limit);
+
+        for _ in 0..5 {
+            log.borrow_mut().events.extend(
+                store
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(store.maintenance.len() <= maintenance_limit);
+            if store.index.is_empty() && store.maintenance.is_empty() {
+                break;
+            }
+        }
+        assert!(store.index.is_empty());
+        assert_eq!(store.stats().expired[1], count);
+        drop((store, log));
+
+        // 2. Retirement completion of a 50-node thinned chain bounds unlinks per wave.
+        let depth = 50u64;
+        let chain_history = history(depth * PAGE_TOKENS + 1);
+        let chain_headers: Vec<_> = (1..=depth)
+            .map(|i| {
+                endpoint_header(
+                    &geometry(),
+                    &chain_history,
+                    i * PAGE_TOKENS,
+                    (i > 1).then(|| (i - 1) * PAGE_TOKENS),
+                )
+            })
+            .collect();
+        let chain_recovered: Vec<_> = chain_headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, i + 1 == depth as usize))
+            .collect();
+        let (mut rstore, rlog) = store_with(chain_recovered, 1 << 30);
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let announcer = crate::pool::Announcer::new(wake);
+        rstore.announce_records(announcer);
+        rstore.spill = true;
+        let tip = chain_headers.last().unwrap().key;
+        rstore.index.pin(&tip).unwrap();
+        rstore
+            .held
+            .insert(tip, chain_headers.last().unwrap().length_with_row());
+        rstore.retired(&tip, Retirement::Moved).unwrap();
+        assert_eq!(rstore.maintenance.len(), maintenance_limit);
+        assert_eq!(rlog.borrow().calls.len(), maintenance_limit);
+
+        for _ in 0..5 {
+            rlog.borrow_mut().events.extend(
+                rstore
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            rstore.poll(&mut Vec::new()).unwrap();
+            assert!(rstore.maintenance.len() <= maintenance_limit);
+            if rstore.index.is_empty() && rstore.maintenance.is_empty() {
+                break;
+            }
+        }
+        assert!(rstore.index.is_empty());
+    }
+
+    #[test]
     fn thinning_submission_failure_rolls_back_bytes_and_preserves_poll_events() {
         let full = history(192);
         let headers = [
@@ -5496,6 +6190,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -5514,6 +6209,129 @@ mod tests {
         assert!(store.index[&parent.key].row);
         assert_eq!(store.index[&parent.key].children(), 0);
         assert_eq!(store.stats().rows_thinned, [0, 0]);
+    }
+
+    fn saturate_maintenance(store: &mut DiskStore, key: PrefixKey) -> JobId {
+        let id = store.inject_pending_reclaim_for_test(key);
+        for _ in 1..MAINTENANCE_IN_FLIGHT {
+            store.inject_pending_reclaim_for_test(key);
+        }
+        id
+    }
+
+    #[test]
+    fn only_committed_replacements_cancel_deferred_removal() {
+        for (success, release_slot) in [(true, true), (true, false), (false, true)] {
+            let (full, parent, child, mut store, log) = parent_child_store(true);
+            let key = child.key;
+            let pending = saturate_maintenance(&mut store, full.key_at(192).unwrap());
+            store.index.max_age = Duration::from_secs(3600);
+            store.index.node_mut(&parent.key).unwrap().last_used = UNIX_EPOCH;
+            store.index.node_mut(&key).unwrap().last_used = UNIX_EPOCH;
+            store.quarantine_corrupt(&key);
+            store.finishing.insert(key);
+            if success {
+                // Keep expiry queued through the pre-transport drain. On failure
+                // only retirement should be able to reclaim the quarantined file.
+                store.expiring.push_back(key);
+            }
+            let replacement = checkpoint(
+                &mut Ids::new(),
+                &full,
+                128,
+                Some(64),
+                pages(0..2),
+                1,
+                StateSlotId(1),
+            );
+            assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+            if release_slot {
+                log.borrow_mut().events.push(TransportEvent::Unlinked {
+                    id: pending,
+                    result: Ok(()),
+                });
+            }
+            let events = complete(
+                &log,
+                TransportEvent::Stored {
+                    id: last_job_id(&log),
+                    header: None,
+                    result: if success {
+                        Ok(child.length_with_row())
+                    } else {
+                        Err(invalid("write failed before rename"))
+                    },
+                },
+                &mut store,
+            );
+            assert!(matches!(
+                events.as_slice(),
+                [StoreEvent::Stored { result, .. }] if result.is_ok() == success
+            ));
+            assert!(!store.finishing.contains(&key));
+            assert!(!store.expiring.contains(&key));
+            if success {
+                let node = &store.index[&key];
+                assert!(node.ready && node.row && !node.pinned() && !node.location.failed);
+                assert!(node.last_used > UNIX_EPOCH);
+                assert_eq!(store.index[&parent.key].last_used, node.last_used);
+                assert!(unlinked(&log).is_empty());
+                assert_eq!(store.lookup(&full, 0, u64::MAX).unwrap().key, key);
+            } else {
+                assert!(!store.index.contains(&key));
+                assert_eq!(
+                    unlinked(&log),
+                    vec![directory().join(record::file_name(&key))]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalidated_replacement_waits_for_unlink_headroom() {
+        let (full, parent, child, mut store, log) = parent_child_store(false);
+        let mut replacement = checkpoint(
+            &mut Ids::new(),
+            &full,
+            128,
+            Some(64),
+            pages(0..2),
+            1,
+            StateSlotId(1),
+        );
+        replacement.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let pending = saturate_maintenance(&mut store, full.key_at(192).unwrap());
+        complete(
+            &log,
+            TransportEvent::StoreInvalidated {
+                id: last_job_id(&log),
+                error: invalid("partial replacement"),
+            },
+            &mut store,
+        );
+        assert_eq!(store.maintenance.len(), MAINTENANCE_IN_FLIGHT);
+        assert!(unlinked(&log).is_empty());
+        let node = &store.index[&child.key];
+        assert!(node.location.failed && !node.ready && !node.row && !node.pinned());
+        assert!(store.finishing.contains(&child.key));
+        assert_eq!(store.used(), parent.row_segment + child.length_with_row());
+
+        // Free one slot at a time. The page-only parent must wait for the leaf.
+        let mut id = pending;
+        for key in [child.key, parent.key] {
+            complete(
+                &log,
+                TransportEvent::Unlinked { id, result: Ok(()) },
+                &mut store,
+            );
+            assert_eq!(store.maintenance.len(), MAINTENANCE_IN_FLIGHT);
+            assert!(!store.index.contains(&key));
+            assert!(store.has_pending_reclaim(key));
+            id = last_job_id(&log);
+        }
+        assert!(store.finishing.is_empty());
+        assert_eq!(store.used(), 0);
     }
 
     #[test]
@@ -5916,7 +6734,8 @@ mod tests {
                     1,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6044,6 +6863,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -6393,6 +7213,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -6424,6 +7245,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -6715,7 +7537,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6732,6 +7555,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -6976,7 +7800,8 @@ mod tests {
                     10,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -6991,6 +7816,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -7039,6 +7865,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7093,7 +7920,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7149,6 +7977,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7228,7 +8057,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7284,6 +8114,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7597,6 +8428,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -10140,6 +10972,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -10583,6 +11416,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10650,6 +11484,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10821,6 +11656,7 @@ mod tests {
                     true,
                     false,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -11126,5 +11962,93 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_thinning_latch_skips_redundant_sorts_and_bypasses_during_drain() {
+        let full = history(192);
+        let mut disjoint_hist = PrefixHistory::new(IDENTITY);
+        let disjoint_tokens: Vec<u32> = (0..64u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(77))
+            .collect();
+        disjoint_hist.append(&disjoint_tokens, &[]).unwrap();
+        let headers = [
+            endpoint_header(&geometry(), &full, 64, None),
+            endpoint_header(&geometry(), &full, 128, Some(64)),
+            endpoint_header(&geometry(), &full, 192, Some(128)),
+        ];
+        let disjoint_header = endpoint_header(&geometry(), &disjoint_hist, 64, None);
+        let mut records: Vec<_> = headers
+            .iter()
+            .map(|h| scanned(&directory(), h.clone(), 0, true))
+            .collect();
+        records.push(scanned(&directory(), disjoint_header.clone(), 0, true));
+        let (mut store, log) = store_with(records, 1 << 30);
+        let mid_key = headers[1].key;
+        store.index.pin(&mid_key).unwrap();
+
+        // First pass under pressure scans once and parks pinned `mid_key` in `thinning.pinned`.
+        store.thinning_sort_count.set(0);
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 1);
+        assert!(store.index[&mid_key].row);
+
+        // Repeated calls while pinned perform zero redundant `thinning_order` sorts.
+        for _ in 0..32 {
+            store.thin_rows_for(u64::MAX);
+        }
+        assert_eq!(store.thinning_sort_count.get(), 1);
+
+        // A real fetch on a disjoint key advances `stats.progress` and releases
+        // its read pin, yet must NOT invalidate the pinned thinning queue or trigger a sort.
+        let hit = store.lookup(&disjoint_hist, 0, u64::MAX).unwrap();
+        let fetch_bytes = hit.bytes;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: disjoint_header.key,
+                    pages: pages(0..1),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let fetch_id = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fetch_id,
+                result: Ok(fetch_bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(
+            store.thinning_sort_count.get(),
+            1,
+            "disjoint-key fetch must not invalidate unrelated deferred thinning candidates"
+        );
+        assert!(store.index[&mid_key].row);
+
+        // Unpin `mid_key` while `drain_eviction` protects it: wakes `mid_key` once,
+        // defers it into `drain_blocked`, then clears drain so the next pass compacts it.
+        store.index.unpin(&mid_key).unwrap();
+        let mut protected = HashSet::new();
+        protected.insert(mid_key);
+        store.preserve_committed = true;
+        store.drain_eviction = Some(DrainEviction {
+            cutoff_accessed: u64::MAX,
+            protected,
+        });
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 2);
+        assert!(store.index[&mid_key].row);
+
+        store.drain_eviction = None;
+        store.preserve_committed = false;
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 3);
+        assert!(!store.index[&mid_key].row);
     }
 }

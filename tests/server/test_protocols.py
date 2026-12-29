@@ -665,6 +665,73 @@ def test_responses_agent_message(clients):
     assert encrypted.json()["error"]["code"] == "unsupported_feature"
 
 
+def test_responses_remote_compaction_v2(clients):
+    _, _, http = clients
+    instructions = "You are a concise engineering assistant. Keep answers factual and brief."
+    prompt = (
+        "Remember the token ALPHA-7429 and the file path src/calculator.py for later steps. "
+        "Confirm you recorded both items."
+    )
+    turn1 = http.post(
+        "/v1/responses",
+        json={
+            "model": "local",
+            "instructions": instructions,
+            "input": [{"type": "message", "role": "user", "content": prompt}],
+            "max_output_tokens": 64,
+            **EXTRA,
+        },
+    )
+    assert turn1.status_code == 200, turn1.text
+    turn1_body = turn1.json()
+    compact_input = [{"type": "message", "role": "user", "content": prompt}]
+    compact_input.extend(turn1_body["output"])
+    compact_input.append({"type": "compaction_trigger"})
+    compact = http.post(
+        "/v1/responses",
+        json={
+            "model": "local",
+            "instructions": instructions,
+            "input": compact_input,
+            "max_output_tokens": 128,
+            **EXTRA,
+        },
+    )
+    assert compact.status_code == 200, compact.text
+    compact_body = compact.json()
+    assert compact_body["status"] == "completed", compact_body
+    assert len(compact_body["output"]) == 1, compact_body
+    item = compact_body["output"][0]
+    assert item["type"] == "compaction"
+    assert item["encrypted_content"].startswith("flare-compaction-v1:")
+    assert compact_body["usage"]["input_tokens_details"]["cached_tokens"] > 0
+
+    replayed = http.post(
+        "/v1/responses",
+        json={
+            "model": "local",
+            "instructions": instructions,
+            "input": [
+                item,
+                {"type": "message", "role": "user", "content": "State the token and file path."},
+            ],
+            "max_output_tokens": 64,
+            **EXTRA,
+        },
+    )
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["status"] in {"completed", "incomplete"}
+
+    for bad_input, code in [
+        ([{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "after"}], "invalid_request_error"),
+        ([{"type": "compaction_trigger"}, {"type": "compaction_trigger"}], "invalid_request_error"),
+        ([{"type": "compaction", "encrypted_content": "gAAAAABforeign"}], "unsupported_feature"),
+    ]:
+        err = http.post("/v1/responses", json={"model": "local", "input": bad_input})
+        assert err.status_code == 400, err.text
+        assert err.json()["error"]["code"] == code
+
+
 @pytest.mark.parametrize("temperature", [0., -0.])
 @pytest.mark.parametrize("path,body", [
     ("/v1/chat/completions", {"messages": USER, "max_tokens": 4}),
@@ -735,7 +802,10 @@ def test_authenticated_protocol_headers(clients):
         assert http.post("/v1/messages/count_tokens", json=body, headers=headers).status_code == 200
         headers["Authorization"] = "Bearer incorrect"
         assert http.post("/v1/messages/count_tokens", json=body, headers=headers).status_code == 401
-        assert http.post("/v1/completions", json={"prompt": "x", "max_tokens": 0}, headers={"x-api-key": key}).status_code == 401
+        assert http.post("/v1/completions", json={"prompt": "x", "max_tokens": 0}, headers={"x-api-key": "incorrect"}).status_code == 401
+        assert http.get("/v1/models", headers={"x-api-key": key}).status_code == 200
+        resp = http.post("/v1/completions", json={"prompt": "x", "max_tokens": 0}, headers={"x-api-key": key})
+        assert resp.status_code == 200
 
 
 def test_image_input(clients):

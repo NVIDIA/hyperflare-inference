@@ -473,6 +473,7 @@ fn shape(graph: &GraphLabel) -> String {
         GraphKind::DiffusionDenoise => "diffusion denoise",
         GraphKind::DiffusionDecode => "diffusion decode",
         GraphKind::AudioEncode => "audio encode",
+        GraphKind::Encode => "encode",
     };
     if graph.kind == GraphKind::Mixed {
         format!(
@@ -507,6 +508,7 @@ fn kind_style(kind: GraphKind) -> (&'static str, Color) {
         GraphKind::DiffusionDenoise => ("N", GREEN),
         GraphKind::DiffusionDecode => ("K", PURPLE),
         GraphKind::AudioEncode => ("A", CYAN),
+        GraphKind::Encode => ("X", CYAN),
     }
 }
 

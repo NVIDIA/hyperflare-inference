@@ -1554,16 +1554,18 @@ pub(crate) fn serving_metadata(
     let mode = contract
         .model_contract
         .as_ref()
-        .map_or(
-            helios_core::core::schema::ContractMode::Text,
-            helios_core::core::schema::contract_mode,
-        );
+        .map(helios_core::core::schema::validate_contract_mode)
+        .transpose()
+        .map_err(|error| super::invalid(error.to_string()))?
+        .unwrap_or(helios_core::core::schema::ContractMode::Text);
     let has_diffusion = matches!(
         mode,
         helios_core::core::schema::ContractMode::DiffusionOnly
             | helios_core::core::schema::ContractMode::Omni
     );
     let diffusion_only = mode == helios_core::core::schema::ContractMode::DiffusionOnly;
+    let encode_only = mode == helios_core::core::schema::ContractMode::Encode;
+    let zero_kv = diffusion_only || encode_only;
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
         if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
@@ -1636,12 +1638,12 @@ pub(crate) fn serving_metadata(
             }
         }
     }
-    if diffusion_only {
+    if zero_kv {
         if let Some(source) = speculative_proposal_source
             && source.as_str() != Some("")
         {
             return Err(super::invalid(
-                "diffusion cores cannot declare speculative_proposal_source",
+                "zero-KV cores cannot declare speculative_proposal_source",
             ));
         }
         contract.speculative_proposal_source.clear();
@@ -1672,7 +1674,7 @@ pub(crate) fn serving_metadata(
             ));
         }
         index.sampling_defaults = Some(sampling);
-    } else if !diffusion_only {
+    } else if !zero_kv {
         return Err(super::invalid("sampling defaults are required"));
     } else {
         index.sampling_defaults = None;
@@ -1680,9 +1682,9 @@ pub(crate) fn serving_metadata(
     let frontend: wire::FrontendSettings = message("FrontendSettings", &frontend)?;
     let prompt_encoder = super::wire::PromptEncoder::try_from(frontend.prompt_encoder)
         .map_err(|_| super::invalid("unsupported prompt encoder"))?;
-    if !diffusion_only && prompt_encoder == super::wire::PromptEncoder::PromptRawText {
+    if !zero_kv && prompt_encoder == super::wire::PromptEncoder::PromptRawText {
         return Err(super::invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or encode models",
         ));
     }
     let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
@@ -2740,6 +2742,146 @@ mod asset_tests {
         let mut bad_rate = base_diffusion_server();
         bad_rate["model_contract"]["graphs"][2]["outputs"][0]["rate_hz"] = serde_json::json!(24);
         assert!(super::serving_metadata(&mut Default::default(), &bad_rate).is_err());
+
+        // Stateless GraphOperation::ENCODE cores accept omitted sampling_defaults, PROMPT_RAW_TEXT,
+        // EMBEDDING_F32 / SCORE_F32 outputs, SHARED_PREFIX_LENGTH, and EncodeFrontendContract,
+        // while rejecting iteration_bounds, speculative_proposal_source, and rated encode outputs.
+        let base_encode_server = || {
+            serde_json::json!({
+                "model_id": "BAAI/bge-m3",
+                "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "max_sequence_tokens": 8192,
+                "prefill_chunk_size": 0,
+                "pages": 0,
+                "state_rows": 0,
+                "snapshots": 0,
+                "page_tokens": 0,
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 0,
+                    "input_vocabulary": 250002,
+                    "vision": {
+                        "feature_slots": 0,
+                        "features_per_request": 0,
+                        "max_images": 0,
+                        "patches_per_feature": 0,
+                        "patch_capacities": [],
+                        "patch_features": 0
+                    },
+                    "cache": { "page_tokens": 0, "regions": [], "page_tables": [] },
+                    "graphs": [{
+                        "graph": "encode_b1_t64_p64",
+                        "kind": "ENCODE",
+                        "inputs": [
+                            { "buffer": "token_ids", "source": "PROMPT_TOKEN", "indexing": "PACKED_TOKEN", "value_offset": 0, "padding": 0, "tensor": "" },
+                            { "buffer": "shared_prefix_length", "source": "SHARED_PREFIX_LENGTH", "indexing": "SCALAR", "value_offset": 0, "padding": 0, "tensor": "" }
+                        ],
+                        "outputs": [
+                            { "buffer": "embedding_out", "kind": "EMBEDDING_F32", "rate_hz": 0, "default_variant": true }
+                        ],
+                        "state": [],
+                        "state_rows_per_request": 0,
+                        "embedding_tables": [],
+                        "tuned_bindings": []
+                    }],
+                    "frontend": {
+                        "rejected_tokens": [],
+                        "position_dimensions": 0,
+                        "assistant_marker": "",
+                        "message_end_markers": [],
+                        "encode": {
+                            "single_prefix_tokens": [0],
+                            "single_suffix_tokens": [2],
+                            "pair_prefix_tokens": [0],
+                            "pair_query_prefix_tokens": [],
+                            "pair_doc_prefix_tokens": [2, 2],
+                            "pair_suffix_tokens": [2],
+                            "default_instruction": "",
+                            "allow_pretokenized": true
+                        }
+                    }
+                },
+                "frontend": {
+                    "tokenizer": {},
+                    "eos_token_ids": [],
+                    "prompt_encoder": "PROMPT_RAW_TEXT"
+                },
+                "assets": {
+                    "tokenizer": { "text": "{}" }
+                }
+            })
+        };
+        let mut enc_index = super::super::wire::ModelIndex::default();
+        super::serving_metadata(&mut enc_index, &base_encode_server()).unwrap();
+        assert!(enc_index.sampling_defaults.is_none());
+        let enc_model = enc_index.contract.unwrap().model_contract.unwrap();
+        assert_eq!(
+            helios_core::core::schema::contract_mode(&enc_model),
+            helios_core::core::schema::ContractMode::Encode
+        );
+        assert_eq!(enc_model.graphs[0].kind, super::super::wire::GraphOperation::Encode as i32);
+        assert_eq!(enc_model.graphs[0].outputs[0].kind, super::super::wire::OutputKind::EmbeddingF32 as i32);
+        assert_eq!(enc_model.graphs[0].inputs[1].source, super::super::wire::ValueSource::SharedPrefixLength as i32);
+        assert!(enc_model.frontend.unwrap().encode.unwrap().allow_pretokenized);
+
+        let mut enc_with_bounds = base_encode_server();
+        enc_with_bounds["model_contract"]["iteration_bounds"] =
+            serde_json::json!({ "default_steps": 4, "min_steps": 1, "max_steps": 8 });
+        assert!(super::serving_metadata(&mut Default::default(), &enc_with_bounds).is_err());
+
+        let mut enc_with_spec = base_encode_server();
+        enc_with_spec["speculative_proposal_source"] = serde_json::json!("mtp");
+        assert!(super::serving_metadata(&mut Default::default(), &enc_with_spec).is_err());
+
+        let mut enc_with_rate = base_encode_server();
+        enc_with_rate["model_contract"]["graphs"][0]["outputs"][0]["rate_hz"] = serde_json::json!(16000);
+        assert!(super::serving_metadata(&mut Default::default(), &enc_with_rate).is_err());
+
+        // Reject mixed Text+ENCODE, Diffusion+ENCODE, and non-ENCODE graphs with EMBEDDING_F32.
+        let mut mixed_text_encode = base_encode_server();
+        mixed_text_encode["sampling_defaults"] = serde_json::json!({
+            "seed": 0, "temperature": 0.0, "top_k": 1, "top_p": 1.0, "min_p": 0.0,
+            "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0
+        });
+        mixed_text_encode["model_contract"]["graphs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "graph": "decode_b1",
+                "kind": "DECODE",
+                "inputs": [],
+                "outputs": [{ "buffer": "completion_records", "kind": "TEXT_TOKENS", "rate_hz": 0, "default_variant": false }],
+                "state": [],
+                "state_rows_per_request": 1,
+                "embedding_tables": [],
+                "tuned_bindings": []
+            }));
+        assert!(super::serving_metadata(&mut Default::default(), &mixed_text_encode).is_err());
+
+        let mut mixed_diff_encode = base_diffusion_server();
+        mixed_diff_encode["model_contract"]["graphs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "graph": "encode_b1_t64_p64",
+                "kind": "ENCODE",
+                "inputs": [],
+                "outputs": [{ "buffer": "embedding_out", "kind": "EMBEDDING_F32", "rate_hz": 0, "default_variant": true }],
+                "state": [],
+                "state_rows_per_request": 0,
+                "embedding_tables": [],
+                "tuned_bindings": []
+            }));
+        let diff_encode_err = super::serving_metadata(&mut Default::default(), &mixed_diff_encode)
+            .unwrap_err()
+            .to_string();
+        assert!(diff_encode_err.contains("encode"), "{diff_encode_err}");
+
+        let mut non_encode_emb = base_diffusion_server();
+        non_encode_emb["model_contract"]["graphs"][2]["outputs"] = serde_json::json!([
+            { "buffer": "embedding_out", "kind": "EMBEDDING_F32", "rate_hz": 0, "default_variant": true }
+        ]);
+        assert!(super::serving_metadata(&mut Default::default(), &non_encode_emb).is_err());
 
         let mut bad_telemetry_default = base_diffusion_server();
         bad_telemetry_default["model_contract"]["graphs"][2]["outputs"] = serde_json::json!([

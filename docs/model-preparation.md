@@ -107,7 +107,11 @@ rejections retry on restart; fatal CUDA errors require fresh processes.
 `--compile-workers N` (overriding `[preparation] compile_workers`) budgets
 per-host CPU compiler processes shared across local ranks; automatic sizing
 lives in `ignition/preparation/host_memory.py` (32 GiB/forward worker, 2 GiB
-single-worker floor; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
+single-worker floor; Linux `> 16 GiB` integrated hosts additionally size inner
+Inductor `compile_threads` per outer worker at 1 GiB/inner worker from
+remaining CPU and unified-memory headroom when Inductor uses subprocess pools,
+while discrete GPUs, Windows hosts, and Linux `<= 16 GiB` integrated SoCs keep
+`compile_threads=1`; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
 2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
 growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
 tuning into memory-bounded jobs. `--compile-gpus LIST` (local preparation only;

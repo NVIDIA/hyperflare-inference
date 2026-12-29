@@ -453,6 +453,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "prefill_servers"): '["http://127.0.0.1:8001", "http://127.0.0.1:8002"]',
+        ("server", "prefill_handoff_policy"): '"strict"',
+        ("server", "prefill_api_key_file"): '"/tmp/prefill.key"',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",
@@ -508,6 +511,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
     assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
     assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("server.prefill_servers") == Setting(
+        ["http://127.0.0.1:8001", "http://127.0.0.1:8002"], "[server]"
+    )
+    assert loaded.get("server.prefill_handoff_policy") == Setting("strict", "[server]")
+    assert loaded.get("server.prefill_api_key_file") == Setting("/tmp/prefill.key", "[server]")
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
@@ -536,6 +544,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     for bad_origin in ('["*"]', '["null"]', '["http://localhost:3000/path"]', '["http://[fe80::1%eth0]:8000"]', '[123]'):
         with pytest.raises(UsageError, match="allowed_origins"):
             load(tmp_path, f'[server]\nallowed_origins = {bad_origin}\n')
+    for bad_prefill in ('["unix:/tmp/p.sock"]', '["http://"]', '["127.0.0.1:8001"]', '[123]'):
+        with pytest.raises(UsageError, match="prefill_servers"):
+            load(tmp_path, f'[server]\nprefill_servers = {bad_prefill}\n')
+    with pytest.raises(UsageError, match="prefill_handoff_policy"):
+        load(tmp_path, '[server]\nprefill_handoff_policy = "local"\n')
     with pytest.raises(UsageError, match="limit and reserve"):
         load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
     with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):
@@ -598,3 +611,136 @@ def test_debug_serve_forwards_allowed_origins_without_leaking_into_export_option
     assert "allowed_origins" not in export_opts
     debug_opts = _debug_serve_options(with_origins, model, plan)
     assert debug_opts["allowed_origins"] == ["http://localhost:3000", "http://open_webui:3000"]
+
+
+def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode():
+    from types import SimpleNamespace
+    import pytest
+
+    from ignition.cli.serve import _diagnostic_options, _serve_prepared
+    from ignition.errors import PreparationError
+    from ignition.preparation.model import merge_server_options
+
+    class _FakeTensor:
+        def __init__(self, values):
+            self._values = list(values)
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return list(self._values)
+
+    # merge_server_options preserves prepared max_body_bytes, clamps to 256 MiB, and ignores bool.
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 4 << 20})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": True})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 512 << 20}, None)["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 512 << 20}, {})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 0})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": -1})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": "bad"})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": None})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 0}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
+    assert "max_body_bytes" not in merge_server_options({}, {"max_body_bytes": None})
+    assert "max_body_bytes" not in merge_server_options({"max_body_bytes": None}, None)
+    for invalid_body in (False, True, 0, -1, "bad"):
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            merge_server_options({}, {"max_body_bytes": invalid_body})
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            merge_server_options({"max_body_bytes": invalid_body}, None)
+
+    base_options = {"model_id": "demo", "max_body_bytes": 4 << 20}
+
+    # Text core: caps pages and snapshots to retained backing.
+    text_model = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 64,
+            "state_rows": 16,
+            "snapshots": 10,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([10, 32])},
+    )
+    limited_text = _diagnostic_options(text_model, base_options)
+    assert limited_text["pages"] == 32
+    assert limited_text["snapshots"] == 7
+
+    # Diffusion core (pages=0, state_rows>0): enforces state-row backing and emits zero pages/snapshots.
+    diffusion_ok = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 0,
+            "state_rows": 4,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([4, 0])},
+    )
+    limited_diff = _diagnostic_options(diffusion_ok, base_options)
+    assert limited_diff["pages"] == 0
+    assert limited_diff["snapshots"] == 0
+
+    diffusion_short = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 0,
+            "state_rows": 4,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([2, 0])},
+    )
+    with pytest.raises(PreparationError, match="diagnostic backing"):
+        _diagnostic_options(diffusion_short, base_options)
+
+    # Stateless encode core (pages=0, state_rows=0): requires no memory_capacity buffer and emits zero pages/snapshots.
+    started_options = []
+
+    class _FakeServer:
+        address = "127.0.0.1:0"
+
+        def wait(self, _ms):
+            raise KeyboardInterrupt
+
+    class _FakePreparedEncode:
+        max_active = 4
+        memory_report = {"ranks": []}
+        server_config = {
+            "pages": 0,
+            "state_rows": 0,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 0}]},
+        }
+        buffers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start_server(self, *, bind, options):
+            started_options.append((bind, dict(options)))
+            return _FakeServer()
+
+    code = _serve_prepared(_FakePreparedEncode(), "127.0.0.1:0", base_options)
+    assert code == 0
+    assert started_options == [("127.0.0.1:0", {**base_options, "pages": 0, "snapshots": 0})]
+    
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://127.0.0.1:8001",
+        "http://:8001",
+        "http://bad host:8001",
+        "http://[fe80::1%eth0]:8001",
+    ],
+)
+def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
+    with pytest.raises(UsageError):
+        load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')

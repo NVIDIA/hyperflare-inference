@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
 use crate::execution::{GraphDescriptor, GraphKind, OutputReadback};
@@ -14,6 +17,7 @@ pub(crate) trait PendingFrame {
     fn graph(&self) -> usize;
     fn blocks_following(&self) -> bool;
     fn committed(&self) -> bool;
+    fn dispatched(&self) -> Instant;
     fn ready(&self) -> &[bool];
     fn ready_mut(&mut self) -> &mut [bool];
     fn completions(&self) -> &[Option<FrameCompletion>];
@@ -390,10 +394,31 @@ pub(crate) fn agree_output_digests(
     Ok(())
 }
 
+pub(crate) fn check_completion_deadline<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    manifest: &ExecutionManifest,
+    timeout: Duration,
+) -> Result<()> {
+    if let Some((frame, elapsed)) = pending.iter().find_map(|frame| {
+        let elapsed = frame.dispatched().elapsed();
+        (elapsed > timeout).then_some((frame, elapsed))
+    }) {
+        return Err(invalid(format_completion_deadline_error(
+            frame,
+            manifest,
+            elapsed,
+            elapsed,
+            pending.len(),
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
     frame: &P,
     manifest: &ExecutionManifest,
     elapsed: Duration,
+    stalled: Duration,
     pending_count: usize,
 ) -> String {
     let mut message = String::from("tensor-parallel graph completion deadline expired:");
@@ -432,6 +457,7 @@ pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
         pending_count,
         elapsed.as_millis(),
     );
+    let _ = write!(message, " stall_ms={}", stalled.as_millis());
     if !frame.committed() && !frame.ready().is_empty() {
         let mut peers_ready = Vec::new();
         let mut peers_not_ready = Vec::new();

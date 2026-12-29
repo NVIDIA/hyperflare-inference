@@ -1,6 +1,7 @@
 # selene-manager
 
-The Selene manager (binary `selene`) is a Linux, CPU-only service that lets Flare instances
+The Selene manager (`flare selene`, alias `flare cache-server`, backed by the `selene-manager`
+library crate) is a Linux, CPU-only service that lets Flare instances
 share KV-cache records. Instances announce their holdings; the manager answers lookups from that
 index, brokers every copy without moving KV payload bytes through control messages, keeps its
 own DRAM arena and optional local NVMe store, and owns the shared-memory windows used for local
@@ -47,22 +48,23 @@ specified in [prefix-cache-offload.md](../docs/prefix-cache-offload.md#215-shari
 
 ## Build and deploy
 
-Build on Linux with Rust 1.88 or newer (`Dockerfile` and `Dockerfile.rdma` use Rust `1.94.1`)
-and `protoc` on `PATH` (for `flare-selene`'s build script compiling `selene/proto/selene.proto`).
-Run from `selene-manager/`:
+Build `flare` on Linux with Rust 1.88 or newer (root `Dockerfile` and `Dockerfile.rdma` use Rust
+`1.94.1`) and `protoc` on `PATH` (for `flare-selene`'s build script compiling
+`selene/proto/selene.proto`). Run from the repository root:
 
 ```sh
-cargo build --release --locked
+cargo build --release --locked --manifest-path flare-cli/Cargo.toml --bin flare
 mkdir -p /run/selene /var/lib/selene
-target/release/selene \
+flare-cli/target/release/flare selene \
   --socket /run/selene/pool.sock \
   --root /var/lib/selene \
   --memory 8G --nvme 256G --staging 512M \
   --metrics 127.0.0.1:9108
 ```
 
-See `selene-manager/src/config.rs::help_text()` (or `selene --help`) for all flags and defaults.
-Key constraints: sizes accept binary `K`/`M`/`G`/`T` suffixes; `--memory` (>= 4 KiB) and
+See `flare selene --help` (or `flare cache-server --help`) for all flags and defaults.
+Key constraints: sizes accept binary `K`/`M`/`G`/`T` suffixes (with optional `B` or `iB`);
+`--memory` (>= 4 KiB) and
 `--staging` (>= 8 MiB, default 4 GiB) must be multiples of 4,096 bytes; `--nvme` requires
 `--root` (>= 8 KiB with `--root`, `0` without); `--name` is 1–64 ASCII bytes of letters, digits,
 `.`, `_`, or `-`; `--socket` is at most 107 bytes; `--listen-data`, paired
@@ -77,12 +79,12 @@ at startup naming `io_uring`). Set a 5-minute stop grace (`--stop-timeout 300`, 
 `stop_grace_period: 5m`, or `TimeoutStopSec=300s`) above the 270 s shutdown budget:
 
 ```sh
-docker build -f selene-manager/Dockerfile -t selene .   # from the repository root
+docker build -t flare:local .   # from the repository root
 docker run --rm --name selene --stop-timeout 300 \
   --user "$(id -u):$(id -g)" --network=host --ipc=host \
   --security-opt seccomp=selene-manager/deploy/seccomp-io-uring.json \
   -v /run/selene:/run/selene -v /var/lib/selene:/var/lib/selene \
-  selene --root /var/lib/selene --nvme 256G --memory 8G --metrics 127.0.0.1:9108
+  flare:local selene --root /var/lib/selene --nvme 256G --memory 8G --metrics 127.0.0.1:9108
 ```
 
 Start the manager before Flare instances (Compose `depends_on` with a
@@ -112,13 +114,15 @@ outside `--memory` accounting.
   defragmentation. A record whose rounded chunk sum exceeds `--memory` streams directly to NVMe
   (or refuses `OVERSIZE` without `--root`).
 - **Load-adaptive NVMe admission and `--memory` sizing.** Records enter the arena unpromoted and
-  promote on reuse (`Get` hit) or child extension. When NVMe has headroom (`< 80%` of `--nvme`),
-  DRAM overflow flushes normally to NVMe (promoted records first, then unpromoted) so first-turn
-  sessions survive short DRAM turnover; once NVMe reaches `>= 80%` capacity, unpromoted zero-hit
-  leaves shed directly in RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached
-  namespaces and unpromoted records before promoted ones. Size `--memory` to retain active
-  turn-to-turn prefixes under peak load so multi-turn sessions promote before arena eviction under
-  NVMe pressure.
+  promote on reuse (`Get` hit) or child extension. When NVMe has headroom (`< 80%` of `--nvme`,
+  measured from exact logical disk lengths of disk-backed, writeback, streamed, and promoted
+  records—excluding unpromoted RAM-only records and DRAM buddy slack), DRAM overflow flushes
+  normally to NVMe (promoted records first, then unpromoted records that fit free NVMe headroom)
+  so first-turn sessions survive short DRAM turnover; once NVMe reaches `>= 80%` capacity (or
+  when an unpromoted leaf exceeds remaining free NVMe headroom), unpromoted zero-hit leaves shed
+  directly in RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached namespaces
+  and unpromoted records before promoted ones. Size `--memory` to retain active turn-to-turn prefixes
+  under peak load so multi-turn sessions promote before arena eviction under NVMe pressure.
 - **GPU export staging floor.** A GPU export reserves staging for the entire export as one
   power-of-two block before pinning the source (`NO_WINDOWS` if unavailable); host-tier exports
   that do not fit stream with two `window_credits`. Size `--staging` for concurrent exports
@@ -132,10 +136,12 @@ outside `--memory` accounting.
   restore reads metadata for non-arena records in the chain, needing up to ~16 MiB of staging at
   the 2,048-record reroot depth. Normal windows and metadata reads wait for a release when
   staging is full; only a single block exceeding total staging fails `NO_WINDOWS`.
-- **Keep `--nvme` larger than `--memory`.** `--nvme` bounds rounded arena extents, padded disk
-  files, expected disk sizes of unfinished puts, and two-window staging holds of streamed puts.
-  Because DRAM eviction requires NVMe durability, a full `--nvme` budget blocks DRAM eviction
-  (`BUDGET`), and any record exceeding `--nvme` fails `OVERSIZE`.
+- **Keep `--nvme` larger than `--memory`.** `--nvme` bounds exact logical record lengths of
+  disk-backed files, active writebacks, promoted dirty records, unfinished NVMe-bound puts, and
+  two-window staging holds of streamed puts (unpromoted RAM-only records and DRAM buddy-allocator
+  slack are bounded strictly by `--memory`). Because promoting or writing back records requires
+  NVMe capacity, a full `--nvme` budget triggers NVMe eviction or blocks promoted/streamed puts
+  (`BUDGET`), and any record whose logical length exceeds `--nvme` fails `OVERSIZE`.
 - **NIC aggregate bottleneck.** Every cross-host copy passes through the manager's staging and
   data listener, so the manager host's NIC bounds aggregate cross-host bandwidth across all
   instances and ranks in both directions. Multi-process instances multiply concurrent transfers
@@ -167,8 +173,10 @@ state `4`) and shares one 270 s budget from the stop signal across claim drain a
 (leaving 30 s inside the 5-minute container grace for teardown). It drains in-flight claims,
 puts, and connected put/rank fences for up to `min(max_claim_deadline + 2 s, 240 s)` (32 s
 default), closes sessions with `SHUTDOWN`, and flushes dirty arena records in remaining time
-across up to 4 write-back workers (parent-first per independent chain, prioritizing `Message`,
-`Anchor`, root, fork, and tip rows while skipping page-only leaves). Any unfenced holder stays
+across up to 4 write-back workers (parent-first per independent chain, prioritizing promoted
+records ahead of unpromoted leaves and `Message`, `Anchor`, root, fork, and tip rows ahead of
+interior endpoints, skipping page-only leaves and unpromoted leaves that exceed free `--nvme`
+headroom so shutdown never evicts durable NVMe records). Any unfenced holder stays
 recorded for restart.
 
 **Disk layout, recovery, and faults.** `--root` holds one `<16 hex>-<32 hex>` directory per
@@ -257,10 +265,11 @@ files outside images and mounted read-only (`deploy/compose-network.yaml`).
 - **Data channel.** Remote sessions lack shared memory and move bytes over `DATA_CHANNEL` (level
   5 for manager-store records; peer exports relay through manager staging; framing in
   [`selene/src/shared/frame.rs`](../selene/src/shared/frame.rs)). Transfers fail after the
-  3 s default progress timeout or a 20 s stalled socket, and windows return to the store only
+  5 s default progress timeout or a 20 s stalled socket, and windows return to the store only
   after the manager's data handler exits.
-- **RDMA (experimental).** Default builds and `Dockerfile` do not link `libibverbs`. Build with
-  `--features rdma` (or `Dockerfile.rdma`) and run with `--rdma`, `--listen`, and a concrete
+- **RDMA (experimental).** Default builds and the root `Dockerfile` do not link `libibverbs`.
+  Build `flare` with `--features rdma` (or `selene-manager/Dockerfile.rdma`) and run
+  `flare selene` with `--rdma`, `--listen`, and a concrete
   RoCE interface IP on `--listen-data` (wildcards are refused). `--rdma` cannot be combined with
   TLS because RDMA bytes are unencrypted. Containers require `--device /dev/infiniband`,
   `--ulimit memlock=-1:-1`, and `--network=host` so each end selects the device whose RoCE v2
@@ -288,10 +297,13 @@ back to the previous store snapshot on timeout. Canonical series definitions liv
 
 Non-obvious metric semantics:
 
-- `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (rounded arena
-  extents, padded files, expected disk lengths of unfinished puts, and staging holds of
-  unfinished streamed puts) and excludes claim/export windows. `selene_staging_allocated_bytes`
-  tracks all staging in use (claim/export windows plus streamed-put holds) bounded by `--staging`.
+- `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (exact logical
+  lengths of disk-backed files, active writebacks, promoted dirty records, and unfinished
+  NVMe-bound puts, plus staging holds of unfinished streamed puts) and excludes unpromoted
+  RAM-only records, DRAM buddy slack, and claim/export windows. `selene_arena_only_bytes`
+  remains buddy-rounded arena capacity for undurable arena-resident records, and
+  `selene_staging_allocated_bytes` tracks all staging in use (claim/export windows plus
+  streamed-put holds) bounded by `--staging`.
 - `selene_shutdown_unflushed_records` and `selene_shutdown_unflushed_bytes` (rooted managers
   only) report missing writes and arena bytes from the preceding shutdown. Startup reads and
   deletes `last-shutdown`, so the gauges are absent on first start or after a crash and `0`
@@ -311,6 +323,10 @@ Non-obvious metric semantics:
 - Evaluate `selene_nvme_bytes_total` over matched windows alongside `selene_arena_only_bytes`,
   `selene_oldest_dirty_seconds`, `selene_put_writeback_waits_total`, and
   `selene_policy_{records,bytes}_total`.
+- Disaggregated handoff lease and volatile consume-once state are exposed via
+  `selene_handoff_leases_active`, `selene_handoff_leases_bytes`,
+  `selene_handoff_leases_expired_total`, `selene_ephemeral_records`,
+  `selene_ephemeral_consumed_total`, and `selene_ephemeral_expired_total`.
 
 ## Tests
 
@@ -336,36 +352,37 @@ target (for example `--test pool_l0`).
 - **Test layout.** `selene` includes unit tests plus integration targets in `selene/tests/`
   (`mixed_codec_root.rs`, `sharded_partial_failure.rs`). `selene-manager/tests/` covers protocol
   state machines (`pool_{l0,claims,store,net,channel,relay}.rs`), store durability (`l0.rs`), v4
-  packed envelopes (`packed.rs`), client-manager integration (`client.rs`,
-  `pooled_cross_instance.rs`, `builder.rs`, `offload.rs`), and real-process `SIGKILL` quarantine
-  (`rank_processes.rs`). GPU integration tests live in `helios`.
+  packed envelopes (`packed.rs`), disaggregated handoff leases, ephemeral records, and direct
+  manager claims (`handoff_lease.rs`, `ephemeral_handoff.rs`, `direct_claim.rs`), client-manager
+  integration (`client.rs`, `pooled_cross_instance.rs`, `builder.rs`, `offload.rs`), and
+  real-process `SIGKILL` quarantine (`rank_processes.rs`). GPU integration tests live in `helios`.
 - **Environment.** Instance disk-tier tests use `FLARE_OFFLOAD_TEST_DIR` (or `TMPDIR`) and skip
   when that filesystem refuses `O_DIRECT`. Test managers place sockets and roots under `TMPDIR`
   and allocate shared memory in `/dev/shm` (pass `--shm-size=4g` in containers).
 - **Scope limits.** Automated data-channel tests run over loopback (and Soft-RoCE for RDMA) and
   cover CPU paths and shared-memory windows without real network latency or loss, GPU transfers,
   scheduling, or model execution. Half-open network peers are bounded by the 20 s socket I/O
-  timeouts and the 3 s claim progress timeout.
+  timeouts and the 5 s claim progress timeout.
 
 ### Two-host TCP and TLS data-channel verification
 
-Use two Linux hosts on the same network (`HOST_A` running `selene` and `HOST_B` running
+Use two Linux hosts on the same network (`HOST_A` running `flare selene` and `HOST_B` running
 single-process `flare run` with a compatible signed model core) to qualify remote `DATA_CHANNEL`
 manager-store puts, cold-GPU restores, and encryption-mode/CA startup refusals beyond loopback
 unit tests. This procedure covers single-process manager-store transfers over TCP and TLS; it does
 not cover multi-host `--rank` pools, peer-to-peer GPU export relays, experimental RDMA, or network
 fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `tmpfs`).
 
-1. **Plaintext TCP.** Start `selene` on `HOST_A` (`--listen-data` defaults to `port + 1`, here
-   `19401`):
+1. **Plaintext TCP.** Start `flare selene` on `HOST_A` (`--listen-data` defaults to `port + 1`,
+   here `19401`):
 
    ```sh
-   selene --name pool-tcp --socket /run/selene/pool-tcp.sock --root /var/lib/selene/pool-tcp \
+   flare selene --name pool-tcp --socket /run/selene/pool-tcp.sock --root /var/lib/selene/pool-tcp \
      --memory 2G --nvme 6G --staging 1G \
      --listen <HOST_A_IP>:19400 --metrics 127.0.0.1:19408
    ```
 
-   - Confirm `selene` logs the network-listening startup warning documented in **Network and RDMA**
+   - Confirm `flare selene` logs the network-listening startup warning documented in **Network and RDMA**
      showing `plaintext` and data address `<HOST_A_IP>:19401`.
    - On `HOST_B`, start `flare run <CORE> --prefix-cache-pool tls:<HOST_A_IP>:19400` and confirm
      startup fails without downgrading to plaintext.
@@ -389,16 +406,16 @@ fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `t
      scrape `HOST_B`'s `/metrics` (`flare_host_cache_*`) and `HOST_A`'s `/metrics`
      (`selene_hits_total`).
    - Stop `HOST_B` with `SIGTERM` and confirm exit `0`; then scrape `HOST_A`'s `/metrics` to verify
-     `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3` before stopping `selene`
+     `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3` before stopping `flare selene`
      with `SIGTERM`.
 
 2. **TLS.** Issue a test CA (`ca.pem`) and server certificate (`server.pem`, `server-key.pem`) whose
    SAN matches `<HOST_A_IP>` (or the hostname clients dial) and copy `ca.pem` to `HOST_B`. Start
-   `selene` on `HOST_A` with the same memory/NVMe/staging sizing, a distinct `--name`, `--socket`,
+   `flare selene` on `HOST_A` with the same memory/NVMe/staging sizing, a distinct `--name`, `--socket`,
    and `--root`, `--listen <HOST_A_IP>:19410` (data on `19411`), `--metrics 127.0.0.1:19418`, and
    `--tls-cert /path/to/server.pem --tls-key /path/to/server-key.pem`.
 
-   - Confirm `selene` logs the startup warning showing `TLS` and data address `<HOST_A_IP>:19411`.
+   - Confirm `flare selene` logs the startup warning showing `TLS` and data address `<HOST_A_IP>:19411`.
    - On `HOST_B`, verify both startup refusals: plaintext `--prefix-cache-pool <HOST_A_IP>:19410`
      fails without downgrading, and `--prefix-cache-pool tls:<HOST_A_IP>:19410` without
      `--prefix-cache-pool-ca` (when the CA is not in the host trust store) fails certificate
@@ -417,6 +434,6 @@ fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `t
   output, `selene_hits_total{...,tier="memory"} >= 1` on `HOST_A`, and
   `flare_host_cache_fetched_total >= 1`, `flare_host_cache_bytes_in_total > 0`, and
   `flare_host_cache_fetch_failed_total == 0` on `HOST_B`.
-- After `HOST_B` stops cleanly and before `selene` receives `SIGTERM`,
-  `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3`, and every `flare` and `selene`
+- After `HOST_B` stops cleanly and before `flare selene` receives `SIGTERM`,
+  `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3`, and every `flare` and `flare selene`
   process exits `0` on `SIGTERM`.

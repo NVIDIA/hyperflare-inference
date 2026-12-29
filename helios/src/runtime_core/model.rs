@@ -77,7 +77,7 @@ pub(super) type EmbeddingGroup = (crate::engram::Index, Vec<usize>);
 
 pub(super) fn embedding_groups(
     cores: &[Core],
-    decode: impl Fn(usize, &Core) -> Result<crate::engram::Index>,
+    mut decode: impl FnMut(usize, &Core) -> Result<crate::engram::Index>,
 ) -> Result<Vec<EmbeddingGroup>> {
     let mut groups: Vec<EmbeddingGroup> = Vec::new();
     for (local, core) in cores.iter().enumerate() {
@@ -771,10 +771,14 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-        let diffusion_only = serving
-            .model_contract
-            .as_ref()
-            .is_some_and(crate::core::schema::is_diffusion_only_contract);
+        let zero_kv = match serving.model_contract.as_ref() {
+            Some(model) => matches!(
+                crate::core::schema::validate_contract_mode(model)?,
+                crate::core::schema::ContractMode::DiffusionOnly
+                    | crate::core::schema::ContractMode::Encode
+            ),
+            None => false,
+        };
         let mut server_config = protobuf::serving_contract(
             serving,
             cores
@@ -785,7 +789,7 @@ impl LoadCatalog {
         )?;
         if let Some(defaults) = descriptor.sampling_defaults.take() {
             server_config["sampling_defaults"] = protobuf::sampling_defaults(defaults)?;
-        } else if !diffusion_only {
+        } else if !zero_kv {
             return Err(invalid("model core lacks sampling defaults"));
         }
         server_config["frontend"] = protobuf::frontend_settings_for(
@@ -793,7 +797,7 @@ impl LoadCatalog {
                 .frontend
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
-            diffusion_only,
+            zero_kv,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
@@ -844,11 +848,19 @@ impl LoadCatalog {
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let engram = if let Some(catalog) = tables.as_ref() {
+            let mut prefetch = vec![None; table_count];
             embedding_groups(cores, |local, core| {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                super::engram::decode(catalog.clone(), files, std::slice::from_ref(core), rank, world)
+                super::engram::decode_rank(
+                    catalog.clone(),
+                    files,
+                    core,
+                    rank,
+                    world,
+                    &mut prefetch,
+                )
             })?
         } else {
             Vec::new()
@@ -888,73 +900,7 @@ impl LoadCatalog {
         {
             return Err(invalid("graph requires an absent embedding-table resource"));
         }
-        let state_rows = server_config["state_rows"]
-            .as_u64()
-            .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
-            .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
-        for core in cores.iter() {
-            core.validate()?;
-            let pool = core
-                .execution
-                .as_ref()
-                .unwrap()
-                .buffers
-                .iter()
-                .find(|buffer| buffer.name == "state_pool")
-                .ok_or_else(|| invalid("rank lacks continuation pool geometry"))?;
-            if pool.dtype != "uint8"
-                || pool.shape.len() != 2
-                || pool.shape[0] != state_rows + 1
-                || pool.shape[1] == 0
-                || pool.strides != [pool.shape[1], 1]
-                || pool.nbytes != pool.shape[0].checked_mul(pool.shape[1]).unwrap_or(0)
-            {
-                return Err(invalid(
-                    "rank continuation pool differs from its serving capacity",
-                ));
-            }
-            let reference = pool
-                .reference
-                .as_ref()
-                .filter(|r| r.offset == 0)
-                .ok_or_else(|| invalid("continuation storage must start at its allocation base"))?;
-            if !core.allocations.iter().any(|a| {
-                a.name == reference.allocation
-                    && a.sizing.as_ref().is_some_and(|s| {
-                        s.capacity == 0
-                            && s.unit_bytes == pool.shape[1]
-                            && s.maximum >= pool.shape[0]
-                    })
-            }) {
-                return Err(invalid(
-                    "continuation storage requires a matching runtime-sized allocation",
-                ));
-            }
-            let capacity = core
-                .execution
-                .as_ref()
-                .unwrap()
-                .buffers
-                .iter()
-                .find(|b| b.name == "memory_capacity")
-                .filter(|b| {
-                    b.dtype == "int64" && b.shape == [2] && b.strides == [1] && b.nbytes == 16
-                })
-                .and_then(|b| b.reference.as_ref())
-                .ok_or_else(|| invalid("model requires a runtime memory capacity binding"))?;
-            if !core.allocations.iter().any(|a| {
-                a.name == capacity.allocation
-                    && a.sizing.is_none()
-                    && capacity
-                        .offset
-                        .checked_add(16)
-                        .is_some_and(|n| n <= a.nbytes as u64)
-            }) {
-                return Err(invalid(
-                    "runtime memory capacity must fit a fixed allocation",
-                ));
-            }
-        }
+        validate_staged_state_geometry(&prepared, server_config, cores)?;
         let mut allocations = Vec::new();
         let mut ranges = Vec::new();
         for core in cores.iter_mut() {
@@ -1016,6 +962,116 @@ impl LoadCatalog {
             staging_bytes,
         })
     }
+}
+
+/// Validate continuation state-row pool and `memory_capacity` bindings for every staged rank.
+/// Stateless `GraphOperation::ENCODE` cores declare zero state rows and omit both `state_pool`
+/// and `memory_capacity`; all other contracts require a matching `Capacity::STATE_ROWS` pool and
+/// fixed `memory_capacity` binding.
+fn validate_staged_state_geometry(
+    prepared: &crate::model::PreparedContract,
+    server_config: &serde_json::Value,
+    cores: &[Core],
+) -> Result<()> {
+    if prepared.is_encode_only() {
+        if server_config["state_rows"].as_u64() != Some(0) {
+            return Err(invalid(
+                "stateless encode core cannot declare continuation state rows",
+            ));
+        }
+        for core in cores {
+            core.validate()?;
+            if core.allocations.iter().any(|a| {
+                a.sizing
+                    .as_ref()
+                    .is_some_and(|s| s.capacity == 0 || s.capacity == 1)
+            }) {
+                return Err(invalid(
+                    "stateless encode core cannot declare continuation-row or KV page allocations",
+                ));
+            }
+            if core
+                .execution
+                .as_ref()
+                .unwrap()
+                .buffers
+                .iter()
+                .any(|buffer| buffer.name == "state_pool")
+            {
+                return Err(invalid(
+                    "stateless encode core cannot declare a continuation pool buffer",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let state_rows = server_config["state_rows"]
+        .as_u64()
+        .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
+        .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
+    for core in cores {
+        core.validate()?;
+        let pool = core
+            .execution
+            .as_ref()
+            .unwrap()
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "state_pool")
+            .ok_or_else(|| invalid("rank lacks continuation pool geometry"))?;
+        if pool.dtype != "uint8"
+            || pool.shape.len() != 2
+            || pool.shape[0] != state_rows + 1
+            || pool.shape[1] == 0
+            || pool.strides != [pool.shape[1], 1]
+            || pool.nbytes != pool.shape[0].checked_mul(pool.shape[1]).unwrap_or(0)
+        {
+            return Err(invalid(
+                "rank continuation pool differs from its serving capacity",
+            ));
+        }
+        let reference = pool
+            .reference
+            .as_ref()
+            .filter(|r| r.offset == 0)
+            .ok_or_else(|| invalid("continuation storage must start at its allocation base"))?;
+        if !core.allocations.iter().any(|a| {
+            a.name == reference.allocation
+                && a.sizing.as_ref().is_some_and(|s| {
+                    s.capacity == 0 && s.unit_bytes == pool.shape[1] && s.maximum >= pool.shape[0]
+                })
+        }) {
+            return Err(invalid(
+                "continuation storage requires a matching runtime-sized allocation",
+            ));
+        }
+        let capacity = core
+            .execution
+            .as_ref()
+            .unwrap()
+            .buffers
+            .iter()
+            .find(|b| b.name == "memory_capacity")
+            .filter(|b| {
+                b.dtype == "int64" && b.shape == [2] && b.strides == [1] && b.nbytes == 16
+            })
+            .and_then(|b| b.reference.as_ref())
+            .ok_or_else(|| invalid("model requires a runtime memory capacity binding"))?;
+        if !core.allocations.iter().any(|a| {
+            a.name == capacity.allocation
+                && a.sizing.is_none()
+                && capacity
+                    .offset
+                    .checked_add(16)
+                    .is_some_and(|n| n <= a.nbytes as u64)
+        }) {
+            return Err(invalid(
+                "runtime memory capacity must fit a fixed allocation",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Drop an advisory `[paths] embedding_table_share` this load cannot honor and note why,
@@ -1501,20 +1557,6 @@ impl NativeModel {
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
-        #[cfg(feature = "server")]
-        let frontend_preload = FrontendPreloadGuard::new(
-            model
-                .cluster
-                .is_none()
-                .then(|| {
-                    let snapshot = model.server_config.clone();
-                    thread::Builder::new()
-                        .name("flare-frontend-preload".into())
-                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
-                        .ok()
-                })
-                .flatten(),
-        );
         // Keep ownership outside the fallible load so cancellation can report
         // whether every rank drained after the scoped loaders joined.
         let mut share_downgraded = false;
@@ -2179,6 +2221,8 @@ impl NativeModel {
                     cancel,
                 })
             };
+            #[cfg(feature = "server")]
+            let mut frontend_preload = FrontendPreloadGuard::new(None);
             let mut engram_loader = EngramBgGuard::none();
             model.check_memory_limit(cores, &prepared, options, &initial, embedding_host_bytes)?;
             model.parallel(cores, files, |rank, core, path| {
@@ -2253,13 +2297,24 @@ impl NativeModel {
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
             }
-            // Spawn the background Engram loader only after all fixed `Memory::Device` and
-            // `Memory::MappedHost` VAs are claimed and unified-DRAM `allocate_device()`
-            // headroom checks have completed, while keeping full overlap with device/host
-            // payload loading, mapped-host pre-faulting, kernel loading, and graph preparation.
+            // Spawn background Engram and frontend loaders only after baseline memory
+            // sampling, `--memory-limit` preflight, fixed `Memory::Device` and
+            // `Memory::MappedHost` VA reservation, and `allocate_device()` headroom
+            // checks complete; integrated-GPU loads join `frontend_preload` before
+            // page-cache eviction, heap trimming, and cache sizing.
             if has_engram {
                 engram_loader =
                     spawn_engram_loader(&mut engram, &mut engram_group_plans, &engram_tokens)?;
+            }
+            #[cfg(feature = "server")]
+            if model.cluster.is_none() {
+                let snapshot = model.server_config.clone();
+                frontend_preload = FrontendPreloadGuard::new(
+                    thread::Builder::new()
+                        .name("flare-frontend-preload".into())
+                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                        .ok(),
+                );
             }
             if let Some(pool) = &options.prefix_cache.pool {
                 let phase = progress.phase("Reach prefix cache pool", None);
@@ -2585,6 +2640,10 @@ impl NativeModel {
                                           stage_progress: &StartupProgress|
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
                     stage_progress.check_cancelled()?;
+                    #[cfg(feature = "server")]
+                    if any_integrated && model.preloaded_frontend.is_none() {
+                        model.preloaded_frontend = frontend_preload.join_in_place();
+                    }
                     Files::release_page_cache(files);
                     flare_eos::trim_host_heap();
                     use super::memory::{CacheSizing, CacheSizingMode};
@@ -2937,7 +2996,7 @@ impl NativeModel {
                 &prepared.capacity_publication,
             )?;
             #[cfg(feature = "server")]
-            {
+            if model.preloaded_frontend.is_none() {
                 model.preloaded_frontend = frontend_preload.join();
             }
             progress.check_cancelled()?;
@@ -2964,16 +3023,64 @@ impl NativeModel {
         }
         #[cfg(target_os = "linux")]
         {
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
+            let mut seen_ranges = std::collections::BTreeSet::new();
+            let mut resident_ranges = Vec::new();
+            let mut has_shared_resident = false;
+            let mut any_disk_tables = false;
+            for (shared, _) in &model.engram {
+                has_shared_resident |= shared.has_shared_resident();
+                any_disk_tables |= shared.has_disk_tables();
+                for &range in shared.resident_ranges() {
+                    if seen_ranges.insert(range) {
+                        resident_ranges.push(range);
+                    }
+                }
+            }
+            let process_vm_swap = super::memory::read_process_vm_swap().unwrap_or(0);
+            // `/proc/self/status` `VmSwap` excludes `MAP_SHARED` `memfd` swap entries,
+            // so also check `/proc/meminfo` system swap usage when shared resident
+            // tables are active while preserving the zero-swap fast path.
+            let should_scan_resident = !resident_ranges.is_empty()
+                && (process_vm_swap > 0
+                    || (has_shared_resident
+                        && super::memory::read_system_swap_used().unwrap_or(0) > 0));
+            let remaining_resident_swapped = if should_scan_resident {
+                // SAFETY: `model.engram` keeps every `Shared` (and its worker threads
+                // owning the resident mappings) alive across this call.
+                unsafe { super::memory::recover_resident_engram_swap(&resident_ranges) }
+            } else {
+                0
+            };
+            let post_vm_swap = if should_scan_resident {
+                super::memory::read_process_vm_swap().unwrap_or(process_vm_swap)
+            } else {
+                process_vm_swap
+            };
+            let resident_total_bytes: u64 = resident_ranges
+                .iter()
+                .fold(0u64, |acc, &(_, nbytes)| acc.saturating_add(nbytes as u64));
             let engram_cache_bytes: u64 = model
                 .engram
                 .iter()
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
-            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
-            if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
-                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
-            }) {
+            let resident_mode = if any_disk_tables
+                || options.embedding_table_storage == Some(crate::engram::Storage::Disk)
+            {
+                super::memory::ResidentSwapMode::DiskPromotedOrScales
+            } else {
+                super::memory::ResidentSwapMode::FullRam
+            };
+            if let Some(warning) = super::memory::engram_startup_swap_warning(
+                post_vm_swap,
+                remaining_resident_swapped,
+                resident_total_bytes,
+                engram_cache_bytes,
+                resident_mode,
+                any_integrated,
+            ) {
                 eprintln!("{warning}");
             }
         }
@@ -2997,8 +3104,14 @@ impl<T> FrontendPreloadGuard<T> {
         Self(handle)
     }
 
+    fn join_in_place(&mut self) -> Option<T> {
+        self.0
+            .take()
+            .and_then(|handle| handle.join().ok().flatten())
+    }
+
     fn join(mut self) -> Option<T> {
-        self.0.take().and_then(|handle| handle.join().ok().flatten())
+        self.join_in_place()
     }
 }
 
@@ -4961,6 +5074,36 @@ mod identity_tests {
         );
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn frontend_preload_guard_joins_in_place_once_and_drops_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let worker_runs = Arc::clone(&runs);
+        let mut guard = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(42usize)
+        })));
+        assert_eq!(guard.join_in_place(), Some(42));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.join_in_place(), None);
+        assert_eq!(guard.join(), None);
+
+        let drop_runs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_runs = Arc::clone(&drop_runs);
+        let unjoined = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            rx.recv().unwrap();
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(7usize)
+        })));
+        tx.send(()).unwrap();
+        drop(unjoined);
+        assert_eq!(drop_runs.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn overlap_preparation_failure_preserves_failed_stage_as_final_observer_snapshot() {
         use crate::startup::{StartupStage, StartupStatus};
@@ -6163,5 +6306,197 @@ mod identity_tests {
             }),
             "47.0 GiB · disk (all tables RAM)"
         );
+    }
+
+    #[test]
+    fn staged_state_geometry_accepts_stateless_encode_and_rejects_state_pool() {
+        use super::super::format::{Allocation, Core, Memory};
+        use super::super::protobuf::wire;
+        use crate::model::{
+            VisionCapabilities,
+            contract::{
+                CacheContract, FrontendContract, GraphContract, GraphOperation, InputIndexing,
+                OutputBinding, OutputKind, PreparedContract, ValueBinding, ValueSource,
+            },
+        };
+
+        let encode_contract = PreparedContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 32_000,
+            vision: VisionCapabilities::disabled(),
+            cache: CacheContract {
+                codec_layout: None,
+                page_tokens: 0,
+                regions: Vec::new(),
+                page_tables: Vec::new(),
+            },
+            graphs: vec![GraphContract {
+                graph: "encode_b4_t64_p256".into(),
+                kind: GraphOperation::Encode,
+                inputs: vec![ValueBinding {
+                    buffer: "token_ids".into(),
+                    source: ValueSource::PromptToken,
+                    indexing: InputIndexing::PackedToken,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                }],
+                outputs: vec![OutputBinding {
+                    buffer: "embedding_out".into(),
+                    kind: OutputKind::EmbeddingF32,
+                    rate_hz: 0,
+                    default_variant: true,
+                }],
+                state: Vec::new(),
+                state_rows_per_request: 0,
+                embedding_tables: Vec::new(),
+                draft_cursor: None,
+                pending_token: None,
+                tuned_bindings: Vec::new(),
+            }],
+            frontend: FrontendContract {
+                tools: None,
+                reasoning: None,
+                image_preparation: None,
+                image_layout: None,
+                rejected_tokens: Vec::new(),
+                position_dimensions: 0,
+                assistant_marker: String::new(),
+                message_end_markers: Vec::new(),
+                prefix_boundary: None,
+                image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
+                encode: None,
+            },
+            iteration_bounds: None,
+            core_parameters: Vec::new(),
+            audio_input: Default::default(),
+        };
+        let make_core = || Core {
+            resources: std::collections::HashMap::new(),
+            events: Vec::new(),
+            architecture: [12, 0],
+            modules: Vec::new(),
+            functions: Vec::new(),
+            graphs: vec![super::super::format::Graph {
+                name: "encode_b4_t64_p256".into(),
+                flags: 0,
+                resource: "graphs/encode.bin".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: Vec::new(),
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![super::super::format::Reservation {
+                address: 0x2000_0000_0000,
+                nbytes: 0x0200_0000,
+            }],
+            context: Default::default(),
+            strided_initializers: Vec::new(),
+            external_extents: Vec::new(),
+            allocations: vec![Allocation {
+                name: "weights".into(),
+                nbytes: 4096,
+                alignment: 256,
+                file: None,
+                data_spans: Vec::new(),
+                sources: Vec::new(),
+                relocations: Vec::new(),
+                address: Some(0x2000_0000_0000),
+                memory: Memory::Device,
+                sizing: None,
+            }],
+            execution: Some(wire::Execution {
+                max_active: 4,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "token_ids".into(),
+                        dtype: "int32".into(),
+                        shape: vec![256],
+                        strides: vec![1],
+                        nbytes: 1024,
+                        reference: Some(wire::Reference {
+                            allocation: "weights".into(),
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    wire::Buffer {
+                        name: "embedding_out".into(),
+                        dtype: "float32".into(),
+                        shape: vec![4, 16],
+                        strides: vec![16, 1],
+                        nbytes: 256,
+                        reference: Some(wire::Reference {
+                            allocation: "weights".into(),
+                            offset: 1024,
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                graphs: vec![wire::ExecutionGraph {
+                    name: "encode_b4_t64_p256".into(),
+                    kind: "encode".into(),
+                    batch_capacity: 4,
+                    token_capacity: 64,
+                    packed_token_capacity: 256,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let server_config = serde_json::json!({ "state_rows": 0 });
+        let core = make_core();
+        validate_staged_state_geometry(&encode_contract, &server_config, std::slice::from_ref(&core))
+            .expect("stateless encode core with state_rows=0 and no state_pool/memory_capacity must pass");
+
+        let bad_rows = serde_json::json!({ "state_rows": 4 });
+        assert!(validate_staged_state_geometry(&encode_contract, &bad_rows, std::slice::from_ref(&core)).is_err());
+
+        let mut with_state_alloc = make_core();
+        with_state_alloc.allocations.push(Allocation {
+            name: "state_rows".into(),
+            nbytes: 0,
+            alignment: 65536,
+            file: None,
+            data_spans: Vec::new(),
+            sources: Vec::new(),
+            relocations: Vec::new(),
+            address: Some(0x2000_0100_0000),
+            memory: Memory::Device,
+            sizing: Some(wire::Sizing {
+                capacity: 0,
+                unit_bytes: 4096,
+                minimum: 0,
+                maximum: 64,
+                pin_in_device: false,
+            }),
+        });
+        assert!(validate_staged_state_geometry(&encode_contract, &server_config, &[with_state_alloc]).is_err());
+
+        let mut with_state_pool = make_core();
+        with_state_pool
+            .execution
+            .as_mut()
+            .unwrap()
+            .buffers
+            .push(wire::Buffer {
+                name: "state_pool".into(),
+                dtype: "uint8".into(),
+                shape: vec![1, 64],
+                strides: vec![64, 1],
+                nbytes: 64,
+                reference: Some(wire::Reference {
+                    allocation: "weights".into(),
+                    offset: 2048,
+                }),
+                ..Default::default()
+            });
+        assert!(validate_staged_state_geometry(&encode_contract, &server_config, &[with_state_pool]).is_err());
     }
 }

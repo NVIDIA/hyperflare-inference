@@ -102,6 +102,16 @@ impl Tool {
             None => self.name.clone(),
         }
     }
+
+    pub fn matches_native_name(&self, name: &str) -> bool {
+        match self.namespace.as_deref() {
+            None => self.name == name,
+            Some(namespace) => name
+                .strip_prefix(namespace)
+                .and_then(|rest| rest.strip_prefix("__"))
+                == Some(self.name.as_str()),
+        }
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Sampling {
@@ -172,6 +182,9 @@ pub struct Options {
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,
     pub ignore_eos: bool,
+    /// True on Responses `compaction_trigger` passes: preserves request controls
+    /// during prompt rendering and validation while generating an unconstrained summary.
+    pub compaction: bool,
     pub cache_salt: Option<String>,
     pub cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     pub template: Map<String, Value>,

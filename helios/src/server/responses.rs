@@ -15,12 +15,147 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// Prefix identifying local Flare Responses compaction envelopes carried in `encrypted_content`.
+pub(super) const COMPACTION_ENVELOPE_PREFIX: &str = "flare-compaction-v1:";
+const COMPACTION_HMAC_DOMAIN: &[u8] = b"flare-compaction-v1\0";
+
+/// Server-owned summarization instruction appended as the final user message on a
+/// `compaction_trigger` pass so the preceding prompt prefix remains cache-compatible.
+const COMPACTION_SUMMARIZATION_PROMPT: &str = "\
+You are performing a context checkpoint compaction. Write a concise, self-contained handoff \
+summary of the conversation so far so another assistant instance can seamlessly continue the \
+task without seeing the earlier turns.\n\
+\n\
+Preserve:\n\
+- The user's goal, explicit requirements, and constraints.\n\
+- Concrete facts, file paths, symbol names, commands, test results, and error messages.\n\
+- Decisions made, work already completed, and changes already applied.\n\
+- Remaining work, open questions, and exact next steps.\n\
+\n\
+Do not call any tools. Respond only with the handoff summary.";
+
+/// Builds the model-visible user message representing a decoded compaction summary.
+///
+/// Used identically for stateless `compaction` input replay and stateful
+/// `previous_response_id` continuations so both paths tokenize identically.
+pub(super) fn compacted_context_message(summary: String) -> inference::Message {
+    inference::Message {
+        role: inference::Role::User,
+        parts: vec![inference::Part::Text(format!(
+            "Compacted conversation summary from earlier turns. Use this context to continue \
+             the task without repeating completed work:\n\n{summary}"
+        ))],
+        phase: None,
+    }
+}
+
+/// Builds the user turn appended exclusively to a `compaction_trigger` inference pass.
+pub(super) fn compaction_summarization_message() -> inference::Message {
+    inference::Message {
+        role: inference::Role::User,
+        parts: vec![inference::Part::Text(
+            COMPACTION_SUMMARIZATION_PROMPT.to_owned(),
+        )],
+        phase: None,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactionPayload<'a> {
+    v: u8,
+    summary: Cow<'a, str>,
+}
+
+/// Process-local HMAC-SHA256 authenticator for `flare-compaction-v1:` envelopes.
+pub(crate) struct CompactionCodec {
+    key: ring::hmac::Key,
+}
+
+impl CompactionCodec {
+    pub(super) fn generate() -> std::result::Result<Self, &'static str> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut secret = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut secret)
+            .map_err(|_| "operating system random number generator failed")?;
+        Ok(Self {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
+        Self {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed),
+        }
+    }
+
+    pub(crate) fn seal(&self, summary: &str) -> String {
+        let payload = serde_json::to_vec(&CompactionPayload {
+            v: 1,
+            summary: Cow::Borrowed(summary),
+        })
+        .expect("compaction payload serialization cannot fail");
+        let mut ctx = ring::hmac::Context::with_key(&self.key);
+        ctx.update(COMPACTION_HMAC_DOMAIN);
+        ctx.update(&payload);
+        let tag = ctx.sign();
+        format!(
+            "{COMPACTION_ENVELOPE_PREFIX}{}.{}",
+            URL_SAFE_NO_PAD.encode(&payload),
+            URL_SAFE_NO_PAD.encode(tag.as_ref()),
+        )
+    }
+
+    pub(crate) fn open(&self, encrypted_content: &str) -> crate::Result<String> {
+        let Some(rest) = encrypted_content.strip_prefix(COMPACTION_ENVELOPE_PREFIX) else {
+            return Err(inference::unsupported(
+                "compaction encrypted_content is not a recognized local Flare compaction envelope",
+            ));
+        };
+        let Some((payload_b64, tag_b64)) = rest.split_once('.') else {
+            return Err("malformed compaction encrypted_content envelope".into());
+        };
+        if payload_b64.is_empty() || tag_b64.is_empty() || tag_b64.contains('.') {
+            return Err("malformed compaction encrypted_content envelope".into());
+        }
+        let mut signed = Vec::with_capacity(
+            COMPACTION_HMAC_DOMAIN.len() + base64::decoded_len_estimate(payload_b64.len()),
+        );
+        signed.extend_from_slice(COMPACTION_HMAC_DOMAIN);
+        URL_SAFE_NO_PAD
+            .decode_vec(payload_b64, &mut signed)
+            .map_err(|_| "malformed compaction encrypted_content payload")?;
+        let tag = URL_SAFE_NO_PAD
+            .decode(tag_b64)
+            .map_err(|_| "malformed compaction encrypted_content signature")?;
+        ring::hmac::verify(&self.key, &signed, &tag)
+            .map_err(|_| "compaction encrypted_content failed server authentication")?;
+        let payload = &signed[COMPACTION_HMAC_DOMAIN.len()..];
+        let parsed: CompactionPayload<'_> = serde_json::from_slice(payload)
+            .map_err(|_| "invalid compaction encrypted_content payload")?;
+        if parsed.v != 1 {
+            return Err(inference::unsupported(
+                "unsupported compaction envelope version",
+            ));
+        }
+        if parsed.summary.trim().is_empty() {
+            return Err("compaction encrypted_content summary must be nonempty".into());
+        }
+        Ok(parsed.summary.into_owned())
+    }
+}
 
 /// Default maximum number of responses retained in the server-wide store.
 pub(super) const DEFAULT_MAX_ENTRIES: usize = 1024;
@@ -193,20 +328,30 @@ impl ResponseStoreInner {
 }
 
 /// Bounded thread-safe server-wide LRU and idle-TTL store for `store: true`
-/// Responses entries.
+/// Responses entries, plus the process-local compaction envelope authenticator.
 pub(super) struct ResponseStore {
     inner: Mutex<ResponseStoreInner>,
+    compaction: Arc<CompactionCodec>,
 }
 
 impl Default for ResponseStore {
     fn default() -> Self {
-        Self::with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, DEFAULT_TTL)
+        Self::try_default().expect("operating system random number generator failed")
     }
 }
 
 impl ResponseStore {
-    pub fn with_limits(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
-        Self {
+    pub fn try_default() -> std::result::Result<Self, &'static str> {
+        Self::try_with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, DEFAULT_TTL)
+    }
+
+    fn try_with_limits(
+        max_entries: usize,
+        max_bytes: usize,
+        ttl: Duration,
+    ) -> std::result::Result<Self, &'static str> {
+        let compaction = Arc::new(CompactionCodec::generate()?);
+        Ok(Self {
             inner: Mutex::new(ResponseStoreInner {
                 entries: HashMap::new(),
                 total_bytes: 0,
@@ -215,7 +360,18 @@ impl ResponseStore {
                 ttl,
                 next_tick: 1,
             }),
-        }
+            compaction,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_limits(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
+        Self::try_with_limits(max_entries, max_bytes, ttl)
+            .expect("operating system random number generator failed")
+    }
+
+    pub fn compaction(&self) -> &Arc<CompactionCodec> {
+        &self.compaction
     }
 
     pub fn insert(&self, entry: Arc<CachedResponse>) -> bool {
@@ -441,5 +597,54 @@ mod tests {
         // Delete on an expired entry reports false.
         assert!(store.insert_at(sample_entry("r3", "c"), t0 + Duration::from_secs(11)));
         assert!(!store.delete_at("r3", t0 + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn compaction_codec_round_trips_and_fails_closed_on_foreign_or_corrupt_envelopes() {
+        let codec_a = CompactionCodec::from_seed([0x11; 32]);
+        let codec_b = CompactionCodec::from_seed([0x22; 32]);
+        let summary = "Goal: fix calculator.py.\nStatus: test_add passes with café ✓.";
+        let sealed = codec_a.seal(summary);
+        assert!(sealed.starts_with(COMPACTION_ENVELOPE_PREFIX));
+        assert_eq!(codec_a.open(&sealed).unwrap(), summary);
+
+        // Cross-server replay with a different key must fail authentication.
+        assert!(codec_b.open(&sealed).is_err());
+
+        // Foreign opaque tokens and unknown versions fail closed as unsupported_feature.
+        for foreign in [
+            "",
+            "gAAAAABoForeignOpaqueTokenPayload",
+            "plain text summary",
+            "flare-compaction-v2:abc.def",
+        ] {
+            let err = codec_a.open(foreign).unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported_feature for {foreign:?}, got {err:?}"
+            );
+        }
+
+        // Tampered payload, tampered signature, malformed framing, and empty summary fail closed.
+        let (payload_b64, tag_b64) = sealed
+            .strip_prefix(COMPACTION_ENVELOPE_PREFIX)
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        let mut flipped_payload = payload_b64.as_bytes().to_vec();
+        flipped_payload[0] = if flipped_payload[0] == b'A' { b'B' } else { b'A' };
+        let mut flipped_tag = tag_b64.as_bytes().to_vec();
+        flipped_tag[0] = if flipped_tag[0] == b'A' { b'B' } else { b'A' };
+        for bad in [
+            format!("{COMPACTION_ENVELOPE_PREFIX}{}", String::from_utf8(flipped_payload).unwrap() + "." + tag_b64),
+            format!("{COMPACTION_ENVELOPE_PREFIX}{payload_b64}.{}", String::from_utf8(flipped_tag).unwrap()),
+            format!("{COMPACTION_ENVELOPE_PREFIX}{payload_b64}"),
+            format!("{COMPACTION_ENVELOPE_PREFIX}.{tag_b64}"),
+            format!("{COMPACTION_ENVELOPE_PREFIX}{payload_b64}.{tag_b64}.extra"),
+            format!("{COMPACTION_ENVELOPE_PREFIX}***invalid***! .{tag_b64}"),
+            codec_a.seal("   "),
+        ] {
+            assert!(codec_a.open(&bad).is_err(), "expected failure for {bad:?}");
+        }
     }
 }

@@ -210,6 +210,9 @@ impl Engine {
         if request.tail_pages > request.chain_pages {
             return fail(self, "the put does not describe a consistent record");
         }
+        if (request.ephemeral || request.handoff_lease_ms > 0) && request.packed.is_some() {
+            return fail(self, "handoff puts do not support packed records");
+        }
         let (min_first_page, source) = match request.source {
             PutSource::Host(bytes) => {
                 (bytes.min_first_page(), Source::Host(Arc::new(Mutex::new(bytes))))
@@ -252,6 +255,8 @@ impl Engine {
                 wire::CopyMode::SharedWindows
             } as i32,
             packed: request.packed.clone(),
+            handoff_lease_ms: request.handoff_lease_ms,
+            ephemeral: request.ephemeral,
         };
         let world_ranks: Vec<_> = self
             .st

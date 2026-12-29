@@ -296,11 +296,32 @@ fn prepare_inference_inner(
         object.insert("max_tokens".into(), limit.into());
     }
     let object = &object;
-    let structured = opts.constraint.is_some();
+    // Compaction runs unconstrained by task output grammars, so output parsing
+    // must stay in ordinary (non-structured) mode to strip reasoning tags.
+    let structured = opts.constraint.is_some() && !opts.compaction;
     if let super::inference::Input::Conversation(messages) = &request.input {
         validate_media_parts(messages, processor)?;
     }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let effective_continue = options
+        .get("continue_final_message")
+        .or_else(|| frontend.template_default("continue_final_message"));
+    let continuation = requests_continuation(effective_continue);
+    if opts.compaction {
+        let disallowed_continue = effective_continue.is_some_and(|v| {
+            !matches!(v, Value::Null | Value::Bool(false))
+                && !matches!(v, Value::String(s) if s.is_empty())
+        });
+        let effective_generation_prompt = options
+            .get("add_generation_prompt")
+            .or_else(|| frontend.template_default("add_generation_prompt"));
+        if continuation
+            || disallowed_continue
+            || effective_generation_prompt != Some(&Value::Bool(true))
+        {
+            return Err("compaction_trigger requires a new assistant generation turn".into());
+        }
+    }
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -405,6 +426,36 @@ fn prepare_inference_inner(
             ToolChoice::Auto | ToolChoice::Required => true,
         }
     };
+    let unique_bare_aliases: std::collections::HashMap<String, (&str, &str)> =
+        if request.tools.iter().any(|t| t.namespace.is_some()) {
+            let mut exact_native_names =
+                std::collections::HashSet::with_capacity(request.tools.len());
+            let mut bare_ns_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for tool in &request.tools {
+                exact_native_names.insert(tool.native_name());
+                if tool.namespace.is_some() {
+                    *bare_ns_counts.entry(tool.name.as_str()).or_insert(0) += 1;
+                }
+            }
+            request
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    let ns = tool.namespace.as_deref()?;
+                    let bare = tool.name.as_str();
+                    if !exact_native_names.contains(bare)
+                        && bare_ns_counts.get(bare).copied() == Some(1)
+                    {
+                        Some((tool.native_name(), (ns, bare)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
     if let Some(out) = output.as_mut() {
         if has_deferred_tools && request.tool_choice != ToolChoice::None {
             out.content.tools = request
@@ -422,6 +473,30 @@ fn prepare_inference_inner(
                     .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
             });
         }
+        if !unique_bare_aliases.is_empty() {
+            for entry in &mut out.content.tools {
+                if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut)
+                    && let Some(native_name) = function.get("name").and_then(Value::as_str)
+                    && let Some(&(ns, _)) = unique_bare_aliases.get(native_name)
+                {
+                    function.insert("namespace".into(), Value::String(ns.to_owned()));
+                }
+            }
+        }
+        // JSON answers (and Lark answers without active tools or on other syntaxes) are terminal
+        // once answer text begins, so `structured` locks the parser into verbatim mode. On
+        // `DELIMITED_ARGS_JSON` with active tools, a Lark answer grammar may precede tool calls,
+        // so keep `structured` true (preserving reasoning tags verbatim once prose starts) while
+        // allowing registered `[TOOL_CALLS]` tokens to open tool parsing after prose.
+        if matches!(opts.constraint, Some(Constraint::Lark(_)))
+            && allows_any_tools
+            && !out.content.tools.is_empty()
+            && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+                *kind == crate::model::contract::ToolParserKind::DelimitedArgsJson
+            })
+        {
+            out.structured_allows_tools = true;
+        }
     }
     let has_active_strict_tool = allows_any_tools
         && request
@@ -437,17 +512,29 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
     let require_call = matches!(
         request.tool_choice,
         ToolChoice::Required
             | ToolChoice::Named(_)
             | ToolChoice::Allowed { required: true, .. }
     );
-    let continuation = requests_continuation(
-        options
-            .get("continue_final_message")
-            .or_else(|| frontend.template_default("continue_final_message")),
-    );
+    let dsml_choice_ready = frontend.prompt_encoder().renders_tool_choice()
+        && dsml_token.is_some()
+        && request
+            .tools
+            .iter()
+            .filter(|tool| selected_tool(tool))
+            .all(|tool| crate::grammar::strict::valid_wire_ident(&tool.native_name()));
     // A call requirement constrains the wire format, not the argument schema. Keep
     // completion-time validation alone when the request cannot use a tool grammar.
     let constrain_choice = require_call
@@ -456,11 +543,12 @@ fn prepare_inference_inner(
         && !opts.ignore_eos
         && !continuation
         && tool_syntax.as_ref().is_some_and(|syntax| {
-            crate::grammar::strict::compiles_forced_tool_choice(
-                syntax.0,
-                matches!(opts.constraint, Some(Constraint::Lark(_))),
-                output.as_ref().map(|out| out.content.start),
-            )
+            (syntax.0 != crate::model::contract::ToolParserKind::Dsml || dsml_choice_ready)
+                && crate::grammar::strict::compiles_forced_tool_choice(
+                    syntax.0,
+                    matches!(opts.constraint, Some(Constraint::Lark(_))),
+                    output.as_ref().map(|out| out.content.start),
+                )
         });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
         if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
@@ -468,18 +556,25 @@ fn prepare_inference_inner(
                 .tools
                 .iter()
                 .filter(|tool| selected_tool(tool))
-                .map(|tool| crate::grammar::strict::StrictToolSpec {
-                    name: tool.native_name(),
-                    constraint: if tool.strict {
-                        crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
-                    } else if let Some(grammar) = &tool.grammar {
-                        crate::grammar::strict::ToolConstraint::CustomGrammar {
-                            syntax: &grammar.syntax,
-                            source: &grammar.source,
-                        }
-                    } else {
-                        crate::grammar::strict::ToolConstraint::Free
-                    },
+                .map(|tool| {
+                    let name = tool.native_name();
+                    let bare_alias = unique_bare_aliases
+                        .get(&name)
+                        .map(|&(_, bare)| bare.to_owned());
+                    crate::grammar::strict::StrictToolSpec {
+                        name,
+                        bare_alias,
+                        constraint: if tool.strict {
+                            crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
+                        } else if let Some(grammar) = &tool.grammar {
+                            crate::grammar::strict::ToolConstraint::CustomGrammar {
+                                syntax: &grammar.syntax,
+                                source: &grammar.source,
+                            }
+                        } else {
+                            crate::grammar::strict::ToolConstraint::Free
+                        },
+                    }
                 })
                 .collect()
         } else {
@@ -488,22 +583,12 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
-    let envelope = output
-        .as_ref()
-        .and_then(crate::output::OutputPipeline::grammar_envelope);
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
             Constraint::JsonObject => AnswerConstraint::JsonObject,
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
-        });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
         });
         let plan = ToolGrammarPlan {
             tools: active_tools,
@@ -513,7 +598,16 @@ fn prepare_inference_inner(
             require_call,
             single_call: !request.parallel_tool_calls,
         };
-        Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
+        Some(compiler.compile_presented_strict_tools(
+            answer_constraint,
+            envelope.as_ref(),
+            &plan,
+            if opts.compaction {
+                None
+            } else {
+                output.as_mut().map(|o| &mut o.content)
+            },
+        )?)
     } else {
         match &opts.constraint {
             Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
@@ -590,12 +684,20 @@ fn prepare_inference_inner(
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
     super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
+    let ignore_eos = opts.ignore_eos;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
     if grammar.is_some() && continuation {
         return Err("structured output cannot continue an existing assistant message".into());
     }
+    if ignore_eos && grammar.is_some() {
+        return Err("structured output cannot ignore end-of-sequence tokens".into());
+    }
+    // Compaction requests keep request controls during prompt rendering and admission
+    // validation so the prefix cache hits, while generating the handoff summary
+    // unconstrained by task output schemas or forced tool grammars.
+    let grammar = if opts.compaction { None } else { grammar };
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
     let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
     let mut max_new_tokens = if no_output {
@@ -658,10 +760,6 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let ignore_eos = opts.ignore_eos;
-    if ignore_eos && grammar.is_some() {
-        return Err("structured output cannot ignore end-of-sequence tokens".into());
-    }
     let tml_guard = if grammar.is_none() && raw.is_none() {
         output
             .as_ref()
@@ -672,7 +770,7 @@ fn prepare_inference_inner(
                     .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
             })
             .and_then(|out| {
-                let allow_tools = !request.tools.is_empty() && allows_any_tools;
+                let allow_tools = !opts.compaction && !request.tools.is_empty() && allows_any_tools;
                 let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
                 let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
                 crate::output::tml::TmlFrameGuard::new(
@@ -755,6 +853,9 @@ fn prepare_inference_inner(
             prefill_only: false,
             preserve_message_anchor,
             defer_uneconomical_anchor: trailing_message_mutated,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         },
         output,
         rendered_prompt: rendered.text,
@@ -973,6 +1074,16 @@ pub(super) fn template_inputs<'a>(
             Some(Constraint::Json(schema)) => {
                 if frontend.renders_json_schema() {
                     options.insert("json_schema".into(), schema.clone());
+                } else if schema.is_object() && frontend.renders_response_format_json_schema() {
+                    options.insert(
+                        "response_format".into(),
+                        serde_json::json!({
+                            "type": "json_schema",
+                            "json_schema": {
+                                "schema": schema,
+                            },
+                        }),
+                    );
                 } else {
                     system_schema = Some(schema.clone());
                 }
@@ -2420,6 +2531,9 @@ mod tests {
                 prefill_only: false,
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
+                handoff_put: None,
+                prefix_handoff: None,
+                prederived_cache_salt: None,
             },
             output: None,
             rendered_prompt: String::new(),

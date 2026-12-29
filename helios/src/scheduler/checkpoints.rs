@@ -4832,6 +4832,7 @@ mod tests {
                     consumed_tokens: 1024,
                     pages: (1024 - 128) / 64,
                     split_child: None,
+                    ephemeral: false,
                 }),
             )
             .unwrap();
@@ -7632,6 +7633,7 @@ mod tests {
                         consumed_tokens: 512,
                         pages: 8,
                         split_child: None,
+                        ephemeral: false,
                     }),
                 )
                 .unwrap();

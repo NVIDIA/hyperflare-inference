@@ -49,14 +49,17 @@ Ignition export into a cubin stored in the signed core as
 `CodecLayout.gpu_module`, loaded lazily via `cuModuleLoadData` only in `gpu`
 mode (no CUDA compiler needed for `cargo` builds; `CUDA_DISABLE_JIT=1` honored;
 cores lacking `gpu_module` support `off`/`cpu` and fail `gpu` at startup
-suggesting `cpu` or re-export). During export of paged-KV recipes, Ignition
-queries the device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and
-caps the active preparation SM budget to the compute SMs remaining after
-reserving the aligned GPU KV codec partition (matching Helios's
-`plan_sm_split` geometry) so captured spin-barrier and cooperative kernels fit
-within the serve-time compute Green Context. At export time, Ignition warns if
-any non-worker graph's recorded `min_compute_sms` still exceeds the compute
-partition remaining for the bundled GPU KV codec.
+suggesting `cpu` or re-export). During preparation, Ignition queries the
+device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and caps the
+active preparation SM budget to the compute SMs remaining after reserving the
+aligned GPU KV codec partition for paged-KV exports, any recipe-declared
+persistent-worker SM partition (`Recipe.worker_sm_count`), or both (matching
+Helios's 2-way `(codec, compute)`, 2-way `(worker, compute)`, and 3-way
+`(worker, codec, compute)` `plan_sm_split` topologies) so captured spin-barrier
+and cooperative kernels fit within the serve-time compute Green Context. At
+export time, Ignition warns if any non-worker graph's recorded
+`min_compute_sms` still exceeds the remaining compute partition for the bundled
+GPU KV codec or persistent worker.
 
 Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 verbatim across `MemoryStore`, `DiskStore`, `CompositeStore`, `selene-manager`
@@ -103,9 +106,15 @@ startup, and rank 0 merges per-rank v4/literal metadata into world-wide packed
 offers for pool puts and host-tier exports). Multi-process packed pool paths
 (pool-only and combined with local disk, using `ZKV1` wire envelopes over shared
 memory and per-rank TCP) are exercised in in-process CPU tests (single-process
-tests additionally cover mixed `ZKV1` and `GKV1` profiles); spawned-process
-packed pool runs and physical multi-host GPU serving (live CUDA `GKV1`
-encode/decode across distinct hosts) require separate qualification. Running
+tests additionally cover mixed `ZKV1` and `GKV1` profiles). Spawned-process
+two-host `--rank` + `--prefix-cache-pool` (plain TCP `selene-manager` over
+dual-rail ConnectX-7) is qualified on unified-memory NVIDIA GB10 (SM121) hosts
+serving `Qwen3.8-Flash-Next` TP2 for both `--lossless-kv-compression cpu`
+(`ZKV1`) and `--lossless-kv-compression gpu` (`GKV1`), covering combined
+local `--prefix-cache-disk` retirement into the pool and fresh-process
+pool-only restores across both ranks. Not qualified: discrete SM120/SM103
+multi-host clusters, clusters with more than two hosts, RDMA (`--rdma`) or TLS
+pool transport, and cross-mode (`ZKV1` <-> `GKV1`) multi-host restores. Running
 with `off` incurs zero codec overhead, misses packed pool records, and **prunes
 v4 `.ckpt` files** during startup scan of an exclusive local
 `--prefix-cache-disk` directory. With compression enabled, each rank excludes
@@ -335,9 +344,13 @@ in `CompositeStore`.
   execute as one worker job without separate `Open`/`Close` round-trips: raw
   `ReadWindow` opens the file for direct I/O, validates its header and
   checksums in scratch memory, reads its payload, verifies xxh3 checksums, and
-  closes the handle, while packed `ReadPackedWindow` reads and validates v4
-  metadata via buffered `File::open`, returns the packed payload for
-  copier-side CRC verification and decode, and closes the handle. For raw
+  closes the handle, while packed `ReadPackedWindow`, `Open`+`ReadPacked`, and
+  `FilePin::read_packed` open v4 files for direct I/O (`O_DIRECT`) and read
+  arbitrary unaligned metadata and payload ranges through `io_uring` (or
+  Windows IOCP) into 4 KiB-aligned staging buffers (falling back to buffered
+  I/O paired with `flare_eos::release_page_cache` only when the filesystem
+  refuses direct I/O), returning the packed payload for copier-side CRC
+  verification and decode before closing the handle. For raw
   device restores, `Staged` reads and verifies replicated
   shares at stored width. Multiple pages can share one staging slot. A
   replicated row spans the full width of separate slots. The mapped copier reads
@@ -363,7 +376,10 @@ in `CompositeStore`.
   succeeds. Records exceeding evictable DRAM stream directly through intake via
   `disk.store`. `lookup` queries the disk index (including parked/in-flight
   entries served from DRAM). `fetch` uploads DRAM residents directly, promotes
-  missing nodes via `read_into` into evictable DRAM slabs when the chain fits
+  missing nodes via `read_into` (or `read_into_packed` for v4 compressed
+  records, sizing DRAM retention checks and slab allocations from the packed
+  physical page and row byte lengths rather than uncompressed counts) into
+  evictable DRAM slabs when the chain fits
   (an interior ancestor sharing its parent's last page owns zero pages and uses
   an empty resident stand-in without reading), or streams directly via
   `disk.fetch` when the chain exceeds DRAM retention without evicting residents.
@@ -490,9 +506,10 @@ contiguous VMA before CUDA registration.
   restore). Recovery uses file `mtime`, so reused un-rewritten disk records may
   expire up to one `max-age` early after restart, and enabling expiry on
   existing files can expire them on the first sweep. At most once per minute,
-  model poll walks from the oldest entry, dropping up to 64 expired unpinned
-  leaves directly (never cascading them down) and pruning childless page-only
-  ancestors.
+  model poll selects up to 64 expired unpinned leaves, oldest first. Disk
+  unlinks for these leaves and their childless page-only ancestors share the
+  32 in-flight maintenance slots with eviction and row thinning. Remaining
+  unlinks wait for slots to free up.
 
 ### 2.7 Scheduler integration
 
@@ -645,8 +662,11 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   hashing helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound
   polling runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep
   on `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
-  cache from normal record writes; all queues and slab pools are fixed and
-  bounded at startup. Manager write-back workers, load-adaptive NVMe admission
+  cache from normal record writes and host-tier/export v4 packed reads
+  (`ReadPackedWindow`, `Open`+`ReadPacked`, and `FilePin::read_packed`, with
+  explicit page-cache release on buffered fallback; pool rank-record v4 reads in
+  `selene/src/pool/records.rs` remain buffered); all queues and slab pools are
+  fixed and bounded at startup. Manager write-back workers, load-adaptive NVMe admission
   (absorbing DRAM overflow below 80% of `--nvme` and shedding unpromoted
   zero-hit leaves in RAM at `>= 80%`), `--memory` sizing guidance, and 270 s
   shutdown budgeting are specified in
@@ -782,7 +802,11 @@ replacement size charge until reclaimed); if all ranks fail before replacing,
 the prior record remains readable.
 
 Per-connection writer threads keep the worker nonblocking (full queues fail
-jobs). Any peer disconnect or job timeout during an outstanding job
+jobs). `DiskStore` caps in-flight maintenance truncates and unlinks at
+`shard::BACKLOG / 2` (`32` of `64` frames), deferring further row thinning,
+serving-time eviction, expiry, and retirement unlinks until queued maintenance
+completes so store and fetch traffic retain headroom in each peer's writer
+queue. Any peer disconnect or job timeout during an outstanding job
 **fail-stops** the transport and worker without reporting job failure,
 preventing in-use GPU IDs on peers from returning to free lists.
 
@@ -861,7 +885,7 @@ worker hooks:
   locally while retaining the pending ticket for one readmission on a longer
   prefix (Section 2.8). Claims budget 10 s setup (clamped to manager's 30 s
   default) plus bytes at 8 MiB/s (requester adds 12 s plus allowance for queued
-  restores ahead), alongside the 3 s no-progress timeout.
+  restores ahead), alongside the 5 s no-progress timeout.
 - **Eviction cascade and disk-queue fairness:** records cascade DRAM -> local
   NVMe -> manager under pressure, retaining sources until acceptance. In
   `Staged::pump_all`, inbound restores run before outbound writes, then
@@ -874,9 +898,9 @@ worker hooks:
   equivalent local copy after drain, never replanning other pool sources.
 - **Remote staging and multi-host pools:** against a remote manager, the
   instance registers private staging of
-  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (28
-  default with 8 claim slots, 4 open puts, 2 export slots, and 2 window
-  credits), each `max(4 MiB, page_record, row_record)` (`>= 112 MiB`). Copy
+  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (20
+  default with 4 claim slots, 4 open puts, 2 export slots, and 2 window
+  credits), each `max(4 MiB, page_record, row_record)` (`>= 80 MiB`). Copy
   priority is fixed (neighbour GPU, host DRAM, host NVMe, remote NVMe) with no
   synthetic startup transfers; failed and row-only restores do not update rates.
   For multi-host pooled instances, rank 0 owns the session and peers run rank
@@ -893,8 +917,22 @@ worker hooks:
   bounded by host budget so records can be encoded before announcing
   `PackedOffer` lengths, capping GPU page capacity so one full chain plus one
   row fits (failing `host budget cannot hold a full pool capture` if even the
-  minimum cannot fit). Up to 4 puts run concurrently while the manager accepts
-  puts; multi-host pool-only instances only restore. DRAM-to-pool shutdown
+  minimum cannot fit). `HostStore::pool_scope_id` and `HostStore::pool_ready`
+  expose the negotiated 32-byte pool `scope_id` and session readiness. For
+  disaggregated prefill/decode handoff (`--prefill-server`),
+  `HostStore::store_handoff` pushes uncompressed raw GPU checkpoints
+  (`PutSource::Gpu`, rejecting compressed pools and multi-host rank processes)
+  with `PutBegin.handoff_lease_ms` and `PutBegin.ephemeral` (always skipping
+  local tiers, and skipping `Tier::Gpu` notices when `ephemeral` is true), and
+  `HostStore::direct_manager_hit` constructs a direct `SourceId::Manager` claim
+  without a prior `Lookup`, cryptographically verifying every granted record key
+  against `PrefixHistory` before starting H2D DMA. Up to 16 open puts run
+  concurrently over same-host UDS/SHM (capped to 4 open puts on remote TCP
+  sessions to keep private remote staging bounded), while each client session
+  caps active concurrent claims at 4 (`4 * WINDOW_CREDITS = 8 <= QUEUE_DEPTH`)
+  so granted claims do not starve tail windows past Selene's progress timeout
+  under `CopyEngineGate` contention; multi-host pool-only instances only
+  restore. DRAM-to-pool shutdown
   drain skips clean handed-over records, stops early when the manager cannot
   accept, and cancels unfinished puts before closing the copier.
 
@@ -955,6 +993,49 @@ change of default disk transport:
 | Speculative round time | the first workload | round GPU time from `/metrics` | within noise |
 | Inbound latency | 8K, 32K, and 100K token prefixes, through each store and transport | admission to `Restore` submission | reported beside the prefill time of the same prefix |
 | Copy-out bandwidth | per rank, each transport | bytes per second from store counters | reported |
+
+**GB10 (`sm_121`) isolation measurements.** On an NVIDIA DGX Spark GB10
+(`sm_121`, unified `121.62 GiB` LPDDR5X, driver `580.196.07`, CUDA `13.2`),
+paired baseline (`--prefix-cache-memory 0`) vs. host-store runs against a
+signed `mistralai/NemoChonk-Nano-95B-A7B-Preview` `gb10-tp1` core (`64.06 GiB`
+fixed device allocations, MTP widths 1/2/4, `--memory-limit 88G`, `flare` built
+from `f8be69c0`) using `qualify/host_cache_isolation.py` (`--seconds 600
+--concurrency 4 --prompt-sentences 20 --answer-tokens 64 --prefill-sentences
+2600 --prefill-count 6`, with `inbound_latency` ordering `cold -> evict ->
+restore -> warm` so two-tier GPU reuse protection does not retain the prefix on
+GPU across eviction) produced:
+
+| Tier (`--memory 16G`) | Decode round p50 | Decode round p99 | Decode tok/s | Speculative round GPU mean | 33.9K Prefill median | Copy-out during 600 s decode |
+|---|---|---|---|---|---|---|
+| Memory only | `79.11 -> 79.16 ms` (`+0.06%`) | `265.95 -> 265.56 ms` (`-0.15%`) | `89.04 -> 88.87` (`-0.19%`) | `75.37 -> 75.29 ms` (`-0.10%`, 6,530 vs. 6,539 rounds) | `4,187 -> 4,214 tok/s` (`+0.64%`, 6× 33,873 tok) | 838 records, `27.63 GB`, 0 skipped, `13.00 GB/s` |
+| Composite (`--disk-limit 12G`) | `78.96 -> 79.05 ms` (`+0.11%`) | `266.03 -> 265.88 ms` (`-0.06%`) | `89.14 -> 88.86` (`-0.32%`) | `74.28 -> 74.53 ms` (`+0.34%`, 6,630 vs. 6,604 rounds) | `4,181 -> 4,194 tok/s` (`+0.30%`, 6× 33,873 tok) | 208 stored to disk (113 disk / `1.89 GB`, 331 disk-reserved / `10.97 GB`, 643 RAM / `15.00 GB` at end), `27.63 GB` out, 3 skipped, `18.84 GB/s` |
+
+Inbound TTFT on the same GB10 core (`host_hits = 1`, `errors = 0`):
+
+- **Memory tier (`--prefix-cache-memory 16G`):** `8,252` tok `23.7 ms` vs.
+  `2,064.9 ms` cold (`15.1 ms` GPU hit, `84.9 MB`, `7.44 GB/s`); `33,835` tok
+  `52.8 ms` vs. `8,025.8 ms` cold (`14.9 ms` GPU hit, `249.6 MB`, `3.12 GB/s`;
+  composite `41.7 ms` vs. `8,085.1 ms` cold, `5.01 GB/s`); `108,442` tok
+  `111.3 ms` vs. `27,087.4 ms` cold (`21.6 ms` GPU hit, `729.9 MB`,
+  `4.06 GB/s`).
+- **Disk-only tier (`--prefix-cache-memory 0 --prefix-cache-disk-limit 12G`,
+  cold-GPU restart):** `8,229` tok `43.3 ms` vs. `2,047.9 ms` cold (`11.9 ms`
+  GPU hit, `96.6 MB`, `3.72 GB/s`); `108,197` tok `196.7 ms` vs. `27,235.5 ms`
+  cold (`21.8 ms` GPU hit, `883.6 MB`, `5.12 GB/s`). A standalone `32K`
+  cold-GPU disk-only restore was not separately re-measured after the combined
+  seed run missed (`host_hits = 0`).
+- **Decode under NVMe inbound (45 s, 3 workers decoding at `68.6K` context while
+  a 4th restores 4× `108.3K`-token prefixes / `3.54 GB` from disk):** decode
+  round p50 moved `74.78 -> 74.06 ms` (`-0.97%`) and throughput moved
+  `86.44 -> 88.98 tok/s` (`+2.94%`), while decode round p99 rose
+  `168.83 -> 239.05 ms` (`+41.59%`) across ~500 rounds because the 4th worker's
+  `108.3K` `Restore` + 1-token terminal step ran concurrently on the GPU compute
+  stream (compared against a 3-worker baseline with no 4th request) and shared
+  GB10's unified memory bus.
+
+Discrete PCIe single-host and multi-rank TP isolation runs (and a matched
+4-worker decode-under-inbound p99 check) remain unmeasured and continue to gate
+enabling derived host-store defaults.
 
 **Wall-clock vs active-time rate accounting.** Across all stores, observability
 gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
