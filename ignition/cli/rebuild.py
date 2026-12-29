@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -30,6 +31,7 @@ from .serve import (
     _checkpoint_fabric,
     _child_tuning_gpus_arg,
     _exhausted,
+    _finish_cli_storage,
     _keep_reserve,
     _parse_tp_sizes,
     _preflight_weight_reuse,
@@ -677,75 +679,49 @@ def rebuild(args) -> int:
         parameters, explicit_flags = resolve_rebuild_parameters(
             model, importer, args, configuration, multi_host=multi_host, tp_sizes=tp_sizes,
         )
-        rendezvous = None
-        if multi_host:
-            from ignition.preparation.host_ranks import (
-                HostRendezvous,
-                local_topology,
-                source_identity,
-                topology_gpu,
-            )
+        from ignition.preparation.core_storage import CoreStorage, close_prepared_on_error
 
-            host = Host.discover()
-            selected = planning.parse_gpus(args.gpus or "0")
-            if len(selected) != 1 or selected[0] >= len(host.gpus):
-                raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
-            local = (host.gpus[selected[0]],)
-            rendezvous = HostRendezvous(
-                args.rendezvous,
-                ranks,
-                identity=source_identity(),
-                topology=local_topology(local[0]),
-                checkpoint_fabric=_checkpoint_fabric(args),
-                checkpoint_token_file=(
-                    str(args.checkpoint_token_file)
-                    if getattr(args, "checkpoint_token_file", None) is not None
-                    else configuration.get("preparation.checkpoint_token_file").value
-                ),
-                b12x_environment=model.recipe.b12x_environment,
-                listener_fd=getattr(args, "rendezvous_fd", None),
-            )
-            with phase(progress, "Wait for tensor-parallel hosts") as stage:
-                topologies = rendezvous.accept(report=stage.update)
-            gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
-            plan = planning.plan(
-                model.recipe,
-                model.checkpoint,
-                gpus,
-                selected=tuple(range(len(gpus))),
-                parameters=parameters,
-                reserve_bytes=configuration.reserve_bytes,
-                explicit_flags=explicit_flags,
-                lcm_shards=lcm_shards,
-            )
-            if plan.world_size != importer.tensor_parallel:
-                raise UsageError(
-                    f"planned world size {plan.world_size} disagrees with source deployment "
-                    f"tensor_parallel={importer.tensor_parallel}"
+        rendezvous = None
+        rendezvous_owned = False
+        try:
+            if multi_host:
+                from ignition.preparation.host_ranks import (
+                    HostRendezvous,
+                    local_topology,
+                    source_identity,
+                    topology_gpu,
                 )
-            check_rebuild_gpu_architectures(plan, importer)
-            local_gpus = local
-        else:
-            with phase(progress, "Select GPUs") as stage:
+
                 host = Host.discover()
-                gpus_arg = select_rebuild_gpus(
-                    configuration,
-                    model,
-                    host,
-                    importer=importer,
-                    parameters=parameters,
-                    explicit_flags=explicit_flags,
-                    gpus_arg=args.gpus,
+                selected = planning.parse_gpus(args.gpus or "0")
+                if len(selected) != 1 or selected[0] >= len(host.gpus):
+                    raise UsageError("multi-host ranks each use one GPU; --gpus names this host's")
+                local = (host.gpus[selected[0]],)
+                rendezvous = HostRendezvous(
+                    args.rendezvous,
+                    ranks,
+                    identity=source_identity(),
+                    topology=local_topology(local[0]),
+                    checkpoint_fabric=_checkpoint_fabric(args),
+                    checkpoint_token_file=(
+                        str(args.checkpoint_token_file)
+                        if getattr(args, "checkpoint_token_file", None) is not None
+                        else configuration.get("preparation.checkpoint_token_file").value
+                    ),
+                    b12x_environment=model.recipe.b12x_environment,
+                    listener_fd=getattr(args, "rendezvous_fd", None),
                 )
-                compile_gpus_arg = getattr(args, "compile_gpus", None)
-                plan = derive(
-                    configuration,
-                    model,
-                    host,
-                    gpus=gpus_arg,
+                rendezvous_owned = True
+                with phase(progress, "Wait for tensor-parallel hosts") as stage:
+                    topologies = rendezvous.accept(report=stage.update)
+                gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+                plan = planning.plan(
+                    model.recipe,
+                    model.checkpoint,
+                    gpus,
+                    selected=tuple(range(len(gpus))),
                     parameters=parameters,
-                    tuning_gpus=args.tuning_gpus,
-                    **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
+                    reserve_bytes=configuration.reserve_bytes,
                     explicit_flags=explicit_flags,
                     lcm_shards=lcm_shards,
                 )
@@ -755,155 +731,195 @@ def rebuild(args) -> int:
                         f"tensor_parallel={importer.tensor_parallel}"
                     )
                 check_rebuild_gpu_architectures(plan, importer)
-                indices = planning.format_gpus(gpu.index for gpu in plan.gpus)
-                restricted = "" if host.restriction is None else f" of CUDA_VISIBLE_DEVICES={host.restriction}"
-                parts = [f"GPU{'s' if plan.world_size > 1 else ''} {indices}{restricted}"]
-                parts.extend(plan.parameters.status_parts(plan.parameter_context))
-                if plan.tuning_gpus:
-                    parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
-                if plan.compile_gpus:
-                    parts.append("compile GPUs " + planning.format_gpus(gpu.index for gpu in plan.compile_gpus))
-                stage.update(" · ".join(parts))
-            local_gpus = plan.gpus
+                local_gpus = local
+            else:
+                with phase(progress, "Select GPUs") as stage:
+                    host = Host.discover()
+                    gpus_arg = select_rebuild_gpus(
+                        configuration,
+                        model,
+                        host,
+                        importer=importer,
+                        parameters=parameters,
+                        explicit_flags=explicit_flags,
+                        gpus_arg=args.gpus,
+                    )
+                    compile_gpus_arg = getattr(args, "compile_gpus", None)
+                    plan = derive(
+                        configuration,
+                        model,
+                        host,
+                        gpus=gpus_arg,
+                        parameters=parameters,
+                        tuning_gpus=args.tuning_gpus,
+                        **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
+                        explicit_flags=explicit_flags,
+                        lcm_shards=lcm_shards,
+                    )
+                    if plan.world_size != importer.tensor_parallel:
+                        raise UsageError(
+                            f"planned world size {plan.world_size} disagrees with source deployment "
+                            f"tensor_parallel={importer.tensor_parallel}"
+                        )
+                    check_rebuild_gpu_architectures(plan, importer)
+                    indices = planning.format_gpus(gpu.index for gpu in plan.gpus)
+                    restricted = "" if host.restriction is None else f" of CUDA_VISIBLE_DEVICES={host.restriction}"
+                    parts = [f"GPU{'s' if plan.world_size > 1 else ''} {indices}{restricted}"]
+                    parts.extend(plan.parameters.status_parts(plan.parameter_context))
+                    if plan.tuning_gpus:
+                        parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
+                    if plan.compile_gpus:
+                        parts.append("compile GPUs " + planning.format_gpus(gpu.index for gpu in plan.compile_gpus))
+                    stage.update(" · ".join(parts))
+                local_gpus = plan.gpus
 
-        manifest = from_plan(model, plan)
-        try:
-            importer.validate_preparation_compatibility(
-                manifest,
-                world_size=plan.world_size,
-                architecture=plan.gpus[0].capability,
-            )
-        except ValueError as error:
-            raise UsageError(str(error)) from error
-
-        environment.apply(configuration, local_gpus, plan.recipe.b12x_environment)
-        import flare_heliopause
-
-        weight_source = None
-        reuse_weights = None
-        if getattr(args, "reuse_weights", False):
+            manifest = from_plan(model, plan)
             try:
-                weight_source = flare_heliopause.export_reuse_weights(
-                    str(cache), model.model_id, json.dumps(profiles),
+                importer.validate_preparation_compatibility(
+                    manifest,
+                    world_size=plan.world_size,
+                    architecture=plan.gpus[0].capability,
                 )
-                _preflight_weight_reuse(weight_source, model, plan)
-                reuse_weights = json.loads(weight_source.metadata())
-            except (ValueError, OSError) as error:
+            except ValueError as error:
                 raise UsageError(str(error)) from error
 
-        export_cache = None if (destination is not None and reuse_weights is None) else cache
-        signals = flare_heliopause.CliSignals()
-        signals.__enter__()
-        try:
-            with export_options(
-                export_cache,
-                no_weights=reuse_weights is not None,
-                reuse_weights=reuse_weights,
-                kernel_cache=configuration.directory("kernel_cache"),
-                reserve_kv_codec_sms=getattr(model.recipe, "page_tokens", 0) > 0,
-                lcm_atom_dir=lcm_atom_dir,
-                lcm_shards=lcm_shards,
-            ):
+            environment.apply(configuration, local_gpus, plan.recipe.b12x_environment)
+            import flare_heliopause
+
+            weight_source = None
+            reuse_weights = None
+            if getattr(args, "reuse_weights", False):
                 try:
-                    from ignition.preparation.core_storage import CoreStorage
-                    from ignition.preparation.module_images import ModuleImages
-                    from ignition.preparation.tuning_replicas import prepare_recipe
-                    import torch
+                    weight_source = flare_heliopause.export_reuse_weights(
+                        str(cache), model.model_id, json.dumps(profiles),
+                    )
+                    _preflight_weight_reuse(weight_source, model, plan)
+                    reuse_weights = json.loads(weight_source.metadata())
+                except (ValueError, OSError) as error:
+                    raise UsageError(str(error)) from error
 
-                    recorder = ModuleImages()
-                    with recorder:
-                        torch.cuda.set_device(0)
-                        storage = CoreStorage(
-                            world=plan.world_size,
-                            worker_sm_count=plan.worker_sm_count,
-                            local_ranks=1 if multi_host else plan.world_size,
-                        )
-                        with storage:
-                            rebuild_kwargs = {
-                                "compile_forwards": plan.parameters.compiled_forwards,
-                                "kernel_cache": configuration.directory("kernel_cache"),
-                                "progress": progress,
-                                "retain_graphs": True,
-                                "core_storage": storage,
-                            }
-                            if rendezvous is not None:
-                                rebuild_kwargs["ranks"] = rendezvous
-                                prepared = model.recipe.rebuild(
-                                    importer,
-                                    plan,
-                                    **rebuild_kwargs,
-                                )
-                            else:
-                                prepared = prepare_recipe(
-                                    model.recipe.rebuild,
-                                    importer,
-                                    plan,
-                                    **rebuild_kwargs,
-                                )
-                except FlareError:
-                    raise
-                except MemoryError as error:
-                    raise CapacityError(f"insufficient memory during model rebuild: {error}") from error
-                except Exception as error:  # noqa: BLE001 - Every other preparation failure maps to one exit code.
-                    if args.verbose:
-                        traceback.print_exc()
-                    raise (
-                        _exhausted(error, plan)
-                        or PreparationError(f"rebuild failed: {type(error).__name__}: {error}")
-                    ) from error
+            export_cache = None if (destination is not None and reuse_weights is None) else cache
+            signals = flare_heliopause.CliSignals()
+            signals.__enter__()
+            storage = None
+            prepared = None
+            succeeded = False
+            try:
+                with export_options(
+                    export_cache,
+                    no_weights=reuse_weights is not None,
+                    reuse_weights=reuse_weights,
+                    kernel_cache=configuration.directory("kernel_cache"),
+                    reserve_kv_codec_sms=getattr(model.recipe, "page_tokens", 0) > 0,
+                    lcm_atom_dir=lcm_atom_dir,
+                    lcm_shards=lcm_shards,
+                ):
+                    try:
+                        from ignition.preparation.module_images import ModuleImages
+                        from ignition.preparation.tuning_replicas import prepare_recipe
+                        import torch
 
-                with prepared:
-                    usage = model.recipe.usage(prepared)
-                    _keep_reserve(plan, usage)
-                    options = _rebuild_server_options(configuration, model, plan, prepared, manifest)
-                    if multi_host:
-                        with phase(progress, "Export rebuilt cores", live=False) as stage:
-                            try:
-                                result = prepared.export(
-                                    destination,
-                                    options=options,
-                                    export_id=uuid.uuid4().hex,
-                                    images=recorder,
-                                    storage=storage,
-                                    publisher=publisher,
-                                    staging=configuration.directory("export_staging"),
-                                    progress=progress,
-                                    form=form,
+                        recorder = ModuleImages()
+                        try:
+                            with recorder:
+                                torch.cuda.set_device(0)
+                                storage = CoreStorage(
+                                    world=plan.world_size,
+                                    worker_sm_count=plan.worker_sm_count,
+                                    local_ranks=1 if multi_host else plan.world_size,
                                 )
-                            except Exception as error:
-                                if args.verbose:
-                                    traceback.print_exc()
-                                raise PreparationError(f"native core export failed: {error}") from error
-                            stage.update(
-                                f"{destination if destination is not None else result.entry_path} ({plan.world_size} ranks)"
-                            )
-                    else:
-                        from ignition.preparation.model_core import export_core
+                                with storage:
+                                    rebuild_kwargs = {
+                                        "compile_forwards": plan.parameters.compiled_forwards,
+                                        "kernel_cache": configuration.directory("kernel_cache"),
+                                        "progress": progress,
+                                        "retain_graphs": True,
+                                        "core_storage": storage,
+                                    }
+                                    if rendezvous is not None:
+                                        rebuild_kwargs["ranks"] = rendezvous
+                                        prepared = model.recipe.rebuild(
+                                            importer,
+                                            plan,
+                                            **rebuild_kwargs,
+                                        )
+                                        rendezvous_owned = False
+                                    else:
+                                        prepared = prepare_recipe(
+                                            model.recipe.rebuild,
+                                            importer,
+                                            plan,
+                                            **rebuild_kwargs,
+                                        )
+                        except BaseException as error:
+                            close_prepared_on_error(prepared, error)
+                            raise
+                    except FlareError:
+                        raise
+                    except MemoryError as error:
+                        raise CapacityError(f"insufficient memory during model rebuild: {error}") from error
+                    except Exception as error:  # noqa: BLE001 - Every other preparation failure maps to one exit code.
+                        if args.verbose:
+                            traceback.print_exc()
+                        raise (
+                            _exhausted(error, plan)
+                            or PreparationError(f"rebuild failed: {type(error).__name__}: {error}")
+                        ) from error
 
-                        with phase(progress, "Export rebuilt core", live=False) as stage:
-                            try:
-                                result = export_core(
-                                    prepared,
-                                    recorder,
-                                    storage,
-                                    destination,
-                                    options=options,
-                                    publisher=publisher,
-                                    progress=progress,
-                                    console=progress.console,
-                                    staging=configuration.directory("export_staging"),
-                                    form=form,
+                    with prepared:
+                        usage = model.recipe.usage(prepared)
+                        _keep_reserve(plan, usage)
+                        options = _rebuild_server_options(configuration, model, plan, prepared, manifest)
+                        if multi_host:
+                            with phase(progress, "Export rebuilt cores", live=False) as stage:
+                                try:
+                                    result = prepared.export(
+                                        destination,
+                                        options=options,
+                                        export_id=uuid.uuid4().hex,
+                                        images=recorder,
+                                        storage=storage,
+                                        publisher=publisher,
+                                        staging=configuration.directory("export_staging"),
+                                        progress=progress,
+                                        form=form,
+                                    )
+                                except Exception as error:
+                                    if args.verbose:
+                                        traceback.print_exc()
+                                    raise PreparationError(f"native core export failed: {error}") from error
+                                stage.update(
+                                    f"{destination if destination is not None else result.entry_path} ({plan.world_size} ranks)"
                                 )
-                            except Exception as error:
-                                if args.verbose:
-                                    traceback.print_exc()
-                                raise PreparationError(f"native core export failed: {error}") from error
-                            stage.update(str(destination if destination is not None else result.entry_path))
-                if multi_host:
-                    for region in storage.host_regions:
-                        region.close()
+                        else:
+                            from ignition.preparation.model_core import export_core
+
+                            with phase(progress, "Export rebuilt core", live=False) as stage:
+                                try:
+                                    result = export_core(
+                                        prepared,
+                                        recorder,
+                                        storage,
+                                        destination,
+                                        options=options,
+                                        publisher=publisher,
+                                        progress=progress,
+                                        console=progress.console,
+                                        staging=configuration.directory("export_staging"),
+                                        form=form,
+                                    )
+                                except Exception as error:
+                                    if args.verbose:
+                                        traceback.print_exc()
+                                    raise PreparationError(f"native core export failed: {error}") from error
+                                stage.update(str(destination if destination is not None else result.entry_path))
+                    succeeded = True
+            finally:
+                _finish_cli_storage(prepared, storage, signals, succeeded=succeeded)
         finally:
-            signals.__exit__(None, None, None)
+            if rendezvous_owned and rendezvous is not None:
+                with suppress(Exception):
+                    rendezvous.abort()
 
     if destination is not None:
         print(f"Rebuilt core: {destination}")

@@ -1396,3 +1396,54 @@ class DeviceRegion:
         if hibernated is not None:
             hibernated.clear()
         self.closed = True
+
+
+def prepared_is_drained(prepared) -> bool:
+    """Return True when `prepared` is absent or affirmatively confirms cleanup/drain."""
+    if prepared is None:
+        return True
+    if hasattr(prepared, "model"):
+        if not getattr(prepared, "_closed", False):
+            return False
+        model = prepared.model
+    else:
+        if hasattr(prepared, "_closed") and not prepared._closed:
+            return False
+        model = prepared
+    if getattr(model, "_startup_undrained", False):
+        return False
+    return bool(getattr(model, "closed", False))
+
+
+def close_prepared_on_error(prepared, error: BaseException) -> None:
+    """Close `prepared` during exception unwinding, attaching any close failure to `error`."""
+    if prepared is None:
+        return
+    close = getattr(prepared, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except BaseException as close_error:
+        error.add_note(f"prepared model cleanup failed: {close_error!r}")
+
+
+def close_host_regions(storage, *, suppress_errors=False):
+    """Close every open mapped host region on `storage` after native replay has drained.
+
+    Every region is attempted even if an earlier region raises. When `suppress_errors`
+    is false, the first error is re-raised after all remaining regions have been closed.
+    """
+    if storage is None:
+        return
+    first_error = None
+    for region in getattr(storage, "host_regions", ()):
+        if getattr(region, "closed", False):
+            continue
+        try:
+            region.close()
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None and not suppress_errors:
+        raise first_error

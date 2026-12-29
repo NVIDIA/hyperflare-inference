@@ -1190,6 +1190,17 @@ def _preflight_weight_reuse(weight_source, model, plan):
     return manifest
 
 
+def _finish_cli_storage(prepared, storage, signals, *, succeeded: bool) -> None:
+    """Release drained mapped host regions before exiting the CLI signal guard."""
+    from ignition.preparation.core_storage import close_host_regions, prepared_is_drained
+
+    try:
+        if prepared_is_drained(prepared):
+            close_host_regions(storage, suppress_errors=not succeeded)
+    finally:
+        signals.__exit__(None, None, None)
+
+
 def _export_hosts(args, *, destination=None, weight_source=None):
     """Prepare one rank per host and collect a shared core snapshot on rank zero."""
     import uuid
@@ -1216,63 +1227,76 @@ def _export_hosts(args, *, destination=None, weight_source=None):
                                 checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value),
                                 b12x_environment=model.recipe.b12x_environment,
                                 listener_fd=getattr(args, "rendezvous_fd", None))
-    with phase(progress, "Wait for tensor-parallel hosts") as stage:
-        topologies = rendezvous.accept(report=stage.update)
-    gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
-    plan = planning.plan(
-        model.recipe,
-        model.checkpoint,
-        gpus,
-        selected=tuple(range(len(gpus))),
-        parameters=parameters,
-        reserve_bytes=configuration.reserve_bytes,
-        explicit_flags=explicit_flags_from_args(args),
-        lcm_shards=lcm_shards,
-    )
-    plan = replace(plan, hub_cache=hub_cache)
-    manifest = _preflight_weight_reuse(weight_source, model, plan)
-    environment.apply(configuration, local, plan.recipe.b12x_environment)
-    print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
-    import flare_heliopause
-
-    signals = flare_heliopause.CliSignals()
-    signals.__enter__()
+    rendezvous_owned = True
     try:
-        import torch
+        with phase(progress, "Wait for tensor-parallel hosts") as stage:
+            topologies = rendezvous.accept(report=stage.update)
+        gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+        plan = planning.plan(
+            model.recipe,
+            model.checkpoint,
+            gpus,
+            selected=tuple(range(len(gpus))),
+            parameters=parameters,
+            reserve_bytes=configuration.reserve_bytes,
+            explicit_flags=explicit_flags_from_args(args),
+            lcm_shards=lcm_shards,
+        )
+        plan = replace(plan, hub_cache=hub_cache)
+        manifest = _preflight_weight_reuse(weight_source, model, plan)
+        environment.apply(configuration, local, plan.recipe.b12x_environment)
+        print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
+        import flare_heliopause
+        from ignition.preparation.core_storage import CoreStorage, close_prepared_on_error
 
-        from ignition.preparation.module_images import ModuleImages
-        from ignition.preparation.core_storage import CoreStorage
+        signals = flare_heliopause.CliSignals()
+        signals.__enter__()
+        storage = None
+        prepared = None
+        succeeded = False
+        try:
+            import torch
 
-        recorder = ModuleImages()
-        with recorder:
-            torch.cuda.set_device(0)
-            storage = CoreStorage(
-                world=plan.world_size,
-                local_ranks=1,
-                worker_sm_count=getattr(plan, "worker_sm_count", 0),
-            )
-            with storage:
-                prepared = model.recipe.prepare(
-                    model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
-                    kernel_cache=configuration.directory("kernel_cache"), progress=progress,
-                    retain_graphs=True, core_storage=storage, ranks=rendezvous)
-        with prepared:
-            options = _server_options(configuration, model, plan, prepared=prepared)
-            options.pop("api_key")
-            with phase(progress, "Export native cores", live=False) as stage:
-                from ignition.preparation.rebuild_manifest import from_plan
+            from ignition.preparation.module_images import ModuleImages
 
-                options['preparation_manifest'] = manifest or from_plan(model, plan)
-                result = prepared.export(destination, options=options, export_id=uuid.uuid4().hex, images=recorder,
-                                         storage=storage, publisher=_publisher(configuration, args, model, hub_cache),
-                                         staging=configuration.directory("export_staging"),
-                                         progress=progress)
-                stage.update(f"{destination if destination is not None else result.entry_path} ({plan.world_size} ranks)")
-        for region in storage.host_regions:
-            region.close()
-        return 0, result
+            recorder = ModuleImages()
+            try:
+                with recorder:
+                    torch.cuda.set_device(0)
+                    storage = CoreStorage(
+                        world=plan.world_size,
+                        local_ranks=1,
+                        worker_sm_count=getattr(plan, "worker_sm_count", 0),
+                    )
+                    with storage:
+                        prepared = model.recipe.prepare(
+                            model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
+                            kernel_cache=configuration.directory("kernel_cache"), progress=progress,
+                            retain_graphs=True, core_storage=storage, ranks=rendezvous)
+                        rendezvous_owned = False
+            except BaseException as error:
+                close_prepared_on_error(prepared, error)
+                raise
+            with prepared:
+                options = _server_options(configuration, model, plan, prepared=prepared)
+                options.pop("api_key")
+                with phase(progress, "Export native cores", live=False) as stage:
+                    from ignition.preparation.rebuild_manifest import from_plan
+
+                    options['preparation_manifest'] = manifest or from_plan(model, plan)
+                    result = prepared.export(destination, options=options, export_id=uuid.uuid4().hex, images=recorder,
+                                             storage=storage, publisher=_publisher(configuration, args, model, hub_cache),
+                                             staging=configuration.directory("export_staging"),
+                                             progress=progress)
+                    stage.update(f"{destination if destination is not None else result.entry_path} ({plan.world_size} ranks)")
+            succeeded = True
+            return 0, result
+        finally:
+            _finish_cli_storage(prepared, storage, signals, succeeded=succeeded)
     finally:
-        signals.__exit__(None, None, None)
+        if rendezvous_owned:
+            with contextlib.suppress(Exception):
+                rendezvous.abort()
 
 
 def _prepare(args, *, destination=None, weight_source=None):
@@ -1326,8 +1350,13 @@ def _prepare(args, *, destination=None, weight_source=None):
     import flare_heliopause
 
     # Preparation runs native CUDA work that cannot unwind; a signal ends the process at once.
+    from ignition.preparation.core_storage import CoreStorage, close_prepared_on_error
+
     signals = flare_heliopause.CliSignals()
     signals.__enter__()
+    storage = None
+    prepared = None
+    succeeded = False
     try:
         try:
             from ignition.preparation.module_images import ModuleImages
@@ -1335,22 +1364,25 @@ def _prepare(args, *, destination=None, weight_source=None):
 
             recorder = ModuleImages()
             preparation_options = {"retain_graphs": True}
-            with recorder:
-                import torch
-                from ignition.preparation.core_storage import CoreStorage
+            try:
+                with recorder:
+                    import torch
 
-                torch.cuda.set_device(0)
-                storage = CoreStorage(
-                    world=plan.world_size,
-                    worker_sm_count=getattr(plan, "worker_sm_count", 0),
-                )
-                preparation_options["core_storage"] = storage
-                with storage:
-                    prepared = prepare_recipe(
-                        model.recipe.prepare,
-                        model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
-                        kernel_cache=configuration.directory("kernel_cache"), progress=progress,
-                        **preparation_options)
+                    torch.cuda.set_device(0)
+                    storage = CoreStorage(
+                        world=plan.world_size,
+                        worker_sm_count=getattr(plan, "worker_sm_count", 0),
+                    )
+                    preparation_options["core_storage"] = storage
+                    with storage:
+                        prepared = prepare_recipe(
+                            model.recipe.prepare,
+                            model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
+                            kernel_cache=configuration.directory("kernel_cache"), progress=progress,
+                            **preparation_options)
+            except BaseException as error:
+                close_prepared_on_error(prepared, error)
+                raise
         except FlareError:
             raise
         except MemoryError as error:
@@ -1381,9 +1413,10 @@ def _prepare(args, *, destination=None, weight_source=None):
                         traceback.print_exc()
                     raise PreparationError(f"native core export failed: {error}") from error
                 stage.update(str(destination if destination is not None else result.entry_path))
-            return 0, result
+        succeeded = True
+        return 0, result
     finally:
-        signals.__exit__(None, None, None)
+        _finish_cli_storage(prepared, storage, signals, succeeded=succeeded)
 
 
 def _serving_progress(verbose):
@@ -1451,89 +1484,114 @@ def debug_serve(args) -> int:
     host = Host.discover()
     bind = _address(configuration.get("server.host", args.host).value,
                     configuration.get("server.port", args.port).value)
-    rendezvous = None
-    if args.ranks == 1:
-        gpus = host.gpus
-        selected = None if args.gpus is None else planning.parse_gpus(args.gpus)
-        local = gpus
-    else:
-        from ignition.preparation.host_ranks import HostRendezvous, local_topology, source_identity, topology_gpu
-
-        if args.rendezvous is None:
-            raise UsageError("--ranks greater than one requires --rendezvous ADDRESS:PORT for the peer hosts")
-        local = (_select_local_rank_gpu(host.gpus, args.gpus),)
-        rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
-                                    topology=local_topology(local[0]),
-                                    checkpoint_fabric=_checkpoint_fabric(args),
-                                    checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value),
-                                    b12x_environment=model.recipe.b12x_environment)
-        with phase(progress, "Wait for tensor-parallel hosts") as stage:
-            topologies = rendezvous.accept(report=stage.update)
-        gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
-        selected = tuple(gpu.index for gpu in gpus)
-    plan = planning.plan(
-        model.recipe,
-        model.checkpoint,
-        gpus,
-        selected=selected,
-        parameters=parameters,
-        reserve_bytes=configuration.reserve_bytes,
-        cache_states=args.prefix_cache_states,
-        explicit_flags=explicit_flags_from_args(args),
+    from ignition.preparation.core_storage import (
+        close_host_regions,
+        close_prepared_on_error,
+        prepared_is_drained,
     )
-    plan = replace(plan, hub_cache=hub_cache)
-    if rendezvous is None:
-        plan = tuning_devices(plan, host, args.tuning_gpus)
-        plan = compile_devices(plan, host, getattr(args, "compile_gpus", None))
-        local = plan.gpus
-    environment.apply(configuration, local, plan.recipe.b12x_environment)
-    print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
-    preparation_options = {}
+
+    rendezvous = None
+    rendezvous_owned = False
     storage = None
-    if rendezvous is None:
-        import torch
-        from ignition.preparation.core_storage import CoreStorage
+    prepared = None
+    succeeded = False
+    try:
+        if args.ranks == 1:
+            gpus = host.gpus
+            selected = None if args.gpus is None else planning.parse_gpus(args.gpus)
+            local = gpus
+        else:
+            from ignition.preparation.host_ranks import HostRendezvous, local_topology, source_identity, topology_gpu
 
-        torch.cuda.set_device(0)
-        storage = CoreStorage(
-            world=plan.world_size,
-            worker_sm_count=getattr(plan, "worker_sm_count", 0),
+            if args.rendezvous is None:
+                raise UsageError("--ranks greater than one requires --rendezvous ADDRESS:PORT for the peer hosts")
+            local = (_select_local_rank_gpu(host.gpus, args.gpus),)
+            rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
+                                        topology=local_topology(local[0]),
+                                        checkpoint_fabric=_checkpoint_fabric(args),
+                                        checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value),
+                                        b12x_environment=model.recipe.b12x_environment)
+            rendezvous_owned = True
+            with phase(progress, "Wait for tensor-parallel hosts") as stage:
+                topologies = rendezvous.accept(report=stage.update)
+            gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
+            selected = tuple(gpu.index for gpu in gpus)
+        plan = planning.plan(
+            model.recipe,
+            model.checkpoint,
+            gpus,
+            selected=selected,
+            parameters=parameters,
+            reserve_bytes=configuration.reserve_bytes,
+            cache_states=args.prefix_cache_states,
+            explicit_flags=explicit_flags_from_args(args),
         )
-        preparation_options["core_storage"] = storage
-    elif rendezvous is not None:
-        preparation_options["ranks"] = rendezvous
-    from contextlib import nullcontext
-    from ignition.preparation.tuning_replicas import prepare_recipe
+        plan = replace(plan, hub_cache=hub_cache)
+        if rendezvous is None:
+            plan = tuning_devices(plan, host, args.tuning_gpus)
+            plan = compile_devices(plan, host, getattr(args, "compile_gpus", None))
+            local = plan.gpus
+        environment.apply(configuration, local, plan.recipe.b12x_environment)
+        print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
+        preparation_options = {}
+        if rendezvous is None:
+            import torch
+            from ignition.preparation.core_storage import CoreStorage
 
-    with storage if storage is not None else nullcontext():
-        prepared = prepare_recipe(
-            model.recipe.prepare,
-            model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
-            kernel_cache=configuration.directory("kernel_cache"), progress=progress,
-            **preparation_options)
-    options = _debug_serve_options(configuration, model, plan, prepared=prepared)
-    if plan.speculation is not None and plan.speculation.packed_verification:
-        local_model = prepared.model if hasattr(prepared, "model") else prepared
-        if not any(
-                signature.kind == "speculative" and signature.packed_token_capacity
-                for signature in local_model.signatures.values()):
-            prepared.close()
-            raise UsageError("this prepared recipe does not declare packed verification capacities")
-        if plan.speculation.draft_prefix_selection == "gpu" and not any(
-                signature.kind == "speculative" and signature.confidence_width > 0 for signature in local_model.signatures.values()):
-            prepared.close()
-            raise UsageError("this prepared recipe does not declare GPU prefix-selection rounds")
-    if args.direct:
-        from ignition.direct.server import serve_direct
+            torch.cuda.set_device(0)
+            storage = CoreStorage(
+                world=plan.world_size,
+                worker_sm_count=getattr(plan, "worker_sm_count", 0),
+            )
+            preparation_options["core_storage"] = storage
+        elif rendezvous is not None:
+            preparation_options["ranks"] = rendezvous
+        from contextlib import nullcontext
+        from ignition.preparation.tuning_replicas import prepare_recipe
 
-        code = serve_direct(prepared, bind=bind, eager=args.eager, verbose=args.verbose, graph_times=args.graph_times,
-                            served_names=(*options["served_names"], options["model_id"]))
-    else:
-        code = _serve_prepared(prepared, bind, options)
-    # Native replay has drained before core-backed host mappings are released.
-    if storage is not None:
-        for region in storage.host_regions:
-            region.close()
+        served = False
+        try:
+            with storage if storage is not None else nullcontext():
+                prepared = prepare_recipe(
+                    model.recipe.prepare,
+                    model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
+                    kernel_cache=configuration.directory("kernel_cache"), progress=progress,
+                    **preparation_options)
+                rendezvous_owned = False
+            options = _debug_serve_options(configuration, model, plan, prepared=prepared)
+            if plan.speculation is not None and plan.speculation.packed_verification:
+                local_model = prepared.model if hasattr(prepared, "model") else prepared
+                if not any(
+                        signature.kind == "speculative" and signature.packed_token_capacity
+                        for signature in local_model.signatures.values()):
+                    raise UsageError("this prepared recipe does not declare packed verification capacities")
+                if plan.speculation.draft_prefix_selection == "gpu" and not any(
+                        signature.kind == "speculative" and signature.confidence_width > 0 for signature in local_model.signatures.values()):
+                    raise UsageError("this prepared recipe does not declare GPU prefix-selection rounds")
+            if args.direct:
+                from ignition.direct.server import serve_direct
+
+                served_names = (*options["served_names"], options["model_id"])
+                served = True
+                code = serve_direct(prepared, bind=bind, eager=args.eager, verbose=args.verbose, graph_times=args.graph_times,
+                                    served_names=served_names)
+            else:
+                served = True
+                code = _serve_prepared(prepared, bind, options)
+        except BaseException as error:
+            if not served:
+                close_prepared_on_error(prepared, error)
+            raise
+        succeeded = True
+    finally:
+        # Native replay has drained before core-backed host mappings are released.
+        try:
+            if prepared_is_drained(prepared):
+                close_host_regions(storage, suppress_errors=not succeeded)
+        finally:
+            if rendezvous_owned and rendezvous is not None:
+                with contextlib.suppress(Exception):
+                    rendezvous.abort()
     print("Stopped; every rank drained and released its resources.", flush=True)
     return code
 

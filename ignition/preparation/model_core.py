@@ -4,10 +4,12 @@
 
 """Publish a model core containing one native resource bundle per rank."""
 
+from contextlib import suppress
 from pathlib import Path
 
 from ignition.progress import phase
 
+from .core_storage import close_host_regions, close_prepared_on_error, prepared_is_drained
 from .runtime_core import export_model
 from .core_file import combine
 from .memory_inventory import print_inventory
@@ -37,6 +39,9 @@ def export_core(prepared, images, storage, path, *, options, publisher, progress
     stage = Path(native_stage.path)
     token = _OPTIONS.set(settings)
     result = None
+    active_error = None
+    prepared_closed = False
+    host_regions_closed = False
     try:
         roots = [Path(native_stage.rank_path(rank)) for rank in range(storage.world)]
         if storage.world > 1:
@@ -70,12 +75,29 @@ def export_core(prepared, images, storage, path, *, options, publisher, progress
                 prepared.close(after_export=True)
             else:
                 prepared.close()
-            for region in storage.host_regions:
-                region.close()
+            prepared_closed = True
+            try:
+                close_host_regions(storage)
+            finally:
+                host_regions_closed = True
         result = combine(None if cache_only else path, roots, peers,
                          publisher=publisher, form=form, cache_only=cache_only)
         print_inventory(inventories, console=console or getattr(progress, "console", None))
+    except BaseException as error:
+        active_error = error
+        raise
     finally:
+        if not host_regions_closed:
+            if not prepared_closed:
+                if active_error is not None:
+                    close_prepared_on_error(prepared, active_error)
+                else:
+                    close = getattr(prepared, "close", None)
+                    if close is not None:
+                        with suppress(Exception):
+                            close()
+            if prepared_is_drained(prepared):
+                close_host_regions(storage, suppress_errors=True)
         _OPTIONS.reset(token)
         with phase(progress, "Clear export staging"):
             native_stage.close()
