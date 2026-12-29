@@ -33,11 +33,15 @@ mod launch;
 mod orbit;
 mod parallax;
 mod plan;
+mod release;
+mod selene;
+mod self_update;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
 
 use std::{
+    io::IsTerminal,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -72,6 +76,101 @@ fn main() -> std::process::ExitCode {
 /// Large TP directory cores and active serving connections exceed the common Unix 1024 default.
 const STARTUP_OPEN_FILE_LIMIT: u64 = 65_536;
 
+struct CommandUpdatePolicy {
+    background_update: bool,
+    non_run_swap_notice: bool,
+}
+
+fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
+    match command {
+        cli::Command::Run(run) => CommandUpdatePolicy {
+            background_update: !run.hub.offline && run.rank.is_none(),
+            // `Run` renders the `[    OK    ]` notice inside its own `StartupProgress::stderr()`.
+            non_run_swap_notice: false,
+        },
+        cli::Command::Plan(plan) => CommandUpdatePolicy {
+            background_update: !plan.load.hub.offline,
+            non_run_swap_notice: !plan.json,
+        },
+        cli::Command::Inspect(inspect) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !inspect.json,
+        },
+        cli::Command::Doctor(doctor) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !doctor.json,
+        },
+        cli::Command::Parallax(parallax) => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: !parallax.json,
+        },
+        cli::Command::Models(args) => match &args.command {
+            cli::CacheCommand::List(list) => CommandUpdatePolicy {
+                background_update: !list.offline,
+                non_run_swap_notice: !list.json,
+            },
+            cli::CacheCommand::Download(dl) => CommandUpdatePolicy {
+                background_update: !dl.hub.offline,
+                non_run_swap_notice: true,
+            },
+            cli::CacheCommand::Search(s) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !s.json,
+            },
+            cli::CacheCommand::Inspect(i) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !i.json,
+            },
+            cli::CacheCommand::Downloads(d) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !d.json,
+            },
+            cli::CacheCommand::Gc(g) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !g.json,
+            },
+            cli::CacheCommand::Select(_) | cli::CacheCommand::Remove(_) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: true,
+            },
+        },
+        cli::Command::Download(dl) => CommandUpdatePolicy {
+            background_update: !dl.hub.offline,
+            non_run_swap_notice: true,
+        },
+        cli::Command::Orbit(orbit) => CommandUpdatePolicy {
+            background_update: match &orbit.command {
+                cli::OrbitCommand::Run(run) => !run.serving.hub.offline,
+                cli::OrbitCommand::Push(push) => !push.serving.hub.offline,
+                _ => true,
+            },
+            non_run_swap_notice: true,
+        },
+        cli::Command::Trust { .. } => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: true,
+        },
+        cli::Command::Code { .. } => CommandUpdatePolicy {
+            background_update: true,
+            non_run_swap_notice: false,
+        },
+        cli::Command::Update(_)
+        | cli::Command::Agent(_)
+        | cli::Command::Selene(_)
+        | cli::Command::HardwareRevision { .. }
+        | cli::Command::HardwarePlan { .. }
+        | cli::Command::DeviceCapabilities { .. } => CommandUpdatePolicy {
+            background_update: false,
+            non_run_swap_notice: false,
+        },
+        #[cfg(unix)]
+        cli::Command::CheckpointTransport { .. } => CommandUpdatePolicy {
+            background_update: false,
+            non_run_swap_notice: false,
+        },
+    }
+}
+
 fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     flare_helios::raise_open_file_limit(STARTUP_OPEN_FILE_LIMIT);
     let matches = cli::Cli::command().get_matches();
@@ -84,6 +183,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let cli::Command::HardwarePlan { revision } = &parsed.command {
         let plan = hardware::probe_hub_plan(revision.as_deref())?;
         println!("{}", serde_json::to_string(&plan)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    // Dispatch `flare selene` before home-directory or config.toml resolution so container
+    // launches under an arbitrary UID without `HOME` work out of the box.
+    if matches!(&parsed.command, cli::Command::Selene(_)) {
+        if parsed.config.is_some() {
+            return Err(
+                "`--config` is not used by `flare selene`; configure the cache server with CLI flags"
+                    .into(),
+            );
+        }
+        let cli::Command::Selene(selene_args) = parsed.command else {
+            unreachable!();
+        };
+        selene::run(selene_args)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if let cli::Command::Code { args } = &mut parsed.command
@@ -105,8 +219,73 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     configuration
         .apply(&mut parsed, &matches, &home)
         .map_err(|error| error.to_string())?;
+    self_update::cleanup_stale_backups();
+    let update_policy = command_update_policy(&parsed.command);
+    let pending_swap_notice = if update_policy.non_run_swap_notice && std::io::stderr().is_terminal()
+    {
+        self_update::take_pending_swap_notice()
+    } else {
+        None
+    };
+    let is_run_command = matches!(&parsed.command, cli::Command::Run(_));
+    if update_policy.background_update && !is_run_command {
+        self_update::maybe_spawn_background_update(
+            configuration.updates.auto,
+            parsed.config.as_deref(),
+        );
+    }
+    if update_policy.non_run_swap_notice
+        && let Some(notice) = &pending_swap_notice
+    {
+        StartupProgress::stderr_rows()
+            .ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
+    }
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
+        cli::Command::Update(update_args) => {
+            let options = self_update::UpdateOptions {
+                version: update_args.version,
+                check: update_args.check,
+                force: update_args.force,
+                background: update_args.background,
+            };
+            if options.background {
+                let _ = self_update::run_update(&options, configuration.updates.auto);
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+            match self_update::run_update(&options, configuration.updates.auto)
+                .map_err(|e| e.to_string())?
+            {
+                self_update::UpdateOutcome::UpToDate { current, .. } => {
+                    println!("Flare {current} is up to date.");
+                }
+                self_update::UpdateOutcome::UpdateAvailable {
+                    current,
+                    latest,
+                    pinned,
+                    force,
+                } => {
+                    let cmd = match (pinned, force) {
+                        (true, true) => format!("flare update --version {latest} --force"),
+                        (true, false) => format!("flare update --version {latest}"),
+                        (false, true) => "flare update --force".to_owned(),
+                        (false, false) => "flare update".to_owned(),
+                    };
+                    if force && current == latest {
+                        println!("Reinstall requested: Flare {current} -> {latest} (run `{cmd}`).");
+                    } else {
+                        println!("Update available: Flare {current} -> {latest} (run `{cmd}`).");
+                    }
+                }
+                self_update::UpdateOutcome::Updated { from, to } => {
+                    println!("Updated Flare {from} -> {to}.");
+                    self_update::maybe_print_orbit_agent_note(&home);
+                }
+                self_update::UpdateOutcome::SkippedNotEligible
+                | self_update::UpdateOutcome::SkippedBusy => {}
+            }
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         cli::Command::Plan(plan) => {
             let json = plan.json;
             plan::run(plan.into_run(), &configuration, json, matches.subcommand_matches("plan").unwrap())?;
@@ -146,6 +325,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::DeviceCapabilities { .. } => {
             return Err("device-capabilities must be dispatched before config load".into());
+        }
+        cli::Command::Selene(_) => {
+            return Err("selene must be dispatched before config load".into());
         }
         cli::Command::Code { args } => {
             #[cfg(target_os = "linux")]
@@ -229,8 +411,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         #[cfg(unix)]
         cli::Command::Orbit(orbit_args) => {
-            orbit_command(orbit_args, matches.subcommand_matches("orbit").unwrap())
-                .map_err(|e| e.to_string())?;
+            let config_memory_limit = if matches!(orbit_args.command, cli::OrbitCommand::Update { .. }) {
+                configuration.memory_limit().map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            orbit_command(
+                orbit_args,
+                matches.subcommand_matches("orbit").unwrap(),
+                config_memory_limit,
+            )
+            .map_err(|e| e.to_string())?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Trust {
@@ -275,8 +466,28 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let key = configuration
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
+    args.validate_disaggregated()?;
+    let prefill_key = if !args.prefill_server.is_empty() {
+        configuration
+            .prefill_api_key_with_home(args.prefill_api_key_file.as_deref(), Some(&home))
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
+    // Claim the one-shot swap notice after fallible setup (such as API key loading)
+    // and before spawning the background updater so neither a startup error nor
+    // lock contention with the child hides or defers the notice.
+    if let Some(notice) = self_update::take_pending_swap_notice() {
+        progress.ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
+    }
+    if update_policy.background_update {
+        self_update::maybe_spawn_background_update(
+            configuration.updates.auto,
+            parsed.config.as_deref(),
+        );
+    }
     #[cfg(unix)]
     let mut launched = None;
     #[cfg(unix)]
@@ -317,6 +528,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
+            if !args.prefill_server.is_empty() {
+                return Err(
+                    "--prefill-server supports single-host serving only (multi-host cores are not supported)"
+                        .into(),
+                );
+            }
             if args.hosts.is_empty() && args.rank.is_none() && args.rendezvous.is_none() {
                 if let Some((cluster_name, rank_order, peer_hosts)) =
                     auto_orbit_cluster_for_world(world)?
@@ -536,6 +753,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }
     config["api_key"] = key.into();
+    if !args.prefill_server.is_empty() {
+        config["prefill_servers"] = serde_json::json!(args.prefill_server);
+        if let Some(policy) = args.prefill_handoff_policy {
+            config["prefill_handoff_policy"] = policy.as_str().into();
+        }
+        if let Some(prefill_key) = prefill_key.filter(|k| !k.is_empty()) {
+            config["prefill_api_key"] = prefill_key.into();
+        }
+    }
     if !args.allow_origin.is_empty() {
         config["allowed_origins"] = serde_json::json!(args.allow_origin);
     }
@@ -1015,7 +1241,11 @@ fn load_core(
 
 /// Run one `flare orbit` command as the controller on this machine.
 #[cfg(unix)]
-fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(), orbit::Failure> {
+fn orbit_command(
+    args: cli::OrbitArgs,
+    matches: &clap::ArgMatches,
+    config_memory_limit: Option<flare_helios::runtime_core::MemoryLimit>,
+) -> Result<(), orbit::Failure> {
     let mut controller =
         orbit::controller::Controller::open(args.orbit_file.as_deref(), args.key_file.as_deref())?;
     match args.command {
@@ -1092,6 +1322,28 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Apply { dry_run } => {
             let defaults = cli::Run::orbit_defaults();
             controller.apply(dry_run, &defaults).map(|_| ())
+        }
+        cli::OrbitCommand::Update {
+            cluster,
+            nodes,
+            version,
+            stop,
+            force,
+            dry_run,
+        } => {
+            let defaults = cli::Run::orbit_defaults();
+            controller.update(
+                orbit::controller::UpdateOptions {
+                    cluster,
+                    nodes: nodes.unwrap_or_default(),
+                    version,
+                    stop,
+                    force,
+                    dry_run,
+                    config_memory_limit,
+                },
+                &defaults,
+            )
         }
         cli::OrbitCommand::Run(run) => {
             let run_matches = matches.subcommand_matches("run").unwrap();
@@ -1322,7 +1574,8 @@ fn serve_local(
     cost_cache: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
-    let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    let mut loaded = flare_helios::server::LoadedSession::new(owner, config)
+        .map_err(|failure| failure.message)?;
     #[cfg(target_os = "linux")]
     if cost_cache && let Ok(home) = environment::home_directory() {
         loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
@@ -1435,19 +1688,14 @@ fn resolve_code_server_defaults(
     configuration: &config::Configuration,
     home: &std::path::Path,
 ) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
-    let server_url = configuration.server.port.map(|port| {
-        let host = match configuration.server.host {
-            Some(std::net::IpAddr::V4(v4)) if !v4.is_unspecified() => v4.to_string(),
-            Some(std::net::IpAddr::V6(v6)) if !v6.is_unspecified() => format!("[{v6}]"),
-            _ => "127.0.0.1".to_owned(),
-        };
-        format!("http://{host}:{port}")
-    });
+    // `[server]` configures `flare run`'s listen address, not a remote `flare code` target.
+    // Leaving `server_url` unset lets `flare code` discover servers via mDNS unless `--url` is
+    // passed explicitly.
     let raw_key = configuration
         .api_key_with_home(None, Some(home))
         .map_err(|error| error.to_string())?;
     let api_key = (!raw_key.trim().is_empty()).then_some(raw_key);
-    Ok((server_url, api_key))
+    Ok((None, api_key))
 }
 
 #[cfg(test)]
@@ -1781,6 +2029,9 @@ mod tests {
                 fixed_device_bytes: 54 * gib,
                 fixed_mapped_host_bytes: 0,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: Vec::new(),
                 kv_planes: vec![KvPlaneBounds {
                     name: "kv".into(),
@@ -2002,7 +2253,7 @@ mod tests {
         ))
         .unwrap();
         let (url, key) = super::resolve_code_server_defaults(&cfg, home.path()).unwrap();
-        assert_eq!(url.as_deref(), Some("http://127.0.0.1:8123"));
+        assert_eq!(url, None);
         assert_eq!(key.as_deref(), Some("secret-from-file"));
 
         // Unreadable api_key_file must fail fast instead of silently returning None.
@@ -2071,6 +2322,22 @@ mod tests {
         let single_err = super::validate_single_host_flags(&token_only).unwrap_err();
         assert!(single_err.contains("multi-host core"), "{single_err}");
         assert!(super::validate_single_host_flags(&make(&["flare", "run", "m.safetensors"])).is_ok());
+    }
+
+    #[test]
+    fn orbit_offline_disables_background_update() {
+        let parse = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv).unwrap().command;
+        let run_offline = parse(&["flare", "orbit", "run", "org/model", "--offline"]);
+        assert!(!super::command_update_policy(&run_offline).background_update);
+        let run_online = parse(&["flare", "orbit", "run", "org/model"]);
+        assert!(super::command_update_policy(&run_online).background_update);
+
+        let push_offline = parse(&[
+            "flare", "orbit", "push", "org/model", "--to", "node1", "--offline",
+        ]);
+        assert!(!super::command_update_policy(&push_offline).background_update);
+        let push_online = parse(&["flare", "orbit", "push", "org/model", "--to", "node1"]);
+        assert!(super::command_update_policy(&push_online).background_update);
     }
 }
 

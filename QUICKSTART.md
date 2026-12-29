@@ -11,14 +11,34 @@ These examples use Linux. Single-machine serving is also available through the
 [binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
 require a Linux build at the moment.
 
+For a single DGX Spark, follow the shorter
+[DGX Spark quickstart](docs/dgx-spark.md).
+
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
 ## Before you start
 
-1. Download Flare for your CPU architecture from a
-   [binary release](docs/packaging-and-release.md#binary-releases), extract the
-   archive, and put its `flare` executable on your `PATH`. Alternatively, install a
-   [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
+1. Install Flare with the standalone GitHub Releases installer:
+
+   ```sh
+   # Linux (amd64 / arm64)
+   curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
+   ```
+
+   ```powershell
+   # Windows 11 (amd64 / arm64)
+   irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
+   ```
+
+   The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+   first tagged release published after these scripts are merged.
+
+   Standalone installations record `install.json` and update automatically in the
+   background (disable with `[updates] auto = false` in `~/.config/flare/config.toml`
+   or run `flare update` manually). Alternatively, extract a
+   [binary release](docs/packaging-and-release.md#binary-releases) manually or
+   install a [Debian package](docs/packaging-and-release.md#debian-package).
+   Check the installation:
 
    ```sh
    flare --version
@@ -43,6 +63,14 @@ them with your core and hosts. If you need to create a core, follow
 [model preparation](docs/model-preparation.md) separately.
 
 ## Single machine
+
+Run `flare models search` to browse published cores or `flare models search qwen`
+to match part of a Hugging Face repository ID. When Flare detects a GPU
+platform, it shows repositories listing a single-GPU build for that platform.
+Use `flare models search --gpus 0,1` for local TP2 on two matching RTX cards
+or `flare models search --platform gb10 --tp 2` for two DGX Sparks.
+Use `--all` to include builds for other targets or with incomplete metadata.
+See [searching for published cores](docs/cli-design.md#searching-for-published-cores).
 
 Run a core published on Hugging Face, such as Qwen3.8 Flash Next:
 
@@ -118,7 +146,8 @@ native GPU work drains before resources are released.
 
 To accept requests from other machines, use `--host 0.0.0.0` and connect clients
 to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
-authentication; clients then send `Authorization: Bearer KEY`. The file contains
+authentication; clients then send `Authorization: Bearer KEY` or
+`x-api-key: KEY`. The file contains
 the key itself. Serving has no authentication by default unless configured.
 
 ## Cluster through Orbit
@@ -241,9 +270,10 @@ curl --fail http://spark1:8000/v1/chat/completions \
   -d '{"model":"model","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
-Point clients at `http://spark1:8000/v1`. To require a bearer key, add
+Point clients at `http://spark1:8000/v1`. To require an API key, add
 `--api-key-file /path/on/spark1/api-key` to the Orbit launch. The key file must
-exist on rank zero's host; supply the key in client requests.
+exist on rank zero's host; supply the key via `Authorization: Bearer KEY` or
+`x-api-key: KEY` in client requests.
 
 ### Monitor and stop
 

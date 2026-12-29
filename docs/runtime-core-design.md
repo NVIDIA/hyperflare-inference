@@ -46,8 +46,12 @@ cargo build --locked --release --manifest-path flare-cli/Cargo.toml
 This produces `flare-cli/target/release/flare` (`flare.exe` on Windows). The
 release profile strips symbols while retaining Rust panic messages, source
 locations, and unwinding behavior, using the stable toolchain without unstable
-compiler flags. Publisher stamping via `python -m ignition.release` preserves
-the embedded verification-profile section.
+compiler flags. Release archives, containers, and Debian packages build with
+`--profile dist` (`inherits = "release"`, `lto = "thin"`, `codegen-units = 1`)
+so shipped binaries shrink without altering `[profile.release]` CI artifact
+sharing or local `cargo flare` builds. Publisher stamping via
+`python -m ignition.release` preserves the embedded verification-profile
+section under both profiles.
 
 ## 2. The preparation boundary
 
@@ -56,8 +60,9 @@ tensor shapes/strides/numeric roles, compiler parameter signatures, frontend
 metadata, checkpoint embedding ranges, generated tokenizer/template assets, and
 resource owners, refusing export if any input is incomplete. Heliopause owns
 CUPTI callbacks, graph introspection, pointer reachability, D2H transfers,
-graph/core serialization, asset materialization, cubin debug stripping and
-kernel pruning, hashing, compression, signing, conversion, rank payload
+graph/core serialization, asset materialization, cubin debug stripping,
+kernel pruning, stateless module deduplication, and offline fat-cubin linking
+([core format](core-format-design.md)), hashing, compression, signing, conversion, rank payload
 channels, and publication. Ordinary export retains each captured CUDA template,
 an instantiated executable, and its external pool and kernel owners until
 native CUDA work drains (retaining them on failed drain). The Python executable
@@ -112,8 +117,12 @@ globals, and non-numeric integer/byte storage, retain conservative address
 scanning.
 
 Temporary preparation PyTorch pools release free segments before forward
-compilation. Within preparation pools (including retired pools with surviving
-tensors), address candidates must fall within requested sizes; inactive blocks
+compilation, and `CoreStorage.trim_unused()` rotates the active preparation
+pool outside capture and nested pool scopes whenever wholly-inactive segments
+are cached so `empty_cache()` unmaps their VMM granules while keeping live
+segments in retired pools tracked. Within preparation pools (including retired
+pools with surviving tensors), address candidates must fall within requested
+sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
 address scanning. Before export reachability scanning, Ignition marks
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
@@ -310,7 +319,7 @@ and reserve an ELF `.flare_publishers` section stamped into distribution
 binaries by:
 
 ```sh
-.venv/bin/python -m ignition.release flare-cli/target/release/flare \
+.venv/bin/python -m ignition.release flare-cli/target/dist/flare \
   --output /path/to/distribution/flare --publishers /private/publishers.json
 ```
 
@@ -459,7 +468,7 @@ early `cuInit(0)` driver state enter the launcher before `CUDA_VISIBLE_DEVICES`
 is finalized. Flare sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and
 `CUDA_DISABLE_JIT=1` (missing native cubins fail loading instead of
 JIT-compiling PTX), and defaults `CUDA_DEVICE_MAX_CONNECTIONS=32` when
-selecting more than one local GPU unless already set to a non-empty value.
+selecting one or more local GPUs unless already set to a non-empty value.
 
 **Deployment selection and async pool sizing.** When a payload core offers
 multiple deployments for one TP size, callers may pin one directly with
@@ -647,11 +656,18 @@ admission plan, the runtime performs demand-driven checkpoint page migration
 across local, threaded, and socket-coordinated ranks without mutating VRAM on
 failed admissions: unrelated idle checkpoints demote device pages to host RAM
 (propagating descendant recency and reuse protection upward so shared
-system-prompt roots demote last), and decode-bound prefix hits
+system-prompt roots demote last, first compacting lossless role-preserving
+host-snapshot ancestors on snapshot-aliased cores and then evicting a bounded
+batch of strictly colder quiescent host-tier leaf checkpoints when unaliased
+free host pages run short without displacing a candidate's own hottest
+descendant), and decode-bound prefix hits
 (`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
 VRAM and refresh the admission plan in place while reserving device pages for
 new prompt tail and Selene inbound pages; a background demotion also restores
-free device pages when fewer than 10 percent remain. Local, threaded, and
+free device pages when fewer than 10 percent remain. On shared read-only
+host-VMM topologies (`has_shared_host_kv()`), writable page-pressure eviction
+and snapshot quoting filter victims below `device_pages` on both
+snapshot-aliased and pure paged-KV cores. Local, threaded, and
 socket-coordinated multi-host ranks copy pages on a per-rank lowest-priority
 copy stream (`KvMigrationWorker`) that overlaps graph execution, gated by the
 shared `CopyEngineGate`
@@ -741,11 +757,19 @@ driver API version (`unavailable` if `cuDriverGetVersion` fails), without
 exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
-`min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
-with a zero `max_cluster_size` (including legacy cores), it scans recorded
-regular cluster dimensions (attribute 4). SM bounds apply to the compute
-partition, or to the physical device for unpartitioned loads. Structured splits
-must also satisfy the required co-scheduled alignment.
+`min_compute_sms` and `max_cluster_size` across non-worker graphs (at export
+time, `max_cluster_size` captures both explicit
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes and compile-time
+`CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` requirements). For
+graphs with zero `max_cluster_size` or zero `min_compute_sms` (including legacy
+cores), it scans recorded kernel node records, folding per-node SM requirements
+(`reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0`, or
+`min_compute_sms` otherwise) into `min_compute_sms` and (when `max_cluster_size`
+is zero) extracting recorded regular cluster dimensions (attribute 4). Graph
+bounds, per-node SM bounds, and per-node explicit or compile-time required
+cluster dimensions apply to the active partition (including structured-split
+co-scheduled alignment and worker partitions), or to the physical device for
+unpartitioned loads.
 
 On a count-based compute partition, a regular cluster wider than the reported
 alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)
@@ -758,13 +782,17 @@ load. If setting a kernel-node attribute or instantiating a partitioned graph re
 `CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
 partition geometry. This status does not trigger an occupancy retry.
 
-Cooperative grid capacity in CTAs is `blocks_per_sm * available_sms`. For a
+Cooperative grid capacity in CTAs is `blocks_per_sm * usable_sms`, where
+`usable_sms = available_sms - kernel.reserve_sms` (`reserve_sms > 0` is valid
+only on cooperative kernels and excludes the node from direct launch). Every
+kernel node must satisfy `available_sms >= reserve_sms + max(1, min_compute_sms)`
+when `reserve_sms > 0`, or `available_sms >= min_compute_sms` otherwise. For a
 clustered cooperative node on a count-based compute partition, capacity is the
-lesser of that bound and `active_clusters * regular_cluster_size`. Helios
-resolves cooperative residency proactively on both partitioned and unpartitioned
-loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than waiting for
-deferred instantiation errors). `FIXED` preserves the captured grid (for
-example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
+lesser of `blocks_per_sm * usable_sms` and `active_clusters * regular_cluster_size`.
+Helios resolves cooperative residency proactively on both partitioned and
+unpartitioned loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than
+waiting for deferred instantiation errors). `FIXED` preserves the captured grid
+(for example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
 capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`. `CLAMP_LARGEST_AXIS` and
 legacy `UNSPECIFIED` reduce only the largest axis; when a regular (or
 compile-time required) cluster dimension applies, Helios validates recorded
@@ -792,9 +820,36 @@ stays within the cap. Reads cover complete 4 KiB blocks (accepting a partial
 final block that covers the requested payload) and write only declared bytes.
 
 Each rank uploads device chunks asynchronously on its own CUDA stream with
-completion events guarding staging reuse. Host-resident `MappedHost` spans whose
-file and destination offsets share 4 KiB alignment read directly into mapped
-host memory via `O_DIRECT` without CUDA staging; unaligned edges,
+completion events guarding staging reuse. When a rank's `DeviceLoadPlan`
+includes at least one chunk eligible for device bounce staging, `Staging`
+allocates one temporary per-rank device bounce buffer sized to the maximum
+bounce span required across eligible chunks (at most `chunk_bytes`, capped at
+`8 MiB` per rank), falling back to direct host-to-device 2D copies on
+`CUDA_ERROR_OUT_OF_MEMORY` and releasing the bounce buffer only after
+`cuStreamSynchronize` succeeds. On discrete GPUs, any chunk containing a
+narrow (`< 256 B`) 2D or 3D `StridedInitializer` field targeting
+`Memory::Device` is eligible: chunks whose device payload covers at least half
+of `chunk.nbytes`—or whose per-field sparse host-to-device upload total would
+meet or exceed `chunk.nbytes`—upload contiguously into the device bounce
+buffer and scatter every `Memory::Device` field in the chunk on the upload
+stream via device-to-device `cuMemcpyAsync` / `cuMemcpy2DAsync_v2`; sparser
+narrow chunks bounce only narrow 2D/3D fields while keeping wider fields on
+direct host-to-device copies. On unified-memory GPUs
+(`NativeResources::is_unified()`), eligibility is decided at chunk scope: only
+dense chunks (`device_bytes * 2 >= chunk.nbytes`) containing at least one
+narrow `< 256 B` 2D/3D `Memory::Device` field whose width avoids the fast
+direct host-to-device path (`nbytes != 64 && nbytes % 128 != 0`) qualify for
+whole-chunk bounce, uploading the chunk contiguously into the bounce buffer
+and scattering every `Memory::Device` field in that chunk (including wide or
+64/128-byte sibling fields) from device memory. Sparse chunks and chunks
+without an eligible narrow field stay on direct host-to-device copies, and no
+bounce buffer is allocated when no chunk qualifies. When a bounce buffer is
+allocated on unified memory, it draws from the same physical DRAM pool as
+pinned host staging and is deducted from the per-rank staging budget when
+sizing host staging slots (omitting the bounce allocation if one host slot
+plus the bounce buffer would exceed the per-rank budget). Host-resident
+`MappedHost` spans whose file and destination offsets share 4 KiB alignment
+read directly into mapped host memory via `O_DIRECT` without CUDA staging; unaligned edges,
 alignment-mismatched spans, and strided initializers read through per-worker
 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
 `cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
@@ -839,7 +894,7 @@ permitted by the core's memory layout, joining rank threads at each barrier and
 before relocations, async-transfer setup, or graph execution) within the
 process-wide `16–128 MiB` device pinned staging cap
 (`min(128 MiB, max(16 MiB, MemAvailable / 200))` divided across ranks), and a
-120-second collective deadline. See
+120-second graph stall limit with a 600-second ceiling during Engram disk reads. See
 [tensor-parallel ranks in one process](same-process-tp.md) for peer-access
 grants, `cuMemSetAccess` diagnostics, coordination, and failure/shutdown rules.
 

@@ -502,7 +502,7 @@ fn build_plan(
         contract
             .model_contract
             .as_ref()
-            .is_some_and(flare_helios::core::schema::is_diffusion_only_contract),
+            .is_some_and(flare_helios::core::schema::is_zero_kv_contract),
     )?;
     let default_level = flare_helios::execution::SleepLevel::for_memory_topology(
         devices

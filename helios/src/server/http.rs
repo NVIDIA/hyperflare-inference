@@ -54,6 +54,9 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
     response
 }
 pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
+    if super::dashboard::is_visible() {
+        return;
+    }
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
 fn failure_log(at: SystemTime, id: &str, stage: &str, failure: &Error) -> String {
@@ -158,10 +161,12 @@ fn decode_request(
     encoding: &str,
     limit: usize,
     count: bool,
+    compaction: Option<&responses::CompactionCodec>,
 ) -> std::result::Result<protocol::Decoded, PreparationError> {
     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
-    let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+    let mut decoded = protocol::decode_with_compaction(protocol, body, count, compaction)
+        .map_err(preparation_error)?;
     if decoded.request.tools.iter().any(|tool| tool.strict) {
         protocol::attach_raw_strict_tool_parameters(
             protocol,
@@ -278,6 +283,7 @@ fn finalize_cached_response(
     id: &str,
     capture_state: bool,
     store_response: bool,
+    is_compaction: bool,
     encoder: &Encoder,
     canonical_conversation: &mut Vec<inference::Message>,
     prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
@@ -285,13 +291,27 @@ fn finalize_cached_response(
     if !capture_state {
         return None;
     }
-    if let Some(assistant) = encoder.assistant_message() {
-        push_or_merge_message(canonical_conversation, assistant);
-    }
+    let (conversation, prefix) = if is_compaction {
+        match encoder.compaction_summary() {
+            Some(summary) => (
+                vec![responses::compacted_context_message(summary.to_owned())],
+                None,
+            ),
+            // An incomplete compaction turn that hit max_output_tokens before emitting
+            // summary text still updates store/WebSocket state so the returned ID stays
+            // addressable, preserving pre-compaction history without the ephemeral prompt.
+            None => (std::mem::take(canonical_conversation), None),
+        }
+    } else {
+        if let Some(assistant) = encoder.assistant_message() {
+            push_or_merge_message(canonical_conversation, assistant);
+        }
+        (std::mem::take(canonical_conversation), prefix)
+    };
     let response = store_response.then(|| encoder.response());
     Some(Arc::new(CachedResponse::new(
         id.to_owned(),
-        std::mem::take(canonical_conversation),
+        conversation,
         prefix,
         response,
     )))
@@ -423,8 +443,14 @@ pub(super) async fn start_generation(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let mut decoded = decode_request(
+            protocol,
+            &bytes,
+            &encoding,
+            prepare_state.max_body_bytes,
+            count,
+            Some(prepare_state.responses.compaction().as_ref()),
+        )?;
         decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
@@ -460,6 +486,11 @@ pub(super) async fn start_generation(
                     let skip = usize::from(decoded.instructions.is_some());
                     canonical_conversation = messages.get(skip..).unwrap_or(&[]).to_vec();
                 }
+            }
+            if decoded.compaction
+                && let inference::Input::Conversation(messages) = &mut decoded.request.input
+            {
+                messages.push(responses::compaction_summarization_message());
             }
         }
         if protocol != Protocol::Completions {
@@ -520,7 +551,7 @@ pub(super) async fn start_generation(
             &decoded.request,
         )
         .map_err(preparation_error)?;
-        let capture_prefix = capture_state;
+        let capture_prefix = capture_state && !decoded.compaction;
         let chat_prefix_keys = (protocol == Protocol::Chat && !count)
             .then(|| chat_prefix_cache_keys(&decoded.request))
             .flatten();
@@ -584,7 +615,7 @@ pub(super) async fn start_generation(
             tool_grammars,
             strict_validators,
             canonical_conversation,
-            capture_prefix,
+            capture_state,
         ))
     })
     .await;
@@ -706,6 +737,29 @@ pub(super) async fn start_generation(
             };
         }
     };
+    let handoff_pipeline = if !prompts.is_empty()
+        && let Some(pool) = state.prefill_pool.get()
+    {
+        match pool
+            .delegate_prompts(model, &mut prompts, state.runtime.metrics())
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(e) => {
+                if state.log_to_stderr {
+                    log_failure(&id, "prefill_handoff", &e);
+                }
+                let (status, body) = failure_body(&state, protocol, e);
+                return StartGenerationResult::Error {
+                    status,
+                    body,
+                    request_id: Some(id),
+                };
+            }
+        }
+    } else {
+        None
+    };
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
@@ -714,7 +768,14 @@ pub(super) async fn start_generation(
         model.generate_for_output(prompts, observation)
     };
     let mut generation = match submitted {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if let Some(permit) = handoff_pipeline {
+                for item in &mut g {
+                    item.attach_handoff_pipeline(Arc::clone(&permit));
+                }
+            }
+            g
+        }
         Err(e) => {
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
@@ -769,8 +830,12 @@ pub(super) async fn start_generation(
         decoded.metadata,
     );
     let store_response = protocol == Protocol::Responses && decoded.store;
+    let is_compaction = protocol == Protocol::Responses && decoded.compaction;
     encoder.set_previous_response_id(decoded.previous_response_id);
     encoder.set_store(store_response);
+    if is_compaction {
+        encoder.set_compaction(state.responses.compaction().clone());
+    }
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
@@ -888,6 +953,7 @@ pub(super) async fn start_generation(
                             &id,
                             capture_state,
                             store_response,
+                            is_compaction,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -1015,8 +1081,18 @@ pub(super) async fn start_generation(
                     stop_sequence,
                     ..
                 } => {
+                    let decoder_termination = if encoder.tool_limit_reached(index) {
+                        crate::output::Termination::Cancelled
+                    } else if is_compaction && termination == crate::output::Termination::Eos {
+                        // Compaction discards stray tool calls; treat EOS like a non-EOS
+                        // boundary for the output parser so an unclosed stray tool call
+                        // does not fail a turn that already produced summary text.
+                        crate::output::Termination::UserStop
+                    } else {
+                        termination
+                    };
                     let result = decoders[index]
-                        .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
+                        .finish(decoder_termination)
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
                             if let Some(generation) = &generations[index] {
@@ -1068,6 +1144,7 @@ pub(super) async fn start_generation(
                             &id,
                             capture_state,
                             store_response,
+                            is_compaction,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -1520,7 +1597,8 @@ mod tests {
         let admit = |protocol: Protocol,
                      raw_body: &str|
          -> std::result::Result<_, PreparationError> {
-            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false)?;
+            let decoded =
+                decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false, None)?;
             request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
                 .map_err(preparation_error)
         };
@@ -1641,6 +1719,7 @@ mod tests {
             "identity",
             65_536,
             false,
+            None,
         )
         .ok()
         .expect("valid chat request must decode");

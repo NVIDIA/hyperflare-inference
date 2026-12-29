@@ -45,9 +45,9 @@ use crate::{
     orchestrator::DEFAULT_COMPACTION_THRESHOLD,
     proto::CapabilitiesResponse,
     safety::{SafetyAction, SafetyVerdict},
-    session_store::{SessionRecord, StoredMessage, now_unix_ms},
+    session_store::{SessionRecord, SessionSummary, StoredMessage, now_unix_ms},
     theme::{
-        BUILTIN_THEMES, FLARE_DARK, Palette, TuiPreferences, default_tui_config_path, theme_index,
+        BUILTIN_THEMES, FLARE_DARK, Palette, TuiPreferences, resolved_tui_config_path, theme_index,
     },
 };
 
@@ -106,6 +106,9 @@ const MAX_FORK_LANE_ROWS_FINISHED: usize = 4;
 /// the lane meets it; the newest card and failed rows keep their detail, so a lane can exceed the
 /// target by those cards.
 const MAX_FORK_LANE_LINES_RUNNING: usize = 14;
+/// Columns the footer reserves for the model name when the row cannot also hold the right-hand
+/// status segments. The name takes the full id whenever the row has slack beyond this floor.
+const FOOTER_MODEL_FLOOR_CHARS: usize = 26;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -155,7 +158,7 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/servers",
         usage: "/servers",
-        description: "Browse discovered Flare servers (mDNS + localhost) & switch live",
+        description: "Browse discovered Flare servers (mDNS) & switch live",
     },
     SlashCommandSpec {
         name: "/resume",
@@ -261,8 +264,12 @@ pub enum ToolCardState {
 pub struct ToolWorkerLane {
     pub fork_id: String,
     pub worker_index: u32,
-    pub backend: String,
     pub running: bool,
+    /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
+    pub thinking: bool,
+    /// Newest reasoning tail of the worker's reasoning phase, from the fork's `WorkerReasoning`
+    /// events.
+    pub reasoning: String,
     pub succeeded: bool,
     pub summary: String,
     pub tools: Vec<ToolActivityItem>,
@@ -289,6 +296,11 @@ pub struct ToolActivityItem {
 pub struct ForkWorkerCard {
     pub worker_index: u32,
     pub label: String,
+    /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
+    pub thinking: bool,
+    /// Newest reasoning tail of the worker's reasoning phase, from the fork's `WorkerReasoning`
+    /// events.
+    pub reasoning: String,
     pub tools: Vec<ToolActivityItem>,
 }
 
@@ -297,7 +309,6 @@ pub struct ForkWorkerCard {
 pub struct ForkActivityItem {
     pub fork_id: String,
     pub kind: ForkKind,
-    pub backend: String,
     pub workers: Vec<ForkWorkerCard>,
     pub running: bool,
     pub succeeded: usize,
@@ -331,14 +342,25 @@ pub enum TranscriptItem {
     },
 }
 
+/// Cached wrapped visual row boundaries for a fixed `(text_revision, width)` pair.
+#[derive(Clone, Debug)]
+struct ComposerLayoutCache {
+    revision: u64,
+    width: usize,
+    rows: Vec<(usize, usize)>,
+    last_row_width: usize,
+}
+
 /// Multi-line text composer with full cursor movement and prompt history.
 #[derive(Clone, Debug, Default)]
 pub struct Composer {
     text: String,
+    text_revision: u64,
     cursor: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
     draft_before_history: String,
+    layout_cache: std::cell::RefCell<Option<ComposerLayoutCache>>,
 }
 
 impl Composer {
@@ -350,16 +372,22 @@ impl Composer {
         self.text.is_empty()
     }
 
+    fn bump_revision(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+    }
+
     pub fn set_text(&mut self, value: String) {
         self.cursor = value.len();
         self.text = value;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn push_history(&mut self, entry: String) {
@@ -373,12 +401,14 @@ impl Composer {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn insert_str(&mut self, s: &str) {
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn backspace(&mut self) {
@@ -389,6 +419,7 @@ impl Composer {
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn delete(&mut self) {
@@ -398,6 +429,7 @@ impl Composer {
         let next = next_char_boundary(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn delete_to_line_start(&mut self) {
@@ -406,6 +438,7 @@ impl Composer {
             self.text.drain(start..self.cursor);
             self.cursor = start;
             self.history_idx = None;
+            self.bump_revision();
         }
     }
 
@@ -424,6 +457,7 @@ impl Composer {
         self.text.drain(word_start..self.cursor);
         self.cursor = word_start;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn move_left(&mut self) {
@@ -447,9 +481,14 @@ impl Composer {
     }
 
     pub fn move_up_or_history(&mut self) {
-        let (row, col) = self.cursor_row_col();
+        self.move_up_or_history_at(usize::MAX);
+    }
+
+    pub fn move_up_or_history_at(&mut self, width: usize) {
+        let width = width.max(1);
+        let (row, col) = self.visual_cursor(width);
         if row > 0 {
-            self.set_cursor_row_col(row - 1, col);
+            self.set_cursor_visual_row_col(row - 1, col, width);
             return;
         }
         if self.history.is_empty() {
@@ -462,22 +501,29 @@ impl Composer {
                 self.history_idx = Some(idx);
                 self.text = self.history[idx].clone();
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             Some(idx) if idx > 0 => {
                 let next = idx - 1;
                 self.history_idx = Some(next);
                 self.text = self.history[next].clone();
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             Some(_) => {}
         }
     }
 
     pub fn move_down_or_history(&mut self) {
-        let lines: Vec<&str> = self.text.split('\n').collect();
-        let (row, col) = self.cursor_row_col();
-        if row + 1 < lines.len() {
-            self.set_cursor_row_col(row + 1, col);
+        self.move_down_or_history_at(usize::MAX);
+    }
+
+    pub fn move_down_or_history_at(&mut self, width: usize) {
+        let width = width.max(1);
+        let total_rows = self.navigation_rows(width);
+        let (row, col) = self.visual_cursor(width);
+        if row + 1 < total_rows {
+            self.set_cursor_visual_row_col(row + 1, col, width);
             return;
         }
         match self.history_idx {
@@ -486,11 +532,13 @@ impl Composer {
                 self.history_idx = Some(next);
                 self.text = self.history[next].clone();
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             Some(_) => {
                 self.history_idx = None;
                 self.text = std::mem::take(&mut self.draft_before_history);
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             None => {}
         }
@@ -518,15 +566,120 @@ impl Composer {
         (row, col)
     }
 
-    fn set_cursor_row_col(&mut self, target_row: usize, target_col: usize) {
-        let mut offset = 0usize;
-        for (idx, line) in self.text.split('\n').enumerate() {
-            if idx == target_row {
-                let char_offset: usize = line.chars().take(target_col).map(char::len_utf8).sum();
-                self.cursor = offset + char_offset;
-                return;
+    fn with_layout<R>(&self, width: usize, f: impl FnOnce(&ComposerLayoutCache) -> R) -> R {
+        let width = width.max(1);
+        let needs_rebuild = self
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.revision != self.text_revision || c.width != width);
+        if needs_rebuild {
+            let rows: Vec<(usize, usize)> =
+                composer_visual_row_ranges(&self.text, width).collect();
+            let last_row_width = rows
+                .last()
+                .map(|&(start, end)| unicode_width::UnicodeWidthStr::width(&self.text[start..end]))
+                .unwrap_or(0);
+            *self.layout_cache.borrow_mut() = Some(ComposerLayoutCache {
+                revision: self.text_revision,
+                width,
+                rows,
+                last_row_width,
+            });
+        }
+        let guard = self.layout_cache.borrow();
+        f(guard.as_ref().expect("layout cache populated"))
+    }
+
+    /// Visual row and column (in terminal display cells) of the cursor when the composer renders
+    /// at `width` text columns. A cursor immediately after a full visual row sits at column 0 of
+    /// the following row.
+    pub fn visual_cursor(&self, width: usize) -> (usize, usize) {
+        let width = width.max(1);
+        self.with_layout(width, |layout| {
+            let mut last_row = 0usize;
+            let mut last_end = 0usize;
+            let mut last_row_width = 0usize;
+            for (idx, &(start, end)) in layout.rows.iter().enumerate() {
+                last_row = idx;
+                last_end = end;
+                last_row_width = if idx + 1 == layout.rows.len() {
+                    layout.last_row_width
+                } else {
+                    unicode_width::UnicodeWidthStr::width(&self.text[start..end])
+                };
+                if self.cursor < end {
+                    let col =
+                        unicode_width::UnicodeWidthStr::width(&self.text[start..self.cursor]);
+                    return (idx, col);
+                }
+                if self.cursor == end && self.text.as_bytes().get(end) == Some(&b'\n') {
+                    return (idx, last_row_width);
+                }
             }
-            offset += line.len() + 1;
+            if self.cursor == last_end && last_row_width >= width && !self.text.ends_with('\n') {
+                (last_row + 1, 0)
+            } else {
+                (last_row, last_row_width)
+            }
+        })
+    }
+
+    /// Visual rows available for vertical navigation, including the blank insertion row just past
+    /// an exact-width final row even while the caret is on an earlier row.
+    fn navigation_rows(&self, width: usize) -> usize {
+        let width = width.max(1);
+        self.with_layout(width, |layout| {
+            let trailing_caret_row = !self.text.is_empty()
+                && layout.last_row_width >= width
+                && !self.text.ends_with('\n');
+            layout.rows.len() + usize::from(trailing_caret_row)
+        })
+    }
+
+    /// Visual rows the composer occupies at `width` text columns, including the blank row the
+    /// cursor takes when it sits just past a full visual row.
+    pub fn display_rows(&self, width: usize) -> usize {
+        let width = width.max(1);
+        let text_rows = self.with_layout(width, |layout| layout.rows.len());
+        let (cursor_row, _) = self.visual_cursor(width);
+        text_rows.max(cursor_row + 1)
+    }
+
+    fn set_cursor_visual_row_col(&mut self, target_row: usize, target_col: usize, width: usize) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let width = width.max(1);
+        let range = self.with_layout(width, |layout| layout.rows.get(target_row).copied());
+        if let Some((start, end)) = range {
+            let row_slice = &self.text[start..end];
+            // Keep the cursor strictly inside `target_row` when `end` belongs to the next
+            // visual row (soft-wrap or full final row without a trailing newline).
+            let end_belongs_to_next_row = (end < self.text.len()
+                && self.text.as_bytes().get(end) != Some(&b'\n'))
+                || (end == self.text.len()
+                    && unicode_width::UnicodeWidthStr::width(row_slice) >= width
+                    && !self.text.ends_with('\n'));
+            let mut col = 0usize;
+            let mut offset = 0usize;
+            if target_col > 0 {
+                for (g_idx, g) in row_slice.grapheme_indices(true) {
+                    let g_width = unicode_width::UnicodeWidthStr::width(g);
+                    if col + g_width > target_col {
+                        break;
+                    }
+                    if end_belongs_to_next_row && g_idx + g.len() == row_slice.len() {
+                        offset = g_idx;
+                        break;
+                    }
+                    offset = g_idx + g.len();
+                    col += g_width;
+                    if col >= target_col {
+                        break;
+                    }
+                }
+            }
+            self.cursor = start + offset;
+            return;
         }
         self.cursor = self.text.len();
     }
@@ -541,7 +694,7 @@ pub struct PendingApproval {
 /// Interactive session picker state opened by `/sessions` or bare `/resume`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionPickerState {
-    pub sessions: Vec<SessionRecord>,
+    pub sessions: Vec<SessionSummary>,
     pub loading: bool,
     pub filter: String,
     pub selected: usize,
@@ -566,7 +719,7 @@ impl SessionPickerState {
     }
 }
 
-/// Interactive server selector state opened by `/servers` (mDNS + localhost).
+/// Interactive server selector state opened by `/servers` (mDNS).
 #[derive(Clone, Debug, Default)]
 pub struct ServerPickerState {
     pub servers: Vec<DiscoveredServer>,
@@ -618,6 +771,15 @@ pub enum ActivePanel {
 
 const CONFIG_ITEM_COUNT: usize = 7;
 
+/// A resumed session whose stored transcript is displayed while the server resolves the
+/// continuation the session continues from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumingSession {
+    pub session_id: String,
+    /// Fallback transcript messages the resumed record carries.
+    pub message_count: usize,
+}
+
 /// Complete renderable TUI state (pure value state separated from terminal I/O for direct testing).
 pub struct TuiState {
     pub model_id: String,
@@ -659,6 +821,11 @@ pub struct TuiState {
     /// the main thread); a further `Esc` escalates to a full turn abort.
     pub worker_terminated_active_fork: bool,
     pub working: bool,
+    /// Resumed session whose stored transcript is on screen while the server resolves the
+    /// continuation the session continues from.
+    pub resuming: Option<ResumingSession>,
+    /// Prompt submitted while `resuming` was set, sent once the continuation resolves.
+    pub queued_prompt: Option<String>,
     pub active_btws: usize,
     pub turn_started_at: Option<Instant>,
     pub spinner_tick: usize,
@@ -673,6 +840,8 @@ pub struct TuiState {
     /// only once it scrolls off this window, so nothing a reader is looking at is rewritten above
     /// the viewport.
     pub transcript_window_rows: usize,
+    /// Last rendered composer text width in terminal display cells (used for visual Up/Down motion).
+    pub composer_width: usize,
     pub telemetry: TelemetryView,
     pub pending_approval: Option<PendingApproval>,
 }
@@ -727,12 +896,15 @@ impl TuiState {
             steer_interrupted_steer_id: None,
             worker_terminated_active_fork: false,
             working: false,
+            resuming: None,
+            queued_prompt: None,
             active_btws: 0,
             turn_started_at: None,
             spinner_tick: 0,
             committed_items: 0,
             partial_commit_tail: VecDeque::new(),
             transcript_window_rows: 0,
+            composer_width: composer_text_width(80),
             telemetry: TelemetryView::default(),
             pending_approval: None,
         }
@@ -774,6 +946,12 @@ impl TuiState {
             return Ok(());
         };
         self.snapshot_preferences().save_to(path)
+    }
+
+    fn persist_preferences_or_note(&mut self) {
+        if let Err(err) = self.persist_preferences() {
+            self.push_system_note(format!("Failed to save config: {err}"), true);
+        }
     }
 
     /// Adopts the capabilities of the server this TUI is now connected to.
@@ -932,7 +1110,7 @@ impl TuiState {
                 fork_id,
                 kind,
                 labels,
-                backend,
+                ..
             } => {
                 if !fork_id.starts_with("btw-") {
                     self.finish_streaming_assistant();
@@ -977,8 +1155,9 @@ impl TuiState {
                                 tool.worker = Some(ToolWorkerLane {
                                     fork_id: fork_id.clone(),
                                     worker_index: worker_idx as u32,
-                                    backend: backend.clone(),
                                     running: true,
+                                    thinking: false,
+                                    reasoning: String::new(),
                                     succeeded: false,
                                     summary: String::new(),
                                     tools: Vec::new(),
@@ -995,13 +1174,14 @@ impl TuiState {
                     .map(|(idx, label)| ForkWorkerCard {
                         worker_index: idx as u32,
                         label,
+                        thinking: false,
+                        reasoning: String::new(),
                         tools: Vec::new(),
                     })
                     .collect();
                 self.transcript.push(TranscriptItem::Fork(ForkActivityItem {
                     fork_id,
                     kind,
-                    backend,
                     workers,
                     running: true,
                     succeeded: 0,
@@ -1011,7 +1191,27 @@ impl TuiState {
                     summary: String::new(),
                 }));
             }
-            AgentEvent::WorkerTurnCompleted { .. } => {}
+            AgentEvent::WorkerThinking {
+                fork_id,
+                worker_index,
+                active,
+            } => {
+                self.set_worker_thinking(&fork_id, worker_index, active);
+            }
+            AgentEvent::WorkerReasoning {
+                fork_id,
+                worker_index,
+                tail,
+            } => {
+                self.set_worker_reasoning(&fork_id, worker_index, tail);
+            }
+            AgentEvent::WorkerTurnCompleted {
+                fork_id,
+                worker_index,
+                ..
+            } => {
+                self.set_worker_thinking(&fork_id, worker_index, false);
+            }
             AgentEvent::WorkerToolCall {
                 fork_id,
                 worker_index,
@@ -1020,6 +1220,7 @@ impl TuiState {
                 name,
                 arguments_json,
             } => {
+                self.set_worker_thinking(&fork_id, worker_index, false);
                 if let Some(tools) =
                     self.find_worker_tools_mut(&fork_id, worker_index, Some(label))
                 {
@@ -1115,6 +1316,8 @@ impl TuiState {
                         && worker.fork_id == fork_id
                     {
                         worker.running = false;
+                        worker.thinking = false;
+                        worker.reasoning.clear();
                         worker.succeeded = succeeded > 0;
                         worker.summary = summary.clone();
                         matched_attached = true;
@@ -1128,6 +1331,10 @@ impl TuiState {
                         .find(|item| matches!(item, TranscriptItem::Fork(f) if f.fork_id == fork_id))
                 {
                     fork.running = false;
+                    for worker in &mut fork.workers {
+                        worker.thinking = false;
+                        worker.reasoning.clear();
+                    }
                     fork.succeeded = succeeded;
                     fork.total = total;
                     fork.winner_index = winner_index;
@@ -1263,6 +1470,58 @@ impl TuiState {
         }));
     }
 
+    /// The reasoning phase of one worker, on the card that currently owns it: an attached
+    /// `ToolWorkerLane` of a parent tool card or a worker lane of a standalone fork card.
+    fn worker_thinking_mut(
+        &mut self,
+        fork_id: &str,
+        worker_index: u32,
+    ) -> Option<(&mut bool, &mut String)> {
+        for item in self.transcript.iter_mut().rev() {
+            match item {
+                TranscriptItem::Tool(tool) => {
+                    if let Some(worker) = tool.worker.as_mut()
+                        && worker.fork_id == fork_id
+                        && worker.worker_index == worker_index
+                    {
+                        return Some((&mut worker.thinking, &mut worker.reasoning));
+                    }
+                }
+                TranscriptItem::Fork(fork) if fork.fork_id == fork_id => {
+                    return fork
+                        .workers
+                        .iter_mut()
+                        .position(|w| w.worker_index == worker_index)
+                        .map(|pos| {
+                            let worker = &mut fork.workers[pos];
+                            (&mut worker.thinking, &mut worker.reasoning)
+                        });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Sets the thinking indicator of one worker. Leaving the reasoning phase drops the reasoning
+    /// tail the lane shows while its model thinks.
+    fn set_worker_thinking(&mut self, fork_id: &str, worker_index: u32, thinking: bool) {
+        if let Some((active, reasoning)) = self.worker_thinking_mut(fork_id, worker_index) {
+            *active = thinking;
+            if !thinking {
+                reasoning.clear();
+            }
+        }
+    }
+
+    /// Replaces the reasoning tail of one worker with the newest text the worker reported.
+    fn set_worker_reasoning(&mut self, fork_id: &str, worker_index: u32, tail: String) {
+        if let Some((_, reasoning)) = self.worker_thinking_mut(fork_id, worker_index) {
+            reasoning.clear();
+            reasoning.push_str(&tail);
+        }
+    }
+
     fn find_worker_tools_mut(
         &mut self,
         fork_id: &str,
@@ -1301,6 +1560,8 @@ impl TuiState {
                 fork.workers.push(ForkWorkerCard {
                     worker_index,
                     label,
+                    thinking: false,
+                    reasoning: String::new(),
                     tools: Vec::new(),
                 });
                 return fork.workers.last_mut().map(|w| &mut w.tools);
@@ -1315,15 +1576,30 @@ impl TuiState {
     fn active_lane_body_rows(&self) -> usize {
         let start = self.committed_items.min(self.transcript.len());
         let mut active_lanes = 0usize;
+        let mut thinking_extra_rows = 0usize;
+        let per_thinking_lane = 1 + if self.thinking_expanded {
+            MAX_FORK_SHELL_TAIL_LINES
+        } else {
+            0
+        };
         for item in &self.transcript[start..] {
             match item {
                 TranscriptItem::Tool(tool)
                     if tool.worker.as_ref().is_some_and(|w| w.running) =>
                 {
                     active_lanes += 1;
+                    if tool.worker.as_ref().is_some_and(|w| w.thinking) {
+                        thinking_extra_rows += per_thinking_lane;
+                    }
                 }
                 TranscriptItem::Fork(fork) if fork.running => {
                     active_lanes += fork.workers.len().max(1);
+                    thinking_extra_rows += fork
+                        .workers
+                        .iter()
+                        .filter(|w| w.thinking)
+                        .count()
+                        * per_thinking_lane;
                 }
                 _ => {}
             }
@@ -1332,14 +1608,16 @@ impl TuiState {
             LIVE_VIEWPORT_ROWS.saturating_sub(4) as usize
         } else {
             self.transcript_window_rows
-        };
+        }
+        .saturating_sub(thinking_extra_rows);
         let target = self.worker_pane_rows.clamp(3, 12);
+        let floor = if thinking_extra_rows > 0 { 2 } else { 3 };
         if active_lanes <= 1 {
-            target.min(window.saturating_sub(2).max(3))
+            target.min(window.saturating_sub(2).max(floor))
         } else {
             (window / active_lanes)
                 .saturating_sub(1)
-                .clamp(3, target)
+                .clamp(floor, target)
         }
     }
 
@@ -1458,8 +1736,12 @@ impl TuiState {
         let approval_height = if self.pending_approval.is_some() { 4 } else { 0 };
         let pending_steers = self.pending_steers();
         let steer_height = pending_steers.len().min(3) as u16;
-        let composer_lines = (self.composer.text().split('\n').count() as u16)
-            .clamp(1, MAX_COMPOSER_HEIGHT);
+        let text_width = composer_text_width(area.width);
+        self.composer_width = text_width;
+        let composer_lines = self
+            .composer
+            .display_rows(text_width)
+            .clamp(1, MAX_COMPOSER_HEIGHT as usize) as u16;
         let composer_block_height = composer_lines + 2; // top hairline + lines + bottom hairline
 
         // Keep the scrollback commit window anchored to the baseline live area (without transient
@@ -1676,12 +1958,11 @@ impl TuiState {
                             width: inner_width,
                             spinner,
                             compact: false,
-                            worker_header: Some((
-                                worker.backend.as_str(),
-                                worker.running,
-                                worker.succeeded,
-                                worker.summary.as_str(),
-                            )),
+                            worker_header: Some(WorkerHeader {
+                                running: worker.running,
+                                succeeded: worker.succeeded,
+                                summary: worker.summary.as_str(),
+                            }),
                             diff_rows: MAX_CARD_DIFF_ROWS,
                             shell_tail_lines: MAX_LIVE_SHELL_TAIL_LINES,
                             palette: p,
@@ -1696,6 +1977,10 @@ impl TuiState {
                         inner_width,
                         &worker.tools,
                         worker.running,
+                        (worker.running && worker.thinking).then_some(LaneThinking {
+                            reasoning: worker.reasoning.as_str(),
+                            expanded: self.thinking_expanded,
+                        }),
                         Some(lane_rows),
                         spinner,
                         p,
@@ -1709,8 +1994,8 @@ impl TuiState {
                         lines.push(Line::default());
                     }
                 } else {
-                    // A single-worker standalone fork folds into this card, so the card carries
-                    // the worker backend and, until its own result lands, the fork's outcome.
+                    // A single-worker standalone fork folds into this card, so the card carries the
+                    // fork's outcome until its own result lands.
                     let folded = folded_fork(&self.transcript, index);
                     let mut card = Vec::new();
                     render_tool_block(
@@ -1720,13 +2005,10 @@ impl TuiState {
                             width: inner_width,
                             spinner,
                             compact: false,
-                            worker_header: folded.map(|f| {
-                                (
-                                    f.backend.as_str(),
-                                    f.running,
-                                    f.succeeded > 0,
-                                    f.summary.as_str(),
-                                )
+                            worker_header: folded.map(|f| WorkerHeader {
+                                running: f.running,
+                                succeeded: f.succeeded > 0,
+                                summary: f.summary.as_str(),
                             }),
                             diff_rows: MAX_CARD_DIFF_ROWS,
                             shell_tail_lines: MAX_LIVE_SHELL_TAIL_LINES,
@@ -1757,6 +2039,7 @@ impl TuiState {
                     fork,
                     spinner,
                     folded,
+                    self.thinking_expanded,
                     Some(lane_rows),
                     p,
                 );
@@ -1953,11 +2236,7 @@ impl TuiState {
                 } else {
                     rec.title.trim()
                 };
-                let turns = rec
-                    .transcript_fallback
-                    .iter()
-                    .filter(|m| m.role == "user")
-                    .count();
+                let turns = rec.user_turns;
                 let age = format_relative_age(now_ms, rec.updated_unix_ms);
                 let short_id: String = rec.session_id.chars().take(16).collect();
                 let meta = format!("  {turns}t · {age} · {short_id}");
@@ -2447,13 +2726,13 @@ impl TuiState {
 
     fn render_composer(&self, frame: &mut Frame, area: Rect, has_pending_steers: bool) {
         let p = self.palette;
-        let pad = if area.width >= 96 { 2usize } else { 1usize };
+        let pad = composer_pad(area.width);
+        let text_width = composer_text_width(area.width);
         let margin = " ".repeat(pad);
         let hairline = "─".repeat(area.width as usize);
         let border_color = if has_pending_steers { p.gold } else { p.track };
 
-        let raw_lines: Vec<&str> = self.composer.text().split('\n').collect();
-        let (cursor_row, cursor_col) = self.composer.cursor_row_col();
+        let (cursor_row, cursor_col) = self.composer.visual_cursor(text_width);
         let visible_rows = area.height.saturating_sub(2).max(1) as usize;
         let first_visible = if cursor_row >= visible_rows {
             cursor_row + 1 - visible_rows
@@ -2472,6 +2751,9 @@ impl TuiState {
             let esc_hint = self.esc_action_hint();
             let placeholder = if self.working {
                 format!("Steer active turn… (Enter steer · /btw · {esc_hint})")
+            } else if self.resuming.is_some() {
+                "Resuming session… type now; a submitted prompt is sent when the continuation is ready"
+                    .to_owned()
             } else {
                 "Ask Flare Code to inspect, edit, or run… (/ for commands)".to_owned()
             };
@@ -2486,14 +2768,36 @@ impl TuiState {
                 Span::styled(placeholder, Style::default().fg(p.muted)),
             ]));
         } else {
-            for (offset, line) in raw_lines
-                .iter()
-                .skip(first_visible)
-                .take(visible_rows)
-                .enumerate()
-            {
-                let is_first = first_visible + offset == 0;
-                let prefix = if is_first { "› " } else { "  " };
+            // Slice only the visible rows from the cached wrapped row ranges.
+            let mut rendered_count = 0usize;
+            let text = self.composer.text();
+            self.composer.with_layout(text_width, |layout| {
+                for (index, &(start, end)) in layout
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(first_visible)
+                    .take(visible_rows)
+                {
+                    let prefix = if index == 0 { "› " } else { "  " };
+                    lines.push(Line::from(vec![
+                        Span::raw(margin.clone()),
+                        Span::styled(
+                            prefix,
+                            Style::default()
+                                .fg(prompt_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(text[start..end].to_owned(), Style::default().fg(p.text)),
+                    ]));
+                    rendered_count += 1;
+                }
+            });
+            // The row a cursor occupies just past a full visual row carries no text of its own,
+            // but rendering it keeps the caret inside the block.
+            let cursor_offset = cursor_row.saturating_sub(first_visible);
+            if cursor_offset < visible_rows && cursor_offset >= rendered_count {
+                let prefix = if cursor_row == 0 { "› " } else { "  " };
                 lines.push(Line::from(vec![
                     Span::raw(margin.clone()),
                     Span::styled(
@@ -2502,7 +2806,6 @@ impl TuiState {
                             .fg(prompt_color)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled((*line).to_owned(), Style::default().fg(p.text)),
                 ]));
             }
         }
@@ -2530,38 +2833,7 @@ impl TuiState {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        let mut left_spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                " FLARE ",
-                Style::default()
-                    .fg(p.badge_fg())
-                    .bg(p.cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" / CODE ", Style::default().fg(p.cyan)),
-            Span::styled(
-                clamp_display(&self.model_id, 26),
-                Style::default().fg(p.text),
-            ),
-        ];
-        if let Some(effort) = self.active_reasoning_effort() {
-            left_spans.push(Span::styled(
-                format!(" · effort {effort}"),
-                Style::default().fg(p.cyan),
-            ));
-        }
-        if self.spec_grammar_badge && area.width >= 92 {
-            left_spans.push(Span::styled(
-                " [SPEC+GRAMMAR]",
-                Style::default().fg(p.purple),
-            ));
-        }
-        if area.width >= 100 {
-            left_spans.push(Span::styled(
-                format!(" · {}", clamp_display(&self.repo_name, 18)),
-                Style::default().fg(p.muted),
-            ));
-        }
+        let total_w = area.width as usize;
 
         let mut right_spans: Vec<Span<'static>> = Vec::new();
         if self.working {
@@ -2587,6 +2859,18 @@ impl TuiState {
                     Style::default().fg(p.muted),
                 ));
             }
+        } else if let Some(resuming) = &self.resuming {
+            let spinner = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
+            right_spans.push(Span::styled(
+                format!("{spinner} Resuming…"),
+                Style::default().fg(p.cyan).add_modifier(Modifier::BOLD),
+            ));
+            if area.width >= 106 {
+                right_spans.push(Span::styled(
+                    format!(" · {} message(s)", resuming.message_count),
+                    Style::default().fg(p.muted),
+                ));
+            }
         } else if self.active_btws > 0 {
             let spinner = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
             right_spans.push(Span::styled(
@@ -2606,10 +2890,70 @@ impl TuiState {
                 right_spans.push(Span::styled(metrics_text, Style::default().fg(p.muted)));
             }
         }
+        let right_width: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+        // The left group is padded by at least one column and the right group is preceded by a
+        // space, so the model name budget leaves those two columns for the separation.
+        let right_reserve = if right_spans.is_empty() {
+            0
+        } else {
+            right_width + 2
+        };
+
+        let mut left_spans: Vec<Span<'static>> = vec![
+            Span::styled(
+                " FLARE ",
+                Style::default()
+                    .fg(p.badge_fg())
+                    .bg(p.cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" / CODE ", Style::default().fg(p.cyan)),
+        ];
+        let mut left_tail_spans: Vec<Span<'static>> = Vec::new();
+        if let Some(effort) = self.active_reasoning_effort() {
+            left_tail_spans.push(Span::styled(
+                format!(" · effort {effort}"),
+                Style::default().fg(p.cyan),
+            ));
+        }
+        if self.spec_grammar_badge && area.width >= 92 {
+            left_tail_spans.push(Span::styled(
+                " [SPEC+GRAMMAR]",
+                Style::default().fg(p.purple),
+            ));
+        }
+        if area.width >= 100 {
+            left_tail_spans.push(Span::styled(
+                format!(" · {}", clamp_display(&self.repo_name, 18)),
+                Style::default().fg(p.muted),
+            ));
+        }
+
+        // Every left segment except the model name has fixed content, so the model name takes the
+        // columns those segments and the right group leave behind. It keeps
+        // FOOTER_MODEL_FLOOR_CHARS columns while the row can hold that floor and shrinks below it
+        // only when the fixed segments alone fill the row.
+        let fixed_left_width: usize = left_spans
+            .iter()
+            .chain(left_tail_spans.iter())
+            .map(|s| s.content.chars().count())
+            .sum();
+        let row_left_for_model = total_w.saturating_sub(fixed_left_width).max(1);
+        let model_floor = self
+            .model_id
+            .chars()
+            .count()
+            .min(FOOTER_MODEL_FLOOR_CHARS)
+            .min(row_left_for_model);
+        let model_slack = total_w.saturating_sub(fixed_left_width + right_reserve);
+        let model_budget = model_slack.max(model_floor).min(row_left_for_model);
+        left_spans.push(Span::styled(
+            clamp_display(&self.model_id, model_budget),
+            Style::default().fg(p.text),
+        ));
+        left_spans.extend(left_tail_spans);
 
         let left_width: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-        let right_width: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
-        let total_w = area.width as usize;
 
         let mut all = left_spans;
         if left_width + right_width + 2 <= total_w {
@@ -2716,7 +3060,7 @@ fn render_server_picker_widget(
             vec![
                 Span::styled(margin, Style::default().bg(p.surface)),
                 Span::styled(
-                    "  Scanning mDNS (_ai-gateway._tcp.local.) & localhost…",
+                    "  Scanning mDNS (_ai-gateway._tcp.local.)…",
                     Style::default().fg(p.muted).bg(p.surface),
                 ),
             ],
@@ -3021,6 +3365,23 @@ fn render_thinking_block(
     }
 }
 
+/// The worker a parent tool card heads on its own header row: whether the worker's fork still
+/// runs, whether that fork succeeded, and the fork's summary.
+#[derive(Clone, Copy)]
+struct WorkerHeader<'a> {
+    running: bool,
+    succeeded: bool,
+    summary: &'a str,
+}
+
+/// The reasoning phase of one worker lane: the newest reasoning tail the worker reported, and
+/// whether the transcript shows thinking bodies expanded.
+#[derive(Clone, Copy)]
+struct LaneThinking<'a> {
+    reasoning: &'a str,
+    expanded: bool,
+}
+
 /// What a tool card is drawn with: the geometry every card shares, whether it is a compact row, the
 /// worker metadata it heads, and how many diff / live shell tail rows it may preview.
 struct CardLayout<'a> {
@@ -3029,9 +3390,8 @@ struct CardLayout<'a> {
     spinner: &'a str,
     /// Header row plus failure or spill-log line only, with no diff body and no live shell tail.
     compact: bool,
-    /// Attached worker `(backend, running, succeeded, summary)` whose workspace and outcome this
-    /// card carries on its header row.
-    worker_header: Option<(&'a str, bool, bool, &'a str)>,
+    /// Worker whose activity and outcome this card carries on its header row.
+    worker_header: Option<WorkerHeader<'a>>,
     /// Diff rows the preview may take, so a caller that owns a row budget keeps the whole card
     /// inside it with one `… N more diff lines` row instead of two elision markers.
     diff_rows: usize,
@@ -3064,6 +3424,7 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         "audit" => "Audit",
         "modify" => "Modify",
         "read" => "Read",
+        "grep" => "Grep",
         "view_image" => "View",
         "edit" => "Edit",
         "write" => "Write",
@@ -3078,34 +3439,31 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         }
     });
 
-    // An attached worker names its workspace backend and, while this card still shows a spinner of
-    // its own, the outcome reported when the fork finished.
+    // While this card still shows a spinner of its own, the row reports the outcome the worker's
+    // fork finished with.
     let mut fork_tail: Vec<Span<'static>> = Vec::new();
-    if let Some((backend, running, succeeded, summary)) = worker_header {
-        fork_tail.push(Span::styled(
-            format!(" ({backend})"),
-            Style::default().fg(p.muted),
-        ));
-        if matches!(tool.state, ToolCardState::Running) && !running {
-            let (text, color) = if succeeded {
-                (
-                    format!(
-                        " ✓ {}",
-                        clamp_display(summary, width.saturating_sub(28).max(16))
-                    ),
-                    p.green,
-                )
-            } else {
-                (
-                    format!(
-                        " ✗ {}",
-                        clamp_display(summary, width.saturating_sub(28).max(16))
-                    ),
-                    p.red,
-                )
-            };
-            fork_tail.push(Span::styled(text, Style::default().fg(color)));
-        }
+    if let Some(worker) = worker_header
+        && matches!(tool.state, ToolCardState::Running)
+        && !worker.running
+    {
+        let (text, color) = if worker.succeeded {
+            (
+                format!(
+                    " ✓ {}",
+                    clamp_display(worker.summary, width.saturating_sub(28).max(16))
+                ),
+                p.green,
+            )
+        } else {
+            (
+                format!(
+                    " ✗ {}",
+                    clamp_display(worker.summary, width.saturating_sub(28).max(16))
+                ),
+                p.red,
+            )
+        };
+        fork_tail.push(Span::styled(text, Style::default().fg(color)));
     }
     let tail_width: usize = fork_tail.iter().map(|span| span.content.chars().count()).sum();
 
@@ -3451,6 +3809,72 @@ fn parse_inline_markdown(line: &str, p: Palette) -> Vec<Span<'static>> {
     spans
 }
 
+/// Left gutter of the composer, which widens with the terminal.
+fn composer_pad(area_width: u16) -> usize {
+    if area_width >= 96 { 2 } else { 1 }
+}
+
+/// Text columns a composer row has left after its gutter and its two-column prompt prefix.
+fn composer_text_width(area_width: u16) -> usize {
+    (area_width as usize)
+        .saturating_sub(composer_pad(area_width) + 2)
+        .max(1)
+}
+
+/// Yields byte ranges `(start, end)` of `text` wrapped to at most `width` terminal display cells
+/// on Unicode extended grapheme cluster boundaries so joined emoji never split across rows.
+fn composer_visual_row_ranges(text: &str, width: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    use unicode_segmentation::UnicodeSegmentation;
+    let width = width.max(1);
+    let mut line_start = 0usize;
+    let mut pos = 0usize;
+    let mut finished = false;
+    let mut line_end = text.find('\n').unwrap_or(text.len());
+    let mut has_next_line = line_end < text.len();
+    let mut line_done = false;
+
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        if line_done {
+            if !has_next_line {
+                finished = true;
+                return None;
+            }
+            line_start = line_end + 1;
+            line_end = text[line_start..]
+                .find('\n')
+                .map(|rel| line_start + rel)
+                .unwrap_or(text.len());
+            has_next_line = line_end < text.len();
+            pos = line_start;
+            line_done = false;
+        }
+        if line_start == line_end {
+            line_done = true;
+            return Some((line_start, line_end));
+        }
+        let start = pos;
+        let mut col = 0usize;
+        for (rel_idx, g) in text[start..line_end].grapheme_indices(true) {
+            let g_width = unicode_width::UnicodeWidthStr::width(g);
+            if col + g_width > width && rel_idx > 0 {
+                pos = start + rel_idx;
+                return Some((start, pos));
+            }
+            col += g_width;
+        }
+        line_done = true;
+        Some((start, line_end))
+    })
+}
+
+/// Yields borrowed visual-row slices of `text` wrapped to at most `width` terminal display cells.
+fn composer_visual_row_slices(text: &str, width: usize) -> impl Iterator<Item = &str> {
+    composer_visual_row_ranges(text, width).map(|(start, end)| &text[start..end])
+}
+
 fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out = Vec::new();
@@ -3516,6 +3940,11 @@ fn preview_tool_target(name: &str, args_json: &str) -> String {
             .to_owned(),
         "read" | "view_image" | "edit" | "write" => val
             .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "grep" => val
+            .get("pattern")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
@@ -3638,8 +4067,7 @@ fn commit_rows<B: Backend>(
 
 /// Returns the single-worker fork that renders beneath the tool card at `tool_index`, when that
 /// card is the `scout`, `audit`, or `modify` call that spawned it. Such a fork needs no badge or
-/// lane header of its own: the card already names the task and carries the fork's backend and
-/// outcome.
+/// lane header of its own: the card already names the task and carries the fork's outcome.
 fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&ForkActivityItem> {
     let Some(TranscriptItem::Tool(tool)) = transcript.get(tool_index) else {
         return None;
@@ -3659,7 +4087,7 @@ fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&Fork
 }
 
 /// Status text and color for a fork: a spinner and worker count while it runs, otherwise a `✓` or
-/// `✗` with the fork's summary.
+/// `✗` with the fork's summary. Includes a leading uncolored separator space after the badge pill.
 fn fork_status(fork: &ForkActivityItem, width: usize, spinner: &str, p: Palette) -> (String, Color) {
     if fork.running {
         (format!(" {spinner} running ({} worker(s))", fork.total), p.cyan)
@@ -3687,6 +4115,7 @@ fn render_fork_block(
     fork: &ForkActivityItem,
     spinner: &str,
     folded: bool,
+    thinking_expanded: bool,
     lane_body_rows: Option<usize>,
     p: Palette,
 ) {
@@ -3716,7 +4145,6 @@ fn render_fork_block(
                     .bg(badge_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" ({})", fork.backend), Style::default().fg(p.muted)),
             Span::styled(status, Style::default().fg(status_color)),
         ]));
     }
@@ -3749,6 +4177,10 @@ fn render_fork_block(
             width,
             &worker.tools,
             fork.running,
+            (fork.running && worker.thinking).then_some(LaneThinking {
+                reasoning: worker.reasoning.as_str(),
+                expanded: thinking_expanded,
+            }),
             lane_body_rows,
             spinner,
             p,
@@ -3766,7 +4198,8 @@ fn render_fork_block(
 
 /// Renders one worker's independent bounded scroll area: tool rows (with older diffs collapsed and
 /// running shell output capped to `MAX_FORK_SHELL_TAIL_LINES`), clamped strictly to `lane_body_rows`
-/// when set so sibling workers never steal each other's rows or stack double elision markers.
+/// when set so sibling workers never steal each other's rows or stack double elision markers, then
+/// the `thinking` rows of a model round that is in its reasoning phase.
 #[allow(clippy::too_many_arguments)]
 fn render_worker_lane_window(
     lines: &mut Vec<Line<'static>>,
@@ -3774,6 +4207,7 @@ fn render_worker_lane_window(
     width: usize,
     tools: &[ToolActivityItem],
     running: bool,
+    thinking: Option<LaneThinking<'_>>,
     lane_body_rows: Option<usize>,
     spinner: &str,
     p: Palette,
@@ -3840,19 +4274,65 @@ fn render_worker_lane_window(
         } else {
             lines.extend(body);
         }
-        return;
+    } else {
+        if elided > 0 {
+            lines.push(Line::from(vec![
+                Span::raw(margin.to_owned()),
+                Span::styled(
+                    format!("  │ … {elided} earlier tool call(s)"),
+                    Style::default().fg(p.muted),
+                ),
+            ]));
+        }
+        lines.extend(body);
     }
 
-    if elided > 0 {
+    if let Some(thinking) = thinking {
+        render_lane_thinking(lines, margin, width, thinking, spinner, p);
+    }
+}
+
+/// Appends the rows a worker lane shows while its model is in its reasoning phase: a purple italic
+/// `{spinner} Thinking…` row at the end of the lane's action log and, when thinking is expanded,
+/// the newest `MAX_FORK_SHELL_TAIL_LINES` wrapped rows of the worker's reasoning tail in the
+/// run-log scrollback style. Outside the lane's `lane_body_rows` clamp, so the indicator is never
+/// elided and the tool rows keep their own row budget.
+fn render_lane_thinking(
+    lines: &mut Vec<Line<'static>>,
+    margin: &str,
+    width: usize,
+    thinking: LaneThinking<'_>,
+    spinner: &str,
+    p: Palette,
+) {
+    let nested_margin = format!("{margin}  │ ");
+    let nested_width = width.saturating_sub(4).max(16);
+    lines.push(Line::from(vec![
+        Span::raw(nested_margin.clone()),
+        Span::styled(
+            format!("{spinner} Thinking…"),
+            Style::default().fg(p.purple).add_modifier(Modifier::ITALIC),
+        ),
+    ]));
+    if !thinking.expanded {
+        return;
+    }
+    let wrapped: Vec<&str> = composer_visual_row_slices(
+        thinking.reasoning.trim(),
+        nested_width.saturating_sub(4).max(12),
+    )
+    .collect();
+    let start = wrapped.len().saturating_sub(MAX_FORK_SHELL_TAIL_LINES);
+    for row in &wrapped[start..] {
         lines.push(Line::from(vec![
-            Span::raw(margin.to_owned()),
+            Span::raw(nested_margin.clone()),
+            Span::styled("  │ ", Style::default().fg(p.track)),
             Span::styled(
-                format!("  │ … {elided} earlier tool call(s)"),
-                Style::default().fg(p.muted),
+                (*row).to_owned(),
+                Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
             ),
         ]));
     }
-    lines.extend(body);
 }
 
 /// Renders one worker lane of a fork card, returning how many tool rows the lane elided together
@@ -4079,6 +4559,8 @@ enum WorkerCommand {
     Rewind(Option<usize>),
     Fork(Option<String>),
     Clear,
+    /// Resolves the server continuation of the session the TUI already displays.
+    AttachContinuation,
     Resume(Option<String>),
     ListSessions,
     DiscoverServers,
@@ -4154,8 +4636,13 @@ enum UiUpdate {
         session_id: String,
         continuation_id: String,
     },
-    Resumed(Result<SessionRecord, String>),
-    Sessions(Result<Vec<SessionRecord>, String>),
+    /// Switching to a stored session failed before its record became current.
+    ResumeFailed(String),
+    /// A stored session is on screen while its server continuation resolves.
+    ResumeStarted(SessionRecord),
+    /// Outcome of resolving a resumed session's continuation, carrying its continuation ID.
+    ContinuationReady(Result<String, String>),
+    Sessions(Result<Vec<SessionSummary>, String>),
     Servers(Vec<DiscoveredServer>),
     ServerSwitched(Result<(String, String, CapabilitiesResponse, String, String), String>),
     Metrics(MetricsSnapshot),
@@ -4179,7 +4666,7 @@ impl ApprovalHandler for ChannelApprovalHandler {
 }
 
 /// Interactive inline startup server picker shown when multiple Flare servers are discovered
-/// via mDNS/localhost and the user's saved `(server, model)` preference was not matched.
+/// via mDNS and the user's saved `(server, model)` preference was not matched.
 ///
 /// Returns `Ok(Some(server))` when the user picks a server, or `Ok(None)` when cancelled.
 pub async fn run_startup_server_picker(
@@ -4370,11 +4857,14 @@ pub async fn run_tui(
     state.compaction_threshold = session.compaction_threshold();
     state.load_agents_md = session.load_agents_md();
     state.reasoning_effort = session.reasoning_effort().map(str::to_owned);
-    state.preferences_path = Some(default_tui_config_path(home_dir.as_deref()));
+    state.preferences_path = resolved_tui_config_path(home_dir.as_deref());
     // Pre-seed the baseline transcript window before frame 1 so `take_commit` never eagerly
     // flushes rows that still fit inside the live region on startup.
     state.transcript_window_rows = live_rows.saturating_sub(4).max(3) as usize;
-    if !session.session_record().transcript_fallback.is_empty() {
+    if session.continuation_pending() {
+        let record = session.session_record();
+        begin_session_resume(&mut state, record, resume_pending_note(record));
+    } else if !session.session_record().transcript_fallback.is_empty() {
         let record = session.session_record();
         state.load_transcript_fallback(&record.transcript_fallback);
         state.push_system_note(
@@ -4448,6 +4938,28 @@ pub async fn run_tui(
                     cancel,
                     steer,
                 } => {
+                    // A resolve that failed leaves the session unresolved. Retrying it here lets a
+                    // later prompt recover without restarting the TUI, and its failure reaches the
+                    // user as that turn's error.
+                    if session.continuation_pending() {
+                        let res = session
+                            .attach_continuation()
+                            .await
+                            .map(|_| session.continuation_id().to_owned())
+                            .map_err(|e| e.to_string());
+                        let _ = btw_handle_tx.send(session.btw_handle());
+                        let _ = worker_ui_tx
+                            .send(UiUpdate::Capabilities(session.capabilities().clone()));
+                        match res {
+                            Ok(id) => {
+                                let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(Ok(id)));
+                            }
+                            Err(err) => {
+                                let _ = worker_ui_tx.send(UiUpdate::TurnFinished(Err(err)));
+                                continue;
+                            }
+                        }
+                    }
                     let tx_ev = worker_ui_tx.clone();
                     let res = session
                         .run_turn_steerable(
@@ -4491,6 +5003,17 @@ pub async fn run_tui(
                         let _ = worker_ui_tx.send(UiUpdate::TurnFinished(Err(err.to_string())));
                     }
                 },
+                WorkerCommand::AttachContinuation => {
+                    let res = session
+                        .attach_continuation()
+                        .await
+                        .map(|_| session.continuation_id().to_owned())
+                        .map_err(|e| e.to_string());
+                    let _ = btw_handle_tx.send(session.btw_handle());
+                    let _ =
+                        worker_ui_tx.send(UiUpdate::Capabilities(session.capabilities().clone()));
+                    let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(res));
+                }
                 WorkerCommand::Resume(target) => {
                     let chosen = match target {
                         Some(id) => Ok(id),
@@ -4501,7 +5024,7 @@ pub async fn run_tui(
                                 list.into_iter()
                                     .find(|s| {
                                         s.session_id != session.session_id()
-                                            && !s.transcript_fallback.is_empty()
+                                            && s.message_count > 0
                                     })
                                     .map(|s| s.session_id)
                                     .ok_or_else(|| {
@@ -4509,12 +5032,32 @@ pub async fn run_tui(
                                     })
                             }),
                     };
-                    let res = match chosen {
-                        Ok(id) => session.resume(&id).await.map_err(|e| e.to_string()),
-                        Err(msg) => Err(msg),
-                    };
-                    let _ = worker_ui_tx.send(UiUpdate::Capabilities(session.capabilities().clone()));
-                    let _ = worker_ui_tx.send(UiUpdate::Resumed(res));
+                    match chosen {
+                        Ok(id) => match session.resume_local(&id).await {
+                            Ok(record) => {
+                                // The stored transcript reaches the screen before the server
+                                // continuation is resolved, so the wait is visible work.
+                                let _ = worker_ui_tx
+                                    .send(UiUpdate::Capabilities(session.capabilities().clone()));
+                                let _ = worker_ui_tx.send(UiUpdate::ResumeStarted(record));
+                                let res = session
+                                    .attach_continuation()
+                                    .await
+                                    .map(|_| session.continuation_id().to_owned())
+                                    .map_err(|e| e.to_string());
+                                let _ = btw_handle_tx.send(session.btw_handle());
+                                let _ = worker_ui_tx
+                                    .send(UiUpdate::Capabilities(session.capabilities().clone()));
+                                let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(res));
+                            }
+                            Err(err) => {
+                                let _ = worker_ui_tx.send(UiUpdate::ResumeFailed(err.to_string()));
+                            }
+                        },
+                        Err(msg) => {
+                            let _ = worker_ui_tx.send(UiUpdate::ResumeFailed(msg));
+                        }
+                    }
                 }
                 WorkerCommand::ListSessions => {
                     let res = session.list_sessions().map_err(|e| e.to_string());
@@ -4563,8 +5106,18 @@ pub async fn run_tui(
     let mut active_cancel: Option<watch::Sender<bool>> = None;
     let mut btw = BtwControl::new(btw_tx);
 
+    // A resumed session reaches the screen before its server continuation does, so the attach runs
+    // as the worker's first command and every later command is queued behind it.
+    if state.resuming.is_some() {
+        let _ = cmd_tx.send(WorkerCommand::AttachContinuation);
+    }
+
     if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
-        start_turn(&mut state, &cmd_tx, &mut active_cancel, prompt);
+        if state.resuming.is_some() {
+            queue_prompt(&mut state, prompt);
+        } else {
+            start_turn(&mut state, &cmd_tx, &mut active_cancel, prompt);
+        }
     }
 
     let mut should_quit = false;
@@ -4665,29 +5218,19 @@ pub async fn run_tui(
                     state.reset_commit_cursor();
                     state.push_system_note("Started fresh session continuation.".into(), false);
                 }
-                UiUpdate::Resumed(Ok(record)) => {
-                    state.session_id = record.session_id.clone();
-                    state.continuation_id = record.continuation_id.clone();
-                    state.transcript.clear();
-                    // Committed rows are already in the terminal's scrollback, so the resumed
-                    // transcript prints below them as fresh rows.
-                    state.reset_commit_cursor();
-                    state.load_transcript_fallback(&record.transcript_fallback);
-                    state.push_system_note(
-                        format!("Resumed session {} ({}).", record.session_id, record.title),
-                        false,
-                    );
+                UiUpdate::ResumeFailed(err) => {
+                    fail_session_resume(&mut state, err);
                 }
-                UiUpdate::Resumed(Err(err)) => {
-                    state.push_system_note(format!("Resume failed: {err}"), true);
+                UiUpdate::ResumeStarted(record) => {
+                    begin_session_resume(&mut state, &record, resume_pending_note(&record));
+                }
+                UiUpdate::ContinuationReady(result) => {
+                    finish_session_resume(&mut state, &cmd_tx, &mut active_cancel, result);
                 }
                 UiUpdate::Sessions(Ok(list)) => {
                     let visible: Vec<_> = list
                         .into_iter()
-                        .filter(|rec| {
-                            rec.session_id == state.session_id
-                                || !rec.transcript_fallback.is_empty()
-                        })
+                        .filter(|rec| rec.session_id == state.session_id || rec.message_count > 0)
                         .collect();
                     if let Some(ActivePanel::SessionPicker(picker)) = &mut state.active_panel {
                         // Pre-select the newest non-current session if one exists so pressing
@@ -4748,7 +5291,7 @@ pub async fn run_tui(
                     state.last_server_url = Some(url.clone());
                     state.last_server_name = (!name.is_empty()).then_some(name.clone());
                     state.last_server_model = Some(state.model_id.clone());
-                    let _ = state.persist_preferences();
+                    state.persist_preferences_or_note();
                     let label = if name.is_empty() {
                         url
                     } else {
@@ -4845,6 +5388,106 @@ fn start_turn(
 fn start_btw(state: &mut TuiState, btw: &mut BtwControl, question: String) {
     state.active_btws += 1;
     btw.spawn(question);
+}
+
+/// System note announcing that a resumed session's transcript is on screen while its server
+/// continuation is still being resolved.
+fn resume_pending_note(record: &SessionRecord) -> String {
+    format!(
+        "Resumed session {} ({}) — showing the stored transcript while the server resolves the continuation.",
+        record.session_id, record.title
+    )
+}
+
+/// Paints a resumed session's stored transcript and marks its continuation as unresolved, so the
+/// composer accepts input and a submitted prompt waits for the continuation.
+fn begin_session_resume(state: &mut TuiState, record: &SessionRecord, note: String) {
+    state.session_id = record.session_id.clone();
+    state.continuation_id = record.continuation_id.clone();
+    state.transcript.clear();
+    // Committed rows are already in the terminal's scrollback, so the resumed transcript prints
+    // below them as fresh rows.
+    state.reset_commit_cursor();
+    state.load_transcript_fallback(&record.transcript_fallback);
+    state.resuming = Some(ResumingSession {
+        session_id: record.session_id.clone(),
+        message_count: record.transcript_fallback.len(),
+    });
+    state.push_system_note(note, false);
+}
+
+/// Returns any queued prompt to the composer (or history if a draft exists) and clears the pending
+/// resume state when either local loading or continuation attachment fails.
+fn fail_session_resume(state: &mut TuiState, err: String) {
+    state.resuming = None;
+    state.push_system_note(format!("Resume failed: {err}"), true);
+    if let Some(prompt) = state.queued_prompt.take() {
+        if state.composer.is_empty() {
+            state.composer.set_text(prompt);
+            state.push_system_note(
+                "The queued prompt was not sent; it is back in the composer.".into(),
+                false,
+            );
+        } else {
+            state.composer.push_history(prompt);
+            state.push_system_note(
+                "The queued prompt was not sent; saved in composer history (press Up) because the composer already holds a draft."
+                    .into(),
+                false,
+            );
+        }
+    }
+}
+
+/// Marks a resume target pending synchronously before sending the worker command so prompts
+/// submitted while the stored session loads are queued instead of dispatched to the old session.
+fn dispatch_session_resume(
+    state: &mut TuiState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    session_id: String,
+) {
+    state.resuming = Some(ResumingSession {
+        session_id: session_id.clone(),
+        message_count: 0,
+    });
+    let _ = cmd_tx.send(WorkerCommand::Resume(Some(session_id)));
+}
+
+/// Applies the outcome of resolving a resumed session's continuation. A prompt submitted while the
+/// continuation was unresolved is sent on success and returned to the composer on failure, so it is
+/// never dropped.
+fn finish_session_resume(
+    state: &mut TuiState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    active_cancel: &mut Option<watch::Sender<bool>>,
+    result: Result<String, String>,
+) {
+    match result {
+        Ok(continuation_id) => {
+            state.resuming = None;
+            state.continuation_id = continuation_id;
+            if !state.working
+                && let Some(prompt) = state.queued_prompt.take()
+            {
+                start_turn(state, cmd_tx, active_cancel, prompt);
+            }
+        }
+        Err(err) => {
+            fail_session_resume(state, err);
+        }
+    }
+}
+
+/// Holds a prompt typed before a resumed session's continuation was resolved.
+fn queue_prompt(state: &mut TuiState, prompt: String) {
+    state.push_system_note(
+        format!(
+            "Queued {} — it is sent when the resumed session's continuation is ready.",
+            clamp_display(&prompt, 72)
+        ),
+        false,
+    );
+    state.queued_prompt = Some(prompt);
 }
 
 fn handle_key_event(
@@ -4967,6 +5610,22 @@ fn handle_key_event(
             }
         } else if state.active_btws > 0 {
             btw.cancel_all();
+        } else if let Some(prompt) = state.queued_prompt.take() {
+            // The continuation keeps resolving in the background; only the queued send is dropped.
+            if state.composer.is_empty() {
+                state.composer.set_text(prompt);
+                state.push_system_note(
+                    "Cancelled the queued prompt; it is back in the composer.".into(),
+                    false,
+                );
+            } else {
+                state.composer.push_history(prompt);
+                state.push_system_note(
+                    "Cancelled the queued prompt; saved in composer history (press Up) because the composer already holds a draft."
+                        .into(),
+                    false,
+                );
+            }
         } else if state.composer.text().starts_with('/') {
             state.composer.clear();
         }
@@ -5026,6 +5685,23 @@ fn handle_key_event(
             } else {
                 raw
             };
+            // A prompt typed while a resumed session's continuation is unresolved is held until it
+            // resolves; a second one waits in the composer rather than displacing the first.
+            if !submitted.starts_with('/') && state.resuming.is_some() {
+                if state.queued_prompt.is_some() {
+                    state.push_system_note(
+                        "A prompt is already queued for the resumed session; Enter again after it is sent."
+                            .into(),
+                        true,
+                    );
+                    return;
+                }
+                state.composer.push_history(submitted.clone());
+                state.composer.clear();
+                state.slash_selection = 0;
+                queue_prompt(state, submitted);
+                return;
+            }
             state.composer.push_history(submitted.clone());
             state.composer.clear();
             state.slash_selection = 0;
@@ -5075,10 +5751,10 @@ fn handle_key_event(
             {
                 state.composer.set_text(recalled);
             } else {
-                state.composer.move_up_or_history();
+                state.composer.move_up_or_history_at(state.composer_width);
             }
         }
-        KeyCode::Down => state.composer.move_down_or_history(),
+        KeyCode::Down => state.composer.move_down_or_history_at(state.composer_width),
         _ => {}
     }
 }
@@ -5097,6 +5773,15 @@ fn execute_slash_command(
         .strip_prefix(head)
         .map(str::trim)
         .unwrap_or("");
+    if state.resuming.is_some()
+        && matches!(head, "/btw" | "/rewind" | "/fork" | "/resume" | "/clear")
+    {
+        let note = format!(
+            "{head} needs the session's server continuation, which is still being resolved."
+        );
+        state.push_system_note(note, true);
+        return;
+    }
     match head {
         "/quit" | "/exit" => *should_quit = true,
         "/btw" => {
@@ -5265,7 +5950,7 @@ fn execute_slash_command(
                         true,
                     );
                 } else {
-                    let _ = cmd_tx.send(WorkerCommand::Resume(Some(id)));
+                    dispatch_session_resume(state, cmd_tx, id);
                 }
             } else {
                 state.active_panel = Some(ActivePanel::SessionPicker(SessionPickerState {
@@ -5330,6 +6015,13 @@ fn handle_panel_key_event(
                             format!("Already on session {}.", chosen.session_id),
                             false,
                         );
+                    } else if state.resuming.is_some() {
+                        state.push_system_note(
+                            "Wait for the current resume to finish before switching sessions."
+                                .into(),
+                            true,
+                        );
+                        state.active_panel = Some(panel);
                     } else if state.working {
                         state.push_system_note(
                             "Wait for or cancel the active turn before switching sessions.".into(),
@@ -5337,7 +6029,7 @@ fn handle_panel_key_event(
                         );
                         state.active_panel = Some(panel);
                     } else {
-                        let _ = cmd_tx.send(WorkerCommand::Resume(Some(chosen.session_id)));
+                        dispatch_session_resume(state, cmd_tx, chosen.session_id);
                     }
                 }
                 KeyCode::Backspace => {
@@ -5388,7 +6080,14 @@ fn handle_panel_key_event(
                         return;
                     };
                     let chosen = picker.servers[idx].clone();
-                    if state.working {
+                    if state.resuming.is_some() {
+                        state.push_system_note(
+                            "Wait for the current resume to finish before switching servers."
+                                .into(),
+                            true,
+                        );
+                        state.active_panel = Some(panel);
+                    } else if state.working {
                         state.push_system_note(
                             "Wait for or cancel the active turn before switching servers.".into(),
                             true,
@@ -5461,7 +6160,7 @@ fn handle_panel_key_event(
                                 (cur + n - 1) % n
                             };
                             state.palette = BUILTIN_THEMES[next];
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         1 => {
                             state.allow_session = !state.allow_session;
@@ -5470,15 +6169,15 @@ fn handle_panel_key_event(
                                 compaction_threshold: state.compaction_threshold,
                                 load_agents_md: state.load_agents_md,
                             });
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         2 => {
                             state.thinking_expanded = !state.thinking_expanded;
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         3 => {
                             state.show_telemetry = !state.show_telemetry;
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         4 => {
                             const PRESETS: [usize; 3] = [4, 7, 10];
@@ -5492,7 +6191,7 @@ fn handle_panel_key_event(
                                 (cur + PRESETS.len() - 1) % PRESETS.len()
                             };
                             state.worker_pane_rows = PRESETS[next];
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         5 => {
                             let pct = (state.compaction_threshold * 100.0).round() as i32;
@@ -5507,7 +6206,7 @@ fn handle_panel_key_event(
                                 compaction_threshold: state.compaction_threshold,
                                 load_agents_md: state.load_agents_md,
                             });
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         6 => {
                             state.load_agents_md = !state.load_agents_md;
@@ -5516,7 +6215,7 @@ fn handle_panel_key_event(
                                 compaction_threshold: state.compaction_threshold,
                                 load_agents_md: state.load_agents_md,
                             });
-                            let _ = state.persist_preferences();
+                            state.persist_preferences_or_note();
                         }
                         _ => {}
                     }
@@ -5801,6 +6500,218 @@ mod tests {
         assert_eq!(c.text(), "first prompt");
         c.move_down_or_history();
         assert_eq!(c.text(), "hello \nline two");
+    }
+
+    #[test]
+    fn composer_wraps_its_text_at_the_row_width() {
+        // The 80-column gutter is one column wide and the prompt prefix is two, so a row holds 77
+        // text columns; the 100-column gutter takes two.
+        assert_eq!(composer_text_width(80), 77);
+        assert_eq!(composer_text_width(100), 96);
+
+        let mut c = Composer::default();
+        c.insert_str(&"x".repeat(77));
+        assert_eq!(
+            c.visual_cursor(77),
+            (1, 0),
+            "a cursor ending a full row waits at the start of the next row"
+        );
+        assert_eq!(
+            c.display_rows(77),
+            2,
+            "the row the cursor waits on counts toward the block height"
+        );
+
+        c.insert_char('y');
+        assert_eq!(c.visual_cursor(77), (1, 1));
+        assert_eq!(c.display_rows(77), 2);
+
+        c.insert_char('\n');
+        c.insert_char('z');
+        assert_eq!(
+            c.visual_cursor(77),
+            (2, 1),
+            "a hard newline starts a new visual row after the wrapped one"
+        );
+    }
+
+    #[test]
+    fn composer_grows_to_fit_wrapped_input_instead_of_clipping() {
+        let mut state = sample_state();
+        let wrapped = format!("{}overflow-marker", "a".repeat(77));
+        state.composer.set_text(wrapped);
+        let pad = composer_pad(80);
+        assert_eq!(pad, 1);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        let rows: Vec<&str> = screen.lines().collect();
+        let marker_row = rows
+            .iter()
+            .position(|row| row.contains("overflow-marker"))
+            .expect("the wrapped remainder renders instead of clipping at the right edge");
+        assert!(
+            rows[marker_row].starts_with(&" ".repeat(pad + 2)),
+            "a continuation row keeps the gutter and the two-column prompt prefix: {:?}",
+            rows[marker_row]
+        );
+        assert!(
+            rows[marker_row - 1].starts_with(&format!("{}› ", " ".repeat(pad))),
+            "the wrapped remainder follows the prompt row: {:?}",
+            rows[marker_row - 1]
+        );
+        assert!(
+            rows[marker_row - 2].starts_with('─') && rows[marker_row + 1].starts_with('─'),
+            "the block grew to one hairline, two text rows, and one hairline: {:?}",
+            &rows[marker_row - 2..=marker_row + 1]
+        );
+
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(
+            cursor.y as usize, marker_row,
+            "the caret follows the wrapped row, not the logical line"
+        );
+        assert_eq!(
+            cursor.x as usize,
+            pad + 2 + "overflow-marker".len(),
+            "the caret sits after the wrapped text on that row"
+        );
+
+        // A cursor that ends a full row waits on a blank continuation row inside the block.
+        state.composer.set_text("a".repeat(77));
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        let rows: Vec<&str> = screen.lines().collect();
+        let prompt_row = rows
+            .iter()
+            .rposition(|row| row.starts_with(&format!("{}› ", " ".repeat(pad))))
+            .expect("the prompt row renders");
+        let bottom_hairline = rows
+            .iter()
+            .rposition(|row| row.starts_with('─'))
+            .expect("the composer keeps its bottom hairline");
+        assert_eq!(
+            bottom_hairline,
+            prompt_row + 2,
+            "the block holds the prompt row and the cursor's continuation row: {screen}"
+        );
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(cursor.y as usize, prompt_row + 1);
+        assert_eq!(cursor.x as usize, pad + 2);
+    }
+
+    #[test]
+    fn composer_height_caps_and_scrolls_to_keep_the_cursor_visible() {
+        let mut state = sample_state();
+        let lines: Vec<String> = (0..10).map(|i| format!("input-row-{i}")).collect();
+        state.composer.set_text(lines.join("\n"));
+        let text_width = composer_text_width(80);
+        assert_eq!(state.composer.display_rows(text_width), 10);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        let rows: Vec<&str> = screen.lines().collect();
+        let last_row = rows
+            .iter()
+            .position(|row| row.contains("input-row-9"))
+            .expect("the newest row stays visible");
+        assert!(
+            rows.iter().any(|row| row.contains("input-row-4")),
+            "the block shows MAX_COMPOSER_HEIGHT rows ending at the caret: {screen}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("input-row-3")),
+            "rows above the capped block scroll out of view: {screen}"
+        );
+        let top_hairline = rows[..last_row]
+            .iter()
+            .rposition(|row| row.starts_with('─'))
+            .expect("the capped block keeps its top hairline above the scrolled rows");
+        assert_eq!(
+            last_row - top_hairline,
+            MAX_COMPOSER_HEIGHT as usize,
+            "the capped block holds one hairline plus MAX_COMPOSER_HEIGHT text rows"
+        );
+        assert!(
+            rows[last_row + 1].starts_with('─'),
+            "the capped block keeps its bottom hairline directly under the caret row: {:?}",
+            rows[last_row + 1]
+        );
+        assert_eq!(
+            terminal.get_cursor_position().unwrap().y as usize,
+            last_row,
+            "the caret stays on the newest row inside the capped block"
+        );
+    }
+
+    #[test]
+    fn composer_up_down_moves_across_wrapped_visual_rows_and_preserves_zwj_emoji() {
+        let mut c = Composer::default();
+        c.push_history("older".into());
+        c.set_text("012345678901234567890123456789".into());
+        // Width 10 produces 3 visual rows (0..10, 10..20, 20..30).
+        let width = 10;
+        assert_eq!(c.visual_cursor(width), (3, 0));
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, None, "Up from wrapped row > 0 must not enter history");
+        assert_eq!(c.visual_cursor(width).0, 2);
+        // Down from row 2 returns to the trailing insertion row (3, 0) instead of entering history.
+        c.move_down_or_history_at(width);
+        assert_eq!(c.history_idx, None, "Down must return to the trailing caret row");
+        assert_eq!(c.visual_cursor(width), (3, 0));
+        c.move_up_or_history_at(width);
+        assert_eq!(c.visual_cursor(width).0, 2);
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, None);
+        assert_eq!(c.visual_cursor(width).0, 1);
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, None);
+        assert_eq!(c.visual_cursor(width).0, 0);
+        c.move_up_or_history_at(width);
+        assert_eq!(c.history_idx, Some(0), "Up from visual row 0 enters history");
+        assert_eq!(c.text(), "older");
+
+        // A ZWJ family emoji stays intact on one visual row instead of splitting scalars.
+        let zwj = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let sample = format!("ab{zwj}cd");
+        let rows: Vec<&str> = composer_visual_row_slices(&sample, 3).collect();
+        assert!(
+            rows.iter().any(|row| row.contains(zwj)),
+            "ZWJ grapheme cluster must not split across visual rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn active_lane_body_rows_budgets_thinking_attached_tool_cards() {
+        let mut state = sample_state();
+        state.transcript_window_rows = 24;
+        state.worker_pane_rows = 12;
+        state.thinking_expanded = true;
+        for idx in 0..2 {
+            state.apply_agent_event(AgentEvent::ToolCall {
+                call_id: format!("c-{idx}"),
+                name: "scout".into(),
+                arguments_json: format!(r#"{{"question":"q{idx}"}}"#),
+            });
+        }
+        state.apply_agent_event(AgentEvent::ForkStarted {
+            fork_id: "f-0".into(),
+            kind: ForkKind::Scout,
+            backend: String::new(),
+            labels: vec!["q0".into(), "q1".into()],
+        });
+        for worker_index in 0..2 {
+            state.apply_agent_event(AgentEvent::WorkerThinking {
+                fork_id: "f-0".into(),
+                worker_index,
+                active: true,
+            });
+        }
+        // Two thinking attached workers reserve 2 * (1 + MAX_FORK_SHELL_TAIL_LINES) = 8 rows out
+        // of the 24-row window, leaving (16 / 2) - 1 = 7 rows per lane.
+        assert_eq!(state.active_lane_body_rows(), 7);
     }
 
     #[test]
@@ -6486,11 +7397,35 @@ mod tests {
     }
 
     fn fork_card_rows_at(fork: &ForkActivityItem, width: usize) -> Vec<String> {
+        fork_card_rows_at_width(fork, width, false)
+    }
+
+    /// Renders a fork card with thinking bodies expanded or collapsed at `width`.
+    fn fork_card_rows_at_width(
+        fork: &ForkActivityItem,
+        width: usize,
+        thinking_expanded: bool,
+    ) -> Vec<String> {
         let mut lines = Vec::new();
-        render_fork_block(&mut lines, "  ", width, fork, "⠋", false, None, FLARE_DARK);
+        render_fork_block(
+            &mut lines,
+            "  ",
+            width,
+            fork,
+            "⠋",
+            false,
+            thinking_expanded,
+            None,
+            FLARE_DARK,
+        );
         lines
             .iter()
-            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
             .collect()
     }
 
@@ -6545,7 +7480,6 @@ mod tests {
         ForkActivityItem {
             fork_id: "fork-1".into(),
             kind,
-            backend: "overlayfs".into(),
             workers,
             running,
             succeeded: 0,
@@ -6560,6 +7494,8 @@ mod tests {
         ForkWorkerCard {
             worker_index,
             label: format!("task {}: refactor parse_config", worker_index + 1),
+            thinking: false,
+            reasoning: String::new(),
             tools,
         }
     }
@@ -6746,8 +7682,8 @@ mod tests {
             "the only header names the task: {header}"
         );
         assert!(
-            header.contains("(overlayfs)"),
-            "the folded header names the worker workspace: {header}"
+            !header.contains("overlayfs"),
+            "the folded header carries no workspace backend label: {header}"
         );
         assert!(
             !screen.contains("MODIFY"),
@@ -6804,12 +7740,164 @@ mod tests {
             "the card result replaces the fork outcome on one line: {header}"
         );
         assert!(
-            header.contains("(overlayfs)"),
-            "the folded header still names the worker workspace: {header}"
+            !header.contains("overlayfs"),
+            "the folded header carries no workspace backend label once the result lands: {header}"
         );
         assert!(
             !done.contains("merged 1/1 tasks"),
             "a patched card must not repeat the fork summary"
+        );
+    }
+
+    #[test]
+    fn folded_worker_card_shows_thinking_until_the_worker_leaves_its_reasoning_phase() {
+        let mut state = sample_state();
+        start_modify_fork(&mut state);
+
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: true,
+        });
+        let thinking = render_screen(&mut state, 120, 30);
+        let header = thinking
+            .lines()
+            .find(|row| row.contains("Modify"))
+            .expect("the parent tool card heads the fork");
+        assert!(
+            !header.contains("Thinking…"),
+            "the parent card header carries no reasoning indicator: {header}"
+        );
+        let indicator = thinking
+            .lines()
+            .find(|row| row.contains("Thinking…"))
+            .expect("the lane action log reports the worker's reasoning phase");
+        assert_eq!(
+            indicator.trim_end(),
+            "    │ ⠋ Thinking…",
+            "the indicator is the newest row of the worker's action log"
+        );
+
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: false,
+        });
+        let settled = render_screen(&mut state, 120, 30);
+        assert!(
+            !settled.contains("Thinking…"),
+            "the indicator clears when the worker's model stops reasoning: {settled}"
+        );
+
+        // A tool call clears the indicator even when the worker never reported leaving reasoning.
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: true,
+        });
+        state.apply_agent_event(AgentEvent::WorkerToolCall {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            label: "task 1: Refactor parse_config".into(),
+            call_id: "r-1".into(),
+            name: "read".into(),
+            arguments_json: r#"{"path":"src/lib.rs"}"#.into(),
+        });
+        let after_call = render_screen(&mut state, 120, 30);
+        assert!(
+            !after_call.contains("Thinking…"),
+            "a worker tool call clears the indicator: {after_call}"
+        );
+
+        // A completed worker turn clears it as well.
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: true,
+        });
+        state.apply_agent_event(AgentEvent::WorkerTurnCompleted {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            prompt_tokens: 900,
+            reused_tokens: 800,
+            parent_prefix_tokens: 800,
+            output_tokens: 60,
+        });
+        let after_turn = render_screen(&mut state, 120, 30);
+        assert!(
+            !after_turn.contains("Thinking…"),
+            "a completed worker turn clears the indicator: {after_turn}"
+        );
+    }
+
+    #[test]
+    fn attached_worker_cards_show_thinking_only_for_the_reasoning_worker() {
+        let mut state = sample_state();
+        for (call_id, question) in [
+            ("s-1", "Inspect the parser"),
+            ("s-2", "Inspect the planner"),
+        ] {
+            state.apply_agent_event(AgentEvent::ToolCall {
+                call_id: call_id.into(),
+                name: "scout".into(),
+                arguments_json: format!(r#"{{"question":"{question}"}}"#),
+            });
+        }
+        state.apply_agent_event(AgentEvent::ForkStarted {
+            fork_id: "fork-2".into(),
+            kind: ForkKind::Scout,
+            labels: vec![
+                "task 1: Inspect the parser".into(),
+                "task 2: Inspect the planner".into(),
+            ],
+            backend: "overlayfs".into(),
+        });
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-2".into(),
+            worker_index: 1,
+            active: true,
+        });
+
+        let screen = render_screen(&mut state, 120, 40);
+        let rows: Vec<&str> = screen.lines().collect();
+        let thinking_rows: Vec<&str> = rows
+            .iter()
+            .copied()
+            .filter(|row| row.contains("Thinking…"))
+            .collect();
+        assert_eq!(
+            thinking_rows.len(),
+            1,
+            "only the reasoning worker's lane shows the indicator: {screen}"
+        );
+        let indicator = rows
+            .iter()
+            .position(|row| row.contains("Thinking…"))
+            .expect("the reasoning worker's lane carries the indicator");
+        let card = rows[..indicator]
+            .iter()
+            .rev()
+            .find(|row| row.contains("Scout"))
+            .expect("the indicator follows the card of the worker that reasons");
+        assert!(
+            card.contains("Inspect the planner"),
+            "the indicator sits in the reasoning worker's own lane: {card}"
+        );
+
+        // Fork completion clears the indicator even if no turn-completed event arrived.
+        state.apply_agent_event(AgentEvent::ForkCompleted {
+            fork_id: "fork-2".into(),
+            kind: ForkKind::Scout,
+            succeeded: 2,
+            total: 2,
+            winner_index: None,
+            conflicts: Vec::new(),
+            summary: "both scouts returned".into(),
+        });
+        let done = render_screen(&mut state, 120, 40);
+        assert!(
+            !done.contains("Thinking…"),
+            "a completed fork clears the indicator: {done}"
         );
     }
 
@@ -6832,6 +7920,203 @@ mod tests {
         assert!(
             !rows[0].contains("task 1:"),
             "a multi-worker badge row carries no lane label"
+        );
+        assert!(
+            !rows[0].contains("overlayfs"),
+            "a badge row carries no workspace backend label: {}",
+            rows[0]
+        );
+    }
+
+    #[test]
+    fn multi_worker_fork_card_marks_only_the_reasoning_lane() {
+        let mut fork = fork_of(
+            ForkKind::Audit,
+            vec![
+                lane(0, vec![fork_tool_row("c0", 0, false)]),
+                lane(1, vec![fork_tool_row("c1", 0, false)]),
+            ],
+            true,
+        );
+        fork.workers[1].thinking = true;
+
+        let rows = fork_card_rows(&fork);
+        assert!(
+            rows[0].contains("running (2 worker(s))"),
+            "the badge row keeps its worker count: {}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains("Thinking…"),
+            "the badge row carries no reasoning indicator: {}",
+            rows[0]
+        );
+        let lane_headers: Vec<&String> = rows.iter().filter(|row| row.contains("├─")).collect();
+        assert_eq!(lane_headers.len(), 2, "every lane keeps its header");
+        assert!(
+            !lane_headers.iter().any(|row| row.contains("Thinking…")),
+            "no lane header carries a reasoning indicator: {lane_headers:?}"
+        );
+        // Each lane owns the rows below its header, so the indicator is attributed per lane.
+        let lane_rows = |lane_index: usize| -> Vec<String> {
+            let mut starts: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.contains("├─"))
+                .map(|(index, _)| index)
+                .collect();
+            starts.push(rows.len());
+            rows[starts[lane_index] + 1..starts[lane_index + 1]].to_vec()
+        };
+        let sibling_lane = lane_rows(0);
+        assert!(
+            !sibling_lane.iter().any(|row| row.contains("Thinking…")),
+            "a lane whose model is not reasoning shows no indicator: {sibling_lane:?}"
+        );
+        let reasoning_lane = lane_rows(1);
+        assert_eq!(
+            reasoning_lane
+                .last()
+                .map(|row| row.trim_end())
+                .unwrap_or_default(),
+            "    │ ⠋ Thinking…",
+            "the reasoning lane ends its action log with the indicator: {reasoning_lane:?}"
+        );
+
+        // The indicator matches the main thread's thinking row: purple and italic, and the status
+        // span after the colored badge pill keeps an uncolored leading separator cell.
+        let mut lines = Vec::new();
+        render_fork_block(
+            &mut lines, "  ", 100, &fork, "⠋", false, false, None, FLARE_DARK,
+        );
+        assert_eq!(lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
+        assert_eq!(lines[0].spans[2].style.bg, None);
+        assert!(
+            lines[0].spans[2].content.starts_with(' '),
+            "running fork status must keep an uncolored gap after the badge pill: {:?}",
+            lines[0].spans
+        );
+        for line in &lines {
+            for span in line
+                .spans
+                .iter()
+                .filter(|s| s.content.contains("Thinking…"))
+            {
+                assert_eq!(span.style.fg, Some(FLARE_DARK.purple));
+                assert!(span.style.add_modifier.contains(Modifier::ITALIC));
+            }
+        }
+
+        // A fork that is no longer running drops the indicator even if a lane flag lingers, and
+        // both succeeded and failed status spans keep the uncolored gap after the badge pill.
+        fork.running = false;
+        fork.succeeded = 2;
+        fork.summary = "2/2 workers passed".into();
+        let finished = fork_card_rows(&fork);
+        assert!(
+            !finished.iter().any(|row| row.contains("Thinking…")),
+            "a finished fork shows no reasoning indicator: {finished:?}"
+        );
+        for (succeeded, prefix) in [(2, " ✓ "), (0, " ✗ ")] {
+            fork.succeeded = succeeded;
+            let mut status_lines = Vec::new();
+            render_fork_block(
+                &mut status_lines,
+                "  ",
+                100,
+                &fork,
+                "⠋",
+                false,
+                false,
+                None,
+                FLARE_DARK,
+            );
+            assert_eq!(status_lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
+            assert_eq!(status_lines[0].spans[2].style.bg, None);
+            assert!(
+                status_lines[0].spans[2].content.starts_with(prefix),
+                "finished fork status must keep an uncolored gap after the badge pill: {:?}",
+                status_lines[0].spans
+            );
+        }
+    }
+
+    #[test]
+    fn multi_worker_fork_without_reasoning_shows_no_thinking_indicator() {
+        let fork = fork_of(
+            ForkKind::Audit,
+            vec![
+                lane(0, vec![fork_tool_row("c0", 0, false)]),
+                lane(1, vec![fork_tool_row("c1", 0, false)]),
+            ],
+            true,
+        );
+        let rows = fork_card_rows(&fork);
+        assert!(
+            !rows.iter().any(|row| row.contains("Thinking…")),
+            "a running fork whose workers are not reasoning shows no indicator: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn worker_lane_shows_the_reasoning_tail_only_while_thinking_is_expanded() {
+        let mut fork = fork_of(
+            ForkKind::Audit,
+            vec![lane(0, vec![fork_tool_row("c0", 0, false)])],
+            true,
+        );
+        fork.workers[0].thinking = true;
+        fork.workers[0].reasoning = "Checking the parser first.\nThe validator rejects an empty prefix.\nThreshold is 12 ms.\nDone reasoning.".into();
+
+        let collapsed = fork_card_rows_at_width(&fork, 100, false);
+        assert_eq!(
+            collapsed
+                .last()
+                .map(|row| row.trim_end())
+                .unwrap_or_default(),
+            "    │ ⠋ Thinking…",
+            "a collapsed reasoning phase shows the indicator alone: {collapsed:?}"
+        );
+        assert!(
+            !collapsed
+                .iter()
+                .any(|row| row.contains("Checking the parser")),
+            "a collapsed lane keeps no reasoning scrollback: {collapsed:?}"
+        );
+
+        let expanded = fork_card_rows_at_width(&fork, 100, true);
+        let indicator = expanded
+            .iter()
+            .position(|row| row.contains("Thinking…"))
+            .expect("the indicator heads the reasoning rows");
+        let scrollback: Vec<&String> = expanded[indicator + 1..]
+            .iter()
+            .take_while(|row| row.contains("  │   │ "))
+            .collect();
+        assert_eq!(
+            scrollback.len(),
+            MAX_FORK_SHELL_TAIL_LINES,
+            "an expanded lane shows the newest reasoning rows: {expanded:?}"
+        );
+        assert!(
+            scrollback
+                .last()
+                .is_some_and(|row| row.contains("Done reasoning.")),
+            "the newest reasoning row closes the scrollback: {scrollback:?}"
+        );
+        assert!(
+            !expanded
+                .iter()
+                .any(|row| row.contains("Checking the parser first.")),
+            "the scrollback is bounded to the newest lines: {expanded:?}"
+        );
+
+        // Dropping out of the reasoning phase drops the scrollback with the indicator.
+        fork.workers[0].thinking = false;
+        let settled = fork_card_rows_at_width(&fork, 100, true);
+        assert!(
+            !settled.iter().any(|row| row.contains("Done reasoning.")),
+            "a settled lane keeps no reasoning rows: {settled:?}"
         );
     }
 
@@ -7111,6 +8396,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
             msgs.push(StoredMessage {
                 role: "assistant".into(),
@@ -7125,6 +8411,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
             msgs.push(StoredMessage {
                 role: "tool".into(),
@@ -7135,6 +8422,7 @@ mod tests {
                 tool_name: Some("scout".into()),
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
             msgs.push(StoredMessage {
                 role: "assistant".into(),
@@ -7145,6 +8433,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             });
         }
 
@@ -7171,6 +8460,239 @@ mod tests {
         assert!(
             live.iter().any(|r| r.contains("Answer turn 7")),
             "newest resumed turn stays visible in the live window: {live:?}"
+        );
+    }
+
+    fn stored_session_record(session_id: &str, messages: Vec<StoredMessage>) -> SessionRecord {
+        SessionRecord {
+            session_id: session_id.into(),
+            continuation_id: format!("cont-{session_id}"),
+            git_tree_oid: None,
+            model_id: "deepseek-ai/DeepSeek-V4.1-Flash".into(),
+            prefix_fingerprint: None,
+            cache_salt: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 2000,
+            title: "Past work".into(),
+            transcript_fallback: messages,
+            checkpoints: Vec::new(),
+            pending_rewind: None,
+        }
+    }
+
+    fn stored_user_message(text: &str) -> StoredMessage {
+        StoredMessage {
+            role: "user".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_paints_its_transcript_and_queues_a_prompt_before_the_continuation_resolves()
+     {
+        let mut state = sample_state();
+        let record = stored_session_record(
+            "s-past",
+            vec![
+                stored_user_message("Earlier prompt"),
+                StoredMessage {
+                    role: "assistant".into(),
+                    text: "Earlier answer".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    is_error: false,
+                    image_urls: Vec::new(),
+                    metadata: None,
+                },
+            ],
+        );
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+        assert_eq!(state.session_id, "s-past");
+        assert_eq!(state.continuation_id, "cont-s-past");
+        assert_eq!(
+            state.resuming,
+            Some(ResumingSession {
+                session_id: "s-past".into(),
+                message_count: 2,
+            })
+        );
+        assert!(!state.working, "a deferred resume starts no turn");
+
+        let screen = render_screen(&mut state, 120, 30);
+        assert!(
+            screen.contains("Earlier prompt"),
+            "the stored transcript renders before the continuation resolves: {screen}"
+        );
+        assert!(
+            screen.contains("Resuming…"),
+            "the footer reports the unresolved continuation: {screen}"
+        );
+        assert!(
+            !screen.contains("Working…"),
+            "the footer keeps the turn indicator off while resuming: {screen}"
+        );
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+
+        state.composer.set_text("Carry on".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a prompt submitted before the continuation resolves is queued, not sent"
+        );
+        assert_eq!(state.queued_prompt.as_deref(), Some("Carry on"));
+        assert!(
+            state.composer.is_empty(),
+            "the queued prompt leaves the composer"
+        );
+        assert!(!state.working);
+        let queued_screen = render_screen(&mut state, 120, 30);
+        assert!(
+            queued_screen.contains("Queued Carry on"),
+            "the transcript reports the queued prompt: {queued_screen}"
+        );
+
+        finish_session_resume(
+            &mut state,
+            &cmd_tx,
+            &mut active_cancel,
+            Ok("cont-ready".into()),
+        );
+        assert_eq!(state.resuming, None);
+        assert_eq!(state.continuation_id, "cont-ready");
+        assert!(state.queued_prompt.is_none());
+        let Ok(WorkerCommand::RunTurn { prompt, .. }) = cmd_rx.try_recv() else {
+            panic!("the queued prompt must be sent once the continuation resolves");
+        };
+        assert_eq!(prompt, "Carry on");
+        assert!(state.working, "sending the queued prompt starts its turn");
+    }
+
+    #[test]
+    fn a_failed_resolve_returns_the_queued_prompt_to_the_composer() {
+        let mut state = sample_state();
+        let record = stored_session_record("s-past", vec![stored_user_message("Earlier prompt")]);
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+        state.queued_prompt = Some("Carry on".into());
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut active_cancel = None;
+        finish_session_resume(
+            &mut state,
+            &cmd_tx,
+            &mut active_cancel,
+            Err("server unreachable".into()),
+        );
+
+        assert_eq!(state.resuming, None);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text(), "Carry on");
+        assert!(!state.working);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a failed resolve must not send the queued prompt"
+        );
+        let screen = render_screen(&mut state, 120, 30);
+        assert!(
+            screen.contains("Resume failed: server unreachable"),
+            "the failure is reported: {screen}"
+        );
+        assert!(
+            !screen.contains("Resuming…"),
+            "the indicator clears: {screen}"
+        );
+    }
+
+    #[test]
+    fn esc_cancels_the_queued_prompt_while_the_continuation_keeps_resolving() {
+        let mut state = sample_state();
+        let record = stored_session_record("s-past", vec![stored_user_message("Earlier prompt")]);
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+        state.queued_prompt = Some("Carry on".into());
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text(), "Carry on");
+        assert!(
+            state.resuming.is_some(),
+            "Esc drops the queued send without cancelling the continuation lookup"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(!should_quit);
+    }
+
+    #[test]
+    fn slash_commands_that_need_a_continuation_are_refused_while_resuming() {
+        let mut state = sample_state();
+        let record = stored_session_record("s-past", vec![stored_user_message("Earlier prompt")]);
+        begin_session_resume(&mut state, &record, resume_pending_note(&record));
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, mut btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+        for command in [
+            "/btw Where is parse_config?",
+            "/fork branch",
+            "/resume other",
+            "/clear",
+        ] {
+            state.composer.set_text(command.into());
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &cmd_tx,
+                &mut btw,
+                &mut active_cancel,
+                &mut should_quit,
+            );
+        }
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "commands that need the continuation are not dispatched while it resolves"
+        );
+        assert!(
+            btw_rx.try_recv().is_err(),
+            "/btw must not fork from the unresolved continuation"
+        );
+        let screen = render_screen(&mut state, 120, 40);
+        assert!(
+            screen.contains("needs the session's server continuation"),
+            "each refusal is reported: {screen}"
         );
     }
 
@@ -7299,7 +8821,7 @@ mod tests {
                 "parallel {tool_name} must reconcile with single-task card treatment without duplicate badge/lane headers: {pair_rows:?}"
             );
             assert!(
-                pair_rows.iter().any(|r| r.contains("Task alpha") && r.contains("(overlayfs)")),
+                pair_rows.iter().any(|r| r.contains("Task alpha")),
                 "task 1 header must stay visible: {pair_rows:?}"
             );
             assert!(
@@ -7307,8 +8829,12 @@ mod tests {
                 "task 1 must keep its own independent scroll window: {pair_rows:?}"
             );
             assert!(
-                pair_rows.iter().any(|r| r.contains("Task beta") && r.contains("(overlayfs)")),
+                pair_rows.iter().any(|r| r.contains("Task beta")),
                 "task 2 header must stay visible: {pair_rows:?}"
+            );
+            assert!(
+                !pair_rows.iter().any(|r| r.contains("overlayfs")),
+                "no {tool_name} header carries a workspace backend label: {pair_rows:?}"
             );
             assert!(
                 pair_rows.iter().any(|r| r.contains("beta-stream-24")),
@@ -7481,26 +9007,14 @@ mod tests {
 
         // Populate sessions and verify rendering + live substring filtering + Enter resume.
         let now = now_unix_ms();
-        let make_rec = |id: &str, title: &str, mins_ago: u64| SessionRecord {
+        let make_rec = |id: &str, title: &str, mins_ago: u64| SessionSummary {
             session_id: id.into(),
-            continuation_id: format!("cont-{id}"),
-            git_tree_oid: None,
+            title: title.into(),
             model_id: "deepseek-v4".into(),
-            prefix_fingerprint: None,
             created_unix_ms: now.saturating_sub(mins_ago * 60_000),
             updated_unix_ms: now.saturating_sub(mins_ago * 60_000),
-            title: title.into(),
-            transcript_fallback: vec![StoredMessage {
-                role: "user".into(),
-                text: title.into(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                tool_name: None,
-                is_error: false,
-                image_urls: Vec::new(),
-            }],
-            checkpoints: Vec::new(),
+            message_count: 1,
+            user_turns: 1,
         };
         if let Some(ActivePanel::SessionPicker(picker)) = &mut state.active_panel {
             picker.loading = false;
@@ -7770,6 +9284,62 @@ mod tests {
     }
 
     #[test]
+    fn tui_preferences_path_requires_absolute_home_and_config_toggles_report_save_errors() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        assert_eq!(resolved_tui_config_path(None), None);
+        assert_eq!(resolved_tui_config_path(Some(Path::new(""))), None);
+        assert_eq!(
+            resolved_tui_config_path(Some(Path::new("relative-home"))),
+            None
+        );
+        assert_eq!(
+            resolved_tui_config_path(Some(dir.path())),
+            Some(
+                dir.path()
+                    .join(".config")
+                    .join("flare-code")
+                    .join("config.toml")
+            )
+        );
+
+        let mut state = sample_state();
+        state.preferences_path = resolved_tui_config_path(Some(Path::new("relative-home")));
+        assert!(state.preferences_path.is_none());
+        state.persist_preferences_or_note();
+        assert!(state.transcript.is_empty());
+
+        let invalid_path = dir.path().join("config.toml");
+        std::fs::write(&invalid_path, "not valid toml = [\n").unwrap();
+        state.preferences_path = Some(invalid_path.clone());
+        state.active_panel = Some(ActivePanel::Config(ConfigPanelState { selected: 1 }));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel: Option<watch::Sender<bool>> = None;
+        let mut should_quit = false;
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(state.allow_session);
+        assert_eq!(
+            std::fs::read_to_string(&invalid_path).unwrap(),
+            "not valid toml = [\n"
+        );
+        assert!(state.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::SystemNote { text, is_warning: true }
+                if text.starts_with("Failed to save config:")
+        )));
+    }
+
+    #[test]
     fn tool_card_indicates_when_main_thread_receives_attached_images() {
         let mut state = sample_state();
         state.apply_agent_event(AgentEvent::ToolCall {
@@ -7863,6 +9433,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 image_urls: Vec::new(),
+                metadata: None,
             },
             StoredMessage {
                 role: "tool".into(),
@@ -7873,6 +9444,7 @@ mod tests {
                 tool_name: Some("scout".into()),
                 is_error: false,
                 image_urls: vec!["data:image/png;base64,AAAA".into()],
+                metadata: None,
             },
         ]);
         let resumed_screen = render_screen(&mut resumed, 120, 24);
@@ -8120,6 +9692,52 @@ mod tests {
         ));
         let rendered = render_screen(&mut state, 100, 24);
         assert!(rendered.contains("· effort turbo"), "footer: {rendered}");
+    }
+
+    /// A row with slack shows the whole model id next to the effort and the repository name.
+    #[test]
+    fn footer_shows_the_whole_model_id_when_the_row_has_room() {
+        let mut state = sample_state();
+        state.show_telemetry = false;
+        state.reasoning_efforts = vec!["low".into(), "high".into(), "max".into()];
+        state.default_reasoning_effort = "high".into();
+        let rendered = render_screen(&mut state, 120, 30);
+        assert!(
+            rendered.contains("deepseek-ai/DeepSeek-V4.1-Flash · effort high"),
+            "footer cut the model name on a 120-column row: {rendered}"
+        );
+    }
+
+    /// The telemetry group keeps its own columns while the model id grows into the rest of the row.
+    #[test]
+    fn footer_model_id_and_telemetry_share_a_wide_row() {
+        let mut state = sample_state();
+        for width in [140u16, 200] {
+            let rendered = render_screen(&mut state, width, 40);
+            assert!(
+                rendered.contains("deepseek-ai/DeepSeek-V4.1-Flash"),
+                "footer cut the model name at {width} columns: {rendered}"
+            );
+            assert!(
+                rendered.contains("tok/s"),
+                "footer dropped telemetry at {width} columns: {rendered}"
+            );
+        }
+    }
+
+    /// A full row still elides the model id and keeps the telemetry group it cannot show in full.
+    #[test]
+    fn footer_elides_the_model_id_when_the_row_is_full() {
+        let mut state = sample_state();
+        let rendered = render_screen(&mut state, 80, 24);
+        assert!(
+            rendered.contains("deepseek-ai/DeepSeek-V4.1…"),
+            "footer did not elide the model name at 80 columns: {rendered}"
+        );
+        assert!(
+            rendered.contains("tok/s"),
+            "footer starved telemetry at 80 columns: {rendered}"
+        );
     }
 
     #[test]
@@ -8374,5 +9992,254 @@ mod tests {
         box_ideographic.insert_str("alpha\u{3000}beta");
         box_ideographic.delete_prev_word();
         assert_eq!(box_ideographic.text(), "alpha\u{3000}");
+    }
+
+    #[test]
+    fn pickers_reject_switch_while_resuming_and_queued_prompt_is_preserved_in_history() {
+        let mut state = sample_state();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+
+        state.resuming = Some(ResumingSession {
+            session_id: "sess-a".into(),
+            message_count: 1,
+        });
+        state.active_panel = Some(ActivePanel::SessionPicker(SessionPickerState {
+            sessions: vec![SessionSummary {
+                session_id: "sess-b".into(),
+                title: "Other".into(),
+                model_id: "m".into(),
+                created_unix_ms: 1,
+                updated_unix_ms: 2,
+                message_count: 1,
+                user_turns: 1,
+            }],
+            loading: false,
+            filter: String::new(),
+            selected: 0,
+        }));
+        handle_panel_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(matches!(
+            state.active_panel,
+            Some(ActivePanel::SessionPicker(_))
+        ));
+
+        state.active_panel = Some(ActivePanel::ServerPicker(ServerPickerState {
+            servers: vec![DiscoveredServer {
+                name: "other".into(),
+                url: "http://127.0.0.1:9999".into(),
+                model_id: "m".into(),
+                server_id: "srv-other".into(),
+                product: "flare".into(),
+                supports_continuations_grpc: true,
+                supports_vision: false,
+                strict_tools_active: false,
+                max_model_len: 131072,
+                is_local: true,
+                reachable: true,
+            }],
+            loading: false,
+            filter: String::new(),
+            selected: 0,
+        }));
+        handle_panel_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(matches!(
+            state.active_panel,
+            Some(ActivePanel::ServerPicker(_))
+        ));
+        state.active_panel = None;
+
+        // When a draft is already in the composer, Esc and resume failure preserve the queued
+        // prompt in composer history instead of dropping it.
+        state.queued_prompt = Some("first queued".into());
+        state.composer.set_text("second draft".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(state.composer.text(), "second draft");
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(
+            state.composer.history.last().map(String::as_str),
+            Some("first queued")
+        );
+
+        state.queued_prompt = Some("failed queued".into());
+        state.composer.set_text("another draft".into());
+        finish_session_resume(&mut state, &cmd_tx, &mut active_cancel, Err("boom".into()));
+        assert_eq!(state.composer.text(), "another draft");
+        assert_eq!(
+            state.composer.history.last().map(String::as_str),
+            Some("failed queued")
+        );
+        assert!(state.transcript.iter().any(|item| match item {
+            TranscriptItem::SystemNote { text, .. } => text.contains("composer history"),
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn resume_dispatch_queues_prompt_and_restores_it_on_local_load_failure() {
+        let mut state = sample_state();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+
+        // Dispatch /resume <id>: pending state must be set synchronously before the worker loads.
+        state.composer.set_text("/resume missing-session".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::Resume(Some(ref id))) if id == "missing-session"
+        ));
+        assert_eq!(
+            state.resuming.as_ref().map(|r| r.session_id.as_str()),
+            Some("missing-session")
+        );
+
+        // Submitting a prompt before ResumeStarted must queue it, not send a turn to the old session.
+        state.composer.set_text("prompt for missing session".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "prompt submitted during pending local load must not dispatch a turn"
+        );
+        assert_eq!(
+            state.queued_prompt.as_deref(),
+            Some("prompt for missing session")
+        );
+
+        // When the local load fails, clear pending state and restore the queued prompt.
+        fail_session_resume(&mut state, "session not found".into());
+        assert!(state.resuming.is_none());
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text(), "prompt for missing session");
+    }
+
+    #[test]
+    fn composer_wraps_and_places_cursor_using_terminal_display_width() {
+        let mut composer = Composer::default();
+        // Three double-width CJK characters need 6 cells; on a 4-cell row the third wraps.
+        composer.set_text("你好世".into());
+        let rows: Vec<&str> = composer_visual_row_slices(composer.text(), 4).collect();
+        assert_eq!(rows, vec!["你好", "世"]);
+        assert_eq!(composer.visual_cursor(4), (1, 2));
+        assert_eq!(composer.display_rows(4), 2);
+
+        // Combining acute accent adds zero terminal display cells.
+        composer.set_text("ae\u{0301}bc".into());
+        let combining_rows: Vec<&str> = composer_visual_row_slices(composer.text(), 3).collect();
+        assert_eq!(combining_rows, vec!["ae\u{0301}b", "c"]);
+        assert_eq!(composer.visual_cursor(3), (1, 1));
+    }
+
+    #[test]
+    fn composer_visual_cursor_and_up_down_match_early_wrap_for_cjk_and_zwj() {
+        // "a界b" at width 2 early-wraps before the 2-cell CJK character:
+        // Row 0: "a" (0..1), Row 1: "界" (1..4), Row 2: "b" (4..5).
+        let mut c = Composer {
+            history: vec!["older".into()],
+            ..Default::default()
+        };
+        c.set_text("a界b".into());
+        assert_eq!(c.visual_cursor(2), (2, 1));
+
+        c.cursor = 1;
+        assert_eq!(c.visual_cursor(2), (1, 0));
+
+        c.cursor = 4;
+        assert_eq!(c.visual_cursor(2), (2, 0));
+        c.move_up_or_history_at(2);
+        assert_eq!(c.cursor, 1);
+        assert_eq!(c.visual_cursor(2), (1, 0));
+        assert_eq!(c.text(), "a界b");
+
+        c.move_up_or_history_at(2);
+        assert_eq!(c.cursor, 0);
+        assert_eq!(c.visual_cursor(2), (0, 0));
+        assert_eq!(c.text(), "a界b");
+
+        c.move_down_or_history_at(2);
+        assert_eq!(c.cursor, 1);
+        assert_eq!(c.visual_cursor(2), (1, 0));
+
+        // Same early-wrap boundary with a 2-cell ZWJ emoji sequence at width 3.
+        let zwj = "👩\u{200d}💻";
+        let text = format!("ab{zwj}cd");
+        c.set_text(text.clone());
+        let rows: Vec<&str> = composer_visual_row_slices(&text, 3).collect();
+        assert_eq!(rows, vec!["ab", &format!("{zwj}c"), "d"]);
+        c.cursor = 2;
+        assert_eq!(c.visual_cursor(3), (1, 0));
+        c.move_up_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (0, 0));
+        assert_eq!(c.text(), text);
+        c.move_down_or_history_at(3);
+        assert_eq!(c.cursor, 2);
+        assert_eq!(c.visual_cursor(3), (1, 0));
+
+        // Up from a non-zero column on a soft-wrapped row must land strictly on the prior row,
+        // never at the soft-wrap byte boundary that visual_cursor maps back to the starting row.
+        c.set_text("a界b".into());
+        assert_eq!(c.visual_cursor(2), (2, 1));
+        c.move_up_or_history_at(2);
+        assert_eq!(c.visual_cursor(2), (1, 0));
+        assert_eq!(c.cursor, 1);
+
+        c.set_text("ab界c".into());
+        c.cursor = 5;
+        assert_eq!(c.visual_cursor(3), (1, 2));
+        c.move_up_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (0, 1));
+        assert_eq!(c.cursor, 1);
+
+        // Down from the end of a newline-terminated row into a soft-wrapped row must land on the
+        // middle row instead of skipping to the following row.
+        c.set_text("abc\ndefgh".into());
+        c.cursor = 3;
+        assert_eq!(c.visual_cursor(3), (0, 3));
+        c.move_down_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (1, 2));
+        assert_eq!(c.cursor, 6);
+
+        c.set_text("abcdef\nghi".into());
+        c.cursor = 6;
+        assert_eq!(c.visual_cursor(3), (1, 3));
+        c.move_up_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (0, 2));
+        assert_eq!(c.cursor, 2);
     }
 }

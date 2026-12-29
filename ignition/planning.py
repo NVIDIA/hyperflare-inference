@@ -10,7 +10,7 @@ prefix snapshots borrow KV backing while retained; an idle snapshot slot costs
 no physical memory. Active requests need at least 8,192 tokens each.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 
@@ -173,16 +173,20 @@ def restrict_gpus(gpus: tuple[Gpu, ...], visible: str) -> tuple[Gpu, ...]:
     return tuple(replace(gpu, index=index) for index, gpu in enumerate(restricted))
 
 
-def parse_gpus(text: str) -> tuple[int, ...]:
+def parse_gpus(text: str, *, flag: str = "--gpus") -> tuple[int, ...]:
     """Parse `0`, `0,1`, or `0-3` into distinct GPU indices."""
     indices = []
     for part in text.split(","):
         first, dash, last = part.strip().partition("-")
         if not first.isdecimal() or (dash and not last.isdecimal()):
-            raise UsageError(f"--gpus expects indices such as 0, 0,1, or 0-3; got {text!r}")
-        indices.extend(range(int(first), int(last if dash else first) + 1))
+            raise UsageError(f"{flag} expects indices such as 0, 0,1, or 0-3; got {text!r}")
+        start = int(first)
+        end = int(last) if dash else start
+        if start > end:
+            raise UsageError(f"{flag} expects distinct indices in increasing ranges; got {text!r}")
+        indices.extend(range(start, end + 1))
     if not indices or len(set(indices)) != len(indices):
-        raise UsageError(f"--gpus expects distinct indices in increasing ranges; got {text!r}")
+        raise UsageError(f"{flag} expects distinct indices in increasing ranges; got {text!r}")
     return tuple(indices)
 
 
@@ -211,6 +215,7 @@ class Plan:
     tuning_replica: TuningReplica | None = None
     benchmark_selection: BenchmarkSelection | None = None
     lcm_shards: int | None = None
+    compile_gpus: tuple[Gpu, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
@@ -252,6 +257,11 @@ class Plan:
     @property
     def world_size(self) -> int:
         return len(self.gpus)
+
+    @property
+    def worker_sm_count(self) -> int:
+        """Persistent-worker SM count reserved by the recipe for this plan (0 when none)."""
+        return self.recipe.declared_worker_sm_count(self)
 
     @property
     def parameter_context(self) -> ParameterContext:
@@ -362,7 +372,10 @@ class Plan:
 
     @property
     def minimum_pages(self) -> int:
-        return 0 if self.page_tokens == 0 else self.concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
+        if self.page_tokens == 0:
+            return 0
+        pages_per_request = (MINIMUM_REQUEST_TOKENS + self.page_tokens - 1) // self.page_tokens
+        return self.concurrency * pages_per_request
 
     @property
     def free_bytes(self) -> int:
@@ -431,6 +444,7 @@ class Plan:
             "tensor_parallel": self.world_size,
             **param_dict,
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
+            "compile_gpus": [gpu.index for gpu in self.compile_gpus],
             "benchmark_selection": None if self.benchmark_selection is None else self.benchmark_selection.to_dict(),
             "context": self.context,
             "checkpoint_context": self.declared_context,
@@ -670,10 +684,21 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
             explicit_flags=flags, lcm_shards=effective_lcm_shards,
         )
 
+    def _fits_chunk(candidate: Plan, candidate_params: RecipeParameters) -> bool:
+        return candidate.fits and (
+            candidate.page_tokens == 0 or candidate_params.prefill_chunk <= candidate.context
+        )
+
     def automatic(world_size: int, candidate_params: RecipeParameters = params, *,
                   flags: frozenset[str] = explicit_flags) -> Plan:
         """Plan the first GPUs that each fit, else the GPUs with the most free memory."""
-        fitting = [gpu for gpu in supported if fitted((gpu,) * world_size, candidate_params, flags=flags).fits]
+        single_plans = [
+            (gpu, fitted((gpu,) * world_size, candidate_params, flags=flags))
+            for gpu in supported
+        ]
+        fitting = [gpu for gpu, candidate in single_plans if _fits_chunk(candidate, candidate_params)]
+        if len(fitting) < world_size:
+            fitting = [gpu for gpu, candidate in single_plans if candidate.fits]
         if len(fitting) < world_size:
             fitting = sorted(sorted(supported, key=lambda gpu: -gpu.free_bytes)[:world_size],
                              key=lambda gpu: gpu.index)
@@ -687,10 +712,15 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         )
         return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if size <= len(supported)]
 
-    def attempt(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = frozenset()) -> Plan | None:
-        return next((candidate for candidate in candidates(candidate_params, flags=flags) if candidate.fits), None)
+    def attempt(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = frozenset(),
+                allow_chunk_exceed: bool = False) -> Plan | None:
+        plans = candidates(candidate_params, flags=flags)
+        eligible = next((candidate for candidate in plans if _fits_chunk(candidate, candidate_params)), None)
+        if eligible is not None or not allow_chunk_exceed:
+            return eligible
+        return next((candidate for candidate in plans if candidate.fits), None)
 
-    result = attempt(params, flags=explicit_flags)
+    result = attempt(params, flags=explicit_flags, allow_chunk_exceed=True)
     if result is not None:
         if result.page_tokens > 0 and params.prefill_chunk > result.context:
             raise UsageError(f"--prefill-chunk-size {params.prefill_chunk:,} exceeds the {result.context:,}-token context"
@@ -718,7 +748,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     options.extend(params.capacity_relief_options(attempt, relief_context))
     if chosen is not None:
         for size in plan_sizes:
-            if len(chosen) < size <= len(supported) and (larger := automatic(size)).fits:
+            if len(chosen) < size <= len(supported) and _fits_chunk(larger := automatic(size), params):
                 options.append(f"--gpus {format_gpus(gpu.index for gpu in larger.gpus)}")
                 break
     scope = "this host" if chosen is None else f"GPU {format_gpus(gpu.index for gpu in chosen)}"

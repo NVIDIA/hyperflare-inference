@@ -61,8 +61,13 @@ impl Engine {
 
     /// Slots and bytes per slot of the data channel's staging.
     pub(crate) fn net_shape(&self, limits: &wire::Limits) -> (u32, u64) {
-        let slots =
-            super::super::limits::staging_slots(limits, self.st.claim_slots, self.st.export_slots);
+        let mut bounded = *limits;
+        bounded.max_open_puts = bounded.max_open_puts.min(4);
+        let slots = super::super::limits::staging_slots(
+            &bounded,
+            self.st.claim_slots,
+            self.st.export_slots,
+        );
         let slot_bytes = limits
             .max_window_bytes
             .max(self.st.page_record_bytes())

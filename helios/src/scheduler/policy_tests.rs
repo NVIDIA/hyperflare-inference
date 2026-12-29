@@ -5901,7 +5901,8 @@ fn normalizer_spec(token: u32, prompt: usize, boundaries: &[usize], output: u32)
 }
 
 /// Plans, commits, and completes one step. A prefill launch takes 6 ms plus 1 ms per 64 tokens
-/// of work, except a 15,000-token launch on the 16384 graph, which takes 236.8 ms (1.5% less).
+/// of work, except partial launches on the 16384 graph at 15,000 tokens (236.8 ms, narrow span)
+/// and 13,500 tokens (215 ms, wide span >= 0.15), which run slightly faster than affine scaling.
 /// Every other graph takes its estimate, and every speculative lane accepts all of its drafts.
 fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
     let plan = s.plan().expect("a runnable step");
@@ -5912,6 +5913,8 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
         plan.estimated_duration_ns().max(1)
     } else if plan.token_capacity == 16384 && work == 15_000 {
         236_800_000
+    } else if plan.token_capacity == 16384 && work == 13_500 {
+        215_000_000
     } else {
         6 * MS + work as u64 * MS / 64
     };
@@ -5937,15 +5940,16 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
 /// over the steps where the prompt waits in prefill, of its `service_rates` token normalizer to
 /// the best token rate among the prefill candidates that survive padding pruning.
 ///
-/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 31,384-token prompt
-/// measured at fills 1.0 and 0.916 only. Its duration fit keeps no intercept, so it predicts a
-/// few-token launch in tens of microseconds, while padding dominance never offers it for work
-/// that fits a smaller graph.
+/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 29,884-token prompt
+/// measured at fills 1.0 and 0.824 (span 0.176 >= 0.15, leaving the lower-fill floor inactive).
+/// Its duration fit keeps no intercept, so it predicts a few-token launch in tens of microseconds
+/// and any prompt up to 343 tokens faster than the smaller offered graphs, while padding dominance
+/// never offers it for work that fits a smaller graph.
 fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[usize]) -> (f64, f64) {
     let caps: &[usize] = if large_graph { &[128, 2048, 16384] } else { &[128, 2048] };
     let mut s = normalizer_engine(caps);
     if large_graph {
-        let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+        let warm = s.admit(normalizer_spec(1, 29_884, &[], 1)).unwrap();
         for _ in 0..1000 {
             if s.request(warm).is_err() {
                 break;
@@ -5953,6 +5957,15 @@ fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[u
             normalizer_step(&mut s);
         }
         assert!(s.request(warm).is_err(), "the long prompt should finish");
+        let p16k = s
+            .costs
+            .prefill_predictor(GraphKind::Prefill, 16384)
+            .expect("warm-up prompt should fit the 16384 predictor");
+        assert!(
+            p16k.predict(343, 0) < 8 * MS,
+            "dominated 16384 graph must predict small fills strictly faster than offered smaller graphs so service_rates padding dominance is exercised, got {} ns",
+            p16k.predict(343, 0)
+        );
     }
     let decoder = s.admit(normalizer_spec(3, 256, &[], 20_000)).unwrap();
     while s.request(decoder).unwrap().generated_tokens < 200 {
@@ -6017,13 +6030,93 @@ fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder
     }
 }
 
+#[test]
+fn near_full_large_prefill_does_not_undercut_tail_in_cover_dp_or_unmeasured_normalizer() {
+    // Part 1: All capacities measured; the 16384 graph has only near-full observations (1.0 and
+    // 0.916) whose jittered affine intercept drops to zero. `PrefillCoverCatalog::solve_dp`
+    // evaluates every capacity directly without padding pruning, so without a lower-fill floor
+    // it would price a 2-token tail at ~32 us on 16384 instead of 8 ms on 128.
+    let mut s = normalizer_engine(&[128, 2048, 16384]);
+    let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+    for _ in 0..1000 {
+        if s.request(warm).is_err() {
+            break;
+        }
+        normalizer_step(&mut s);
+    }
+    assert!(s.request(warm).is_err(), "warm-up prompt should finish");
+    let cover = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
+    let tail_ns = cover.solve_dp(1481, 1483, 0.0)[0][0];
+    assert_eq!(
+        tail_ns,
+        8 * MS,
+        "2-token tail cover DP must use cap 128 (8 ms), not extrapolated cap 16384"
+    );
+
+    // Part 2: When smaller capacities (128, 2048) are unmeasured and only 16384 has the near-full
+    // zero-intercept fit, `service_rates` falls through to 16384. The lower-fill floor prevents
+    // inflating the 2-token tail normalizer to ~94.4 tok/ms.
+    let mut s_unmeasured = normalizer_engine(&[128, 2048, 16384]);
+    let graphs: Vec<_> = [128usize, 2048, 16384]
+        .into_iter()
+        .map(|capacity| crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        })
+        .collect();
+    let mut base_graphs = super::tests::duration_graphs(4);
+    base_graphs.retain(|g| g.kind != GraphKind::Prefill);
+    base_graphs.extend(graphs);
+    s_unmeasured.measured_graph_durations(&base_graphs).unwrap();
+    for (start_position, work, ns) in [(0u64, 16384usize, 262 * MS), (16384, 15000usize, 236_800_000)] {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 16384,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        s_unmeasured.costs.observe(&step, gpu_time(ns));
+    }
+    let p16k = s_unmeasured.costs.prefill_predictor(GraphKind::Prefill, 16384).unwrap();
+    assert!(!p16k.is_constant(), "16384 fixture should fit two context strata, not collapse into one bucket");
+    let prompt = s_unmeasured.admit(normalizer_spec(4, 1483, &[700, 1481], 16)).unwrap();
+    initialize(&mut s_unmeasured, prompt);
+    s_unmeasured.request_mut(prompt).unwrap().consumed_tokens = 1481;
+    let rate = s_unmeasured.service_rates(s_unmeasured.request(prompt).unwrap()).0.unwrap();
+    assert!(
+        rate < 0.02,
+        "2-token tail normalizer from near-full 16384 must reflect the floored duration (~0.0126 tok/ms), got {rate}"
+    );
+}
+
 /// Token-rate normalizer of a prompt whose next chunk is 16 tokens up to a message anchor, with
 /// mixed shapes `(rows, decode width, prompt capacity)` registered. Each shape in `small` is
 /// observed running that chunk in 8 ms. Shapes in `unmeasured` are registered without a duration
-/// and never observed. `large`, when given, has prompt capacity 2048 and is observed only at
-/// fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192), so its duration fit
-/// predicts the 16-token chunk in 0.3 ms. Also asserts that padding dominance offers the prompt a
-/// mixed candidate and does not offer `large`.
+/// and never observed. `large`, when given, has prompt capacity 2048 and is observed across a wide
+/// fill span at fill 1.0 (38 ms, position 0) and fill 0.824 (31.2 ms, position 8192; span 0.176 >=
+/// 0.15), so its duration fit keeps no intercept and predicts the 16-token chunk in ~0.3 ms. Also
+/// asserts that padding dominance offers the prompt a mixed candidate and does not offer `large`.
 fn mixed_chunk_normalizer(
     small: &[(usize, usize, usize)],
     unmeasured: &[(usize, usize, usize)],
@@ -6072,7 +6165,17 @@ fn mixed_chunk_normalizer(
     }
     if let Some(shape) = large {
         observe(shape, 0, 2048, 38 * MS);
-        observe(shape, 8192, 1876, 34_780_000);
+        observe(shape, 8192, 1688, 31_200_000);
+        let large_ns = s
+            .costs
+            .mixed_entry(shape.0, shape.1, shape.2)
+            .flatten()
+            .expect("large mixed shape should have a duration predictor")
+            .predict(16, 0);
+        assert!(
+            large_ns < MS,
+            "dominated large mixed shape {shape:?} must predict the 16-token chunk strictly faster than 8 ms so service_rates padding dominance is exercised, got {large_ns} ns"
+        );
     }
     for &(batch, width, capacity) in unmeasured {
         assert!(
@@ -15955,4 +16058,388 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
         "prefill_only Snapshot must never count as age-priced terminal cleanup"
     );
     s.cancel(po).unwrap();
+}
+
+#[test]
+fn ttft_interleave_survives_refresh_probe_and_serves_full_cohort() {
+    // Reproduces a stale batch=1 speculative timing refresh firing during ttft_interleave == 1
+    // with 8 active decoders: the 1-of-8 probe must not consume the interleave round, so the
+    // next step runs an ordinary 8-decoder round before the overdue prompt forces another chunk.
+    let freshen_non_b1 = |sched: &mut RequestScheduler, batches: &[usize]| {
+        for &batch in batches {
+            for width in [1, 2, 4, 8] {
+                set_cost(sched, GraphKind::Speculative, batch, width, 4 * MS);
+            }
+            set_cost(sched, GraphKind::Decode, batch, 1, 4 * MS);
+        }
+        set_cost(sched, GraphKind::Decode, 1, 1, 4 * MS);
+        for cap in [64, 128, 256, 512] {
+            set_cost(sched, GraphKind::Prefill, 1, cap, 20 * MS);
+        }
+        set_cost(sched, GraphKind::Init, 1, 1, MS);
+        set_cost(sched, GraphKind::Snapshot, 1, 1, MS);
+    };
+
+    let mut s = engine(16, true);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    let decoders: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 512)).collect();
+    ready(&mut s, &decoders);
+
+    // Advance past estimate_ttl_ns so batch=1 speculative becomes stale, then freshen every other
+    // graph shape so only batch=1 speculative is stale.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 100 * MS)
+        .unwrap();
+    let overdue = add(&mut s, 99, 2048, 64);
+    initialize(&mut s, overdue);
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    freshen_non_b1(&mut s, &[2, 4, 6, 8, 12, 16]);
+
+    // Confirm Speculative(batch=1, width=2) is stale while non-b1 shapes are fresh.
+    let stale_key = cost::Key {
+        kind: GraphKind::Speculative,
+        batch: 1,
+        tokens: 2,
+        drafts: 1,
+        prefill: 0,
+        packed: 2,
+    };
+    assert!(!s.costs.is_fresh(stale_key));
+
+    // Step 1: TTFT guard forces the overdue prompt's prefill chunk and refills ttft_interleave.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let forced1 = step(&mut s, 0);
+    assert_eq!(forced1.origin, PlanOrigin::Ordinary);
+    assert!(forced1.kind.is_prefill());
+    assert_eq!(forced1.lanes.len(), 1);
+    assert_eq!(forced1.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // Step 2: Funded timing refresh picks a stale batch=1 speculative probe (1 of 8 decoders).
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = step(&mut s, 0);
+    assert!(
+        matches!(probe.origin, PlanOrigin::RefreshStart(_)),
+        "expected RefreshStart probe, got {:?}",
+        probe.origin
+    );
+    assert_eq!(probe.batch_capacity, 1);
+    assert_eq!(probe.lanes.len(), 1);
+    assert_eq!(
+        s.ttft_interleave, 1,
+        "RefreshStart probe must not consume ttft_interleave"
+    );
+
+    // Step 3: Next step must be an ordinary full-cohort speculative round serving all 8 decoders.
+    let interleave = step(&mut s, 0);
+    assert_eq!(interleave.origin, PlanOrigin::Ordinary);
+    assert_eq!(interleave.kind, GraphKind::Speculative);
+    assert_eq!(
+        interleave.lanes.len(),
+        8,
+        "waiting decoders must get their full-cohort interleave round after RefreshStart"
+    );
+    assert_eq!(s.ttft_interleave, 0);
+
+    // Step 4: Now that ttft_interleave is spent, the TTFT guard forces the next prefill chunk.
+    let forced2 = step(&mut s, 0);
+    assert_eq!(forced2.origin, PlanOrigin::Ordinary);
+    assert!(forced2.kind.is_prefill());
+    assert_eq!(forced2.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // TtftOrder::Shortest: RefreshStart preserves both ttft_interleave and ttft_owe_oldest.
+    let mut shortest = engine(8, true);
+    shortest
+        .configure_policy(PolicyConfig {
+            ttft_order: TtftOrder::Shortest,
+            ..PolicyConfig::interactive()
+        })
+        .unwrap();
+    let decs: Vec<_> = (1..=4).map(|id| add(&mut shortest, id, 64, 512)).collect();
+    ready(&mut shortest, &decs);
+    let long_oldest = add(&mut shortest, 10, 4096, 64);
+    initialize(&mut shortest, long_oldest);
+    shortest.advance_to(shortest.now_ns + 10 * MS).unwrap();
+    let short_newer = add(&mut shortest, 11, 1024, 64);
+    initialize(&mut shortest, short_newer);
+    shortest
+        .advance_to(shortest.now_ns + shortest.policy.estimate_ttl_ns + 100 * MS)
+        .unwrap();
+    freshen_non_b1(&mut shortest, &[2, 4, 6, 8]);
+
+    let first_short = step(&mut shortest, 0);
+    assert!(first_short.kind.is_prefill());
+    assert_eq!(first_short.lanes[0].request, short_newer);
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(shortest.ttft_owe_oldest);
+
+    shortest.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let short_probe = step(&mut shortest, 0);
+    assert!(matches!(short_probe.origin, PlanOrigin::RefreshStart(_)));
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(shortest.ttft_owe_oldest);
+
+    let short_decode = step(&mut shortest, 0);
+    assert_eq!(short_decode.origin, PlanOrigin::Ordinary);
+    assert_eq!(short_decode.kind, GraphKind::Speculative);
+    assert_eq!(short_decode.lanes.len(), 4);
+    assert_eq!(shortest.ttft_interleave, 0);
+    assert!(shortest.ttft_owe_oldest);
+
+    let owed_oldest = step(&mut shortest, 0);
+    assert!(owed_oldest.kind.is_prefill());
+    assert_eq!(owed_oldest.lanes[0].request, long_oldest);
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(!shortest.ttft_owe_oldest);
+}
+
+#[test]
+fn ttft_interleave_preserved_by_acceptance_probe_and_discovery() {
+    // Subcase A: AcceptanceStart probe during ttft_interleave == 1 must not consume the
+    // interleave round.
+    let mut s = engine(4, true);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    let d1 = add(&mut s, 1, 64, 512);
+    let d2 = add(&mut s, 2, 64, 512);
+    ready(&mut s, &[d1, d2]);
+    // Make width=1 fast enough to win ordinary selection while width=8 is a valid optimistic
+    // acceptance probe candidate.
+    for batch in [1, 2, 4] {
+        set_cost(&mut s, GraphKind::Speculative, batch, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 2, 4 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 4, 6 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 8, 8 * MS);
+    }
+    for cap in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 200 * MS);
+    }
+    // Drive low observed acceptance on d1/d2 so width=1 wins ordinary selection, while keeping
+    // low weight so Hoeffding UCB makes a wider acceptance probe attractive.
+    for &h in &[d1, d2] {
+        let r = s.request_mut(h).unwrap();
+        let generated = r.generated_tokens;
+        r.acceptance.observe(generated, 7, 0, true, None);
+    }
+
+    let overdue = add(&mut s, 3, 2048, 64);
+    initialize(&mut s, overdue);
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+
+    let forced1 = step(&mut s, 0);
+    assert!(forced1.kind.is_prefill());
+    assert_eq!(forced1.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // Fund acceptance learning only (not timing refresh).
+    s.refresh.credit_ns = 0.0;
+    s.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = step(&mut s, 0);
+    assert!(
+        matches!(probe.origin, PlanOrigin::AcceptanceStart(_)),
+        "expected AcceptanceStart probe, got {:?} ({:?} w={})",
+        probe.origin,
+        probe.kind,
+        probe.token_capacity
+    );
+    assert_eq!(
+        s.ttft_interleave, 1,
+        "AcceptanceStart probe must not consume ttft_interleave"
+    );
+
+    // Next step is an ordinary decode round that consumes ttft_interleave (1 -> 0).
+    let ordinary_dec = step(&mut s, 0);
+    assert_eq!(ordinary_dec.origin, PlanOrigin::Ordinary);
+    assert_eq!(ordinary_dec.kind, GraphKind::Speculative);
+    assert_eq!(s.ttft_interleave, 0);
+
+    // Subcase B: Discovery on another request (including an unmeasured Decode shape and a
+    // non-overdue Init step) does not consume ttft_interleave, whereas Discovery on a Prefill
+    // chunk of the overdue request itself still refills ttft_interleave.
+    let mut disc = cold_engine(4, false);
+    disc.configure_policy(PolicyConfig::interactive()).unwrap();
+    set_cost(&mut disc, GraphKind::Decode, 1, 1, 2 * MS);
+    set_cost(&mut disc, GraphKind::Snapshot, 1, 1, MS);
+    let dec2 = add(&mut disc, 1, 64, 512);
+    {
+        let r = disc.request_mut(dec2).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+    }
+    let overdue2 = add(&mut disc, 2, 2048, 64);
+    {
+        let r = disc.request_mut(overdue2).unwrap();
+        r.phase = RequestPhase::Prefill;
+    }
+    disc.advance_to(disc.now_ns + 100 * MS).unwrap();
+
+    // Prefill is unmeasured while Decode(1) is measured: overdue2's first prefill chunk runs as
+    // PlanOrigin::Discovery (cold-seed prefill) and MUST still refill ttft_interleave = 1.
+    let disc_overdue = measured_step(&mut disc, 20 * MS, 0);
+    assert_eq!(disc_overdue.origin, PlanOrigin::Discovery);
+    assert!(disc_overdue.kind.is_prefill());
+    assert_eq!(disc_overdue.lanes[0].request, overdue2);
+    assert_eq!(
+        disc.ttft_interleave, 1,
+        "Discovery prefill chunk of the overdue request must refill ttft_interleave"
+    );
+
+    // Admit another prompt while Init(1) is unmeasured: next plan runs PlanOrigin::Discovery on
+    // other2's Init, which must NOT consume ttft_interleave (would decrement under Ordinary or
+    // under a !origin.is_probe() guard).
+    let other2 = add(&mut disc, 3, 256, 64);
+    let disc_other = measured_step(&mut disc, MS, 0);
+    assert_eq!(disc_other.origin, PlanOrigin::Discovery);
+    assert_eq!(disc_other.kind, GraphKind::Init);
+    assert_eq!(disc_other.lanes[0].request, other2);
+    assert_eq!(
+        disc.ttft_interleave, 1,
+        "Discovery on another request must not consume ttft_interleave"
+    );
+
+    // Next step is an ordinary round excluding overdue2, which decrements ttft_interleave 1 -> 0.
+    let after_disc = measured_step(&mut disc, 2 * MS, 0);
+    assert_eq!(after_disc.origin, PlanOrigin::Ordinary);
+    assert!(after_disc.lanes.iter().all(|l| l.request != overdue2));
+    assert_eq!(disc.ttft_interleave, 0);
+}
+
+#[test]
+fn ttft_interleave_ordinary_non_overdue_steps_decrement_even_without_age_price() {
+    // Under both interactive (decode_age_price > 0) and throughput + ttft_target_ms
+    // (decode_age_price == 0.0), ordinary steps excluding the overdue request—including another
+    // prompt's Prefill while decoders wait—decrement ttft_interleave so the overdue prompt
+    // retains a strict round bound and is never starved.
+    for (label, policy) in [
+        ("interactive", PolicyConfig::interactive()),
+        (
+            "throughput+ttft",
+            PolicyConfig {
+                ttft_target_ms: 50.0,
+                ..PolicyConfig::throughput()
+            },
+        ),
+    ] {
+        let mut s = engine(4, false);
+        s.configure_policy(policy).unwrap();
+        let d1 = add(&mut s, 1, 64, 512);
+        let d2 = add(&mut s, 2, 64, 512);
+        ready(&mut s, &[d1, d2]);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 40 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 40 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 2 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 256, 2 * MS);
+
+        let overdue = add(&mut s, 10, 2048, 64);
+        initialize(&mut s, overdue);
+        s.advance_to(s.now_ns + 100 * MS).unwrap();
+        let now = s.now_ns;
+        for &h in &[d1, d2] {
+            s.request_mut(h).unwrap().accounting.last_output_ns = Some(now);
+        }
+        let other = add(&mut s, 11, 2048, 64);
+        initialize(&mut s, other);
+
+        // Step 1: TTFT guard forces overdue's chunk -> ttft_interleave = 1.
+        let forced1 = step(&mut s, 0);
+        assert_eq!(forced1.origin, PlanOrigin::Ordinary);
+        assert!(forced1.kind.is_prefill());
+        assert_eq!(forced1.lanes[0].request, overdue);
+        assert_eq!(s.ttft_interleave, 1, "{label}");
+
+        // Step 2: Ordinary selection picks other's Prefill chunk -> decrements 1 -> 0.
+        let other_prefill = step(&mut s, 0);
+        assert_eq!(other_prefill.origin, PlanOrigin::Ordinary);
+        assert!(other_prefill.kind.is_prefill());
+        assert_eq!(other_prefill.lanes[0].request, other);
+        assert_eq!(
+            s.ttft_interleave, 0,
+            "{label}: ordinary step excluding overdue must decrement ttft_interleave"
+        );
+
+        // Step 3: Strict round bound holds—TTFT guard forces overdue's next chunk immediately.
+        let forced2 = step(&mut s, 0);
+        assert_eq!(forced2.origin, PlanOrigin::Ordinary);
+        assert!(forced2.kind.is_prefill());
+        assert_eq!(forced2.lanes[0].request, overdue);
+        assert_eq!(s.ttft_interleave, 1, "{label}");
+    }
+
+    // Overdue request's own non-chunk lifecycle step (Init) leaves ttft_interleave unchanged.
+    let mut life = engine(4, false);
+    life.configure_policy(PolicyConfig::interactive()).unwrap();
+    let overdue_init = add(&mut life, 20, 2048, 64);
+    life.advance_to(life.now_ns + 100 * MS).unwrap();
+    life.ttft_interleave = 1;
+    let init_plan = life.phase_plan(GraphKind::Init, Some(overdue_init));
+    let f = Fence(life.submitted.0 + 1);
+    life.commit(&init_plan, f).unwrap();
+    assert_eq!(
+        life.ttft_interleave, 1,
+        "overdue request's own Init lifecycle step must leave ttft_interleave unchanged"
+    );
+    complete(&mut life, &init_plan, f, 0, true);
+}
+
+#[test]
+fn partial_terminal_prefill_sibling_does_not_lock_out_prefill_discovery() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 8_192,
+            pages: 1_024,
+            snapshots: 64,
+        },
+        &[2048, 4096, 8192],
+        &[4096, 8192],
+        false,
+        |_| 0,
+        |_| 0,
+    );
+    s.configure_policy(PolicyConfig { decode_age_price: 0.01, ..Default::default() })
+        .unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, 5 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 195 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 8192, 720_400_000);
+
+    // Execute a 2176-token prompt through TerminalPrefill(4096) at partial fill (406.2 ms)
+    // so TerminalPrefill(4096) is measured without a near-full observation while Prefill(4096)
+    // remains unmeasured.
+    let bg = add(&mut s, 1, 2176, 1);
+    initialize(&mut s, bg);
+    let bg_plan = measured_step(&mut s, 406_200_000, 1);
+    assert_eq!(
+        (bg_plan.kind, bg_plan.token_capacity, bg_plan.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 4096, 2176)
+    );
+    s.cancel(bg).unwrap();
+
+    // Admit an active decoder (age_price > 0) and an 8192-token prompt where Prefill(2048),
+    // unmeasured Prefill(4096), and TerminalPrefill(8192) all compete directly.
+    let decoder = add(&mut s, 2, 256, 64);
+    ready(&mut s, &[decoder]);
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    let prompt = add(&mut s, 3, 8192, 16);
+    initialize(&mut s, prompt);
+
+    let (_, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    assert!(age_price > 0.0);
+
+    // With unanchored partial-sibling clamping, Prefill(4096) is priced at the 2K..8K bracket
+    // (370_133_333 ns) instead of 764.6 ms, wins discovery over 2K and 8K, commits, and records
+    // its measured GPU duration on completion.
+    let expected_4k = 195 * MS + (720_400_000 - 195 * MS) * 2048 / 6144;
+    let plan = measured_step(&mut s, 415 * MS, 0);
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens, plan.origin),
+        (GraphKind::Prefill, 4096, 4096, PlanOrigin::Discovery)
+    );
+    assert_eq!(plan.estimated_duration_ns(), expected_4k);
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(415 * MS));
 }

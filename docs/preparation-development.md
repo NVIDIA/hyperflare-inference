@@ -77,7 +77,13 @@ capture- and side-stream cuBLAS workspaces are routed into
 granule trimming). During `export_model()`, Ignition marks both
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
 disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
-`"snapshot"` data. Inductor's
+`"snapshot"` data. At `capture_forwards` entry and after warmup (including the
+integrated-GPU low-window probe capture), `CoreStorage.trim_unused()` rotates
+`storage.pool` when wholly-inactive cached segments exist so `empty_cache()`
+unmaps those VMM granules while retired pools containing live tensors remain
+tracked in `_preparation_pools`; it raises `RuntimeError` if invoked inside
+capture, transient, retained, nested-pool, or external `use_mem_pool` scopes.
+Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
@@ -235,20 +241,27 @@ workspace in an explicit pending record: the fork waits for input production,
 and the join receives the pending operands plus the preceding main-stream
 dependency before waiting for the auxiliary stream. `ScratchArena.register_parallel`
 sizes simultaneous preparation workspaces and enforces cooperative SM floors
-(`reserve_sms`) against plans registered with `register_cooperative_plan`.
+(`reserve_sms`) bidirectionally on participating plans registered with
+`register_cooperative_plan`; `ScratchArena.resolve_reserve_sms(requested, plan=...)`
+scopes parallel-edge SM reservations to `plan` plus the arena-wide
+`min_reserve_sms` floor without leaking unrelated parallel edges into serial
+plans.
 
 Cooperative kernels must remain portable across smaller-SM devices and CUDA
 Green Context partitions: derive persistent worker or producer-consumer
 partitions from runtime `gridDim` / `tl.num_programs` rather than compile-time
 CTA counts, and declare `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` with only
-the kernel's true minimum SM floor in `min_compute_sms`. In
+the kernel's true minimum SM floor in `min_compute_sms` and any concurrent
+side-stream headroom in `reserve_sms`. In
 [`ignition/runtime_patches/static_triton.py`](../ignition/runtime_patches/static_triton.py),
 use `@declare_cooperative_grid_policy("clamp_largest_axis", min_compute_sms=...)`
 (or set plain `cooperative_grid_policy` / `cooperative_min_compute_sms`
 attributes on kernel objects or metadata) for Triton kernels launched through
 Inductor's static launcher, or call
-`record_cooperative_kernel_capture(function, policy=..., ...)` from custom-op
-launchers instead of reading private tracker thread-locals. Undeclared
+`record_cooperative_kernel_capture(function, policy=..., reserve_sms=..., stream=...)`
+from custom-op launchers immediately after launching the kernel on `stream` (so
+the stream's capture frontier holds that kernel's `CUgraphNode`) to record
+per-`CUgraphNode` SM bindings instead of reading private tracker thread-locals. Undeclared
 cooperative Triton kernels (such as Inductor reductions with compiled-in
 `RSPLIT`) default to `"fixed"` and occupancy-derived full-grid
 `min_compute_sms` so non-clampable kernels fail closed.
@@ -295,7 +308,12 @@ graph upload.
 Retire loading, conversion, tuning, and warmup pools once their owners drop
 (a surviving tensor pins its allocator segment). Derive worker and race budgets
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
-candidates under one shared rank scratch limit. Warmup reuses one transient
+candidates under one shared rank scratch limit. On Linux integrated hosts above
+the 16 GiB small-SoC tier, `CompilePool` also sizes per-worker inner Inductor
+`compile_threads` from remaining host CPU and unified-memory headroom at 1 GiB
+per inner worker (`INNER_COMPILE_WORKER_BYTES`) when Inductor uses subprocess
+pools, while discrete GPUs, Windows hosts, and `<= 16 GiB` integrated SoCs keep
+`compile_threads=1`. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
 `retain_transient_backing()` run garbage collection and, when only ephemeral
 cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
@@ -321,6 +339,15 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   remapping. Export rejects `has_unmapped_persistent` even after discard.
 - `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
   device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
+- `Recipe.worker_sm_count` (`int | Callable[[Plan], int]`, default `0`) declares
+  the persistent-worker SM count reserved in a dedicated CUDA Green Context at
+  serve time (validated as a nonnegative `uint32` integer). `Plan.worker_sm_count`
+  evaluates it and passes it into `CoreStorage`, capping tuning, `ForwardCache`
+  keys, `CompilePool` workers, and capture to Helios's serve-time compute
+  partition (`(worker, compute)` or `(worker, codec, compute)`). It must match
+  `max(worker.worker_sm_count)` on the exported `PersistentWorker` list:
+  `export_model()` raises `ValueError` when a positive declaration disagrees and
+  warns when persistent workers are exported with `worker_sm_count == 0`.
 - `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
   unbacked segments at zero VRAM cost via `empty_cache()`, and only remaps
   remaining live segments; calling `ScratchPool.retire()` without
@@ -359,11 +386,25 @@ fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
 local groups first as a sharded batch before remainder batches (non-local ranks
 still join completion and failure relays). `ReplicaPreparation` scopes
 exchanges within each serving TP replica while sharding independent candidates
-across corresponding ranks of replicas.
+across corresponding ranks of replicas. When `CollectivePreparation` spans
+distinct hosts, it also exchanges missing CuTe `.o` objects referenced by
+winning sharded `TuningRequirement.cute_programs` and reconciled
+`SelectionCache` records over the subgroup Gloo control group between compatible
+peers so hosts do not recompile remote-won CuTe kernels locally; single-host
+groups share `B12X_COMPILE_CACHE_DIR` and skip the exchange.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and
-exchanging missing artifacts across hosts). While any rank compiles or closes
+exchanging missing artifacts across hosts). Local preparation may also supply
+homogeneous helper GPUs via `--compile-gpus` (propagated through `Plan`,
+`BasePreparationConfig`, `RecordedPreparationSession`, `bind_compile_gpus`, and
+`rank_group.prepare_group` to `ForwardCache` and `CompilePool`), which shards
+helper GPUs disjointly across local ranks, validates hardware parity
+fail-closed before and inside worker subprocesses, preserves each rank's
+logical CUDA ordinal through distinct `CUDA_VISIBLE_DEVICES` padding when
+enough distinct helper GPUs exist (falling back to ordinal 0 with standard
+device relocation on load otherwise), and bounds workers by per-GPU free VRAM,
+shared host RAM, and `--compile-workers`. While any rank compiles or closes
 its compiler pool, all ranks exchange compact heartbeat status tokens on the
 Gloo control group well below its timeout so multi-forward compilations do not
 expire waiting peers while preserving stall bounds, failure propagation, and

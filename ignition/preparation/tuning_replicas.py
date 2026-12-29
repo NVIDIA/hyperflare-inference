@@ -168,7 +168,10 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
     with source_roots(extra_source_roots), bind_export_options(initial_options):
         plan = Plan(recipe=recipe, **values)
         torch.cuda.set_device(0)
-        with CoreStorage(world=plan.world_size) as storage:
+        with CoreStorage(
+            world=plan.world_size,
+            worker_sm_count=plan.worker_sm_count,
+        ) as storage:
             try:
                 from .prepared_weights import PreparedCoreSource
 
@@ -187,10 +190,35 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
 
 def prepare_recipe(prepare, snapshot, plan, **options):
     """Prepare serving ranks while optional replicas contribute kernel candidates."""
+    from contextlib import nullcontext
+
+    compile_gpus = getattr(plan, "compile_gpus", ())
+    if compile_gpus:
+        from .compile_pool import bind_compile_gpus
+
+        compile_scope = bind_compile_gpus(compile_gpus)
+    else:
+        compile_scope = nullcontext()
     if not plan.tuning_gpus:
-        return prepare(snapshot, plan, **options)
+        with compile_scope:
+            return prepare(snapshot, plan, **options)
     if options.get("ranks") is not None:
         raise ValueError("local tuning replicas cannot replace multi-host preparation")
+    from .compile_pool import current_compile_gpus
+
+    effective_compile_gpus = compile_gpus or current_compile_gpus()
+    if effective_compile_gpus:
+        non_serving_tuning = plan.tuning_gpus[plan.world_size:]
+        tuning_indices = {gpu.index for gpu in non_serving_tuning}
+        tuning_uuids = {gpu.uuid.strip().lower() for gpu in non_serving_tuning if getattr(gpu, "uuid", None)}
+        for gpu in effective_compile_gpus:
+            gpu_idx = getattr(gpu, "index", gpu if type(gpu) is int else None)
+            gpu_uuid = getattr(gpu, "uuid", gpu if isinstance(gpu, str) else None)
+            if (
+                (gpu_idx is not None and gpu_idx in tuning_indices)
+                or (isinstance(gpu_uuid, str) and gpu_uuid.strip().lower() in tuning_uuids)
+            ):
+                raise ValueError("compile_gpus cannot overlap non-serving tuning_gpus replicas")
     from .core_snapshot import _OPTIONS
     from .prepared_weights import PreparedWeightImporter
     from .source_identity import current_source_roots
@@ -206,11 +234,12 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         root = replace(plan, tuning_replica=role)
         values = {field.name: getattr(root, field.name) for field in fields(root) if field.name != "recipe"}
         values["checkpoint"] = replace(plan.checkpoint,
-            scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes))
+            scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes),
+            online_quantized_device_bytes=dict(plan.checkpoint.online_quantized_device_bytes))
         try:
             for replica in range(1, replicas):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]
-                peer = dict(values, gpus=gpus, tuning_replica=replace(role, index=replica))
+                peer = dict(values, gpus=gpus, tuning_replica=replace(role, index=replica), compile_gpus=())
                 worker = context.Process(target=_replica,
                     args=(os.getpid(), prepare, plan.recipe.name, worker_snapshot, peer,
                           tuple(gpu.uuid for gpu in gpus),
@@ -218,7 +247,8 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                           extra_source_roots, initial_options), name=f"flare-tuning-{replica}")
                 worker.start()
                 processes.append(worker)
-            prepared = prepare(snapshot, root, **options)
+            with compile_scope:
+                prepared = prepare(snapshot, root, **options)
             for worker in processes:
                 worker.join(timeout=60)
                 if worker.exitcode != 0:

@@ -12,6 +12,7 @@ use crate::execution::{
     OutputReadback, VideoOutputBinding, EncodedVideoOutput,
 };
 use std::collections::{BTreeSet, HashSet};
+use std::time::{Duration, Instant};
 
 fn manifest() -> ExecutionManifest {
     let mut manifest = super::super::tests::manifest();
@@ -70,6 +71,7 @@ struct Pending {
     graph: usize,
     blocks_following: bool,
     committed: bool,
+    dispatched: Instant,
     ready: Vec<bool>,
     completions: Vec<Option<FrameCompletion>>,
 }
@@ -86,6 +88,9 @@ impl PendingFrame for Pending {
     }
     fn committed(&self) -> bool {
         self.committed
+    }
+    fn dispatched(&self) -> Instant {
+        self.dispatched
     }
     fn ready(&self) -> &[bool] {
         &self.ready
@@ -107,6 +112,7 @@ fn frame(fence: u64, graph: usize, blocks_following: bool) -> Pending {
         graph,
         blocks_following,
         committed: false,
+        dispatched: Instant::now(),
         ready: vec![false; 2],
         completions: vec![None, None, None],
     }
@@ -131,6 +137,7 @@ impl State {
                     graph: pending.graph,
                     blocks_following: pending.blocks_following,
                     committed: pending.committed,
+                    dispatched: pending.dispatched,
                     ready: pending.ready.clone(),
                     completions: pending
                         .completions
@@ -684,8 +691,10 @@ fn completion_deadline_error_reports_graph_and_rank_progress() {
     committed.committed = true;
     committed.completions[0] = Some(completion(42, 0));
     committed.completions[2] = Some(completion(42, 0));
-    let message =
-        format_completion_deadline_error(&committed, &manifest, Duration::from_millis(120_005), 2);
+    let message = format_completion_deadline_error(
+        &committed, &manifest, Duration::from_millis(120_005), Duration::from_millis(800), 2,
+    );
+    assert!(message.contains("stall_ms=800"));
     assert!(message.starts_with("tensor-parallel graph completion deadline expired:"));
     assert!(message.contains("graph=decode_b4_t1 (index=0, kind=Decode, batch=4, tokens=1, packed=4)"));
     assert!(message.contains("fence=42 barrier=true committed=true pending=2 elapsed_ms=120005"));
@@ -695,14 +704,14 @@ fn completion_deadline_error_reports_graph_and_rank_progress() {
     let mut uncommitted = frame(9, 0, false);
     uncommitted.ready = vec![true, false];
     let message =
-        format_completion_deadline_error(&uncommitted, &manifest, Duration::from_secs(121), 1);
+        format_completion_deadline_error(&uncommitted, &manifest, Duration::from_secs(121), Duration::from_secs(121), 1);
     assert!(message.contains("committed=false pending=1 elapsed_ms=121000"));
     assert!(message.contains("ranks_done=[] ranks_pending=[0, 1, 2]"));
     assert!(message.contains("peers_ready=[1] peers_not_ready=[2]"));
 
     let unknown = frame(7, 99, false);
     let message =
-        format_completion_deadline_error(&unknown, &manifest, Duration::from_secs(120), 1);
+        format_completion_deadline_error(&unknown, &manifest, Duration::from_secs(120), Duration::from_secs(120), 1);
     assert!(message.contains("graph=<unknown> (index=99)"));
 }
 
@@ -1144,4 +1153,28 @@ fn state_lifecycle_micrographs_chain_behind_nonblocking_text_only_when_empty_que
         manifest.graphs[0].kind = GraphKind::Decode;
         assert!(!can_submit_pending_step(&lifecycle_pending, 0, false, false, &manifest));
     }
+}
+
+#[test]
+fn check_completion_deadline_reports_first_expired_pending_frame() {
+    let manifest = manifest();
+    let mut pending = VecDeque::new();
+    let f1 = frame(1, 0, false);
+    let mut f2 = frame(2, 0, false);
+    f2.ready = vec![true, false];
+    pending.push_back(f1);
+    pending.push_back(f2);
+
+    check_completion_deadline(&pending, &manifest, Duration::from_secs(5)).unwrap();
+
+    if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
+        pending[1].dispatched = past;
+    } else {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let err = check_completion_deadline(&pending, &manifest, Duration::from_millis(20))
+        .expect_err("expired pending frame must fail completion deadline check");
+    let msg = err.to_string();
+    assert!(msg.contains("tensor-parallel graph completion deadline expired:"), "{msg}");
+    assert!(msg.contains("fence=2") || msg.contains("fence=1"), "{msg}");
 }

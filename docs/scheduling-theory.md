@@ -24,6 +24,7 @@ modeled as one execution resource.
 | `analysis.py` | Offline exact references: `fair_allocation`, `prefill_completion_ms`, `conditional_remaining`, `output_age_area` |
 | `oracle.py`, `continuation.py`, `oracle_sweep.py` | Finite-episode backward DP oracle, rollout improvement, `SerialReference`, and 11-workload sweep CLI |
 | `timing.py`, `learning_policy.py`, `learning_run.py`, `learning_scenarios.py`, `learning_analysis.py`, `learning.py` | Synthetic timing-learning estimators, exploration/refresh policies (including `retained-refresh`), scenario suite, paired bootstrap gates, and CLI |
+| `trace.py`, `ladder_advisor.py` | Prompt-free JSON/JSONL trace loader (`--requests PATH`), open- and closed-loop replay, and CUDA-graph ladder advisor aligned with `ignition.components.capacity` and `ignition.planning` |
 
 The 21 workloads in `workloads.py::workloads()` cover solo and concurrent
 prefills, prompt tails (`64` and `576` tokens), low/high/heterogeneous
@@ -32,12 +33,68 @@ arrivals, short and continuous decodes, and 4- and 8-request prompt bursts.
 Durations are synthetic unless `--catalog` supplies measured complete-graph
 JSON timings (`[{"name", "duration_ms", "prefill_capacity", "decode_capacity", "width"}, ...]`).
 
+## Trace replay and graph-ladder sizing
+
+`scripts/scheduling_sim/trace.py` loads prompt-free request-shape traces from
+JSONL, a JSON array, or `{"requests": [...]}` JSON objects. Each entry carries
+an arrival timestamp (`arrival_s`, `arrival_ms`, or `arrival_ns`), prompt token
+counts (`prompt_tokens` or `total_prompt_tokens`, optional cached prefix
+`cached_prefix_tokens` / `prefix_tokens` / `reused_prompt_tokens`, and optional
+`computed_prompt_tokens`, which must sum to `prompt_tokens` when all three are
+supplied), `output_tokens`, and optional session or concurrency-group metadata.
+
+Passing `--requests PATH` to `python3 -m scripts.scheduling_sim` replays the
+trace through `simulator.run` in open-loop arrival order instead of a built-in
+`--workload` fixture (`--requests` and `--workload` are mutually exclusive).
+
+`python3 -m scripts.scheduling_sim.ladder_advisor` replays a trace in open-loop
+or closed-loop (per-session) mode, evaluates candidate `ignition` graph ladders
+(`--max-concurrency`, `--prefill-chunk-size`, `--speculative-token-capacity`,
+and optional packed `--speculative-graph-budget`) against a TTFT, TPOT, and
+queue-clipping guardrail relative to the baseline ladder, and reports captured
+graph deltas plus per-rank live-row and KV-page headroom estimates using
+`ignition.planning` and `ignition.parameters` formulas. Without `--catalog`,
+the advisor uses synthetic timing curves (`blackwell`, `gb10`, or `synthetic`),
+which do not establish hardware-exact GPU latencies.
+
+For synthetic packed verification, the text report and the JSON
+`stock.packed_coverage` and `recommended.packed_coverage` fields show how
+the simulator approximates exported shapes. Each modeled bucket represents
+one batch size and a uniform width per request. The simulator skips shapes
+below width two and keeps the first shape in each remaining bucket.
+`combined_shapes` counts extra shapes in those buckets and
+`combined_buckets` counts buckets with multiple shapes. For example, six
+and seven tokens across two requests both map to width three. Exporting
+both can increase the graph count without changing simulated latency.
+
+Reproducible example converting the built-in `workloads.py::workloads()["burst_eight"]`
+fixture to JSONL and running both CLIs:
+
+```sh
+python3 -c '
+import json
+from pathlib import Path
+from scripts.scheduling_sim.workloads import workloads
+rows = [
+    {"name": r.name, "arrival_ms": r.arrival_ms, "prompt_tokens": r.prompt_tokens,
+     "cached_prefix_tokens": 0, "output_tokens": r.output_tokens}
+    for r in workloads()["burst_eight"]
+]
+Path("/tmp/flare-burst-eight.jsonl").write_text("\n".join(json.dumps(x) for x in rows) + "\n")
+'
+
+python3 -m scripts.scheduling_sim --requests /tmp/flare-burst-eight.jsonl \
+  --decode-values 4,16 --output /tmp/flare-trace-sim
+
+python3 -m scripts.scheduling_sim.ladder_advisor --requests /tmp/flare-burst-eight.jsonl
+```
+
 ## Helios versus simulator divergences
 
 | Dimension | Helios (`helios/src/scheduler/`) | Simulator (`scripts/scheduling_sim/`) |
 |---|---|---|
 | Price rebasing | `ServicePrice::rebase` preserves `p * m` across prefill chunks; `ServicePrice::rebase_upward` caps upward jumps into decode (`utility.rs`, `service.rs`) | `ServicePrice.rebase` in `utility.py` unconditionally preserves physical price on every normalizer change |
-| Timing estimator | 9-sample rolling medians; 4×4 stratified (4 fill strata: `u <= 0.0625`, `<= 0.45`, `<= 0.85`, `> 0.85` × 4 context strata: `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) 3-parameter NNLS with upward floor, continuous prior-baseline cap on partial-fill upward extrapolation (`pos_u_max <= 0.85`), deep-context slope borrowing (also de-biasing retained near-full baselines), 2-bin (`<64K` / `>=64K`) speculative decode timing with post-TTL `> 20%` spike confirmation hold (`cost.rs`), and Schema-4 persisted stale priors under `~/.cache/flare/scheduler-costs` on Linux gated on near-full observations (`cost_cache.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs and does not model fill/context strata, partial-fill extrapolation caps, or post-TTL speculative spike confirmation (`learning_policy.py`) |
+| Timing estimator | 9-sample rolling medians; 4×4 stratified (4 fill strata: `u <= 0.0625`, `<= 0.45`, `<= 0.85`, `> 0.85` × 4 context strata: `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) 3-parameter constrained positive-base-cost NNLS (requiring `>= 25%` base-cost share at the shallowest observed positive-fill context position via active-boundary solve and `>= 4096`-token multi-stratum span for self-fitted context slopes) with narrow-span upward and unanchored lower-fill floors, continuous prior-baseline cap on partial-fill upward extrapolation (`pos_u_max <= 0.85`), full-anchored peer preference and unanchored partial-sibling capping against full-anchored peers across all work during interpolated prefill discovery, deep-context slope borrowing (also de-biasing retained near-full baselines), 2-bin (`<64K` / `>=64K`) speculative decode timing with post-TTL `> 20%` spike confirmation hold (`cost.rs`), and Schema-4 persisted stale priors under `~/.cache/flare/scheduler-costs` on Linux gated on near-full observations (`cost_cache.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs and does not model fill/context strata, partial-fill extrapolation caps, or post-TTL speculative spike confirmation (`learning_policy.py`) |
 | Execution pipeline | Up to two queued frames with projected service and deferred `published_output` delivery correction; disjoint state operations may chain, but prefill drains while age-priced streams are active ([execution queue](scheduling-runtime-design.md#planning-and-the-execution-queue)) | Single graph in flight; output published immediately at completion |
 | Operations and resources | `Init`, `Restore`, `Vision`, `Snapshot`, two-stage lookahead, terminal retirement, `TERMINAL_PREFILL`, admission/preemption, cache pages, `B/D/W/P` packed rounds | Pure prefill, decode, and mixed graphs only; no prerequisites, terminal retirement, cache capacity, or packed GPU allocation |
 | Waiting-cost model | Excluded-only waiting (`sigma_i = (K - b) * T / b`) | `utility.py` matches excluded-only waiting; `oracle.py` and `continuation.py` charge all live decoders during every graph |

@@ -20,7 +20,7 @@ import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -37,10 +37,13 @@ from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, tr
 
 from ignition import runtime_patches
 
+from . import host_memory
+
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
                              bind_device, relocate_inductor, restore_device, restore_prepared_device)
+from .forward_metadata import _apply_view_flags, _stage_spec_args, _stage_tensor
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
@@ -225,7 +228,10 @@ class _GuardPickler(GuardsStatePickler):
     """Exclude unguarded kernel resources from prepared Python objects."""
 
     @classmethod
-    def _unpickle_tensor(cls, meta_tensor, device, pytype, dispatch_keys_raw, grad, deferred=False):
+    def _unpickle_tensor(cls, meta_tensor, device, pytype, dispatch_keys_raw, grad, deferred=False,
+                         is_conj=False, is_neg=False):
+        # PyTorch's meta tensor reducer saves layout but not lazy view flags.
+        _apply_view_flags(meta_tensor, is_conj, is_neg)
         if deferred and _DEFERRED_BINDINGS.get():
             pytype = torch._subclasses.FakeTensor
         mode = _GUARD_TENSOR_MODE.get()
@@ -254,6 +260,7 @@ class _GuardPickler(GuardsStatePickler):
             with torch._C._DisableTorchDispatch():
                 meta = torch.empty_strided(obj.shape, obj.stride(), dtype=obj.dtype,
                                           device="meta", requires_grad=obj.requires_grad)
+                _apply_view_flags(meta, obj.is_conj(), obj.is_neg())
             from .forward_metadata import _TENSOR_KINDS, _set_state, _tensor_user_attributes
             if isinstance(obj, torch._subclasses.FakeTensor):
                 kinds = _TENSOR_KINDS.get()
@@ -264,7 +271,7 @@ class _GuardPickler(GuardsStatePickler):
                 deferred = False
                 pytype = type(obj)
             args = (meta, obj.device, pytype,
-                    torch._C._dispatch_keys(obj).raw_repr(), obj.grad, deferred)
+                    torch._C._dispatch_keys(obj).raw_repr(), obj.grad, deferred, meta.is_conj(), meta.is_neg())
             user_attrs = _tensor_user_attributes(obj)
             if user_attrs:
                 state = {key: value if id(value) in self.guard_tree_values
@@ -362,7 +369,8 @@ def _signature(inputs):
                 storage = value.untyped_storage()
                 alias = aliases.setdefault(storage._cdata, len(aliases))
             result.append((tuple(map(int, value.shape)), tuple(map(int, value.stride())),
-                           int(value.storage_offset()), value.dtype, value.device, alias))
+                           int(value.storage_offset()), value.dtype, value.device,
+                           value.is_conj(), value.is_neg(), alias))
         elif isinstance(value, (int, torch.SymInt)):
             result.append(int)
         else:
@@ -562,7 +570,8 @@ class StorageBackend(SerializableCallable):
         self._bound = None
 
     def __call__(self, *args):
-        identity = tuple((id(value), value.untyped_storage()._cdata, value.storage_offset())
+        identity = tuple((id(value), value.untyped_storage()._cdata, value.storage_offset(),
+                          value.is_conj(), value.is_neg())
                          if isinstance(value, torch.Tensor) else value for value in args)
         if self._bound is None or identity != self._bound[0]:
             signature = _signature(args)
@@ -656,7 +665,7 @@ class StorageBackend(SerializableCallable):
         if len(devices) != 1:
             raise ValueError("compiled forwards require exactly one CUDA device")
         original_device = devices.pop()
-        fn.signature = tuple((*item[:4], restore_device(item[4].type, item[4].index), item[5])
+        fn.signature = tuple((*item[:4], restore_device(item[4].type, item[4].index), *item[5:])
                              if isinstance(item, tuple) else item for item in fn.signature)
         fn.signature = _share_storage_descriptors(fn.inputs, fn.signature, calls)
         if _CHECK_ONLY.get() and fn._cuda_allocation_sizes is not None:
@@ -698,7 +707,7 @@ def _tensor_storage_span(tensor):
     return offset_bytes, (max_index + 1) * element_size
 
 
-def rebase_view(tensor):
+def rebase_view(tensor, *, _memo=None):
     """Return a zero-offset view over ``tensor``'s exact storage span without copying data."""
     if not isinstance(tensor, torch.Tensor):
         return tensor
@@ -706,33 +715,34 @@ def rebase_view(tensor):
     storage = tensor.untyped_storage()
     if offset_bytes == 0 and int(storage.nbytes()) == span_bytes:
         return tensor
-    if isinstance(tensor, torch._subclasses.FakeTensor):
+    fake = isinstance(tensor, torch._subclasses.FakeTensor)
+    sub = None
+    if _memo is not None:
+        key = (storage._cdata, offset_bytes, span_bytes)
+        sub = _memo.get(key)
+    if sub is None:
+        sub = (torch.UntypedStorage(span_bytes, device="meta") if fake
+               else storage[offset_bytes : offset_bytes + span_bytes])
+        if _memo is not None:
+            _memo[key] = sub
+    if fake:
         with torch._C._DisableTorchDispatch():
-            sub = torch.UntypedStorage(span_bytes, device="meta")
             meta = torch.empty(0, dtype=tensor.dtype, device="meta").set_(sub, 0, tensor.shape, tensor.stride())
             meta.requires_grad_(tensor.requires_grad)
+            _apply_view_flags(meta, tensor.is_conj(), tensor.is_neg())
         out = torch._subclasses.FakeTensor(tensor.fake_mode, meta, tensor.device)
         if getattr(tensor, "_is_param", False):
             out._is_param = True
         return out
-    sub = storage[offset_bytes : offset_bytes + span_bytes]
-    return tensor.new_empty(0, dtype=tensor.dtype).set_(sub, 0, tensor.shape, tensor.stride())
+    out = tensor.new_empty(0, dtype=tensor.dtype).set_(sub, 0, tensor.shape, tensor.stride())
+    _apply_view_flags(out, tensor.is_conj(), tensor.is_neg())
+    return out
 
 
 def _rebase_carry(value, _memo=None):
     """Rebase inter-stage carry tensors to storage_offset=0 while preserving exact aliases."""
     if isinstance(value, torch.Tensor):
-        offset_bytes, span_bytes = _tensor_storage_span(value)
-        storage = value.untyped_storage()
-        if offset_bytes == 0 and int(storage.nbytes()) == span_bytes:
-            return value
-        if _memo is not None and not isinstance(value, torch._subclasses.FakeTensor):
-            key = (storage._cdata, offset_bytes, span_bytes)
-            sub = _memo.get(key)
-            if sub is None:
-                sub = _memo[key] = storage[offset_bytes : offset_bytes + span_bytes]
-            return value.new_empty(0, dtype=value.dtype).set_(sub, 0, value.shape, value.stride())
-        return rebase_view(value)
+        return rebase_view(value, _memo=_memo)
     if isinstance(value, tuple):
         memo = {} if _memo is None else _memo
         return tuple(_rebase_carry(item, memo) for item in value)
@@ -748,6 +758,8 @@ class StageTensorSpec:
     device: torch.device
     stride: tuple[int, ...] | None = None
     requires_grad: bool = False
+    is_conj: bool = False
+    is_neg: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "shape", tuple(int(dim) for dim in self.shape))
@@ -756,13 +768,7 @@ class StageTensorSpec:
             object.__setattr__(self, "stride", tuple(int(step) for step in self.stride))
 
     def to_fake(self, mode):
-        with torch._C._DisableTorchDispatch():
-            if self.stride is None:
-                meta = torch.empty(self.shape, dtype=self.dtype, device="meta")
-            else:
-                meta = torch.empty_strided(self.shape, self.stride, dtype=self.dtype, device="meta")
-            meta.requires_grad_(self.requires_grad)
-        return torch._subclasses.FakeTensor(mode, meta, self.device)
+        return _stage_tensor(mode, *_stage_spec_args(self))
 
 
 @dataclass(frozen=True)
@@ -852,7 +858,7 @@ def _execute_stage(forward, args):
 def aot_forward(forward, *, options=None, example_args=None):
     runtime_patches.apply()
     options = _compile_options(options)
-    sources = r'.*\.(?:[A-Za-z0-9_]*handle|launch_order|(?:plans|quantizers)\[\d+\])$'
+    sources = r'.*\.(?:[A-Za-z0-9_]*handle|launch_order|(?:[A-Za-z0-9_]*handles|plans|quantizers)\[\d+\])$'
     with _guard_serialization(), torch.compiler.config.patch(unbacked_sources=sources):
         if example_args is None:
             return torch.compile(_execute, backend=partial(StorageBackend, options=options), fullgraph=True,
@@ -905,6 +911,120 @@ class _CapturedForwardResources:
 
     def __call__(self, *args):
         raise RuntimeError("captured forward no longer supports Python execution")
+
+
+# Budget and per-entry estimate for retaining stripped C++ GuardManagers across
+# streamed warmup -> capture. Measured at ~1.57 MiB RSS per ~26.5 MiB compiled
+# forward on GB10; capped at 512 MiB and disabled when host/unified memory
+# headroom is tight or on small integrated (<= 16 GiB) systems.
+_DEFERRED_GUARD_BUDGET_BYTES = 512 << 20
+_DEFERRED_GUARD_ESTIMATE_BYTES = 2 << 20
+_DEFERRED_GUARD_EXTRA_HEADROOM_BYTES = 4 << 30
+
+
+def _strip_guard_manager(guards):
+    """Release Dynamo diff-tree and debug guard lists while preserving root C++ checks."""
+    guards.diff_guard_root = None
+    guards.diff_guard_sources.clear()
+    guards.code_parts.clear()
+    guards.verbose_code_parts = None
+
+
+def _guards_state_digest(guards_state: bytes | bytearray) -> bytes:
+    return hashlib.blake2b(guards_state, digest_size=16).digest()
+
+
+def _can_retain_deferred_guards(device, *, retained_bytes: int, headroom_bytes: int = 0) -> bool:
+    if retained_bytes >= _DEFERRED_GUARD_BUDGET_BYTES:
+        return False
+    available = host_memory.available_bytes()
+    dev = torch.device(device)
+    is_integrated = False
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(dev)
+            if props.is_integrated:
+                is_integrated = True
+                free, total = host_memory.device_memory_info(dev)
+                if host_memory.is_small_integrated_memory(total):
+                    return False
+                available = min(available, free)
+        except (RuntimeError, OSError):
+            return False
+    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if is_integrated else 0)
+    return available > headroom + _DEFERRED_GUARD_EXTRA_HEADROOM_BYTES
+
+
+def _extract_reusable_guard_manager(bound):
+    """Detach and strip a standalone GuardManager without retaining compiled_fn or Inductor state."""
+    artifact = getattr(bound, "artifact", None)
+    state = getattr(artifact, "_artifacts", None)
+    fn = getattr(artifact, "fn", None)
+    if state is None or fn is None:
+        return None, None
+    guards = getattr(state, "guard_manager", None)
+    guards_state = getattr(state, "guards_state", None)
+    backend_id = getattr(state, "backend_id", None)
+    if (
+        guards is None
+        or not isinstance(guards_state, (bytes, bytearray))
+        or getattr(guards, "cache_entry", None) is not None
+        or getattr(guards, "extra_state", None) is not None
+        or not isinstance(backend_id, str)
+    ):
+        return None, None
+    digest = _guards_state_digest(guards_state)
+    _strip_guard_manager(guards)
+    # GuardManager's captured f_globals dict maps backend_id -> StorageBackend;
+    # pop that entry so deferring releases the compiled backend and CUDA modules.
+    fn_globals = getattr(fn, "__globals__", None)
+    if isinstance(fn_globals, dict):
+        fn_globals.pop(backend_id, None)
+    return guards, digest
+
+
+def _retain_deferred_guard_manager(bound, device, *, retained_bytes: int, headroom_bytes: int = 0):
+    """Retain a stripped GuardManager if within budget and headroom; return `(gm, digest, new_retained_bytes)`."""
+    if not _can_retain_deferred_guards(device, retained_bytes=retained_bytes, headroom_bytes=headroom_bytes):
+        return None, None, retained_bytes
+    gm, digest = _extract_reusable_guard_manager(bound)
+    if gm is None:
+        return None, None, retained_bytes
+    return gm, digest, retained_bytes + _DEFERRED_GUARD_ESTIMATE_BYTES
+
+
+@contextmanager
+def _reuse_guard_manager(guard_manager, guards_state_digest):
+    """Short-circuit GuardManager deserialization inside `load_compiled_function` on digest match."""
+    from torch._dynamo import package
+
+    sentinel = object()
+    state = {"reused": False}
+    with _GUARD_LOCK:
+        original_load_state = package.load_guards_state
+        original_load_manager = package.load_guard_manager
+
+        def load_guards_state(raw_state):
+            if (
+                isinstance(raw_state, (bytes, bytearray))
+                and _guards_state_digest(raw_state) == guards_state_digest
+            ):
+                return sentinel
+            return original_load_state(raw_state)
+
+        def load_guard_manager(guards_state, *args, **kwargs):
+            if guards_state is sentinel:
+                state["reused"] = True
+                return guard_manager
+            return original_load_manager(guards_state, *args, **kwargs)
+
+        package.load_guards_state = load_guards_state
+        package.load_guard_manager = load_guard_manager
+        try:
+            yield state
+        finally:
+            package.load_guard_manager = original_load_manager
+            package.load_guards_state = original_load_state
 
 
 @dataclass
@@ -997,27 +1117,29 @@ class BoundForward:
                     setattr(owner, field, value)
             pending.append(getattr(owner, "__wrapped__", None))
         # Standalone execution checks the full root, without Dynamo's diff tree or debug lists.
-        guards.diff_guard_root = None
-        guards.diff_guard_sources.clear()
-        guards.code_parts.clear()
-        guards.verbose_code_parts = None
+        _strip_guard_manager(guards)
         wrapper = _GuardedStageCall if params == ("forward", "args") else _GuardedForwardCall
         self.artifact = wrapper(self.artifact.fn, guards, backend)
         return released
 
+    def _retire_artifact(self) -> bool:
+        if not isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
+            return False
+        backend = self.artifact.backend
+        retire = getattr(backend, "retire_after_capture", None)
+        if retire is not None:
+            retire()
+        self.artifact = _CapturedForwardResources(backend)
+        return True
+
     def retire_after_capture(self):
         """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
-        if isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
-            backend = self.artifact.backend
-            retire = getattr(backend, "retire_after_capture", None)
-            if retire is not None:
-                retire()
-            self.artifact = _CapturedForwardResources(backend)
+        if self._retire_artifact():
             # Guard retirement runs per captured or trial forward while the full model
-            # catalog stays live. Collect young temporaries here (escalating to
-            # generation 2 only under low host RAM) and scan the full heap once at the
-            # phase boundary.
-            release_unused(generation=0)
+            # catalog stays live. Collect young and retired gen-1 cycles here (escalating
+            # to generation 2 under low host RAM unless guarded against heavy VmSwap on
+            # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
+            release_unused(generation=1)
 
 
 _CACHING_ALLOCATOR_SMALL_SIZE = 1 << 20
@@ -1182,9 +1304,13 @@ class CompiledCompositeForward:
         return released
 
     def retire_after_capture(self):
+        retired = False
         for bound in self.templates.values():
-            bound.retire_after_capture()
+            if bound._retire_artifact():
+                retired = True
         self.stages = ()
+        if retired:
+            release_unused(generation=1)
 
 
 @dataclass
@@ -1198,15 +1324,25 @@ class DeferredCompiledForward:
     capture_allocation_sizes: tuple[int, ...]
     before_run: object = None
     execution_identity: str | None = None
+    _guard_manager: object = dataclass_field(default=None, repr=False, compare=False)
+    _guards_state_digest: bytes | None = dataclass_field(default=None, repr=False, compare=False)
 
     def prepare_capture(self):
         return 0
 
     def materialize_for_capture(self):
+        guard_manager = self._guard_manager
+        guards_state_digest = self._guards_state_digest
+        self._guard_manager = None
+        self._guards_state_digest = None
+        load_kwargs = {"required": True, "before_run": self.before_run}
+        if guard_manager is not None and guards_state_digest is not None:
+            load_kwargs["guard_manager"] = guard_manager
+            load_kwargs["guards_state_digest"] = guards_state_digest
         token = _RETAIN_SERIALIZED.set(False)
         try:
             with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
-                bound = self.cache._load(self.owner, self.path, required=True, before_run=self.before_run)
+                bound = self.cache._load(self.owner, self.path, **load_kwargs)
         finally:
             _RETAIN_SERIALIZED.reset(token)
         bound.cache_hit = self.cache_hit
@@ -1615,7 +1751,7 @@ class ForwardCache:
     """Load complete compiled forwards before tracing the serving catalog."""
 
     def __init__(self, *, namespace, device, root=None, headroom_bytes=0, options=None, compile_workers=None,
-                 lock_gpu_clocks=False):
+                 compile_gpus=None, lock_gpu_clocks=False):
         runtime_patches.apply()
         import flashinfer
         from torch._inductor.codecache import torch_key
@@ -1623,18 +1759,19 @@ class ForwardCache:
         self.device = torch.device(device)
         self.headroom_bytes = headroom_bytes
         self.compile_workers = compile_workers
+        self.compile_gpus = compile_gpus
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
-        from .kv_codec import effective_device_sm_count
+        from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
 
-        properties = torch.cuda.get_device_properties(device)
-        effective_sm_count = effective_device_sm_count(
-            self.device,
-            properties.multi_processor_count,
-        )
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
-        key_tail = (options, _b12x_forward_env(), torch_key(), runtime_patches.identity(),
-                    properties.name, properties.major, properties.minor, effective_sm_count)
+        key_tail = (
+            options,
+            _b12x_forward_env(),
+            torch_key(),
+            runtime_patches.identity(),
+            *cuda_hardware_geometry_key(self.device),
+        )
         key = hashlib.sha256(pickle.dumps((namespace, *key_tail)))
         from .source_identity import current_source_roots, forward_source_identity
 
@@ -1837,7 +1974,7 @@ class ForwardCache:
                                 cached_hits.add(name)
                                 sizes_cache[name] = bound.capture_allocation_sizes
                                 bound = None
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 loaded[name] = bound
                         paths[name] = path
@@ -1870,7 +2007,7 @@ class ForwardCache:
                         stage_sizes_cache[tkey] = bound.capture_allocation_sizes
                         stage_paths[tkey] = path
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                         stage.update(advance=1)
                     else:
                         missing_items.append(_CompileUnit(
@@ -1886,8 +2023,11 @@ class ForwardCache:
                 _CHECK_ONLY.reset(stage_check_token)
             if missing_items:
                 missing_items.sort(key=lambda unit: unit.priority)
+                compile_gpus = getattr(self, "compile_gpus", None)
+                pool_kwargs = {} if compile_gpus is None else {"compile_gpus": compile_gpus}
                 with CompilePool(self.device, headroom_bytes=self.headroom_bytes, options=self.options,
-                                 compile_workers=self.compile_workers) as compiler:
+                                 compile_workers=self.compile_workers, jobs=len(missing_items),
+                                 **pool_kwargs) as compiler:
                     def finish():
                         unit, bound, path = _completed(pending)
                         try:
@@ -1945,6 +2085,7 @@ class ForwardCache:
             ordered_names = allocation_order(functions, sizes)
         else:
             ordered_names = tuple(functions)
+        retained_guard_bytes = 0
         with phase(progress, "Warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
@@ -1976,6 +2117,12 @@ class ForwardCache:
                                                 selections=selections, warmup=warmup,
                                                 before_run=call_before_run)
                             if stream:
+                                gm, gm_digest, retained_guard_bytes = _retain_deferred_guard_manager(
+                                    warmed,
+                                    self.device,
+                                    retained_bytes=retained_guard_bytes,
+                                    headroom_bytes=self.headroom_bytes,
+                                )
                                 compiled[name] = DeferredCompiledForward(
                                     cache=self,
                                     owner=forward,
@@ -1984,10 +2131,12 @@ class ForwardCache:
                                     capture_allocation_sizes=warmed.capture_allocation_sizes,
                                     before_run=call_before_run,
                                     execution_identity=warmed.execution_identity,
+                                    _guard_manager=gm,
+                                    _guards_state_digest=gm_digest,
                                 )
                                 selections.release(warmed)
-                                del bound, warmed
-                                release_unused(generation=0)
+                                del bound, warmed, gm
+                                release_unused(generation=1)
                             else:
                                 warmed.prepare_capture()
                                 selections.release(warmed)
@@ -2102,7 +2251,10 @@ class ForwardCache:
             for bound in unique_bounds:
                 selections.release(bound)
             templates.clear()
-            release_unused(generation=0)
+            unique_bounds = None
+            bound = None
+            composite = None
+            release_unused(generation=1)
             return result
         composite.prepare_capture()
         for bound in unique_bounds:
@@ -2126,7 +2278,14 @@ class ForwardCache:
         """
         import torch.distributed as dist
         from ignition.progress import phase
-        from .compile_pool import CompilePool, allocate_workers, compiler_resources
+        from .compile_pool import (
+            CompilePool,
+            _resolve_effective_compile_gpus,
+            allocate_compile_threads,
+            allocate_workers,
+            compiler_resources,
+            max_inner_compile_threads,
+        )
         from .inductor_tuning import InductorSelections
 
         group, ranks = coordinator.group, coordinator.ranks
@@ -2192,7 +2351,7 @@ class ForwardCache:
                             sizes_cache[unit.item_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             restored[index] = bound, path
                     else:
@@ -2213,7 +2372,7 @@ class ForwardCache:
                             sizes_cache[unit.target_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             finally:
@@ -2234,9 +2393,25 @@ class ForwardCache:
                 error = error or f"{type(failure).__name__}: {failure}"
             # Include every rank's retained cache-restoration owners and flushed CUDA caches in host memory admission.
             dist.barrier(group=group)
+            explicit_compile_gpus = getattr(self, "compile_gpus", None)
+            use_compile_gpus, effective_compile_gpus = _resolve_effective_compile_gpus(explicit_compile_gpus)
+            my_host = coordinator.hosts[share]
+            local_members = [index for index, host in enumerate(coordinator.hosts) if host == my_host]
+            local_rank = local_members.index(share)
+            local_world_size = len(local_members)
+            if use_compile_gpus:
+                helper_kwargs = {
+                    "compile_gpus": effective_compile_gpus,
+                    "rank": local_rank,
+                    "world_size": local_world_size,
+                }
+            elif effective_compile_gpus == ():
+                helper_kwargs = {"compile_gpus": ()}
+            else:
+                helper_kwargs = {}
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
-                    options=self.options, compile_workers=self.compile_workers)
+                    options=self.options, compile_workers=self.compile_workers, **helper_kwargs)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
@@ -2246,8 +2421,18 @@ class ForwardCache:
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                 counts = [count for count, _, _ in demand]
-                workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
-                stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                all_resources = [res for _, res, _ in demand]
+                workers = allocate_workers(all_resources, counts, coordinator.hosts)
+                compile_threads = allocate_compile_threads(
+                    all_resources,
+                    workers,
+                    coordinator.hosts,
+                    max_threads=max_inner_compile_threads(_compile_options(self.options)),
+                )
+                status = f"{sum(workers)} compiler workers; per rank {workers}"
+                if any(count > 1 for count in compile_threads):
+                    status += f"; inner compile_threads {compile_threads}"
+                stage.update(status)
                 assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):
                     members = [index for index, name in enumerate(coordinator.hosts) if name == host]
@@ -2258,8 +2443,16 @@ class ForwardCache:
                     for borrower, forwards in zip(members, local):
                         assigned[borrower] = [(members[owner], index) for owner, index in forwards]
                 if workers[share]:
+                    if use_compile_gpus:
+                        pool_helper_kwargs = {
+                            **helper_kwargs,
+                            "per_gpu_capacities": getattr(resources, "per_gpu_capacities", None),
+                        }
+                    else:
+                        pool_helper_kwargs = helper_kwargs
                     compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share]))
+                        self.device, options=self.options, workers=workers[share],
+                        compile_threads=compile_threads[share], **pool_helper_kwargs))
                 loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
                          for owner, index in forwards if owner == share and borrower != share]
                 lent = {(work[index].item_key, work[index].variant) for _, index in loans}
@@ -2428,7 +2621,7 @@ class ForwardCache:
         ordered_names = allocation_order(functions, sizes, coordinator)
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
-        published, released, stage_saved = [], 0, set()
+        published, released, stage_saved, retained_guard_bytes = [], 0, set(), 0
         with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
@@ -2515,8 +2708,10 @@ class ForwardCache:
                             for bound in unique_bounds:
                                 selections.release(bound)
                             templates.clear()
+                            unique_bounds = None
+                            bound = None
                             composite = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             released += composite.prepare_capture()
                             for bound in unique_bounds:
@@ -2572,6 +2767,12 @@ class ForwardCache:
                         _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
+                        gm, gm_digest, retained_guard_bytes = _retain_deferred_guard_manager(
+                            bound,
+                            self.device,
+                            retained_bytes=retained_guard_bytes,
+                            headroom_bytes=self.headroom_bytes,
+                        )
                         selected[name] = DeferredCompiledForward(
                             cache=self,
                             owner=forward,
@@ -2580,10 +2781,13 @@ class ForwardCache:
                             capture_allocation_sizes=bound.capture_allocation_sizes,
                             before_run=call_before_run,
                             execution_identity=bound.execution_identity,
+                            _guard_manager=gm,
+                            _guards_state_digest=gm_digest,
                         )
                         selections.release(bound)
                         bound = None
-                        release_unused(generation=0)
+                        gm = None
+                        release_unused(generation=1)
                     else:
                         released += bound.prepare_capture()
                         selections.release(bound)
@@ -2614,7 +2818,16 @@ class ForwardCache:
         _, _, _, _, _, sizes = pickle.loads(payload)
         return sizes
 
-    def _load(self, forward, path, *, required=False, before_run=None):
+    def _load(
+        self,
+        forward,
+        path,
+        *,
+        required=False,
+        before_run=None,
+        guard_manager=None,
+        guards_state_digest=None,
+    ):
         path = Path(path)
         try:
             file = path.open('rb')
@@ -2622,10 +2835,16 @@ class ForwardCache:
             if required:
                 raise
             return None
+        reused_guards = False
         try:
             with file, bind_device(self.device, freeze_tuning=self.options.get(
                     'triton.autotune_at_compile_time', False)):
-                artifact = torch.compiler.load_compiled_function(file)
+                if guard_manager is not None and guards_state_digest is not None:
+                    with _reuse_guard_manager(guard_manager, guards_state_digest) as reuse_state:
+                        artifact = torch.compiler.load_compiled_function(file)
+                    reused_guards = reuse_state["reused"]
+                else:
+                    artifact = torch.compiler.load_compiled_function(file)
         except _CORRUPT_ARTIFACT_ERRORS as error:
             if required:
                 raise
@@ -2645,7 +2864,16 @@ class ForwardCache:
         release_unused(generation=0)
         if not artifact.guard_check(forward):
             if required:
-                reason = artifact._artifacts.guard_manager.check_verbose(artifact.prepare_f_locals(forward))
+                gm = artifact._artifacts.guard_manager
+                if reused_guards and getattr(gm, "verbose_code_parts", None) is None:
+                    from torch._dynamo.package import load_guard_manager, load_guards_state
+
+                    gm = load_guard_manager(
+                        load_guards_state(artifact._artifacts.guards_state),
+                        artifact._artifacts.original_code,
+                        artifact.fn.__globals__,
+                    )
+                reason = gm.check_verbose(artifact.prepare_f_locals(forward))
                 raise BindingMismatch(f"rank-local forward does not match compiled guards: {reason}")
             return None
         # Dynamo guards omit some offsets and aliases checked by the storage backend.
@@ -2809,7 +3037,7 @@ class ForwardCache:
                  before_run=None):
         def report(operation):
             if progress is not None:
-                progress.update(f"{name} · {operation}")
+                progress.update(f"{name} \xb7 {operation}")
         bound, path = self._restore(forward, name=name, signature=signature, deferred=deferred,
                                     report=report, before_run=before_run)
         if bound is not None:
@@ -2823,7 +3051,7 @@ class ForwardCache:
               before_run=None):
         def report(operation):
             if progress is not None:
-                progress.update(f"{name} · {operation}")
+                progress.update(f"{name} \xb7 {operation}")
 
         from .inductor_tuning import InductorSelections
 

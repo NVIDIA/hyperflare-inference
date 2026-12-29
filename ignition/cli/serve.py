@@ -17,7 +17,7 @@ from ignition.parameters import explicit_flags_from_args
 
 from . import environment
 from .config import Configuration
-from .preparation import Host, derive, fetch, resolve_model, resolve_parameters, tuning_devices
+from .preparation import Host, compile_devices, derive, fetch, resolve_model, resolve_parameters, tuning_devices
 
 # Request bytes allowed per context token: JSON-escaped text (a \uXXXX escape takes six bytes per
 # UTF-16 unit) and message structure stay well within this for prompts that fill the context.
@@ -605,6 +605,7 @@ def _export_unified(
                                     lcm_shards=child_lcm_shards,
                                 )
                             else:
+                                compile_gpus_arg = getattr(args, "compile_gpus", None)
                                 derive(
                                     configuration,
                                     model,
@@ -612,6 +613,7 @@ def _export_unified(
                                     gpus=tp_gpus_arg,
                                     parameters=entry.parameters,
                                     tuning_gpus=child_tuning_gpus_arg,
+                                    **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
                                     explicit_flags=entry_explicit,
                                     lcm_shards=child_lcm_shards,
                                 )
@@ -885,6 +887,8 @@ def export(args) -> int:
     _checkpoint_fabric(args)
     if args.ranks > 1 and args.tuning_gpus is not None:
         raise UsageError("--tuning-gpus applies to local preparation; multi-host ranks retain their sharding")
+    if args.ranks > 1 and getattr(args, "compile_gpus", None) is not None:
+        raise UsageError("--compile-gpus applies to local preparation; multi-host ranks retain their sharding")
     cache = configuration.directory('core_cache')
     destination = getattr(args, 'export_destination', None)
     tp_sizes = _parse_tp_sizes(getattr(args, 'tp', None))
@@ -1074,7 +1078,11 @@ def _export_hosts(args, *, destination=None, weight_source=None):
         recorder = ModuleImages()
         with recorder:
             torch.cuda.set_device(0)
-            storage = CoreStorage(world=plan.world_size, local_ranks=1)
+            storage = CoreStorage(
+                world=plan.world_size,
+                local_ranks=1,
+                worker_sm_count=getattr(plan, "worker_sm_count", 0),
+            )
             with storage:
                 prepared = model.recipe.prepare(
                     model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
@@ -1117,9 +1125,12 @@ def _prepare(args, *, destination=None, weight_source=None):
     with phase(progress, "Select GPUs") as stage:
         parameters = resolve_parameters(model, args, configuration, multi_host=False)
         host = Host.discover()
+        compile_gpus_arg = getattr(args, "compile_gpus", None)
         plan = derive(
             configuration, model, host, gpus=args.gpus, parameters=parameters,
-            tuning_gpus=args.tuning_gpus, explicit_flags=explicit_flags_from_args(args),
+            tuning_gpus=args.tuning_gpus,
+            **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
+            explicit_flags=explicit_flags_from_args(args),
         )
         indices = planning.format_gpus(gpu.index for gpu in plan.gpus)
         # A caller's restriction changes which GPU each index names.
@@ -1128,6 +1139,8 @@ def _prepare(args, *, destination=None, weight_source=None):
         parts.extend(plan.parameters.status_parts(plan.parameter_context))
         if plan.tuning_gpus:
             parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
+        if plan.compile_gpus:
+            parts.append("compile GPUs " + planning.format_gpus(gpu.index for gpu in plan.compile_gpus))
         stage.update(" · ".join(parts))
     manifest = _preflight_weight_reuse(weight_source, model, plan)
     if args.config is None and not configuration.exists:
@@ -1157,7 +1170,10 @@ def _prepare(args, *, destination=None, weight_source=None):
                 from ignition.preparation.core_storage import CoreStorage
 
                 torch.cuda.set_device(0)
-                storage = CoreStorage(world=plan.world_size)
+                storage = CoreStorage(
+                    world=plan.world_size,
+                    worker_sm_count=getattr(plan, "worker_sm_count", 0),
+                )
                 preparation_options["core_storage"] = storage
                 with storage:
                     prepared = prepare_recipe(
@@ -1238,6 +1254,8 @@ def debug_serve(args) -> int:
     _checkpoint_fabric(args)
     if args.ranks > 1 and args.tuning_gpus is not None:
         raise UsageError("--tuning-gpus applies to local preparation; multi-host ranks retain their sharding")
+    if args.ranks > 1 and getattr(args, "compile_gpus", None) is not None:
+        raise UsageError("--compile-gpus applies to local preparation; multi-host ranks retain their sharding")
     if args.eager and not args.direct:
         raise UsageError("--eager applies only to --direct execution")
     if args.graph_times is not None and not args.direct:
@@ -1297,6 +1315,7 @@ def debug_serve(args) -> int:
     plan = replace(plan, hub_cache=hub_cache)
     if rendezvous is None:
         plan = tuning_devices(plan, host, args.tuning_gpus)
+        plan = compile_devices(plan, host, getattr(args, "compile_gpus", None))
         local = plan.gpus
     environment.apply(configuration, local, plan.recipe.b12x_environment)
     options = _debug_serve_options(configuration, model, plan)
@@ -1308,7 +1327,10 @@ def debug_serve(args) -> int:
         from ignition.preparation.core_storage import CoreStorage
 
         torch.cuda.set_device(0)
-        storage = CoreStorage(world=plan.world_size)
+        storage = CoreStorage(
+            world=plan.world_size,
+            worker_sm_count=getattr(plan, "worker_sm_count", 0),
+        )
         preparation_options["core_storage"] = storage
     elif rendezvous is not None:
         preparation_options["ranks"] = rendezvous
@@ -1352,6 +1374,17 @@ def _diagnostic_options(prepared, options):
     from ignition.components.capacity import request_capacity
 
     model = getattr(prepared, "model", prepared)
+    if model.server_config.get("pages", 0) == 0:
+        if model.server_config.get("state_rows", 0) == 0:
+            return {**options, "pages": 0, "snapshots": 0}
+        rows, _pages = model.buffers["memory_capacity"].cpu().tolist()
+        graphs = model.server_config["model_contract"]["graphs"]
+        execution_rows = request_capacity(model.max_active) * max(
+            graph["state_rows_per_request"] for graph in graphs
+        )
+        if rows <= execution_rows:
+            raise PreparationError("diagnostic backing cannot hold the prepared request concurrency")
+        return {**options, "pages": 0, "snapshots": 0}
     rows, pages = model.buffers["memory_capacity"].cpu().tolist()
     graphs = model.server_config["model_contract"]["graphs"]
     execution_rows = request_capacity(model.max_active) * max(graph["state_rows_per_request"] for graph in graphs)
