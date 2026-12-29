@@ -554,8 +554,8 @@ def _gloo_agree_unequal_rotated_worker(rank, store_path, queue):
         coordinator.agree_selections(_selection_entries(reqs))
 
         # Case 2: rank 0 omits the rotated requests while ranks 1 and 2 disagree on both
-        # cohorts. agree_selections must flag the mismatch on ranks 1 and 2 instead of
-        # silently skipping because rank 0 lacks stage_a/stage_b.
+        # cohorts. agree_selections must flag the mismatch cooperatively on every rank
+        # (including rank 0) instead of stranding rank 0 at a later barrier.
         if rank == 0:
             other2 = request("other", 99)
             _set_plan_config(other2.plan, 3)
@@ -568,15 +568,12 @@ def _gloo_agree_unequal_rotated_worker(rank, store_path, queue):
             reqs2 = (req_a2, req_b2)
         configs2, changed2 = coordinator.reconcile_selections(reqs2)
         assert changed2 is True
-        if rank == 0:
+        try:
             coordinator.agree_selections(_selection_entries(reqs2))
+        except RuntimeError as exc:
+            assert "kernel selections differ across matching rank cohorts" in str(exc)
         else:
-            try:
-                coordinator.agree_selections(_selection_entries(reqs2))
-            except RuntimeError as exc:
-                assert "kernel selections differ across matching rank cohorts" in str(exc)
-            else:
-                raise AssertionError("agree_selections must not skip rotated cohorts when rank 0 omits them")
+            raise AssertionError("agree_selections must flag rotated cohort mismatch on every rank")
         for plan, cfg in configs2.items():
             _set_plan_config(plan, cfg)
         assert coordinator.reconcile_selections(reqs2) == ({}, False)

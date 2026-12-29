@@ -216,6 +216,8 @@ def warmup_wait(runtime, coordinator):
 
 def _operation_ranks(state, index, default_ranks):
     value = state[index]
+    if not value:
+        return None
     if index in (5, 3):
         return tuple(getattr(value, "ranks", default_ranks))
     if index == 4:
@@ -223,83 +225,295 @@ def _operation_ranks(state, index, default_ranks):
     return tuple(value[0][1])
 
 
-def _blocked_operation(state, default_ranks):
-    for index in (5, 3, 4, 1):
-        if state[index]:
-            return index, _operation_ranks(state, index, default_ranks)
+def _blocked_operation(state, default_ranks, *, operations=(5, 3, 4, 1)):
+    for index in operations:
+        ranks = _operation_ranks(state, index, default_ranks)
+        if ranks is not None:
+            return index, ranks
     return None, None
 
 
-def _candidate_ready_operation(states, all_ranks, rank):
-    """Select the highest-priority ready operation for ``rank``, or an error trigger.
+def _subgroup_members(states, all_ranks, local_rank, target_ranks):
+    """Select only ``target_ranks`` from ``states`` indexed in ``all_ranks`` order."""
+    target_ranks = tuple(target_ranks)
+    if not target_ranks or local_rank not in target_ranks or any(rank not in all_ranks for rank in target_ranks):
+        raise ValueError("collective operation requires a subgroup containing the local rank")
+    return [state for state, rank in zip(states, all_ranks, strict=True) if rank in target_ranks]
 
-    Returns ``(operation, local_ranks, is_error)`` or ``None``. Unready
-    higher-priority operations fall through so an unready collective step on
-    one rank cannot strand a ready group operation behind it.
-    """
-    state = states[all_ranks.index(rank)]
-    if state[0]:
-        return None
-    for index in (5, 3, 4, 1):
+
+def _peer_awaits_rank(state, local_rank, default_ranks, *, operations=(5, 3, 4, 1)):
+    """True when ``state`` declares any operation in ``operations`` targeting ``local_rank``."""
+    for index in operations:
         value = state[index]
         if not value:
             continue
-        local_ranks = _operation_ranks(state, index, all_ranks)
-        if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
-            return index, local_ranks, True
-        members = [
-            peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True) if peer_rank in local_ranks
-        ]
-        if any(peer[0] for peer in members):
-            return index, local_ranks, True
-        if not all(peer[index] for peer in members):
-            continue
-        if index == 5:
-            ready = not any(
-                peer[5] is None
-                or getattr(peer[5], "key", None) != getattr(value, "key", None)
-                or getattr(peer[5], "step", None) != getattr(value, "step", None)
-                or tuple(peer[5].ranks) != local_ranks
-                for peer in members
-            )
-        elif index == 3:
-            ready = not any(
-                peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != local_ranks
-                for peer in members
-            )
+        if index in (5, 3):
+            if local_rank in tuple(getattr(value, "ranks", default_ranks)):
+                return True
         elif index == 4:
-            ready = not any(
-                {tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {local_ranks}
-                for peer in members
-            )
+            if any(local_rank in tuple(getattr(item, "ranks", default_ranks)) for item in value):
+                return True
+        elif any(local_rank in tuple(ranks) for _, ranks in value):
+            return True
+    return False
+
+
+def _validate_operation_subgroup(state, index, all_ranks, rank):
+    target_ranks = _operation_ranks(state, index, all_ranks)
+    if target_ranks is None:
+        return None, None
+    if not target_ranks or rank not in target_ranks or any(peer not in all_ranks for peer in target_ranks):
+        return target_ranks, "invalid_subgroup"
+    if index == 1 and any(tuple(ranks) != target_ranks for _, ranks in state[1]):
+        return target_ranks, "mixed_groups"
+    return target_ranks, None
+
+
+def _remember_operation_ranks_for_rank(operation_ranks, states, local_rank):
+    """Record each collective/tuning operation's participating ranks for ``local_rank``."""
+
+    def remember(key, ranks):
+        ranks = tuple(ranks)
+        if local_rank in ranks:
+            operation_ranks[key] = ranks
+
+    for state in states:
+        if type(state[0]) is bool:
+            for key, ranks in state[1]:
+                remember(key, ranks)
+            if state[5] is not None and getattr(state[5], "key", None) is not None:
+                remember(state[5].key, state[5].ranks)
+            for contribution in state[4]:
+                if getattr(contribution, "key", None) is not None and getattr(contribution, "ranks", None) is not None:
+                    remember(contribution.key, contribution.ranks)
         else:
-            if any(tuple(ranks) != local_ranks for _, ranks in value):
-                return 1, local_ranks, True
-            ready = not any(peer[1] != value for peer in members)
-        if ready:
-            return index, local_ranks, False
-    return None
+            for key, ranks in state[0]:
+                remember(key, ranks)
+            if state[1] is not None and getattr(state[1], "key", None) is not None:
+                remember(state[1].key, state[1].ranks)
 
 
-def _agreed_operation(states, all_ranks, rank):
-    """Return ``(operation, local_ranks)`` only when every member selects the same operation."""
-    choice = _candidate_ready_operation(states, all_ranks, rank)
-    if choice is None:
-        return None
-    operation, local_ranks, is_error = choice
-    if is_error:
-        return operation, local_ranks
-    if all(_candidate_ready_operation(states, all_ranks, peer) == choice for peer in local_ranks):
-        return operation, local_ranks
-    return None
+def _plan_subgroup_authorizations(
+    states,
+    all_ranks,
+    *,
+    operations=(5, 1),
+    diverted_ranks=(),
+    conflict_error=None,
+):
+    """Compute mutually consistent per-rank authorization decisions across ``all_ranks``.
+
+    Evaluates ``operations`` in priority order so a subgroup releases only when every
+    member is uncommitted at higher priorities and reports the same operation and scope.
+    Unready higher-priority operations fall through symmetrically across all ranks.
+    """
+    all_ranks = tuple(all_ranks)
+    committed = set(diverted_ranks)
+    decisions = {}
+
+    for rank, state in zip(all_ranks, states, strict=True):
+        if rank in committed:
+            continue
+        if state[0]:
+            for peer_rank, peer_state in zip(all_ranks, states, strict=True):
+                if peer_rank in committed:
+                    continue
+                if _peer_awaits_rank(peer_state, rank, all_ranks, operations=operations):
+                    decisions[rank] = ("error", "finish", None, None)
+                    break
+            continue
+        for index in operations:
+            target_ranks, error_kind = _validate_operation_subgroup(state, index, all_ranks, rank)
+            if target_ranks is None:
+                continue
+            if error_kind is not None:
+                decisions[rank] = ("error", error_kind, index, target_ranks)
+                break
+            watched = (
+                {
+                    peer
+                    for contribution in state[4]
+                    for peer in tuple(getattr(contribution, "ranks", all_ranks))
+                }
+                if index == 4
+                else set(target_ranks)
+            )
+            if any(
+                peer_state[0]
+                for peer_state, peer_rank in zip(states, all_ranks, strict=True)
+                if peer_rank in watched
+            ):
+                decisions[rank] = ("error", "finish", index, target_ranks)
+                break
+    committed.update(decisions)
+
+    for index in operations:
+        level_decisions = {}
+        for rank, state in zip(all_ranks, states, strict=True):
+            if rank in committed or state[0]:
+                continue
+            target_ranks = _operation_ranks(state, index, all_ranks)
+            if target_ranks is None or any(peer_rank in committed for peer_rank in target_ranks):
+                continue
+            members = tuple(
+                peer_state
+                for peer_state, peer_rank in zip(states, all_ranks, strict=True)
+                if peer_rank in target_ranks
+            )
+            if not all(peer[index] for peer in members):
+                continue
+            if index == 5:
+                if not any(
+                    peer[5] is None
+                    or getattr(peer[5], "key", None) != getattr(state[5], "key", None)
+                    or getattr(peer[5], "step", None) != getattr(state[5], "step", None)
+                    or tuple(getattr(peer[5], "ranks", all_ranks)) != target_ranks
+                    for peer in members
+                ):
+                    level_decisions[rank] = ("ready", 5, target_ranks, members)
+            elif index == 3:
+                if not any(
+                    peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != target_ranks
+                    for peer in members
+                ):
+                    level_decisions[rank] = ("ready", 3, target_ranks, members)
+            elif index == 4:
+                if not any(
+                    {tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]} != {target_ranks}
+                    for peer in members
+                ):
+                    level_decisions[rank] = ("ready", 4, target_ranks, members)
+            else:
+                if not any(peer[1] != state[1] for peer in members):
+                    level_decisions[rank] = ("ready", 1, target_ranks, members)
+                elif conflict_error is not None and all(
+                    peer[1] and all(tuple(ranks) == target_ranks for _, ranks in peer[1])
+                    for peer in members
+                ):
+                    level_decisions[rank] = ("error", "conflict", 1, target_ranks)
+        decisions.update(level_decisions)
+        committed.update(level_decisions)
+    return decisions
+
+
+def _authorize_operations(
+    states,
+    all_ranks,
+    local_rank,
+    *,
+    operations=(5, 1),
+    diverted_ranks=(),
+    finish_error="a rank finished before its peer's collective declaration",
+    conflict_error=None,
+    resolve_collective_tuning=None,
+    share_artifacts=None,
+):
+    """Authorize the highest-priority mutually agreed subgroup operation for ``local_rank``."""
+    all_ranks = tuple(all_ranks)
+    local = states[all_ranks.index(local_rank)]
+    decisions = _plan_subgroup_authorizations(
+        states,
+        all_ranks,
+        operations=operations,
+        diverted_ranks=diverted_ranks,
+        conflict_error=conflict_error,
+    )
+    decision = decisions.get(local_rank)
+    if decision is None:
+        return {"collective_key": None}
+    if decision[0] == "error":
+        error_kind = decision[1]
+        if error_kind == "invalid_subgroup":
+            raise ValueError("collective operation requires a subgroup containing the local rank")
+        if error_kind == "mixed_groups":
+            raise ValueError("collective declaration mixes incompatible control groups")
+        if error_kind == "finish":
+            raise RuntimeError(finish_error)
+        raise RuntimeError(conflict_error)
+    _, operation, target_ranks, members = decision
+    if operation == 5:
+        values = tuple(item[5] for item in members)
+        if resolve_collective_tuning is not None:
+            values = resolve_collective_tuning(target_ranks, values)
+        return {"collective_tuning": values}
+    if operation == 3:
+        # Each operation reconciles its own group's cached selections, first rank first.
+        snapshots = tuple(item[3] for item in members)
+        if share_artifacts is not None:
+            share_artifacts(target_ranks, snapshots)
+        return {"cache": snapshots}
+    if operation == 4:
+        contributions = [item[4] for item in members]
+        member_ranks = tuple(rank for rank in all_ranks if rank in target_ranks)
+        races = [sorted(contribution.key for contribution in group) for group in contributions]
+        if any(keys != races[0] for keys in races[1:]):
+            reference = set(races[0])
+            counts = dict(zip(member_ranks, map(len, races), strict=True))
+            differences = {}
+            for peer_rank, keys in zip(member_ranks[1:], races[1:], strict=True):
+                missing, extra = reference - set(keys), set(keys) - reference
+                if missing or extra:
+                    differences[peer_rank] = {
+                        "missing": len(missing),
+                        "extra": len(extra),
+                        "examples": sorted(missing | extra)[:2],
+                    }
+            raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
+        results = _tuning_results(contribution for group in contributions for contribution in group)
+        if share_artifacts is not None:
+            share_artifacts(target_ranks, results)
+        return {"tuning": results[0] if len(results) == 1 else results}
+    return {"collective_key": local[1][0][0]}
+
+
+def _collective_subgroup_can_advance(
+    states,
+    all_ranks,
+    rank,
+    state,
+    *,
+    diverted_ranks=(),
+    conflict_error=None,
+):
+    """True when ``rank`` can advance its subgroup collective (operations 5 or 1) within ``states``."""
+    decisions = _plan_subgroup_authorizations(
+        states,
+        all_ranks,
+        operations=(5, 1),
+        diverted_ranks=diverted_ranks,
+        conflict_error=conflict_error,
+    )
+    return decisions.get(rank) is not None
+
+
+def _authorize_collective_subgroup(
+    states,
+    all_ranks,
+    local_rank,
+    *,
+    diverted_ranks=(),
+    finish_error="a rank finished before its peer's collective declaration",
+    conflict_error=None,
+    resolve_collective_tuning=None,
+):
+    """Authorize subgroup collective barriers (1) and collective tuning (5) within ``all_ranks``."""
+    return _authorize_operations(
+        states,
+        all_ranks,
+        local_rank,
+        operations=(5, 1),
+        diverted_ranks=diverted_ranks,
+        finish_error=finish_error,
+        conflict_error=conflict_error,
+        resolve_collective_tuning=resolve_collective_tuning,
+    )
 
 
 def _rank_can_advance(states, all_ranks, rank, state):
-    if state[0]:
-        return False
-    if _blocked_operation(state, all_ranks)[0] is None:
+    if not state[0] and _blocked_operation(state, all_ranks)[0] is None:
         return True
-    return _agreed_operation(states, all_ranks, rank) is not None
+    decisions = _plan_subgroup_authorizations(states, all_ranks, operations=(5, 3, 4, 1))
+    return decisions.get(rank) is not None
 
 
 def _describe_rank_state(state):
@@ -511,34 +725,11 @@ class CollectivePreparation:
 
     def _remember_operation_ranks(self, states):
         """Record each operation's control group for final per-group selection checks."""
-        local_rank = self._global_rank()
-
-        def remember(key, ranks):
-            ranks = tuple(ranks)
-            if local_rank in ranks:
-                self.operation_ranks[key] = ranks
-
-        for state in states:
-            if type(state[0]) is bool:
-                for key, ranks in state[1]:
-                    remember(key, ranks)
-                if state[5] is not None and getattr(state[5], "key", None) is not None:
-                    remember(state[5].key, state[5].ranks)
-                for contribution in state[4]:
-                    if getattr(contribution, "key", None) is not None and getattr(contribution, "ranks", None) is not None:
-                        remember(contribution.key, contribution.ranks)
-            else:
-                for key, ranks in state[0]:
-                    remember(key, ranks)
-                if state[1] is not None and getattr(state[1], "key", None) is not None:
-                    remember(state[1].key, state[1].ranks)
+        _remember_operation_ranks_for_rank(self.operation_ranks, states, self._global_rank())
 
     def _members(self, states, ranks):
         """Select only the local operation's control group from a TP-wide progress exchange."""
-        ranks = tuple(ranks)
-        if not ranks or self._global_rank() not in ranks or any(rank not in self.ranks for rank in ranks):
-            raise ValueError("collective operation requires a subgroup containing the local rank")
-        return [state for state, rank in zip(states, self.ranks, strict=True) if rank in ranks]
+        return _subgroup_members(states, self.ranks, self._global_rank(), ranks)
 
     @property
     def spans_hosts(self):
@@ -684,54 +875,62 @@ class CollectivePreparation:
         """Fail before compilation when ranks selected different kernels for the same request."""
         local = {item["name"]: (item["component"], json.dumps(item["config"], sort_keys=True))
                  for item in selections}
-        gathered = [None] * len(self.ranks)
-        dist.all_gather_object(gathered, local, group=self.group)
-        operation_ranks = getattr(self, "operation_ranks", {})
+        operation_ranks = dict(getattr(self, "operation_ranks", {}))
+        gathered_payloads = [None] * len(self.ranks)
+        dist.all_gather_object(gathered_payloads, (local, operation_ranks), group=self.group)
+        gathered = [payload[0] for payload in gathered_payloads]
+        gathered_ops = [payload[1] for payload in gathered_payloads]
         divergent_decl_cohorts = getattr(self, "_divergent_decl_cohorts", {})
         decl_key_members = getattr(self, "_decl_key_members", {})
         differing = set()
         cohort_differing = set()
-        for name, (component, _) in local.items():
-            ranks = operation_ranks.get(name, self.ranks)
-            positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
-            present = [index for index in positions if name in gathered[index]]
-            if not present:
-                continue
-            cohorts = divergent_decl_cohorts.get((name, component))
-            if cohorts is not None and all(
-                index in cohorts and gathered[index][name][0] == component for index in present
-            ):
-                # Rotated per-rank declarations reconciled by portable `decl_key`: verify every
-                # member sharing each declaration cohort agreed on `(component, config)`.
-                position_set = set(positions)
-                checked_sigs = set()
-                for index in present:
-                    sig = cohorts[index]
-                    if sig in checked_sigs:
-                        continue
-                    checked_sigs.add(sig)
-                    members = [
-                        (pos, member_name)
-                        for pos, member_name, member_comp in decl_key_members.get(sig, ())
-                        if pos in position_set
-                        and member_comp == component
-                        and member_name in gathered[pos]
-                    ]
-                    root_pos, root_name = members[0]
-                    root_selection = gathered[root_pos][root_name]
-                    if any(
-                        root_selection != gathered[other_pos][other_name]
-                        for other_pos, other_name in members[1:]
-                    ):
-                        cohort_differing.add(name)
-                        break
-                continue
-            if len(present) < 2:
-                continue
-            root = gathered[present[0]]
-            for index in present[1:]:
-                if root[name] != gathered[index][name]:
-                    differing.add(name)
+        checked_scopes = set()
+        for owner_local, owner_ops in zip(gathered, gathered_ops, strict=True):
+            for name, (component, _) in owner_local.items():
+                ranks = tuple(owner_ops.get(name, self.ranks))
+                scope_key = (name, component, ranks)
+                if scope_key in checked_scopes:
+                    continue
+                checked_scopes.add(scope_key)
+                positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
+                present = [index for index in positions if name in gathered[index]]
+                if not present:
+                    continue
+                cohorts = divergent_decl_cohorts.get((name, component))
+                if cohorts is not None and all(
+                    index in cohorts and gathered[index][name][0] == component for index in present
+                ):
+                    # Rotated per-rank declarations reconciled by portable `decl_key`: verify every
+                    # member sharing each declaration cohort agreed on `(component, config)`.
+                    position_set = set(positions)
+                    checked_sigs = set()
+                    for index in present:
+                        sig = cohorts[index]
+                        if sig in checked_sigs:
+                            continue
+                        checked_sigs.add(sig)
+                        members = [
+                            (pos, member_name)
+                            for pos, member_name, member_comp in decl_key_members.get(sig, ())
+                            if pos in position_set
+                            and member_comp == component
+                            and member_name in gathered[pos]
+                        ]
+                        root_pos, root_name = members[0]
+                        root_selection = gathered[root_pos][root_name]
+                        if any(
+                            root_selection != gathered[other_pos][other_name]
+                            for other_pos, other_name in members[1:]
+                        ):
+                            cohort_differing.add(name)
+                            break
+                    continue
+                if len(present) < 2:
+                    continue
+                root = gathered[present[0]]
+                for index in present[1:]:
+                    if root[name] != gathered[index][name]:
+                        differing.add(name)
         if cohort_differing:
             all_differing = sorted(differing | cohort_differing)
             raise RuntimeError(
@@ -936,61 +1135,22 @@ class CollectivePreparation:
                     raise RuntimeError(f"rank preparation failed: {failures}") from error
                 if all(item[0] for item in states):
                     return job.result()
-                authorization = {"collective_key": None}
-                local_rank = self._global_rank()
                 local = states[self._local_index()]
-                if local[0]:
-                    for item in states:
-                        for idx in (5, 3, 4, 1):
-                            if item[idx] and local_rank in _operation_ranks(item, idx, self.ranks):
-                                raise RuntimeError("a rank finished before its peer's collective declaration")
-                    if not any(_rank_can_advance(states, self.ranks, rank, item)
-                               for rank, item in zip(self.ranks, states, strict=True)):
-                        raise RuntimeError(
-                            f"collective preparation deadlocked across ranks: {_format_deadlock(self.ranks, states)}")
+                if not local[0] and _blocked_operation(local, self.ranks)[0] is None:
+                    authorization = {"collective_key": None}
                     continue
-                if _blocked_operation(local, self.ranks)[0] is None:
-                    continue
-                agreed = _agreed_operation(states, self.ranks, local_rank)
-                if agreed is not None:
-                    operation, local_ranks = agreed
-                    members = self._members(states, local_ranks)
-                    def busy(item):
-                        return item[1] or item[3] is not None or item[4] or item[5] is not None
-                    if any(item[0] for item in members) and any(busy(item) for item in members):
-                        raise RuntimeError("a rank finished before its peer's collective declaration")
-                    if operation == 5:
-                        values = tuple(item[5] for item in members)
-                        authorization = {"collective_tuning": self._tuning_values(local_tuning, local_ranks, values)}
-                    elif operation == 3:
-                        # Each operation reconciles its own group's cached selections, first rank first.
-                        snapshots = tuple(item[3] for item in members)
-                        self._share_cute_artifacts_from(
-                            local_ranks, snapshots, device=getattr(session, "device", None)
-                        )
-                        authorization = {"cache": snapshots}
-                    elif operation == 4:
-                        contributions = [item[4] for item in members]
-                        races = [sorted(contribution.key for contribution in group) for group in contributions]
-                        if any(keys != races[0] for keys in races[1:]):
-                            reference = set(races[0])
-                            counts = dict(zip(local_ranks, map(len, races), strict=True))
-                            differences = {}
-                            for rank, keys in zip(local_ranks[1:], races[1:], strict=True):
-                                missing, extra = reference - set(keys), set(keys) - reference
-                                if missing or extra:
-                                    differences[rank] = {"missing": len(missing), "extra": len(extra),
-                                                         "examples": sorted(missing | extra)[:2]}
-                            raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
-                        results = _tuning_results(contribution for group in contributions for contribution in group)
-                        self._share_cute_artifacts_from(
-                            local_ranks, results, device=getattr(session, "device", None)
-                        )
-                        authorization = {"tuning": results[0] if len(results) == 1 else results}
-                    else:
-                        if any(tuple(ranks) != local_ranks for _, ranks in local[1]):
-                            raise ValueError("collective declaration mixes incompatible control groups")
-                        authorization = {"collective_key": local[1][0][0]}
+                authorization = _authorize_operations(
+                    states,
+                    self.ranks,
+                    self._global_rank(),
+                    operations=(5, 3, 4, 1),
+                    resolve_collective_tuning=lambda sub_ranks, values: self._tuning_values(
+                        local_tuning, sub_ranks, values
+                    ),
+                    share_artifacts=lambda sub_ranks, source: self._share_cute_artifacts_from(
+                        sub_ranks, source, device=getattr(session, "device", None)
+                    ),
+                )
                 if authorization == {"collective_key": None} and not any(
                         _rank_can_advance(states, self.ranks, rank, item)
                         for rank, item in zip(self.ranks, states, strict=True)):

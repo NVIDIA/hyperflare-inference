@@ -272,8 +272,8 @@ def select_rebuild_gpus(
         return gpus_arg
 
     matching = [
-        (pos, gpu)
-        for pos, gpu in enumerate(host.gpus)
+        gpu
+        for gpu in host.gpus
         if tuple(gpu.capability) == target_arch
     ]
     if len(matching) < target_tp:
@@ -282,8 +282,8 @@ def select_rebuild_gpus(
             f"but only {len(matching)} matching visible GPU(s) were found"
         )
     fitting = [
-        pos
-        for pos, gpu in matching
+        gpu.index
+        for gpu in matching
         if planning.fit(
             model.recipe,
             model.checkpoint,
@@ -294,11 +294,11 @@ def select_rebuild_gpus(
         ).fits
     ]
     if len(fitting) >= target_tp:
-        chosen_positions = fitting[:target_tp]
+        chosen_indices = fitting[:target_tp]
     else:
-        top = sorted(matching, key=lambda item: (-item[1].free_bytes, item[0]))[:target_tp]
-        chosen_positions = sorted(pos for pos, _ in top)
-    return ",".join(str(pos) for pos in chosen_positions)
+        top = sorted(matching, key=lambda gpu: (-gpu.free_bytes, gpu.index))[:target_tp]
+        chosen_indices = sorted(gpu.index for gpu in top)
+    return ",".join(str(index) for index in chosen_indices)
 
 
 def check_rebuild_gpu_architectures(plan: planning.Plan, importer: PreparedWeightImporter) -> None:

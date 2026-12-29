@@ -590,6 +590,14 @@ class RecordedPreparationSession(PreparationSession):
             if (self._coordinator is not None
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)
                     and (self._sharded or self._coordinator.spans_hosts)):
+                coord_ops = getattr(self._coordinator, "operation_ranks", None)
+                if isinstance(coord_ops, dict):
+                    replica_ops = getattr(self._replica_coordinator, "operation_ranks", None)
+                    if replica_ops:
+                        coord_ops.update(replica_ops)
+                    for request in requests:
+                        if request.collective is not None:
+                            coord_ops.setdefault(request.name, tuple(request.collective.ranks))
                 self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
             from .persistent import active_core_storage

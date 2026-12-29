@@ -294,7 +294,8 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     joining.add_argument("rendezvous", metavar="ADDR:PORT", help="rank zero's rendezvous address")
     joining.add_argument("--rank", type=int, required=True, metavar="R", help="this host's rank, 1 through N-1")
     joining.add_argument("--ranks", type=int, required=True, choices=range(2, 17), metavar="N", help="tensor-parallel ranks")
-    joining.add_argument("--gpu", type=int, default=0, metavar="INDEX", help="this host's GPU (default: 0)")
+    joining.add_argument("--gpu", type=int, default=None, metavar="INDEX",
+                         help="this host's GPU (default: first available GPU)")
     joining.add_argument(
         "--checkpoint-token-file", type=Path, metavar="PATH",
         help="private file holding the shared multi-host preparation token"
