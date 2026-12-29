@@ -780,6 +780,9 @@ struct Incoming {
     record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
+    /// Snapshot-publication generation when the last admission attempt marked
+    /// conditioned images that need an image slot.
+    image_slot_required: Option<u64>,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
     prompt_score_end: usize,
@@ -823,6 +826,7 @@ struct AdmissionResources {
     free_snapshots: usize,
     free_slots: usize,
     free_audio_slots: usize,
+    free_image_slots: usize,
     device_page_capacity: u32,
 }
 
@@ -836,6 +840,7 @@ impl AdmissionResources {
             free_snapshots: scheduler.free_snapshot_count(),
             free_slots: scheduler.free_slot_count(),
             free_audio_slots: scheduler.free_audio_slot_count(),
+            free_image_slots: scheduler.free_image_slot_count(),
             device_page_capacity: scheduler.device_page_capacity(),
         }
     }
@@ -1090,6 +1095,7 @@ impl Incoming {
             })
         {
             self.pool_lookup_started = None;
+            self.image_slot_required = None;
             if !self.is_group_follower() {
                 self.blocked = None;
             }
@@ -3281,6 +3287,7 @@ impl ModelRuntime {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup,
+                image_slot_required: None,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -6626,6 +6633,16 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
+            if incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
+                && !self.scheduler.has_available_image_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                continue;
+            }
             let mut plan_refreshed = if let Some(store) =
                 self.store.as_mut().filter(|store| store.pooled())
             {
@@ -6845,6 +6862,11 @@ impl<'a> Worker<'a> {
                 .cloned()
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
+            incoming.image_slot_required = if inputs.is_empty() {
+                None
+            } else {
+                Some(self.scheduler.snapshot_publications())
+            };
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
@@ -8367,6 +8389,7 @@ impl<'a> Worker<'a> {
         // Selene key (preserving `ephemeral_branch_salt` for final cleanup).
         incoming.prompt.prefix_handoff = None;
         incoming.one_shot_mask = one_shot_mask;
+        incoming.image_slot_required = None;
         incoming.readmitted = true;
         // A request parked before committing any token has not started output
         // yet, so its wait through the park and readmission is queue time.
@@ -8750,6 +8773,7 @@ impl<'a> Worker<'a> {
         let mut requeued = Vec::new();
         let mut released = false;
         let mut fetched = false;
+        let mut prefix_availability_changed = false;
         for event in events {
             match event {
                 StoreEvent::Stored {
@@ -8759,6 +8783,7 @@ impl<'a> Worker<'a> {
                 } => {
                     match &result {
                         Ok(bytes) => {
+                            prefix_availability_changed = true;
                             self.scheduler.mark_checkpoint_host_resident(
                                 checkpoint,
                                 Some(estimate_restore_ns(*bytes)),
@@ -8805,6 +8830,7 @@ impl<'a> Worker<'a> {
                     match &result {
                         Ok(bytes) => {
                             if !is_ephemeral {
+                                prefix_availability_changed = true;
                                 self.scheduler.mark_checkpoint_host_resident(
                                     checkpoint,
                                     Some(estimate_restore_ns(*bytes)),
@@ -9000,6 +9026,15 @@ impl<'a> Worker<'a> {
         }
         for key in self.scheduler.take_reused() {
             store.reused(key);
+        }
+        if prefix_availability_changed || fetched {
+            for incoming in self
+                .pending
+                .iter_mut()
+                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+            {
+                incoming.image_slot_required = None;
+            }
         }
         if released || fetched {
             for incoming in self
@@ -9691,6 +9726,7 @@ impl<'a> Worker<'a> {
         }
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
+        incoming.image_slot_required = None;
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
@@ -10967,6 +11003,7 @@ mod tests {
             timings: Default::default(),
             record: Default::default(),
             host_lookup: true,
+            image_slot_required: None,
             readmitted: false,
             prompt_score_end: 0,
             prompt_scored: 0,
