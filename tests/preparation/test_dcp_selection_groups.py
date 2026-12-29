@@ -35,7 +35,14 @@ def test_selection_checks_follow_local_group_after_readiness_exchange(monkeypatc
 
     def gather(output, local, *, group):
         for peer in owner.ranks:
-            output[peer] = {name: ("comm", '"different"' if peer == mismatch else '"same"')}
+            if peer == rank:
+                output[peer] = local
+            else:
+                peer_ranks = tuple(range(peer // 8 * 8, peer // 8 * 8 + 8))
+                output[peer] = (
+                    {name: ("comm", '"different"' if peer == mismatch else '"same"')},
+                    {name: peer_ranks},
+                )
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="kernel selections differ"):
@@ -58,7 +65,14 @@ def test_selection_checks_allow_different_choices_between_context_groups(monkeyp
 
     def gather(output, local, *, group):
         for peer in owner.ranks:
-            output[peer] = {name: ("comm", '"group-a"' if peer < 8 else '"group-b"')}
+            if peer == rank:
+                output[peer] = local
+            else:
+                peer_ranks = tuple(range(peer // 8 * 8, peer // 8 * 8 + 8))
+                output[peer] = (
+                    {name: ("comm", '"group-a"' if peer < 8 else '"group-b"')},
+                    {name: peer_ranks},
+                )
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
     owner.agree_selections([{"name": name, "component": "comm",
@@ -466,3 +480,149 @@ def test_local_pair_progress_and_socket_handoff(tmp_path):
     root, peer = socket.socketpair()
     with root, peer:
         mp.spawn(_local_pair_worker, args=((tmp_path / "pair").as_uri(), (root, peer)), nprocs=2, join=True)
+
+
+def test_collective_preparation_prevents_asymmetric_release_across_simultaneous_ops(monkeypatch):
+    from ignition.preparation.collectives import _authorize_operations, _rank_can_advance
+
+    all_ranks = (0, 1, 2, 3)
+    cache_02 = SimpleNamespace(ranks=(0, 2), label="cache-02")
+    cache_tp4 = SimpleNamespace(ranks=all_ranks, label="cache-tp4")
+    contrib_02_r0 = SimpleNamespace(key="race", ranks=(0, 2), candidate_index=0, latency_us=10.0, assignment="a")
+    contrib_02_r2 = SimpleNamespace(key="race", ranks=(0, 2), candidate_index=1, latency_us=8.0, assignment="b")
+    contrib_tp4 = SimpleNamespace(key="race", ranks=all_ranks, candidate_index=0, latency_us=10.0, assignment="a")
+    ct_tp4 = SimpleNamespace(key="tp.tune", step="catalog", ranks=all_ranks)
+    ct_12 = SimpleNamespace(key="dcp.tune", step="catalog", ranks=(1, 2))
+
+    # Ready cache (op 3) on (0, 2) diverts rank 0; rank 1 must wait on (0, 1) pending collective.
+    ready_cache_states = [
+        (False, (("dcp.gather", (0, 1)),), None, cache_02, (), None),
+        (False, (("dcp.gather", (0, 1)),), None, None, (), None),
+        (False, (), None, cache_02, (), None),
+        (False, (), None, None, (), None),
+    ]
+    assert _authorize_operations(ready_cache_states, all_ranks, 0, operations=(5, 3, 4, 1)) == {
+        "cache": (cache_02, cache_02)
+    }
+    assert _authorize_operations(ready_cache_states, all_ranks, 2, operations=(5, 3, 4, 1)) == {
+        "cache": (cache_02, cache_02)
+    }
+    assert _authorize_operations(ready_cache_states, all_ranks, 1, operations=(5, 3, 4, 1)) == {
+        "collective_key": None
+    }
+    assert _rank_can_advance(ready_cache_states, all_ranks, 0, ready_cache_states[0]) is True
+    assert _rank_can_advance(ready_cache_states, all_ranks, 1, ready_cache_states[1]) is False
+
+    # Ready tuning (op 4) on (0, 2) also diverts rank 0 while rank 1 waits on (0, 1).
+    ready_tuning_states = [
+        (False, (("dcp.gather", (0, 1)),), None, None, (contrib_02_r0,), None),
+        (False, (("dcp.gather", (0, 1)),), None, None, (), None),
+        (False, (), None, None, (contrib_02_r2,), None),
+        (False, (), None, None, (), None),
+    ]
+    assert _authorize_operations(ready_tuning_states, all_ranks, 0, operations=(5, 3, 4, 1))["tuning"] is contrib_02_r2
+    assert _authorize_operations(ready_tuning_states, all_ranks, 2, operations=(5, 3, 4, 1))["tuning"] is contrib_02_r2
+    assert _authorize_operations(ready_tuning_states, all_ranks, 1, operations=(5, 3, 4, 1)) == {
+        "collective_key": None
+    }
+    assert _rank_can_advance(ready_tuning_states, all_ranks, 1, ready_tuning_states[1]) is False
+
+    # Unready higher-priority cache/tuning/collective_tuning on rank 0 falls through symmetrically
+    # so both ranks 0 and 1 release their ready (0, 1) subgroup collective together.
+    for unready_r0 in (
+        (False, (("dcp.gather", (0, 1)),), None, cache_tp4, (), None),
+        (False, (("dcp.gather", (0, 1)),), None, None, (contrib_tp4,), None),
+        (False, (("dcp.gather", (0, 1)),), None, None, (), ct_tp4),
+    ):
+        fallthrough_states = [
+            unready_r0,
+            (False, (("dcp.gather", (0, 1)),), None, None, (), None),
+            (False, (), None, None, (), None),
+            (False, (), None, None, (), None),
+        ]
+        for rank in (0, 1):
+            assert _authorize_operations(fallthrough_states, all_ranks, rank, operations=(5, 3, 4, 1)) == {
+                "collective_key": "dcp.gather"
+            }
+            assert _rank_can_advance(fallthrough_states, all_ranks, rank, fallthrough_states[rank]) is True
+
+    # Premature completion on rank 0 is detected even when rank 1 also carries unrelated
+    # collective_tuning on (1, 2), and rank 2 does not enter (1, 2) against raising rank 1.
+    shadowed_done = [
+        (True, (), None, None, (), None),
+        (False, (("dcp.gather", (0, 1)),), None, None, (), ct_12),
+        (False, (), None, None, (), ct_12),
+        (False, (), None, None, (), None),
+    ]
+    for rank in (0, 1):
+        with pytest.raises(RuntimeError, match="finished before its peer's collective declaration"):
+            _authorize_operations(shadowed_done, all_ranks, rank, operations=(5, 3, 4, 1))
+    assert _authorize_operations(shadowed_done, all_ranks, 2, operations=(5, 3, 4, 1)) == {
+        "collective_key": None
+    }
+
+    # End-to-end CollectivePreparation.prepare() on rank 1 waits on round 1 while rank 0 takes
+    # cache on (0, 2), then releases dcp.gather on round 2 once rank 0 clears ready_cache.
+    owner = object.__new__(CollectivePreparation)
+    owner.group = None
+    owner.ranks = all_ranks
+    owner.operation_ranks = {}
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    seen_auths = []
+
+    class _Rank1Job:
+        def __init__(self):
+            self.done = False
+
+        def advance(self, **kwargs):
+            seen_auths.append(dict(kwargs))
+            if kwargs.get("collective_key") == "dcp.gather":
+                self.done = True
+                return SimpleNamespace(
+                    done=True,
+                    ready_collectives=(),
+                    ready_cache=None,
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+            return SimpleNamespace(
+                done=False,
+                ready_collectives=(SimpleNamespace(key="dcp.gather", ranks=(0, 1)),),
+                ready_cache=None,
+                ready_tuning=(),
+                ready_collective_tuning=None,
+            )
+
+        def result(self):
+            return "rank1-ok"
+
+        def close(self):
+            pass
+
+    poll = {"n": 0}
+
+    def exchange(local):
+        poll["n"] += 1
+        if poll["n"] == 1:
+            return [
+                (False, (("dcp.gather", (0, 1)),), None, cache_02, (), None),
+                local,
+                (False, (), None, cache_02, (), None),
+                (False, (), None, None, (), None),
+            ]
+        if poll["n"] == 2:
+            return [
+                (False, (("dcp.gather", (0, 1)),), None, None, (), None),
+                local,
+                (True, (), None, None, (), None),
+                (True, (), None, None, (), None),
+            ]
+        return [(True, (), None, None, (), None)] * 4
+
+    owner._exchange_progress = exchange
+    assert owner.prepare(SimpleNamespace(begin=lambda *a, **k: _Rank1Job()), ()) == "rank1-ok"
+    assert seen_auths == [
+        {"collective_key": None},
+        {"collective_key": None},
+        {"collective_key": "dcp.gather"},
+    ]

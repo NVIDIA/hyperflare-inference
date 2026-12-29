@@ -379,13 +379,16 @@ exchanges dependency-closed local keys and candidate materialization
 fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
 local groups first as a sharded batch before remainder batches (non-local ranks
 still join completion and failure relays). `ReplicaPreparation` scopes
-exchanges within each serving TP replica while sharding independent candidates
-across corresponding ranks of replicas. When `CollectivePreparation` spans
-distinct hosts, it also exchanges missing CuTe `.o` objects referenced by
-winning sharded `TuningRequirement.cute_programs` and reconciled
-`SelectionCache` records over the subgroup Gloo control group between compatible
-peers so hosts do not recompile remote-won CuTe kernels locally; single-host
-groups share `B12X_COMPILE_CACHE_DIR` and skip the exchange.
+collective and subgroup collective exchanges (including hybrid TP/DCP subgroups)
+within each serving TP replica while sharding independent local candidates
+across replicas (or across all ranks when devices and catalogs match) and
+propagating replica-zero operation rank scopes into `CollectivePreparation`
+before selection agreement. When `CollectivePreparation` spans distinct hosts,
+it also exchanges missing CuTe `.o` objects referenced by winning sharded
+`TuningRequirement.cute_programs` and reconciled `SelectionCache` records over
+the subgroup Gloo control group between compatible peers so hosts do not
+recompile remote-won CuTe kernels locally; single-host groups share
+`B12X_COMPILE_CACHE_DIR` and skip the exchange.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and
