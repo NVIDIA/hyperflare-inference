@@ -190,7 +190,7 @@ impl Config {
     pub fn validate(&self) -> io::Result<()> {
         if !valid_name(&self.name) {
             return Err(invalid(
-                "--name must be 1-64 bytes of letters, digits, '.', '_' or '-'",
+                "--name must be 1-64 bytes of letters, digits, '.', '_' or '-', and cannot be '.' or '..'",
             ));
         }
         if self.socket.as_os_str().len() > MAX_SOCKET {
@@ -260,6 +260,8 @@ impl Config {
 /// A manager name is also a directory name.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= MAX_NAME
         && name
             .bytes()
@@ -291,6 +293,25 @@ mod tests {
             Config::default_socket("pool-a"),
             PathBuf::from("/run/selene/pool-a.sock")
         );
+    }
+
+    #[test]
+    fn valid_name_rejects_dot_directory_entries_and_accepts_dotted_names() {
+        for rejected in ["", ".", "..", "a/b", "pool name", &"a".repeat(MAX_NAME + 1)] {
+            assert!(!valid_name(rejected), "expected {rejected:?} to be rejected");
+            let mut config = Config::defaults();
+            config.name = rejected.into();
+            assert!(
+                config.validate().is_err(),
+                "expected Config::validate to reject --name {rejected:?}"
+            );
+        }
+        for accepted in ["default", "pool.1", "a..b", "pool_0-a", &"a".repeat(MAX_NAME)] {
+            assert!(valid_name(accepted), "expected {accepted:?} to be accepted");
+            let mut config = Config::defaults();
+            config.name = accepted.into();
+            config.validate().unwrap();
+        }
     }
 
     #[test]
