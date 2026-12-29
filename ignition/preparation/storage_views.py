@@ -37,6 +37,8 @@ class MappedHostAllocation:
 
         self._host_pointer = 0
         self._closed = True
+        self.host_view: torch.Tensor | None = None
+        self.device_view: torch.Tensor | None = None
         if device.type != "cuda" or device.index is None:
             raise ValueError(
                 f"mapped-host storage requires an indexed CUDA device, got {device}"
@@ -73,10 +75,12 @@ class MappedHostAllocation:
                     device=device,
                     nbytes=nbytes,
                 )
-            except Exception:
-                cudart.cudaFreeHost(pointer)
+            except BaseException:
+                self.host_view = None
+                self.device_view = None
                 self._host_pointer = 0
                 self._closed = True
+                cudart.cudaFreeHost(pointer)
                 raise
 
     def close(self) -> None:
@@ -84,15 +88,24 @@ class MappedHostAllocation:
 
         if self._closed:
             return
-        torch.cuda.synchronize(self.device)
-        _check_cuda(cudart.cudaFreeHost(self._host_pointer)[0], "cudaFreeHost")
-        self._host_pointer = 0
-        self._closed = True
+        pointer = self._host_pointer
+        if pointer == 0:
+            self._closed = True
+            self.host_view = None
+            self.device_view = None
+            return
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            _check_cuda(cudart.cudaFreeHost(pointer)[0], "cudaFreeHost")
+            self._host_pointer = 0
+            self._closed = True
+            self.host_view = None
+            self.device_view = None
 
     def __del__(self) -> None:
         if (
-            self._closed
-            or self._host_pointer == 0
+            getattr(self, "_closed", True)
+            or getattr(self, "_host_pointer", 0) == 0
             or sys is None
             or sys.is_finalizing()
         ):
