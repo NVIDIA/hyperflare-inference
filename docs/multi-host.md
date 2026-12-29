@@ -29,7 +29,7 @@ readiness, and graph replay begins only after every rank is ready. Each peer's `
 digest)` entry (40 bytes per binding, preceded by an 8-byte count word) so rank zero can
 verify cross-rank output agreement without shipping raw payloads over the control socket; the
 records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
-rank-control protocol version (`16`); packet-framing changes do not require core re-export.
+rank-control protocol version (`17`); packet-framing changes do not require core re-export.
 
 A peer that sends `READY` waits up to 120 seconds for `COMMIT`. If an earlier frame
 is still executing on that peer, the wait starts when the earlier frame completes.
@@ -58,7 +58,12 @@ resuming graph execution; for cores declaring `Execution.async_transfers`, rank 
 the cross-host `WAKE`/`WOKEN` remap and channel-start barrier with barrier-synchronized
 per-graph `TUNE` (`11`) / `TUNED` (`12`) replay (concurrent across ranks per graph,
 sequential across graphs), polling collective and async-transfer health before marking the
-runtime awake. Rank zero also coordinates non-blocking two-tier KV page
+runtime awake. When idle and awake on discrete-GPU multi-host clusters, rank zero also
+coordinates live VMM KV cache resizing over `RESIZE_KV` (`26`) and `RESIZED_KV` (`27`)
+(`QUERY`, `ALIGN`, and `EXECUTE` sub-operations), verifying cross-host resize-band
+agreement, resolving fixed-point chunk boundaries, and rolling back already-resized peers
+on recoverable admission/OOM failures while failing closed on rollback or protocol errors.
+Rank zero also coordinates non-blocking two-tier KV page
 migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV` (`19`) while graph frames execute—each
 rank copies on its dedicated lowest-priority `KvMigrationWorker` stream—and between-frame
 RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10, 11, and 14) over

@@ -5245,13 +5245,14 @@ impl NativeModel {
             (local_device_pages < pages).then_some(local_device_pages),
             &pinned_planes,
         )?;
+        let balloon_handle_limit =
+            super::cache_memory::local_handle_limit(std::env::consts::OS, false);
         let balloon_handles = super::cache_memory::split_balloon_granules_within_budget(
             &self.ranks,
-            self.cluster().is_some(),
             &geometry,
             &mut layouts,
             local_device_pages,
-            handle_limit,
+            balloon_handle_limit,
         )?;
         let gpus = self.ranks.len();
         let summary = match (original != planned, balloon_handles) {

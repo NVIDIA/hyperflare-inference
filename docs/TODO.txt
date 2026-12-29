@@ -339,11 +339,14 @@
     transition times, and post-grow output parity. Close when both cores pass
     on both topologies.
 
-[ ] Support live VMM KV cache resizing on multi-host clusters
-    (`RankExecutor::Parallel`), which the server rejects with
-    `unsupported_feature`, by coordinating the withheld page range, drain,
-    and unmap or remap across hosts. Close when verified end to end on a
-    multi-host RoCE cluster.
+[ ] Qualify live VMM KV cache resizing (`POST /v1/cache/capacity`,
+    `flare orbit resize`) on discrete-GPU multi-host clusters
+    (`RankExecutor::Parallel`) over RoCE. Multi-host coordination of resize
+    geometry, cross-host alignment, withheld-page drain, and peer/rank-zero
+    VMM unmap/remap with rollback is implemented and covered by CPU and
+    loopback control-socket tests; integrated GPUs remain excluded by design.
+    Close when verified end to end on a discrete-GPU multi-host RoCE cluster
+    with continuous decode, device free-memory change, and post-grow parity.
 
 [ ] Qualify cluster placement on any count-split GB10 driver/partition build
     that reports co-scheduled alignment 2 (physical GB10 SM121 with driver

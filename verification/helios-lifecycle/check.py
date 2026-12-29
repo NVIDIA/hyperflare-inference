@@ -53,7 +53,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
-           "PARALLEL_PROTOCOL_EDGE ", 31)]
+           "PARALLEL_PROTOCOL_EDGE ", 35)]
 SHARED_RESIDENT_CHECK = (
     "SharedResident",
     "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
@@ -866,6 +866,18 @@ def main():
                  "        !.peerUndrainedTuning[p] = TRUE,\n"
                  "        !.peerPhase[p] = \"Serving\",",
                  "UndrainedTuningAbandonsPeer"),
+                ("ParallelProtocol",
+                 "        !.resizeActive = FALSE,\n"
+                 "        !.peerPages = [p \\in Peers |-> before.coordPages]]",
+                 "        !.resizeActive = FALSE]",
+                 "ResizeKeepsRanksAligned"),
+                ("ParallelProtocol",
+                 "    /\\ before.sleepState = \"Awake\"\n"
+                 "    /\\ ~before.resizeActive\n"
+                 "    /\\ \\A p \\in Peers : before.peerPages[p] = before.coordPages",
+                 "    /\\ before.sleepState = \"Awake\"\n"
+                 "    /\\ TRUE",
+                 "ResizeKeepsRanksAligned"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -2218,6 +2230,58 @@ def main():
             check_mutations(
                 cargo_rc,
                 ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_resize_kv_mismatched_reply_or_downward_align_poisons_coordinator",
+                [
+                    ("coordinator accepts downward KV cache alignment from peer",
+                     "                        if aligned < target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} aligned KV cache target {target_pages} downward to {aligned}\",\n"
+                     "                                index + 1\n"
+                     "                            )));\n"
+                     "                        }",
+                     "                        if false && aligned < target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} aligned KV cache target {target_pages} downward to {aligned}\",\n"
+                     "                                index + 1\n"
+                     "                            )));\n"
+                     "                        }",
+                     "coordinator must poison when a peer aligns KV cache target downward"),
+                    ("coordinator accepts mismatched active_device_pages from peer resize",
+                     "                        if outcome.active_device_pages != target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} resized KV cache to {} pages instead of expected {target_pages}\",\n"
+                     "                                index + 1,\n"
+                     "                                outcome.active_device_pages\n"
+                     "                            )));\n"
+                     "                        }",
+                     "                        if false && outcome.active_device_pages != target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} resized KV cache to {} pages instead of expected {target_pages}\",\n"
+                     "                                index + 1,\n"
+                     "                                outcome.active_device_pages\n"
+                     "                            )));\n"
+                     "                        }",
+                     "coordinator must poison when a peer reports active_device_pages != target_pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_resize_kv_partial_grow_oom_rolls_back_and_keeps_coordinator_healthy",
+                [
+                    ("partial peer grow OOM skips rolling back already-resized peers",
+                     "            if !resized_peers.is_empty()\n"
+                     "                && let Err(rb_err) =\n"
+                     "                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)",
+                     "            if false && !resized_peers.is_empty()\n"
+                     "                && let Err(rb_err) =\n"
+                     "                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)",
+                     "peer 1 must roll back to 24 pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
                 "execution::parallel::tests::coordinator_tests::parallel_poll_ranks_harvests_completed_frame_past_timeout_and_refuses_expired_commit",
                 [
                     ("parallel poll_ranks enforces deadline before draining completions",
@@ -2403,6 +2467,56 @@ def main():
                      "                    .evict_balloon_snapshot_holders_range(target_hole_start, hole_end)?;",
                      "                let (holders, holder_pages) = (0usize, 0usize);",
                      "timed out draining upper KV pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_multi_host_balloon_active_page_divergence_poisons_and_clears_health",
+                [
+                    ("resolve_cluster_balloon_geometry ignores live active_device_pages divergence",
+                     "            if peer.active_device_pages != local.active_device_pages {\n"
+                     "                let err = Error::execution(",
+                     "            if false && peer.active_device_pages != local.active_device_pages {\n"
+                     "                let err = Error::execution(",
+                     "live active_device_pages divergence must fail closed with Error::Execution"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_multi_host_balloon_rank0_oom_rolls_back_peers_and_incompatibilities_fail_closed",
+                [
+                    ("rank 0 admission rejection skips rolling back peers after peer resize",
+                     "                        if let Err(rb_err) = executor\n"
+                     "                            .rollback_kv_peers(previous, std::time::Duration::from_secs(120))",
+                     "                        if let Err(rb_err) = Ok::<(), Error>(())",
+                     "diverged from rank 0"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_multi_host_sync_cache_capacity_retries_after_in_flight_work_drains_and_propagates_poison",
+                [
+                    ("maybe_retry_cache_capacity_sync skips clearing worker_health on fatal error",
+                     "        if result\n"
+                     "            .as_ref()\n"
+                     "            .err()\n"
+                     "            .is_some_and(|error| matches!(error, Error::Execution(_)))\n"
+                     "            && let Some(health) = self.worker_health\n"
+                     "        {\n"
+                     "            health.store(false, Ordering::Release);\n"
+                     "        }",
+                     "        if false && result\n"
+                     "            .as_ref()\n"
+                     "            .err()\n"
+                     "            .is_some_and(|error| matches!(error, Error::Execution(_)))\n"
+                     "            && let Some(health) = self.worker_health\n"
+                     "        {\n"
+                     "            health.store(false, Ordering::Release);\n"
+                     "        }",
+                     "fatal deferred sync must clear worker health"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

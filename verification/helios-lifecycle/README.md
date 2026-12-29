@@ -256,21 +256,25 @@ offload-lease deferral via `ready_pending`), `COMMIT`, `COMPLETE`, overlapping
 `MIGRATE_KV`/`MIGRATED_KV` (`Ok`, recoverable drained error, and fatal undrained
 error or timeout), coordinator migration timeout, idle `SLEEP`/`SLEPT`
 (`CoordSleepPeersOk`, `CoordSleepPeersPartialFail`), `WAKE`/`WOKEN`
-(`CoordWakePeersOk`), post-wake `TUNE`/`TUNED` replay (`CoordTuneGraphOk`,
-`CoordTuneGraphFailDrained`, `CoordTuneGraphFailUndrained`), and
-`DRAIN`/`DRAINED` teardown. Invariants verify every-peer readiness before commit
-(`CommitRequiresEveryPeer`), resolution of already-`READY` frames before exiting
-after an undrained peer migration error or timeout so collectives never strand
-(`NoStrandedCollective`), immediate coordinator poisoning before committing or
-submitting new steps upon observing `MIGRATED_KV(ERR_UNDRAINED)`
-(`UndrainedMigrationStopsServing`), draining submitted frames and in-flight
-migrations before peer exit (`NoAbandonedInFlightWork`), consuming trailing
-`MIGRATED_KV` packets during `drain_peers_on_close` before `DRAINED`
-(`DrainCompletesCleanly`), requiring prior `WAKE` before `TUNE` and completed
-post-wake tuning with auto-closed peer tuning windows before resuming forward
-steps (`WakeTuningRequiresPriorWake`), fail-closed partial sleep and immediate
-peer abandonment on undrained wake tuning failure
-(`UndrainedTuningAbandonsPeer`), and bounded ordered execution windows
+(`CoordWakePeersOk`), post-wake `TUNE`/`TUNED` replay (`CoordTuneGraphOk`, `CoordTuneGraphFailDrained`, `CoordTuneGraphFailUndrained`),
+idle live VMM KV cache resizing over `RESIZE_KV`/`RESIZED_KV` (`CoordResizeKvOk`,
+`CoordResizeKvPartialCommit`, `CoordResizeKvRollbackSubset`,
+`CoordResizeKvPoison`) tracking per-rank active page state (`coordPages`,
+`peerPages`, `resizeActive`), and `DRAIN`/`DRAINED` teardown. Invariants verify
+every-peer readiness before commit (`CommitRequiresEveryPeer`), resolution of
+already-`READY` frames before exiting after an undrained peer migration error or
+timeout so collectives never strand (`NoStrandedCollective`), immediate
+coordinator poisoning before committing or submitting new steps upon observing
+`MIGRATED_KV(ERR_UNDRAINED)` (`UndrainedMigrationStopsServing`), draining
+submitted frames and in-flight migrations before peer exit
+(`NoAbandonedInFlightWork`), consuming trailing `MIGRATED_KV` packets during
+`drain_peers_on_close` before `DRAINED` (`DrainCompletesCleanly`), requiring
+prior `WAKE` before `TUNE` and completed post-wake tuning with auto-closed peer
+tuning windows before resuming forward steps (`WakeTuningRequiresPriorWake`),
+fail-closed partial sleep and immediate peer abandonment on undrained wake tuning
+failure (`UndrainedTuningAbandonsPeer`), cross-rank active KV page agreement
+whenever unpoisoned and not mid-rollback with no step submissions while pages
+are split (`ResizeKeepsRanksAligned`), and bounded ordered execution windows
 (`WindowAndOrder`).
 `execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges`
 drives production `ParallelCoordinator` and `serve_rank_loop` instances over
@@ -279,10 +283,16 @@ migration success and error, peer undrained failure after `READY` resolved by
 `COMMIT`, coordinator poisoning before committing an already-`READY` frame,
 poisoned close draining surviving peers with trailing `MIGRATED_KV`, full
 sleep/wake/two-graph tuning/step round-trip (Trace 5), drained versus undrained
-peer wake tuning failure (Trace 6), and fail-closed partial peer sleep on an
-`Execution.async_transfers` core (Trace 7), emitting a 31-integer projection
+peer wake tuning failure (Trace 6), fail-closed partial peer sleep on an
+`Execution.async_transfers` core (Trace 7), idle `RESIZE_KV` query/align/shrink
+and partial peer grow commit followed by subset rollback and normal step
+execution (Trace 8), and fail-closed poisoning on a mismatched `RESIZE_KV` reply
+blocking subsequent submissions (Trace 9), emitting a 35-integer projection
 checked against `ParallelProtocol.AllowedEdge`. Model and Rust source mutations
-in `check.py --mutations` verify each guard fails when bypassed.
+in `check.py --mutations` verify each guard (including `ParallelProtocol.tla`
+resize/rollback invariants, `parallel.rs` resize/rollback/poison checks, and
+`server/runtime.rs` multi-host divergence/rollback/health guards) fails when
+bypassed.
 
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;

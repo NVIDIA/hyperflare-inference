@@ -641,25 +641,28 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   unmapped across sleep and wake.
 - `GET /v1/cache/capacity`: returns the live KV cache capacity
   `{"supported", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "page_bytes", "granule_pages"}`
-  (HTTP 503 if the runtime is unavailable). Byte fields sum over local ranks;
-  `page_bytes` is the device KV bytes of one page across all ranks and planes;
-  `granule_pages` is the widest device VMM chunk, in pages, that a resize
-  maps or unmaps as a unit. `supported` is true when the VMM controller can
-  unmap device KV chunks on every local rank. It is false, with zero
-  page and byte fields, on diffusion and stateless encode runtimes, integrated GPUs, multi-host
-  clusters, cores without such a chunk, and after a CUDA failure poisons the
-  VMM controller.
+  (HTTP 503 if the runtime is unavailable). Byte fields sum over all serving
+  ranks (local ranks on a single host, or every rank across a multi-host
+  cluster); `page_bytes` is the device KV bytes of one page across all ranks
+  and planes; `granule_pages` is the widest device VMM chunk, in pages, that a
+  resize maps or unmaps as a unit. `supported` is true when every rank's VMM
+  controller agrees on the resizable page band and can unmap at least one
+  common device KV chunk boundary across all ranks. It is false, with zero
+  page and byte fields, on diffusion and stateless encode runtimes, integrated
+  GPUs, clusters where any host lacks a compatible resizable chunk band, cores
+  without such a chunk, and after a CUDA or peer-coordination failure poisons
+  the VMM controller or executor.
 - `POST /v1/cache/capacity`: shrinks or grows the device VRAM backing the KV
   page pool while generation continues, without pausing HTTP admission or
   recapturing CUDA graphs. Accepts exactly one of `target_kv_bytes` (absolute
-  device KV bytes across local ranks), `delta_bytes` (signed change; negative
+  device KV bytes across all ranks), `delta_bytes` (signed change; negative
   shrinks, positive grows), or `target_device_pages` (absolute active device
   page count), plus optional `timeout_seconds` (`1..=3600`, default `30`), in
   query parameters or JSON body (a parameter given in both places must agree;
   zero or several targets return HTTP 400). Byte targets select the smallest
-  common VMM chunk boundary across local ranks whose physical mapped KV bytes is
+  common VMM chunk boundary across all ranks whose physical mapped KV bytes is
   at least the requested byte target, and page targets round up to the next VMM
-  chunk boundary that is valid on every local rank. Page `0`, which captured
+  chunk boundary that is valid on every rank. Page `0`, which captured
   graphs use as the padded
   page-table target, the lowest chunk granule, device chunks that cannot be
   unmapped, and the device pages above them stay mapped
@@ -672,21 +675,26 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   pages to release them. Once the hole is empty, it waits for submitted graph
   steps, KV migrations, and host-store transfers to finish, pauses persistent
   workers and async-transfer channels, and unmaps the hole's physical
-  allocations on every local rank. A grow maps, grants peer access to, and
-  zeroes new physical allocations before returning the pages to the pool.
+  allocations on every rank (coordinating peer hosts over the tensor-parallel
+  control channel on multi-host clusters). A grow maps, grants local peer
+  access to, and zeroes new physical allocations on every rank before returning
+  the pages to the pool.
   Returns
   `{"previous_device_pages", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "restored_bytes", "migrated_pages", "evicted_pages", "elapsed_ms"}`.
   A shrink that does not empty the hole within `timeout_seconds` returns HTTP
   409 Conflict and restores the previous pool; a shutdown during the drain
   returns HTTP 503. Resizing while asleep returns HTTP 409 Conflict.
-  Multi-host clusters, diffusion and stateless encode runtimes, integrated GPUs, and cores without
-  a device KV chunk eligible for resizing return HTTP 400 (`unsupported_feature` or
+  Diffusion and stateless encode runtimes, integrated GPUs, clusters where any
+  host lacks a compatible resizable chunk band, and cores without a device KV
+  chunk eligible for resizing return HTTP 400 (`unsupported_feature` or
   `invalid_request`), as do targets above the startup device KV capacity. A
-  grow that runs out of device memory unmaps what it had mapped on every rank,
-  keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`); any
-  other CUDA failure while unmapping or mapping poisons the VMM controller
-  (with staged peer mappings retained on an unconfirmed drain) and returns
-  HTTP 500. Resize requests serialize with sleep, wake, and other
+  grow that runs out of device memory unmaps what it had mapped on every rank
+  (rolling back already-grown peers when another peer or rank zero runs out of
+  memory), keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`);
+  a failed rollback or any other CUDA or control-channel failure while
+  unmapping or mapping poisons the VMM controller or cluster executor (with
+  staged peer mappings retained on an unconfirmed drain) and returns HTTP 500.
+  Resize requests serialize with sleep, wake, and other
   administration requests. As with `POST /v1/sleep`, a body read failure
   (HTTP 400), read timeout (HTTP 408), or oversized body (HTTP 413) returns
   `{"error": {"message": "...", "type": "invalid_request_error"}}` without

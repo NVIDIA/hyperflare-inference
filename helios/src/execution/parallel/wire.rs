@@ -39,13 +39,21 @@ pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
 pub(super) const GRAMMAR_MASKS: u8 = 24;
 pub(super) const DISK_PROGRESS: u8 = 25;
+pub(super) const RESIZE_KV: u8 = 26;
+pub(super) const RESIZED_KV: u8 = 27;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
-/// Status byte carried in `SLEPT` and `WOKEN` replies.
+/// Sub-operations carried in the first byte of a `RESIZE_KV` frame payload.
+pub(super) const RESIZE_KV_OP_QUERY: u8 = 0;
+pub(super) const RESIZE_KV_OP_ALIGN: u8 = 1;
+pub(super) const RESIZE_KV_OP_EXECUTE: u8 = 2;
+/// Status byte carried in `SLEPT`, `WOKEN`, and `RESIZED_KV` replies.
 pub(super) const REPLY_OK: u8 = 0;
 pub(super) const REPLY_RECOVERABLE_INVALID: u8 = 1;
 pub(super) const REPLY_RECOVERABLE_CAPACITY: u8 = 2;
+pub(super) const REPLY_RECOVERABLE_FEATURE: u8 = 3;
+pub(super) const REPLY_RECOVERABLE_CONFLICT: u8 = 4;
 /// Priority byte carried in `MIGRATE_KV` requests.
 const MIGRATION_PRIORITY_BACKGROUND: u8 = 0;
 const MIGRATION_PRIORITY_URGENT: u8 = 1;
@@ -565,8 +573,14 @@ impl<'a> Reader<'a> {
         self.0 = rest;
         Ok(value)
     }
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    pub fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
+    }
     pub fn number(&mut self) -> Result<usize> {
-        usize::try_from(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
+        usize::try_from(self.u64()?)
             .map_err(|_| invalid("unaddressable tensor-parallel control value"))
     }
     pub fn end(self) -> Result<()> {
@@ -576,6 +590,114 @@ impl<'a> Reader<'a> {
             Err(invalid("trailing tensor-parallel control bytes"))
         }
     }
+}
+
+pub(super) fn encode_resize_kv_target(op: u8, target_device_pages: u32) -> [u8; 5] {
+    let mut out = [0u8; 5];
+    out[0] = op;
+    out[1..5].copy_from_slice(&target_device_pages.to_le_bytes());
+    out
+}
+
+pub(super) fn decode_resize_kv_target(bytes: &[u8]) -> Result<u32> {
+    let mut reader = Reader(bytes);
+    let target = reader.u32()?;
+    reader.end()?;
+    Ok(target)
+}
+
+pub(super) fn encode_cache_capacity_geometry_reply(
+    geometry: Option<crate::execution::CacheCapacityVmmGeometry>,
+) -> Vec<u8> {
+    match geometry {
+        None => vec![REPLY_OK, 0],
+        Some(geom) => {
+            let mut out = Vec::with_capacity(2 + 5 * 4 + 3 * 8);
+            out.push(REPLY_OK);
+            out.push(1);
+            out.extend_from_slice(&geom.max_device_pages.to_le_bytes());
+            out.extend_from_slice(&geom.resizable_device_end.to_le_bytes());
+            out.extend_from_slice(&geom.active_device_pages.to_le_bytes());
+            out.extend_from_slice(&geom.page_bytes.to_le_bytes());
+            out.extend_from_slice(&geom.granule_pages.to_le_bytes());
+            out.extend_from_slice(&geom.min_device_pages.to_le_bytes());
+            out.extend_from_slice(&geom.max_device_bytes.to_le_bytes());
+            out.extend_from_slice(&geom.active_device_bytes.to_le_bytes());
+            out
+        }
+    }
+}
+
+pub(super) fn decode_cache_capacity_geometry_payload(
+    bytes: &[u8],
+) -> Result<Option<crate::execution::CacheCapacityVmmGeometry>> {
+    let mut reader = Reader(bytes);
+    let present = reader.bytes(1)?[0];
+    match present {
+        0 => {
+            reader.end()?;
+            Ok(None)
+        }
+        1 => {
+            let geom = crate::execution::CacheCapacityVmmGeometry {
+                max_device_pages: reader.u32()?,
+                resizable_device_end: reader.u32()?,
+                active_device_pages: reader.u32()?,
+                page_bytes: reader.u64()?,
+                granule_pages: reader.u32()?,
+                min_device_pages: reader.u32()?,
+                max_device_bytes: reader.u64()?,
+                active_device_bytes: reader.u64()?,
+            };
+            reader.end()?;
+            Ok(Some(geom))
+        }
+        other => Err(invalid(format!(
+            "invalid cache capacity geometry presence byte {other}"
+        ))),
+    }
+}
+
+pub(super) fn encode_cache_capacity_align_reply(aligned_pages: u32, mapped_bytes: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + 8);
+    out.push(REPLY_OK);
+    out.extend_from_slice(&aligned_pages.to_le_bytes());
+    out.extend_from_slice(&mapped_bytes.to_le_bytes());
+    out
+}
+
+pub(super) fn decode_cache_capacity_align_payload(bytes: &[u8]) -> Result<(u32, u64)> {
+    let mut reader = Reader(bytes);
+    let aligned_pages = reader.u32()?;
+    let mapped_bytes = reader.u64()?;
+    reader.end()?;
+    Ok((aligned_pages, mapped_bytes))
+}
+
+pub(super) fn encode_cache_resize_outcome_reply(
+    outcome: crate::execution::CacheResizeVmmOutcome,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + 3 * 8);
+    out.push(REPLY_OK);
+    out.extend_from_slice(&outcome.active_device_pages.to_le_bytes());
+    out.extend_from_slice(&outcome.active_device_bytes.to_le_bytes());
+    out.extend_from_slice(&outcome.reclaimed_bytes.to_le_bytes());
+    out.extend_from_slice(&outcome.restored_bytes.to_le_bytes());
+    out
+}
+
+pub(super) fn decode_cache_resize_outcome_payload(
+    bytes: &[u8],
+) -> Result<crate::execution::CacheResizeVmmOutcome> {
+    let mut reader = Reader(bytes);
+    let outcome = crate::execution::CacheResizeVmmOutcome {
+        active_device_pages: reader.u32()?,
+        active_device_bytes: reader.u64()?,
+        reclaimed_bytes: reader.u64()?,
+        restored_bytes: reader.u64()?,
+    };
+    reader.end()?;
+    Ok(outcome)
 }
 
 pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result<()> {
@@ -632,7 +754,7 @@ fn grammar_masks_packet_bytes(index_bytes: usize, masks_bytes: usize) -> Option<
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        16,
+        17,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

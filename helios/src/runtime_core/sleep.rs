@@ -5324,7 +5324,7 @@ impl SleepController for ModelSleepController {
         let mut total_active_bytes = 0u64;
         for rank in &ranks {
             let state = rank.lock().unwrap_or_else(|e| e.into_inner());
-            if state.poisoned || state.integrated || state.multi_host {
+            if state.poisoned || state.integrated {
                 return None;
             }
             let plan = state.balloon_plan.as_ref()?;
@@ -5365,6 +5365,20 @@ impl SleepController for ModelSleepController {
             .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
             .collect();
         Ok(balloon_target_bytes(&states, target_device_bytes)?.aligned)
+    }
+
+    fn cache_capacity_bytes_at_pages(&self, target_device_pages: u32) -> Result<u64> {
+        let ranks = self.upgrade_ranks()?;
+        let states: Vec<_> = ranks
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let resolved = balloon_target(&states, target_device_pages)?;
+        Ok(mapped_bytes_at_hole(
+            states.iter().filter_map(|s| s.balloon_plan.as_ref()),
+            resolved.aligned_hole,
+            resolved.balloonable_end,
+        ))
     }
 
     fn resize_device_kv(&self, target_device_pages: u32) -> Result<CacheResizeVmmOutcome> {
@@ -5508,10 +5522,10 @@ fn validate_balloon_states<S: std::ops::Deref<Target = RankVmmState>>(states: &[
         if state.poisoned {
             return Err(invalid("VMM controller is poisoned"));
         }
-        if state.integrated || state.multi_host {
+        if state.integrated {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "live KV cache resizing requires single-host discrete GPUs",
+                "live KV cache resizing requires discrete GPUs",
             ));
         }
         if state.sleeping_level.is_some() {
@@ -5670,21 +5684,9 @@ fn resolve_balloon_target_bytes<'a>(
     }
     boundaries.sort_unstable();
     boundaries.dedup();
-    let mapped_bytes_at = |hole_start: u32| -> u64 {
-        plans
-            .clone()
-            .map(|plan| {
-                let unmapped_bytes: u64 = plan
-                    .chunks
-                    .iter()
-                    .filter(|c| c.first_page >= hole_start && c.end_page <= band.balloonable_end)
-                    .map(|c| c.bytes)
-                    .sum();
-                plan.max_device_bytes.saturating_sub(unmapped_bytes)
-            })
-            .fold(0u64, u64::saturating_add)
-    };
-    let idx = boundaries.partition_point(|&h| mapped_bytes_at(h) < target_device_bytes);
+    let idx = boundaries.partition_point(|&h| {
+        mapped_bytes_at_hole(plans.clone(), h, band.balloonable_end) < target_device_bytes
+    });
     let aligned_hole = boundaries.get(idx).copied().unwrap_or(band.balloonable_end);
     let permanently_mapped_top = band.max_pages - band.balloonable_end;
     Some(ResolvedBalloonTarget {
@@ -5694,6 +5696,24 @@ fn resolve_balloon_target_bytes<'a>(
         aligned_hole,
         aligned: aligned_hole + permanently_mapped_top,
     })
+}
+
+fn mapped_bytes_at_hole<'a>(
+    plans: impl Iterator<Item = &'a BalloonPlan>,
+    hole_start: u32,
+    balloonable_end: u32,
+) -> u64 {
+    plans
+        .map(|plan| {
+            let unmapped_bytes: u64 = plan
+                .chunks
+                .iter()
+                .filter(|c| c.first_page >= hole_start && c.end_page <= balloonable_end)
+                .map(|c| c.bytes)
+                .sum();
+            plan.max_device_bytes.saturating_sub(unmapped_bytes)
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Resolve both hole boundaries from the same rank plans for status, scheduling, and VMM.

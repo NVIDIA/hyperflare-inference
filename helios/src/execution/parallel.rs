@@ -25,8 +25,9 @@ use std::{
 };
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
-    SleepLevel, SleepOutcome, Upload, WakeOutcome,
+    CacheCapacityVmmGeometry, CacheResizeVmmOutcome, ExecutionManifest, FrameCompletion,
+    GraphExecutor, OwnedUpload, RankStream, SleepController, SleepLevel, SleepOutcome, Upload,
+    WakeOutcome,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     threaded::protocol,
     watchdog::{
@@ -42,6 +43,8 @@ fn encode_recoverable_error(err: &Error) -> Vec<u8> {
         Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
             REPLY_RECOVERABLE_CAPACITY
         }
+        Error::Admission(AdmissionError::Feature(_)) => REPLY_RECOVERABLE_FEATURE,
+        Error::Admission(AdmissionError::Conflict(_)) => REPLY_RECOVERABLE_CONFLICT,
         _ => REPLY_RECOVERABLE_INVALID,
     };
     let msg = err.to_string();
@@ -54,7 +57,7 @@ fn encode_recoverable_error(err: &Error) -> Vec<u8> {
 fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8]> {
     let (&status, rest) = reply
         .split_first()
-        .ok_or_else(|| invalid(format!("rank {rank} returned empty sleep/wake reply")))?;
+        .ok_or_else(|| invalid(format!("rank {rank} returned empty control reply")))?;
     match status {
         REPLY_OK => Ok(rest),
         REPLY_RECOVERABLE_INVALID => Err(Error::admission(
@@ -65,8 +68,16 @@ fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8
             AdmissionError::Capacity,
             format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
         )),
+        REPLY_RECOVERABLE_FEATURE => Err(Error::admission(
+            AdmissionError::Feature,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
+        REPLY_RECOVERABLE_CONFLICT => Err(Error::admission(
+            AdmissionError::Conflict,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
         other => Err(invalid(format!(
-            "rank {rank} returned unknown sleep/wake status {other}"
+            "rank {rank} returned unknown control status {other}"
         ))),
     }
 }
@@ -790,6 +801,37 @@ impl TensorParallelExecutor {
 
     pub(crate) fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
         self.0.replay_wake_tuning(timeout)
+    }
+
+    pub(crate) fn query_peers_cache_capacity(
+        &mut self,
+    ) -> Result<Vec<Option<CacheCapacityVmmGeometry>>> {
+        self.0.query_peers_cache_capacity()
+    }
+
+    pub(crate) fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<(u32, u64)> {
+        self.0.align_peers_cache_capacity(target_pages)
+    }
+
+    pub(crate) fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<CacheResizeVmmOutcome> {
+        self.0.resize_kv_peers(target_pages, previous_pages, timeout)
+    }
+
+    pub(crate) fn rollback_kv_peers(
+        &mut self,
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.0.rollback_kv_peers(previous_pages, timeout)
+    }
+
+    pub(crate) fn poison_peer_state(&mut self, error: Error) {
+        self.0.poison_peer_state(error);
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -1688,6 +1730,20 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         reply_tag: u8,
         timeout: Duration,
     ) -> Result<Vec<Vec<u8>>> {
+        let all_peers: Vec<usize> = (0..self.peers.len()).collect();
+        self.exchange_idle_peers_selected(&all_peers, sync_local, send_tag, payload, reply_tag, timeout)
+            .map(|pairs| pairs.into_iter().map(|(_, reply)| reply).collect())
+    }
+
+    fn exchange_idle_peers_selected(
+        &mut self,
+        peer_indices: &[usize],
+        sync_local: bool,
+        send_tag: u8,
+        payload: &[u8],
+        reply_tag: u8,
+        timeout: Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
@@ -1700,24 +1756,23 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.local.synchronize_idle()?;
         }
         let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
-        let operation = (|| -> Result<Vec<Vec<u8>>> {
-            for peer in &mut self.peers {
+        let operation = (|| -> Result<Vec<(usize, Vec<u8>)>> {
+            for &index in peer_indices {
+                let peer = &mut self.peers[index];
                 #[cfg(not(unix))]
                 peer.channel.nonblocking(false)?;
                 peer.channel.send(send_tag, payload)?;
             }
-            let mut replies = Vec::with_capacity(self.peers.len());
-            for peer in &mut self.peers {
-                replies.push(peer.channel.receive_until(reply_tag, deadline)?);
+            let mut replies = Vec::with_capacity(peer_indices.len());
+            for &index in peer_indices {
+                let reply = self.peers[index].channel.receive_until(reply_tag, deadline)?;
+                replies.push((index, reply));
             }
             Ok(replies)
         })();
         match operation {
             Ok(replies) => Ok(replies),
-            Err(error) => {
-                self.poison = Some(error.clone());
-                Err(error)
-            }
+            Err(error) => self.poison(error),
         }
     }
 
@@ -1927,6 +1982,202 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Err(err);
         }
         Ok(WakeOutcome { restored_bytes })
+    }
+
+    fn poison<T>(&mut self, err: Error) -> Result<T> {
+        self.poison = Some(err.clone());
+        Err(err)
+    }
+
+    fn exchange_idle_peer_subset(
+        &mut self,
+        peer_indices: &[usize],
+        send_tag: u8,
+        payload: &[u8],
+        reply_tag: u8,
+        timeout: Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        self.exchange_idle_peers_selected(
+            peer_indices,
+            false,
+            send_tag,
+            payload,
+            reply_tag,
+            timeout,
+        )
+    }
+
+    fn query_peers_cache_capacity(&mut self) -> Result<Vec<Option<CacheCapacityVmmGeometry>>> {
+        let replies = self.exchange_idle_peers(
+            false,
+            RESIZE_KV,
+            &[RESIZE_KV_OP_QUERY],
+            RESIZED_KV,
+            TIMEOUT,
+        )?;
+        let mut geometries = Vec::with_capacity(replies.len());
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => match decode_cache_capacity_geometry_payload(payload) {
+                    Ok(geom) => geometries.push(geom),
+                    Err(err) => return self.poison(err),
+                },
+                Err(err @ Error::Admission(_)) => return Err(err),
+                Err(err) => return self.poison(err),
+            }
+        }
+        Ok(geometries)
+    }
+
+    fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<(u32, u64)> {
+        let req = encode_resize_kv_target(RESIZE_KV_OP_ALIGN, target_pages);
+        let replies = self.exchange_idle_peers(false, RESIZE_KV, &req, RESIZED_KV, TIMEOUT)?;
+        let mut max_aligned = target_pages;
+        let mut total_bytes = 0u64;
+        let mut recoverable_err: Option<Error> = None;
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => match decode_cache_capacity_align_payload(payload) {
+                    Ok((aligned, bytes)) => {
+                        if aligned < target_pages {
+                            return self.poison(invalid(format!(
+                                "rank {} aligned KV cache target {target_pages} downward to {aligned}",
+                                index + 1
+                            )));
+                        }
+                        max_aligned = max_aligned.max(aligned);
+                        total_bytes = total_bytes.saturating_add(bytes);
+                    }
+                    Err(err) => return self.poison(err),
+                },
+                Err(err @ Error::Admission(_)) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+                Err(err) => return self.poison(err),
+            }
+        }
+        if let Some(err) = recoverable_err {
+            return Err(err);
+        }
+        Ok((max_aligned, total_bytes))
+    }
+
+    fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<CacheResizeVmmOutcome> {
+        let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
+        let req = encode_resize_kv_target(RESIZE_KV_OP_EXECUTE, target_pages);
+        let replies = self.exchange_idle_peers(true, RESIZE_KV, &req, RESIZED_KV, wait)?;
+        let mut active_device_bytes = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        let mut restored_bytes = 0u64;
+        let mut recoverable_err: Option<Error> = None;
+        let mut resized_peers = Vec::new();
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => match decode_cache_resize_outcome_payload(payload) {
+                    Ok(outcome) => {
+                        if outcome.active_device_pages != target_pages {
+                            return self.poison(invalid(format!(
+                                "rank {} resized KV cache to {} pages instead of expected {target_pages}",
+                                index + 1,
+                                outcome.active_device_pages
+                            )));
+                        }
+                        if outcome.reclaimed_bytes > 0 || outcome.restored_bytes > 0 {
+                            resized_peers.push(index);
+                        }
+                        active_device_bytes =
+                            active_device_bytes.saturating_add(outcome.active_device_bytes);
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
+                        restored_bytes = restored_bytes.saturating_add(outcome.restored_bytes);
+                    }
+                    Err(err) => return self.poison(err),
+                },
+                Err(err @ Error::Admission(_)) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+                Err(err) => return self.poison(err),
+            }
+        }
+        if let Some(err) = recoverable_err {
+            if !resized_peers.is_empty()
+                && let Err(rb_err) =
+                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)
+            {
+                return self.poison(invalid(format!(
+                    "KV cache resize rollback failed to restore peers to {previous_pages} pages after peer rejected ({err}): {rb_err}"
+                )));
+            }
+            return Err(err);
+        }
+        Ok(CacheResizeVmmOutcome {
+            active_device_pages: target_pages,
+            active_device_bytes,
+            reclaimed_bytes,
+            restored_bytes,
+        })
+    }
+
+    fn rollback_kv_peers(&mut self, previous_pages: u32, timeout: Duration) -> Result<()> {
+        let all_peers: Vec<usize> = (0..self.peers.len()).collect();
+        self.rollback_kv_peers_subset(&all_peers, previous_pages, timeout)
+    }
+
+    fn rollback_kv_peers_subset(
+        &mut self,
+        peer_indices: &[usize],
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<()> {
+        if peer_indices.is_empty() {
+            return Ok(());
+        }
+        let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
+        let req = encode_resize_kv_target(RESIZE_KV_OP_EXECUTE, previous_pages);
+        let replies =
+            self.exchange_idle_peer_subset(peer_indices, RESIZE_KV, &req, RESIZED_KV, wait)?;
+        for (index, reply) in replies {
+            match decode_recoverable_status(index + 1, &reply) {
+                Ok(payload) => match decode_cache_resize_outcome_payload(payload) {
+                    Ok(outcome) => {
+                        if outcome.active_device_pages != previous_pages {
+                            return self.poison(invalid(format!(
+                                "rank {} rolled back KV cache to {} pages instead of expected {previous_pages}",
+                                index + 1,
+                                outcome.active_device_pages
+                            )));
+                        }
+                    }
+                    Err(err) => return self.poison(err),
+                },
+                Err(err) => {
+                    let fatal = if matches!(err, Error::Execution(_)) {
+                        err
+                    } else {
+                        invalid(format!(
+                            "KV cache resize rollback to {previous_pages} pages failed on rank {}: {err}",
+                            index + 1
+                        ))
+                    };
+                    return self.poison(fatal);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poison_peer_state(&mut self, error: Error) {
+        if self.poison.is_none() {
+            self.poison = Some(error);
+        }
     }
 
     /// Coordinate concurrent post-wake `TUNE`/`TUNED` replay across rank zero and every peer for
@@ -2488,11 +2739,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some((tag, bytes)) = message {
             if tag == DRAIN {
                 watchdog_state.begin_close();
-            } else if tag == SLEEP || tag == WAKE || tag == TUNE {
-                // Sleep backup, level-2 disk reload, and wake-time tuning replay can legitimately
-                // exceed the 150 s step watchdog stall timeout; keep the watchdog idle across
-                // idle VMM and tuning transitions while retaining peer-exit and active-step stall
-                // detection.
+            } else if tag == SLEEP || tag == WAKE || tag == TUNE || tag == RESIZE_KV {
+                // Sleep backup, level-2 disk reload, live VMM KV resize, and wake-time tuning
+                // replay can legitimately exceed the 150 s step watchdog stall timeout; keep the
+                // watchdog idle across idle VMM and tuning transitions while retaining peer-exit
+                // and active-step stall detection.
                 watchdog_state.mark_idle();
                 watchdog_state.record_progress();
             } else {
@@ -2792,6 +3043,75 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         Err(err) => return Err(err),
                     };
                     channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
+                RESIZE_KV => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank KV resize arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid("rank KV resize arrived with outstanding frames"));
+                    }
+                    let (&op, rest) = bytes
+                        .split_first()
+                        .ok_or_else(|| invalid("empty rank KV resize payload"))?;
+                    match op {
+                        RESIZE_KV_OP_QUERY => {
+                            Reader(rest).end()?;
+                            let geom = sleep_controller
+                                .and_then(|controller| controller.cache_capacity_geometry());
+                            let reply = encode_cache_capacity_geometry_reply(geom);
+                            channel.send(RESIZED_KV, &reply)?;
+                        }
+                        RESIZE_KV_OP_ALIGN => {
+                            let target_pages = decode_resize_kv_target(rest)?;
+                            let reply = match sleep_controller {
+                                None => encode_recoverable_error(&Error::admission(
+                                    AdmissionError::Feature,
+                                    "peer rank has no VMM sleep controller",
+                                )),
+                                Some(controller) => match controller
+                                    .align_cache_capacity_pages(target_pages)
+                                    .and_then(|aligned| {
+                                        controller
+                                            .cache_capacity_bytes_at_pages(aligned)
+                                            .map(|bytes| (aligned, bytes))
+                                    }) {
+                                    Ok((aligned, bytes)) => {
+                                        encode_cache_capacity_align_reply(aligned, bytes)
+                                    }
+                                    Err(err) if matches!(err, Error::Admission(_)) => {
+                                        encode_recoverable_error(&err)
+                                    }
+                                    Err(err) => return Err(err),
+                                },
+                            };
+                            channel.send(RESIZED_KV, &reply)?;
+                        }
+                        RESIZE_KV_OP_EXECUTE => {
+                            let target_pages = decode_resize_kv_target(rest)?;
+                            let reply = match sleep_controller {
+                                None => encode_recoverable_error(&Error::admission(
+                                    AdmissionError::Feature,
+                                    "peer rank has no VMM sleep controller",
+                                )),
+                                Some(controller) => {
+                                    executor.synchronize_idle()?;
+                                    match controller.resize_device_kv(target_pages) {
+                                        Ok(outcome) => encode_cache_resize_outcome_reply(outcome),
+                                        Err(err) if matches!(err, Error::Admission(_)) => {
+                                            encode_recoverable_error(&err)
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                            };
+                            channel.send(RESIZED_KV, &reply)?;
+                        }
+                        _ => return Err(invalid("invalid rank KV resize operation")),
+                    }
                     watchdog_state.record_progress();
                 }
                 TUNE => {

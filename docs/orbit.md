@@ -196,7 +196,8 @@ validates that exactly one target is present and that `timeout_seconds` lies in
 `1..=3600`, and forwards the request to rank zero's local
 [`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
 with an HTTP deadline 60 seconds longer than the drain timeout. The runtime
-requires a single host with discrete GPUs for live resizing.
+requires discrete GPUs (single-host or multi-host) for live resizing;
+integrated GPUs remain unsupported.
 
 If any node in the cluster cannot report its status, `orbit sleep`, `orbit wake`,
 and `orbit resize` fail, naming every failed node, and send no `SLEEP`, `WAKE`, or

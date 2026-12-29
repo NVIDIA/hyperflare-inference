@@ -4431,7 +4431,7 @@ mod tests {
     }
 
     #[test]
-    fn balloon_split_skips_clusters_and_integrated_gpus_and_charges_compaction_fixed_handles() {
+    fn balloon_split_skips_integrated_gpus_and_splits_clustered_discrete_within_budget() {
         let a = 2 << 20;
         let mut g = geometry(2 << 20, &[1 << 20, 256 << 10], 64, 4);
         g.row.address = 0x1000;
@@ -4442,37 +4442,34 @@ mod tests {
             (0x9000, vec![(0, 0), (1, 1), (2, 2)]),
         ]);
         // Fixed allocations outside the cache, including one read by three devices.
-        let mut ranks = [(false, &readers, vec![(0x9000u64, 3u64), (0xA000, 5)])];
+        let mut ranks = [(true, &readers, vec![(0x9000u64, 3u64), (0xA000, 5)])];
         let unsplit = Layout::new(&g, 4, &[a, a], a).unwrap();
-        for (clustered, integrated) in [(true, false), (false, true), (true, true)] {
-            ranks[0].0 = integrated;
-            let mut layouts = [unsplit.clone()];
-            let handles = split_balloon_granules_with_readers(
-                &ranks,
-                clustered,
-                std::slice::from_ref(&g),
-                &mut layouts,
-                g.page_capacity,
-                None,
-            )
-            .unwrap();
-            assert_eq!(handles, None);
-            assert_eq!(chunk_spans(&layouts[0]), chunk_spans(&unsplit));
-        }
+        let mut layouts = [unsplit.clone()];
+        let handles = split_balloon_granules_with_readers(
+            &ranks,
+            std::slice::from_ref(&g),
+            &mut layouts,
+            g.page_capacity,
+            None,
+        )
+        .unwrap();
+        assert_eq!(handles, None);
+        assert_eq!(chunk_spans(&layouts[0]), chunk_spans(&unsplit));
 
+        // Discrete GPUs split within the per-process Linux handle limit regardless of topology.
         ranks[0].0 = false;
         let mut layouts = [unsplit.clone()];
         let handles = split_balloon_granules_with_readers(
             &ranks,
-            false,
             std::slice::from_ref(&g),
             &mut layouts,
             g.page_capacity,
             local_handle_limit("linux", false),
         )
         .unwrap()
-        .expect("single-host discrete GPUs split device KV chunks");
+        .expect("discrete GPUs split device KV chunks within the Linux handle budget");
         assert!(layouts[0].chunks.len() > unsplit.chunks.len());
+        assert!(handles < RM_HANDLE_RANGE);
         // Compaction under a non-binding limit reports the same total for the split layout, so
         // both estimates charge the same fixed allocations.
         let mut compacted = layouts.clone();
@@ -4499,7 +4496,6 @@ mod tests {
         let mut layouts = [unsplit.clone()];
         let handles = split_balloon_granules_with_readers(
             &ranks,
-            false,
             std::slice::from_ref(&g),
             &mut layouts,
             g.page_capacity,
@@ -4719,15 +4715,13 @@ impl Layout {
 /// Subdivides unaliased device KV chunks below `device_pages` on every local rank for live VMM
 /// ballooning. Splitting starts at `BALLOON_MAX_SEGMENTS_PER_PLANE` segments per plane and halves
 /// the segment count until the estimated VMM handle total, fixed allocations included, stays
-/// under `handle_limit`; when no count above one fits, the layouts stay unsplit. Multi-host
-/// clusters (`clustered`) and integrated GPUs reject live ballooning, so their layouts are never
-/// split.
+/// under `handle_limit`; when no count above one fits, the layouts stay unsplit. Integrated GPUs
+/// reject live ballooning, so their layouts are never split.
 ///
 /// Returns the estimated VMM handle total of the resulting layouts, or `None` when splitting is
 /// skipped.
 pub(super) fn split_balloon_granules_within_budget(
     ranks: &[NativeResources],
-    clustered: bool,
     geometries: &[CacheGeometry],
     layouts: &mut [Layout],
     device_pages: u64,
@@ -4735,7 +4729,6 @@ pub(super) fn split_balloon_granules_within_budget(
 ) -> Result<Option<u64>> {
     split_balloon_granules_with_readers(
         &rank_handles(ranks),
-        clustered,
         geometries,
         layouts,
         device_pages,
@@ -4745,13 +4738,12 @@ pub(super) fn split_balloon_granules_within_budget(
 
 fn split_balloon_granules_with_readers(
     ranks: &[RankHandles<'_>],
-    clustered: bool,
     geometries: &[CacheGeometry],
     layouts: &mut [Layout],
     device_pages: u64,
     handle_limit: Option<u64>,
 ) -> Result<Option<u64>> {
-    if clustered || ranks.iter().any(|(unified, _, _)| *unified) {
+    if ranks.iter().any(|(unified, _, _)| *unified) {
         return Ok(None);
     }
     let mut fixed_total = 0u64;

@@ -748,24 +748,25 @@ runtime eviction, retention, and host-tier restores, see
 [GPU prefix cache](gpu-prefix-cache.md) and
 [prefix-cache offload](prefix-cache-offload.md).
 
-**Live VMM KV cache resizing.** On single-host discrete-GPU loads, cache placement
-subdivides every device KV chunk that has no `STATE_ROWS` alias into
-alignment-sized VMM segments, at most 64 per KV plane, so a shrink can unmap
-upper pages without unmapping the pages below them. Only each plane's bytes
-below `device_pages` are subdivided: host-tier pages and the upper range of
-`Sizing.pin_in_device` planes are never unmapped, so they stay whole and do
-not count toward the segment size. Segment boundaries fall on multiples of
-one page stride shared by every KV plane: the smallest page count that spans
-a whole number of alignment granules on every plane and covers the device
-page range in at most 64 strides. A resize at a stride boundary therefore
+**Live VMM KV cache resizing.** On discrete-GPU loads (single-host and
+multi-host), cache placement subdivides every device KV chunk that has no
+`STATE_ROWS` alias into alignment-sized VMM segments, at most 64 per KV plane,
+so a shrink can unmap upper pages without unmapping the pages below them. Only
+each plane's bytes below `device_pages` are subdivided: host-tier pages and the
+upper range of `Sizing.pin_in_device` planes are never unmapped, so they stay
+whole and do not count toward the segment size. Segment boundaries fall on
+multiples of one page stride shared by every KV plane: the smallest page count
+that spans a whole number of alignment granules on every plane and covers the
+device page range in at most 64 strides. A resize at a stride boundary therefore
 cuts no segment on any plane. When no stride shorter than the device
 page range exists, each chunk is cut independently into at most 64
 alignment-rounded segments. Every segment costs its own VMM handle;
 when the estimated handle total, fixed allocations included, reaches the Linux
-handle limit, placement halves the segment count until it fits and otherwise
-keeps the layout unsplit. Multi-host clusters and integrated GPUs keep the
-unsplit layout. Each local rank's VMM controller derives a resize plan from
-its cache layout (`BalloonPlan` in `helios/src/runtime_core/sleep.rs`) so
+handle limit (including the per-host limit on clustered loads), placement halves
+the segment count until it fits and otherwise keeps the layout unsplit.
+Integrated GPUs keep the unsplit layout. Each host's VMM controller derives a
+resize plan from its cache layout (`BalloonPlan` in
+`helios/src/runtime_core/sleep.rs`) so
 [`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
 can unmap and remap device KV backing while generation continues. A device
 KV chunk wholly below `device_pages` can be unmapped when its physical
@@ -781,8 +782,17 @@ device page above it mapped.
 `Sizing.pin_in_device` chunks in the host page range and chunks straddling
 `device_pages` also stay mapped. The hole always starts at or above the chunk
 holding page `0`, which captured graphs use as the padded page-table target,
-and at or above one full chunk granule, and every local rank rounds the hole
-start up to a boundary that splits no chunk on any rank. Shrinking pauses
+and at or above one full chunk granule, and every rank rounds the hole start up
+to a boundary that splits no chunk on any rank. On multi-host clusters
+(`RankExecutor::Parallel`), rank zero queries every peer's resize geometry over
+the tensor-parallel control channel (`RESIZE_KV` / `RESIZED_KV`), verifies that
+every host agrees on `max_device_pages`, `resizable_device_end`, and
+`active_device_pages` (and on `snapshot_pages`, verified during `HELLO`),
+resolves cross-host page and byte targets to a fixed-point common boundary
+across all hosts, drains the withheld hole on the shared scheduler, and
+coordinates peer and rank-zero VMM unmap or remap with peer rollback on
+recoverable admission/OOM failures and fail-closed poisoning on split-state or
+transport failures. Shrinking pauses
 persistent workers and async-transfer channels, synchronizes every rank's
 context, and unmaps every alias of each chunk in the hole so the driver frees
 its physical allocation. Growing creates one physical allocation per chunk,
@@ -792,22 +802,26 @@ unmaps every staged alias and leaves the pool unchanged, and any other CUDA
 failure poisons the controller (retaining staged peer mappings on an
 unconfirmed drain). When the minimum capacity equals the startup
 page count, no chunk can be unmapped. Such layouts, integrated GPUs, and
-multi-host clusters report `supported: false` for `GET /v1/cache/capacity`
-and reject live resizing. The scheduler withholds the hole's pages and every
+multi-host clusters where any host lacks a compatible resizable chunk band
+report `supported: false` for `GET /v1/cache/capacity` and reject live
+resizing. The scheduler withholds the hole's pages and every
 snapshot whose page range intersects the hole
 ([scheduling runtime](scheduling-runtime-design.md#live-vmm-kv-cache-resizing)),
 so no captured graph addresses unmapped backing. Resizing preserves captured
 graphs, virtual reservations, the core, and the manifest. Sleep and wake leave
 chunks released by a shrink unmapped.
 
-CPU unit and integration tests cover VMM planning, shrink, grow, and rollback.
-The [Layer 3 lifecycle checks](../verification/helios-lifecycle/README.md#page-partition-during-live-kv-cache-resizing)
-include 11 Rust mutations for resize guards. The TLA+ page-partition models
-assume a fully mapped pool and do not cover the hole left by a shrink.
+CPU unit and loopback control-socket integration tests cover single-host and
+multi-host VMM planning, cross-host alignment, shrink, grow, rollback, and
+fail-closed poisoning. See the
+[Layer 3 lifecycle checks](../verification/helios-lifecycle/README.md#page-partition-during-live-kv-cache-resizing)
+for the resize guard mutations and `ParallelProtocol.tla` multi-host resize
+conformance checks; the TLA+ page-partition models assume a fully mapped pool
+and do not cover the hole left by a shrink.
 [Open hardware qualification](TODO.txt) includes resizing exported cores under
-continuous decode and checking post-grow output parity on one GPU and on a
-single host with two or more tensor-parallel ranks. Multi-host resizing
-remains unsupported and requires end-to-end qualification on a RoCE cluster.
+continuous decode and checking post-grow output parity on one GPU, on a
+single host with two or more tensor-parallel ranks, and on a discrete-GPU
+multi-host RoCE cluster.
 
 **Loader I/O and cooperative grid clamping.** Loaded physical row and page
 counts write to `memory_capacity`, and the runtime sequence limit is the
