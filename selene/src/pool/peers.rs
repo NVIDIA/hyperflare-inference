@@ -7,10 +7,9 @@ use crate::{
     Result,
     geometry::invalid,
     record,
-    shard::{IDLE, Link, PeerListeners, Reader, Writer, nonce, peer_ip_matches},
+    shard::{Link, PeerListeners, Reader, Writer, nonce, peer_ip_matches},
 };
 use std::{
-    io::ErrorKind,
     net::{SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
@@ -173,44 +172,26 @@ fn pool_rank_zero_with_timeouts(
     listeners.set_nonblocking("pool")?;
     let mut links: Vec<Option<Link>> = (1..offer.world).map(|_| None).collect();
     let deadline = Instant::now() + connect_timeout;
-    while links.iter().any(Option::is_none) {
-        let mut accepted_any = false;
-        for listener in listeners.listeners() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(invalid("peer ranks did not connect their pool links"));
-            }
-            let (stream, address) = match listener.accept() {
-                Ok(pair) => {
-                    accepted_any = true;
-                    pair
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock
-                            | ErrorKind::Interrupted
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(record::io_failure("accept a pool rank", e)),
-            };
+    let timeout_message = "peer ranks did not connect their pool links";
+    listeners.accept_links(
+        &mut links,
+        deadline,
+        timeout_message,
+        "accept a pool rank",
+        |stream, address, links| {
             let Ok(mut link) = Link::new(stream) else {
-                continue;
+                return Ok(());
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(invalid("peer ranks did not connect their pool links"));
+                return Err(invalid(timeout_message));
             }
             let Ok(hello) = link.expect(HELLO, handshake_timeout.min(remaining)) else {
-                continue;
+                return Ok(());
             };
             let mut reader = Reader(&hello);
             let (Ok(offered), Ok(rank)) = (reader.take(16), reader.u32()) else {
-                continue;
+                return Ok(());
             };
             let rank = rank as usize;
             if offered != token
@@ -219,24 +200,15 @@ fn pool_rank_zero_with_timeouts(
                 || !peer_ip_matches(address.ip(), addresses[rank - 1].0.ip())
                 || reader.end().is_err()
             {
-                continue;
+                return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(invalid("peer ranks did not connect their pool links"));
+                return Err(invalid(timeout_message));
             }
             links[rank - 1] = Some(link);
-            if links.iter().all(Option::is_some) {
-                break;
-            }
-        }
-        if !accepted_any && links.iter().any(Option::is_none) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(invalid("peer ranks did not connect their pool links"));
-            }
-            std::thread::sleep(IDLE.min(remaining));
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(Some(PoolPeers {
         links: links.into_iter().map(Option::unwrap).collect(),
         gpu_uuids,

@@ -26,7 +26,7 @@ use crate::{
     geometry::invalid,
     record,
     shard::{
-        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, PeerListeners, Reader, SUMMARY, Writer,
+        AGREED, HANDSHAKE_TIMEOUT, HELLO, Link, Peer, PeerListeners, Reader, SUMMARY, Writer,
         agree_with_packed, decode_agreed, decode_summary, encode_agreed, nonce, peer_ip_matches,
         serve, summary,
     },
@@ -655,52 +655,28 @@ fn accept_disk_links(
     let mut links: Vec<Option<Link>> = (1..world).map(|_| None).collect();
     listeners.set_nonblocking("the prefix record")?;
     let deadline = Instant::now() + connect_timeout;
-    while links.iter().any(Option::is_none) {
-        let mut accepted_any = false;
-        for listener in listeners.listeners() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(invalid(
-                    "peer ranks did not connect their prefix record connections",
-                ));
-            }
-            let (stream, address) = match listener.accept() {
-                Ok(pair) => {
-                    accepted_any = true;
-                    pair
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::WouldBlock
-                            | ErrorKind::Interrupted
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(record::io_failure("accept a prefix record peer", error));
-                }
-            };
+    let timeout_message = "peer ranks did not connect their prefix record connections";
+    listeners.accept_links(
+        &mut links,
+        deadline,
+        timeout_message,
+        "accept a prefix record peer",
+        |stream, address, links| {
             let Ok(mut link) = Link::new(stream) else {
-                continue;
+                return Ok(());
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(invalid(
-                    "peer ranks did not connect their prefix record connections",
-                ));
+                return Err(invalid(timeout_message));
             }
             let Ok(hello) = link.expect(HELLO, handshake_timeout.min(remaining)) else {
-                continue;
+                return Ok(());
             };
             let mut reader = Reader(&hello);
             let (Ok(offered), Ok(rank), Ok(peer_layout)) =
                 (reader.take(16), reader.u32(), reader.take(16))
             else {
-                continue;
+                return Ok(());
             };
             let rank = rank as usize;
             if offered != token
@@ -710,28 +686,15 @@ fn accept_disk_links(
                 || Some(peer_layout) != layout.map(|layout| layout.as_slice())
                 || reader.end().is_err()
             {
-                continue;
+                return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(invalid(
-                    "peer ranks did not connect their prefix record connections",
-                ));
+                return Err(invalid(timeout_message));
             }
             links[rank - 1] = Some(link);
-            if links.iter().all(Option::is_some) {
-                break;
-            }
-        }
-        if !accepted_any && links.iter().any(Option::is_none) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(invalid(
-                    "peer ranks did not connect their prefix record connections",
-                ));
-            }
-            std::thread::sleep(IDLE.min(remaining));
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(links.into_iter().map(Option::unwrap).collect())
 }
 
@@ -767,7 +730,7 @@ mod handshake_tests {
                 Ok(pair) => return pair,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "timed out waiting for accept");
-                    std::thread::sleep(IDLE);
+                    std::thread::sleep(crate::shard::IDLE);
                 }
                 Err(error) => panic!("accept failed: {error}"),
             }

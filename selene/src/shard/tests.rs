@@ -1320,3 +1320,280 @@ fn shard_packed_propagates_across_summary_agreement_and_live_store_events() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn peer_accept_error_classification_and_retry_backoff_behavior() {
+    for kind in [
+        ErrorKind::WouldBlock,
+        ErrorKind::Interrupted,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::ConnectionReset,
+    ] {
+        assert_eq!(
+            classify_accept_error(&io::Error::new(kind, "transient")),
+            AcceptDisposition::RetryNow,
+            "{kind:?} must retry immediately"
+        );
+    }
+    assert_eq!(
+        classify_accept_error(&io::Error::new(ErrorKind::OutOfMemory, "oom")),
+        AcceptDisposition::Backoff
+    );
+    #[cfg(unix)]
+    {
+        for raw in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EPROTO,
+            libc::ENETDOWN,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::EHOSTDOWN,
+            libc::ENOPROTOOPT,
+            libc::EOPNOTSUPP,
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from_raw_os_error(raw)),
+                AcceptDisposition::Backoff,
+                "errno {raw} must back off and retry"
+            );
+        }
+        for fatal in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from_raw_os_error(fatal)),
+                AcceptDisposition::Fatal,
+                "errno {fatal} must fail immediately"
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        classify_accept_error(&io::Error::from_raw_os_error(libc::ENONET)),
+        AcceptDisposition::Backoff
+    );
+
+    let peer_addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+
+    // Case 1: Transient ConnectionReset + resource-exhaustion Backoff errors retry after backoff
+    // and succeed once a peer connects before the deadline.
+    let mut slots: Vec<Option<u32>> = vec![None, None];
+    let mut attempts = 0usize;
+    let backoff = Duration::from_millis(20);
+    let started = Instant::now();
+    accept_peer_slots_with(
+        &mut slots,
+        1,
+        Instant::now() + Duration::from_secs(2),
+        backoff,
+        "timed out waiting for peers",
+        "accept test peer",
+        |_| {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::new(ErrorKind::ConnectionReset, "reset")),
+                #[cfg(unix)]
+                2 => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                #[cfg(not(unix))]
+                2 => Err(io::Error::new(ErrorKind::OutOfMemory, "oom")),
+                3 => Ok((10u32, peer_addr)),
+                4 => Err(io::Error::new(ErrorKind::WouldBlock, "not yet")),
+                5 => Ok((20u32, peer_addr)),
+                _ => unreachable!("unexpected accept call {attempts}"),
+            }
+        },
+        |token, _addr, slots| {
+            let slot = slots.iter_mut().find(|s| s.is_none()).unwrap();
+            *slot = Some(token);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(slots, vec![Some(10), Some(20)]);
+    assert_eq!(attempts, 5);
+    assert!(
+        elapsed >= Duration::from_millis(15),
+        "EMFILE/OOM must sleep for the configured backoff before retrying (elapsed={elapsed:?})"
+    );
+    assert!(elapsed < Duration::from_secs(1), "unexpected stall {elapsed:?}");
+
+    // Case 2: Sustained transient backoff errors respect the deadline without overshooting.
+    let mut slots: Vec<Option<u32>> = vec![None];
+    let timeout_start = Instant::now();
+    let err = accept_peer_slots_with(
+        &mut slots,
+        1,
+        Instant::now() + Duration::from_millis(35),
+        Duration::from_secs(5),
+        "timed out waiting for peers",
+        "accept test peer",
+        |_| -> io::Result<(u32, SocketAddr)> {
+            #[cfg(unix)]
+            {
+                Err(io::Error::from_raw_os_error(libc::EMFILE))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(io::Error::new(ErrorKind::OutOfMemory, "oom"))
+            }
+        },
+        |_, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    let timeout_elapsed = timeout_start.elapsed();
+    let timeout_msg = err.to_string();
+    assert!(
+        timeout_msg.contains("timed out waiting for peers"),
+        "{timeout_msg}"
+    );
+    assert!(
+        timeout_msg.contains("last transient accept error:"),
+        "timeout after sustained backoff must surface root-cause error: {timeout_msg}"
+    );
+    #[cfg(unix)]
+    {
+        let emfile_text = io::Error::from_raw_os_error(libc::EMFILE).to_string();
+        assert!(
+            timeout_msg.contains(&emfile_text),
+            "expected EMFILE detail ({emfile_text:?}) in timeout error: {timeout_msg}"
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(timeout_msg.contains("oom"), "{timeout_msg}");
+    assert!(
+        timeout_elapsed < Duration::from_millis(500),
+        "backoff sleep must be capped by remaining deadline (elapsed={timeout_elapsed:?})"
+    );
+
+    // Case 3: Fatal accept errors abort immediately without sleeping until the deadline.
+    let mut slots: Vec<Option<u32>> = vec![None];
+    let fatal_start = Instant::now();
+    let fatal_err = accept_peer_slots_with(
+        &mut slots,
+        1,
+        Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
+        "timed out waiting for peers",
+        "accept test peer",
+        |_| -> io::Result<(u32, SocketAddr)> {
+            #[cfg(unix)]
+            {
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(io::Error::new(ErrorKind::InvalidInput, "bad fd"))
+            }
+        },
+        |_, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(
+        fatal_err.to_string().contains("accept test peer"),
+        "{fatal_err}"
+    );
+    assert!(
+        fatal_start.elapsed() < Duration::from_millis(200),
+        "fatal accept error must fail immediately"
+    );
+
+    // Case 4: Dual-listener non-starvation — when listener 0 returns a Backoff error (e.g.
+    // per-family ENETDOWN), listener 1 is still polled on the same pass and fills all slots
+    // without sleeping for the backoff interval.
+    let mut slots: Vec<Option<u32>> = vec![None, None];
+    let mut v4_calls = 0usize;
+    let mut v6_calls = 0usize;
+    let dual_start = Instant::now();
+    accept_peer_slots_with(
+        &mut slots,
+        2,
+        Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(5),
+        "timed out waiting for peers",
+        "accept test peer",
+        |idx| match idx {
+            0 => {
+                v4_calls += 1;
+                #[cfg(unix)]
+                {
+                    Err(io::Error::from_raw_os_error(libc::ENETDOWN))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(io::Error::new(ErrorKind::OutOfMemory, "oom"))
+                }
+            }
+            1 => {
+                v6_calls += 1;
+                Ok((100u32 + v6_calls as u32, peer_addr))
+            }
+            _ => unreachable!("unexpected listener index {idx}"),
+        },
+        |token, _addr, slots| {
+            let slot = slots.iter_mut().find(|s| s.is_none()).unwrap();
+            *slot = Some(token);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let dual_elapsed = dual_start.elapsed();
+    assert_eq!(slots, vec![Some(101), Some(102)]);
+    assert_eq!(v4_calls, 2);
+    assert_eq!(v6_calls, 2);
+    assert!(
+        dual_elapsed < Duration::from_millis(200),
+        "listener 1 must not be starved or sleep 5 s when listener 0 hits Backoff (elapsed={dual_elapsed:?})"
+    );
+
+    // Case 5: Dual-listener backoff when no listener makes progress (listener 0 returns
+    // WouldBlock while listener 1 hits EMFILE/OutOfMemory) sleeps for the backoff duration.
+    let mut slots: Vec<Option<u32>> = vec![None];
+    let mut pass0 = 0usize;
+    let mut pass1 = 0usize;
+    let mixed_start = Instant::now();
+    accept_peer_slots_with(
+        &mut slots,
+        2,
+        Instant::now() + Duration::from_secs(2),
+        Duration::from_millis(25),
+        "timed out waiting for peers",
+        "accept test peer",
+        |idx| match idx {
+            0 => {
+                pass0 += 1;
+                if pass0 == 1 {
+                    Err(io::Error::new(ErrorKind::WouldBlock, "not yet"))
+                } else {
+                    Ok((300u32, peer_addr))
+                }
+            }
+            1 => {
+                pass1 += 1;
+                #[cfg(unix)]
+                {
+                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(io::Error::new(ErrorKind::OutOfMemory, "oom"))
+                }
+            }
+            _ => unreachable!("unexpected listener index {idx}"),
+        },
+        |token, _addr, slots| {
+            slots[0] = Some(token);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let mixed_elapsed = mixed_start.elapsed();
+    assert_eq!(slots, vec![Some(300)]);
+    assert_eq!(pass0, 2);
+    assert_eq!(pass1, 1);
+    assert!(
+        mixed_elapsed >= Duration::from_millis(20),
+        "mixed (WouldBlock, EMFILE) pass with no progress must sleep backoff (elapsed={mixed_elapsed:?})"
+    );
+}
