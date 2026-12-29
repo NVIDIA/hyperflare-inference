@@ -4608,11 +4608,10 @@ struct Lock(File);
 #[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
         // A concurrent `fork()` can briefly inherit this open file description before `execve`
         // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
         // immediately instead of keeping it held until the child reaches `execve`.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = flock_retry(&self.0, libc::LOCK_UN);
     }
 }
 
@@ -4673,8 +4672,22 @@ fn open_lock(path: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
+fn flock_retry(file: &File, mode: libc::c_int) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: `file` owns a live open file descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
     let mut mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -4683,10 +4696,7 @@ fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
     if !blocking {
         mode |= libc::LOCK_NB;
     }
-    if unsafe { libc::flock(file.as_raw_fd(), mode) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    flock_retry(file, mode)
 }
 
 #[cfg(windows)]
@@ -10716,6 +10726,99 @@ mod selection_tests {
         );
         drop(reacquired);
         drop(inherited);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_lock_retries_across_eintr() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Duration;
+
+        static HANDLED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn handle_usr2(_: libc::c_int) {
+            HANDLED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct SigUsr2Guard {
+            previous: libc::sigaction,
+        }
+        impl Drop for SigUsr2Guard {
+            fn drop(&mut self) {
+                // SAFETY: Restores the signal disposition captured when installing the test handler.
+                unsafe {
+                    libc::sigaction(libc::SIGUSR2, &self.previous, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-lock-eintr-{}-{}",
+            std::process::id(),
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let lock_file = path.join("entry.lock");
+
+        // Install a SIGUSR2 handler without SA_RESTART so delivering SIGUSR2 to a thread
+        // blocked in flock(2) interrupts it with EINTR.
+        let _sig_guard = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_usr2 as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut previous), 0);
+            SigUsr2Guard { previous }
+        };
+
+        let holder = Lock::exclusive(&lock_file).unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_for_thread = Arc::clone(&worker_done);
+        let worker_path = lock_file.clone();
+        let before = HANDLED.load(Ordering::Relaxed);
+        let worker = std::thread::spawn(move || {
+            // SAFETY: pthread_self returns the identifier of the calling thread.
+            let tid = unsafe { libc::pthread_self() };
+            tid_tx.send(tid).unwrap();
+            let result = Lock::exclusive(&worker_path);
+            worker_done_for_thread.store(true, Ordering::Release);
+            result
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // Deliver multiple SIGUSR2 signals while `holder` is held so at least one arrives
+        // while the worker is blocked in libc::flock(LOCK_EX).
+        let signal_until = std::time::Instant::now() + Duration::from_millis(120);
+        while HANDLED.load(Ordering::Relaxed) < before + 3
+            && std::time::Instant::now() < signal_until
+            && !worker_done.load(Ordering::Acquire)
+        {
+            // SAFETY: `tid` is still alive while `holder` keeps the exclusive lock held
+            // and `worker_done` is false.
+            let rc = unsafe { libc::pthread_kill(tid, libc::SIGUSR2) };
+            assert_eq!(rc, 0, "pthread_kill failed unexpectedly: {rc}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !worker_done.load(Ordering::Acquire),
+            "worker returned before holder released lock (likely failed on EINTR)"
+        );
+        assert!(
+            HANDLED.load(Ordering::Relaxed) > before,
+            "SIGUSR2 handler did not run"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        drop(holder);
+
+        let acquired = worker
+            .join()
+            .unwrap()
+            .expect("blocking Lock::exclusive must retry across EINTR");
+        drop(acquired);
         let _ = fs::remove_dir_all(path);
     }
 
