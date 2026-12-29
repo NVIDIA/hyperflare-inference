@@ -5,14 +5,15 @@
 
 //! The instance's end of an RDMA data channel (experimental).
 //!
-//! The manager does every transfer: it writes a claim's windows into slots of this
-//! process's private staging, with one-sided RDMA on
-//! a reliable-connected queue pair made for the transfer. This side only registers
+//! The manager executes every data transfer: it writes a claim's windows into slots
+//! of this process's private staging with one-sided RDMA WRITE and reads a put's
+//! windows from slots of that staging with one-sided RDMA READ, on a
+//! reliable-connected queue pair made for the transfer. This side only registers
 //! its staging once, makes a queue pair per transfer, brings it up against the
 //! manager's description and tears it down; it posts no work. Tearing it down is
 //! the fence: moving the pair to the error state and destroying it stops every
-//! packet the manager might still send for it, so nothing lands in a slot after it
-//! is gone.
+//! packet the manager might still send or read for it, so nothing touches a slot
+//! after it is gone.
 //!
 use super::shm::Region;
 pub use crate::shared::rdma::Handshake;
@@ -62,7 +63,8 @@ mod verbs {
         ) -> io::Result<Arc<Self>> {
             let device = rdma::Device::open(local_address)?;
             let access = ffi::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0
-                | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0;
+                | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0
+                | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_READ.0;
             // SAFETY: `_owner` stays owned by `Device` until after `ibv_dereg_mr` in `Drop`.
             let mr = unsafe { ffi::ibv_reg_mr(device.pd, base.cast(), len, access as i32) };
             if mr.is_null() {
@@ -92,7 +94,8 @@ mod verbs {
     impl Pair {
         pub fn new(device: &Arc<Device>) -> io::Result<Self> {
             let access = ffi::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0
-                | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0;
+                | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0
+                | ffi::ibv_access_flags::IBV_ACCESS_REMOTE_READ.0;
             Ok(Self {
                 qp: Qp::new(&device.device, 1, 16, access)?,
                 device: device.clone(),

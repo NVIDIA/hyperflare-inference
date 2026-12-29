@@ -63,7 +63,7 @@ GPU KV codec or persistent worker.
 
 Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 verbatim across `MemoryStore`, `DiskStore`, `CompositeStore`, `selene-manager`
-DRAM/NVMe, shared-memory windows, TCP streams, and RDMA claims. On multi-rank
+DRAM/NVMe, shared-memory windows, TCP streams, and RDMA claims and puts. On multi-rank
 deployments, byte-identical per-rank packed units deduplicate into one payload
 with `PackedUnit.replicas` before slab compaction, disk spill, or pool export.
 `MemoryStore` compacts compressed slabs and frees trailing slabs;

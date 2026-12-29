@@ -56,6 +56,11 @@ const ALIGN: u64 = 4096;
 
 // ---------------------------------------------------------------- staging
 
+struct Slots {
+    free: Vec<u32>,
+    quarantined: Vec<bool>,
+}
+
 /// Fixed-size slots in one registered region, for windows in transit.
 pub(crate) struct Staging {
     /// Registrations by local data socket address. Declared first so staging is
@@ -63,7 +68,7 @@ pub(crate) struct Staging {
     rdma: Mutex<HashMap<IpAddr, Option<Arc<rdma::Device>>>>,
     region: Arc<Region>,
     slot_bytes: u64,
-    free: Mutex<Vec<u32>>,
+    slots_state: Mutex<Slots>,
     permits: Semaphore,
     slots: u32,
 }
@@ -98,7 +103,10 @@ impl Staging {
             rdma: Mutex::new(HashMap::new()),
             region: Arc::new(region),
             slot_bytes,
-            free: Mutex::new((0..slots).rev().collect()),
+            slots_state: Mutex::new(Slots {
+                free: (0..slots).rev().collect(),
+                quarantined: vec![false; slots as usize],
+            }),
             permits: Semaphore::new(slots as usize),
             slots,
         })
@@ -148,9 +156,10 @@ impl Staging {
             .expect("the semaphore is never closed");
         permit.forget();
         let slot = self
-            .free
+            .slots_state
             .lock()
             .unwrap()
+            .free
             .pop()
             .expect("a permit stands for a free slot");
         Held {
@@ -160,18 +169,38 @@ impl Staging {
     }
 
     /// Give a slot back. The caller guarantees nothing reads or writes it.
+    /// Quarantined slots (exposed to an unfenced RDMA QP) are never returned to reuse.
     pub(crate) fn release(&self, slot: u32) {
         debug_assert!(slot < self.slots);
-        let mut free = self.free.lock().unwrap();
-        debug_assert!(!free.contains(&slot), "staging slot {slot} released twice");
-        free.push(slot);
-        drop(free);
+        let mut state = self.slots_state.lock().unwrap();
+        if state.quarantined[slot as usize] {
+            return;
+        }
+        debug_assert!(
+            !state.free.contains(&slot),
+            "staging slot {slot} released twice"
+        );
+        state.free.push(slot);
+        drop(state);
         self.permits.add_permits(1);
+    }
+
+    /// Permanently withhold a slot that may still be readable by an unfenced RDMA peer.
+    fn quarantine(&self, slot: u32) {
+        debug_assert!(slot < self.slots);
+        let mut state = self.slots_state.lock().unwrap();
+        if !state.quarantined[slot as usize] {
+            state.quarantined[slot as usize] = true;
+            debug_assert!(
+                !state.free.contains(&slot),
+                "quarantined slot {slot} was already free"
+            );
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn free_slots(&self) -> usize {
-        self.free.lock().unwrap().len()
+        self.slots_state.lock().unwrap().free.len()
     }
 
     /// Take a slot as a task would, without waiting.
@@ -179,7 +208,7 @@ impl Staging {
     pub(crate) fn take_now(&self) -> Option<u32> {
         let permit = self.permits.try_acquire().ok()?;
         permit.forget();
-        self.free.lock().unwrap().pop()
+        self.slots_state.lock().unwrap().free.pop()
     }
 
     /// The bytes of a slot's first `length`.
@@ -740,7 +769,7 @@ struct Link {
     pair: Option<rdma::Pair>,
 }
 
-async fn connect(target: &Target, claim: bool) -> io::Result<Link> {
+async fn connect(target: &Target) -> io::Result<Link> {
     let (host, port) = target
         .address
         .rsplit_once(':')
@@ -777,10 +806,7 @@ async fn connect(target: &Target, claim: bool) -> io::Result<Link> {
     conn.write_all(&target.token).await?;
     // The payload goes by RDMA when the manager offered it and a pair can be made here;
     // otherwise on this connection. Say which, once.
-    let pair = if claim
-        && target.rdma
-        && target.tls.is_none()
-        && !target.rdma_broken.load(Ordering::Relaxed)
+    let pair = if target.rdma && target.tls.is_none() && !target.rdma_broken.load(Ordering::Relaxed)
     {
         target
             .staging
@@ -877,7 +903,7 @@ async fn receive(target: &Target, id: Id) -> io::Result<()> {
     let Id::Claim(claim) = id else {
         unreachable!("receive serves claims");
     };
-    let mut link = connect(target, true).await?;
+    let mut link = connect(target).await?;
     let rdma = link.pair.is_some();
     let mut lent = link.pair.take().map(|pair| Lent {
         pair: Some(pair),
@@ -1033,20 +1059,175 @@ async fn receive_windows(
     }
 }
 
+/// The queue pair and the put slots currently exposed to manager RDMA READs;
+/// teardown fences the pair before the engine can reuse any slot.
+struct Exposed {
+    pair: Option<rdma::Pair>,
+    staging: Arc<Staging>,
+    rdma_broken: Arc<AtomicBool>,
+    in_flight: Mutex<HashMap<u32, u32>>,
+    in_flight_changed: Notify,
+}
+
+impl Exposed {
+    fn new(
+        pair: Option<rdma::Pair>,
+        staging: Arc<Staging>,
+        rdma_broken: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            pair,
+            staging,
+            rdma_broken,
+            in_flight: Mutex::new(HashMap::new()),
+            in_flight_changed: Notify::new(),
+        }
+    }
+
+    fn track(&self, index: u32, slot: u32) -> io::Result<()> {
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            if in_flight.insert(index, slot).is_some() {
+                return Err(invalid(format!(
+                    "window {index} was submitted twice on an RDMA put"
+                )));
+            }
+        }
+        self.in_flight_changed.notify_one();
+        Ok(())
+    }
+
+    fn take(&self, index: u32) -> Option<u32> {
+        self.in_flight.lock().unwrap().remove(&index)
+    }
+
+    fn has_in_flight(&self) -> bool {
+        !self.in_flight.lock().unwrap().is_empty()
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        let result = self.pair.as_mut().map_or(Ok(()), rdma::Pair::close);
+        self.release_after_fence(result)
+    }
+
+    fn release_after_fence(&mut self, result: io::Result<()>) -> io::Result<()> {
+        let slots = std::mem::take(&mut *self.in_flight.lock().unwrap());
+        if result.is_err() {
+            self.rdma_broken.store(true, Ordering::Relaxed);
+            // Quarantine every exposed slot so the engine's later `release` cannot recycle it,
+            // and keep the registered staging mapping alive indefinitely.
+            for (_, slot) in slots {
+                self.staging.quarantine(slot);
+            }
+            if let Some(pair) = self.pair.take() {
+                std::mem::forget(pair);
+            }
+            std::mem::forget(self.staging.clone());
+        }
+        result
+    }
+}
+
+impl Drop for Exposed {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("warning: quarantining exposed RDMA put slots: {error}");
+        }
+    }
+}
+
 /// A put: the manager grants windows and the engine fills and returns them.
 async fn fill(target: &Target, id: Id, filled: mpsc::UnboundedReceiver<Filled>) -> io::Result<()> {
     assert!(
         matches!(id, Id::Put(_) | Id::Export(_)),
         "fill serves puts and exports"
     );
-    let link = connect(target, false).await?;
-    let (mut reader, mut writer) = tokio::io::split(link.conn);
+    let mut link = connect(target).await?;
+    let rdma = link.pair.is_some();
+    let mut exposed = link
+        .pair
+        .take()
+        .map(|pair| Exposed::new(Some(pair), target.staging.clone(), target.rdma_broken.clone()));
+    let result = fill_windows(target, id, &mut link.conn, filled, exposed.as_ref()).await;
+    let result = match exposed.as_mut() {
+        Some(exposed) => exposed.close().and(result),
+        None => result,
+    };
+    note_failure(target, rdma, &result);
+    result
+}
+
+/// Read the next manager frame on a put/export channel. Idle waits between grants stay
+/// unbounded, while any exposed RDMA slot bounds the wait for `ToInstance::Released`.
+async fn read_put_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    exposed: Option<&Exposed>,
+    release_timeout: Duration,
+    release_deadline: &mut Option<tokio::time::Instant>,
+) -> io::Result<Option<ToInstance>> {
+    let Some(exposed) = exposed else {
+        return ToInstance::read_or_end(reader, MAX_WINDOW_PAGES).await;
+    };
+    let read = ToInstance::read_or_end(reader, MAX_WINDOW_PAGES);
+    tokio::pin!(read);
+    loop {
+        let notified = exposed.in_flight_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if exposed.has_in_flight() {
+            let deadline = *release_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + release_timeout);
+            return match tokio::time::timeout_at(deadline, &mut read).await {
+                Ok(result) => result,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the manager stopped releasing RDMA put slots",
+                )),
+            };
+        }
+        *release_deadline = None;
+        tokio::select! {
+            res = &mut read => return res,
+            () = notified => {}
+        }
+    }
+}
+
+async fn fill_windows(
+    target: &Target,
+    id: Id,
+    conn: &mut Box<dyn Conn>,
+    filled: mpsc::UnboundedReceiver<Filled>,
+    exposed: Option<&Exposed>,
+) -> io::Result<()> {
+    fill_windows_with_timeout(target, id, conn, filled, exposed, IDLE_TIMEOUT).await
+}
+
+async fn fill_windows_with_timeout(
+    target: &Target,
+    id: Id,
+    conn: &mut Box<dyn Conn>,
+    filled: mpsc::UnboundedReceiver<Filled>,
+    exposed: Option<&Exposed>,
+    release_timeout: Duration,
+) -> io::Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(conn);
+    // Decouple frame reading from staging slot acquisition so a burst of `Grant` frames
+    // (for example, a retained export exceeding `staging` capacity) never head-of-line
+    // blocks `ToInstance::Released` or `ToInstance::Abort` on the same socket.
+    let (grant_tx, mut grant_rx) = mpsc::unbounded_channel::<Shape>();
     let reading = async {
+        let mut release_deadline: Option<tokio::time::Instant> = None;
         loop {
-            // Grants come as the manager's store makes them: no deadline. A manager
-            // that closes the connection between frames is ending the put, and says
-            // how on the session; the engine fails a put it did not finish.
-            let Some(frame) = ToInstance::read_or_end(&mut reader, MAX_WINDOW_PAGES).await? else {
+            let Some(frame) =
+                read_put_frame(&mut reader, exposed, release_timeout, &mut release_deadline).await?
+            else {
+                if exposed.is_some_and(Exposed::has_in_flight) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the manager closed the channel with un-released RDMA put slots",
+                    ));
+                }
                 return Ok(());
             };
             match frame {
@@ -1060,12 +1241,21 @@ async fn fill(target: &Target, id: Id, filled: mpsc::UnboundedReceiver<Filled>) 
                             shape.index
                         )));
                     }
-                    let held = target.staging.take().await;
-                    target.events.push(Event::Granted {
-                        id,
-                        shape,
-                        slot: held.give(),
-                    });
+                    let _ = grant_tx.send(shape);
+                }
+                ToInstance::Released(index) => {
+                    let Some(exposed) = exposed else {
+                        return Err(invalid("a stream put cannot release an RDMA slot"));
+                    };
+                    let Some(slot) = exposed.take(index) else {
+                        return Err(invalid(format!(
+                            "the manager released unknown window {index}"
+                        )));
+                    };
+                    release_deadline = exposed
+                        .has_in_flight()
+                        .then(|| tokio::time::Instant::now() + release_timeout);
+                    target.events.push(Event::Sent { id, index, slot });
                 }
                 ToInstance::Abort(text) => {
                     return Err(io::Error::other(format!(
@@ -1078,41 +1268,88 @@ async fn fill(target: &Target, id: Id, filled: mpsc::UnboundedReceiver<Filled>) 
         #[allow(unreachable_code)]
         Ok::<(), io::Error>(())
     };
+    let granting = async {
+        while let Some(shape) = grant_rx.recv().await {
+            let held = target.staging.take().await;
+            target.events.push(Event::Granted {
+                id,
+                shape,
+                slot: held.give(),
+            });
+        }
+        std::future::pending::<io::Result<()>>().await
+    };
     let writing = async {
         let mut filled = filled;
         while let Some(window) = filled.recv().await {
-            let frame = ToManager::Filled {
-                index: window.index,
-                row_xxh3: window.row_xxh3,
-                page_xxh3: window.page_xxh3,
-            };
-            // SAFETY: the engine handed the slot over with the window and does not touch
-            // it until `Sent`.
-            let bytes = unsafe { target.staging.bytes(window.slot, window.length)? };
-            within(
-                IDLE_TIMEOUT,
-                "the manager stopped reading a window",
-                async {
-                    frame.write(&mut writer).await?;
-                    writer.write_all(bytes).await?;
-                    writer.flush().await
-                },
-            )
-            .await?;
-            target.events.push(Event::Sent {
-                id,
-                index: window.index,
-                slot: window.slot,
-            });
+            if let Some(exposed) = exposed {
+                if window.length > target.staging.slot_bytes() {
+                    return Err(invalid("a window is larger than a slot"));
+                }
+                let offset = target.staging.offset(window.slot);
+                if target
+                    .staging
+                    .region()
+                    .address(offset, window.length)
+                    .is_none()
+                {
+                    return Err(invalid("a slot lies outside the staging region"));
+                }
+                // Record exposure before sending so an interrupted write still fences this slot.
+                exposed.track(window.index, window.slot)?;
+                let frame = ToManager::FilledRdma {
+                    index: window.index,
+                    slot: offset,
+                    row_xxh3: window.row_xxh3,
+                    page_xxh3: window.page_xxh3,
+                };
+                within(
+                    IDLE_TIMEOUT,
+                    "the manager stopped reading a window",
+                    async {
+                        frame.write(&mut writer).await?;
+                        writer.flush().await
+                    },
+                )
+                .await?;
+            } else {
+                let frame = ToManager::Filled {
+                    index: window.index,
+                    row_xxh3: window.row_xxh3,
+                    page_xxh3: window.page_xxh3,
+                };
+                // SAFETY: the engine handed the slot over with the window and does not touch
+                // it until `Sent`.
+                let bytes = unsafe { target.staging.bytes(window.slot, window.length)? };
+                within(
+                    IDLE_TIMEOUT,
+                    "the manager stopped reading a window",
+                    async {
+                        frame.write(&mut writer).await?;
+                        writer.write_all(bytes).await?;
+                        writer.flush().await
+                    },
+                )
+                .await?;
+                target.events.push(Event::Sent {
+                    id,
+                    index: window.index,
+                    slot: window.slot,
+                });
+            }
+        }
+        if exposed.is_some() {
+            // Keep `reading` alive so `ToInstance::Released` for in-flight windows can arrive.
+            std::future::pending::<()>().await;
         }
         Ok::<(), io::Error>(())
     };
     // Either side ending, cleanly or not, ends the transfer.
-    let result = tokio::select! {
+    tokio::select! {
         result = reading => result,
         result = writing => result,
-    };
-    result
+        result = granting => result,
+    }
 }
 
 #[cfg(test)]
@@ -1981,6 +2218,7 @@ mod tests {
             lid: 0,
             rkey_staging: 7,
             staging_base: 0x1000,
+            max_dest_rd_atomic: 16,
         };
 
         // Manager Abort preserves the diagnostic message and latches rdma_broken.
@@ -2022,6 +2260,7 @@ mod tests {
                 lid: 0,
                 rkey_staging: 0,
                 staging_base: 0,
+                max_dest_rd_atomic: 0,
             };
             let server_task = tokio::spawn(async move {
                 let _ = ToManager::read(&mut server, MAX_WINDOW_PAGES)
@@ -2058,6 +2297,7 @@ mod tests {
                 lid: 0,
                 rkey_staging: 0,
                 staging_base: 0,
+                max_dest_rd_atomic: 0,
             };
             let server_task = tokio::spawn(async move {
                 let _ = ToManager::read(&mut server, MAX_WINDOW_PAGES)
@@ -2080,5 +2320,559 @@ mod tests {
             assert_eq!(got_peer, Some(good_peer));
             assert!(!rdma_broken.load(Ordering::Relaxed));
         }
+    }
+
+    #[tokio::test]
+    async fn rdma_put_waits_for_released_before_reporting_sent_and_handles_zero_byte_leg() {
+        let rig = rig(4, None);
+        let (client, mut manager) = tokio::io::duplex(1 << 16);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            address: String::new(),
+            tls: None,
+            token: [0; TOKEN_BYTES],
+            staging: rig.staging.clone(),
+            events: rig.events.clone(),
+            rdma: true,
+            rdma_broken: Arc::default(),
+        };
+        let mut conn: Box<dyn Conn> = Box::new(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut exposed = Exposed::new(None, rig.staging.clone(), Arc::default());
+        let client_task = tokio::spawn({
+            let events = rig.events.clone();
+            let wake = rig.wake.clone();
+            let staging = rig.staging.clone();
+            async move {
+                let mut seen = Vec::new();
+                let mut wait_grant = async |want_index: u32| {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        for event in events.take() {
+                            if let Event::Granted {
+                                id: Id::Put(12),
+                                shape,
+                                slot,
+                            } = event
+                            {
+                                assert_eq!(shape.index, want_index);
+                                return (shape, slot);
+                            }
+                            seen.push(event);
+                        }
+                        tokio::time::timeout_at(deadline, wake.notified())
+                            .await
+                            .expect("grant in time");
+                    }
+                };
+                let (shape0, slot0) = wait_grant(0).await;
+                assert_eq!(shape0.length, 2 * PAGE as u64);
+                tx.send(Filled {
+                    index: 0,
+                    row_xxh3: Some(55),
+                    page_xxh3: vec![11],
+                    slot: slot0,
+                    length: shape0.length,
+                })
+                .unwrap();
+                let (shape1, slot1) = wait_grant(1).await;
+                assert_eq!(shape1.length, 0);
+                tx.send(Filled {
+                    index: 1,
+                    row_xxh3: None,
+                    page_xxh3: Vec::new(),
+                    slot: slot1,
+                    length: 0,
+                })
+                .unwrap();
+                drop(tx);
+                (slot0, slot1, staging, seen)
+            }
+        });
+
+        let manager_task = async {
+            ToInstance::Grant(shape(0, 1, true))
+                .write(&mut manager)
+                .await
+                .unwrap();
+            let frame0 = ToManager::read(&mut manager, MAX_WINDOW_PAGES)
+                .await
+                .unwrap();
+            let ToManager::FilledRdma {
+                index: 0,
+                slot: offset0,
+                row_xxh3: Some(55),
+                page_xxh3,
+            } = frame0
+            else {
+                panic!("expected FilledRdma for window 0, got {frame0:?}");
+            };
+            assert_eq!(page_xxh3, vec![11]);
+            // Must not report Sent before Released is sent.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !rig.events
+                    .take()
+                    .iter()
+                    .any(|e| matches!(e, Event::Sent { index: 0, .. }))
+            );
+            ToInstance::Released(0).write(&mut manager).await.unwrap();
+            ToInstance::Grant(Shape {
+                index: 1,
+                record: 0,
+                first_page: 1,
+                page_count: 0,
+                row: true,
+                length: 0,
+            })
+            .write(&mut manager)
+            .await
+            .unwrap();
+            manager.flush().await.unwrap();
+            let frame1 = ToManager::read(&mut manager, MAX_WINDOW_PAGES)
+                .await
+                .unwrap();
+            assert!(matches!(
+                frame1,
+                ToManager::FilledRdma {
+                    index: 1,
+                    row_xxh3: None,
+                    ..
+                }
+            ));
+            ToInstance::Released(1).write(&mut manager).await.unwrap();
+            manager.flush().await.unwrap();
+            drop(manager);
+            offset0
+        };
+
+        let (fill_res, offset0) = tokio::join!(
+            fill_windows(&target, Id::Put(12), &mut conn, rx, Some(&exposed)),
+            manager_task
+        );
+        fill_res.unwrap();
+        let (slot0, slot1, staging, mut events) = client_task.await.unwrap();
+        assert_eq!(offset0, staging.offset(slot0));
+        assert!(exposed.in_flight.lock().unwrap().is_empty());
+        exposed.close().unwrap();
+        events.extend(rig.events.take());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Sent {
+                id: Id::Put(12),
+                index: 0,
+                slot
+            } if *slot == slot0
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Sent {
+                id: Id::Put(12),
+                index: 1,
+                slot
+            } if *slot == slot1
+        )));
+        staging.release(slot0);
+        staging.release(slot1);
+        assert_eq!(staging.free_slots(), 4);
+    }
+
+    #[tokio::test]
+    async fn rdma_put_rejects_unknown_release_and_stream_put_rejects_release() {
+        // Unknown window index on RDMA put fails.
+        {
+            let rig = rig(2, None);
+            let (client, mut manager) = tokio::io::duplex(4096);
+            let target = Target {
+                host: "127.0.0.1".into(),
+                address: String::new(),
+                tls: None,
+                token: [0; TOKEN_BYTES],
+                staging: rig.staging.clone(),
+                events: rig.events.clone(),
+                rdma: true,
+                rdma_broken: Arc::default(),
+            };
+            let mut conn: Box<dyn Conn> = Box::new(client);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let exposed = Exposed::new(None, rig.staging.clone(), Arc::default());
+            ToInstance::Released(99).write(&mut manager).await.unwrap();
+            manager.flush().await.unwrap();
+            let err = fill_windows(&target, Id::Put(13), &mut conn, rx, Some(&exposed))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("unknown window 99"), "{err}");
+        }
+        // Released frame on stream put fails.
+        {
+            let rig = rig(2, None);
+            let (client, mut manager) = tokio::io::duplex(4096);
+            let target = Target {
+                host: "127.0.0.1".into(),
+                address: String::new(),
+                tls: None,
+                token: [0; TOKEN_BYTES],
+                staging: rig.staging.clone(),
+                events: rig.events.clone(),
+                rdma: false,
+                rdma_broken: Arc::default(),
+            };
+            let mut conn: Box<dyn Conn> = Box::new(client);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            ToInstance::Released(0).write(&mut manager).await.unwrap();
+            manager.flush().await.unwrap();
+            let err = fill_windows(&target, Id::Put(14), &mut conn, rx, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("stream put"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_rdma_filled_send_tracks_slot_and_failed_fence_quarantines_it() {
+        let rig = rig(4, None);
+        let (client, _manager) = tokio::io::duplex(1);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            address: String::new(),
+            tls: None,
+            token: [0; TOKEN_BYTES],
+            staging: rig.staging.clone(),
+            events: rig.events.clone(),
+            rdma: true,
+            rdma_broken: Arc::default(),
+        };
+        let mut conn: Box<dyn Conn> = Box::new(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let slot = rig.staging.take_now().unwrap();
+        assert_eq!(rig.staging.free_slots(), 3);
+        tx.send(Filled {
+            index: 0,
+            row_xxh3: None,
+            page_xxh3: vec![1, 2],
+            slot,
+            length: 2 * PAGE as u64,
+        })
+        .unwrap();
+        let rdma_broken = Arc::new(AtomicBool::new(false));
+        let mut exposed = Exposed::new(None, rig.staging.clone(), rdma_broken.clone());
+        assert!(
+            timeout(
+                Duration::from_millis(20),
+                fill_windows(&target, Id::Put(15), &mut conn, rx, Some(&exposed))
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(exposed.in_flight.lock().unwrap().get(&0), Some(&slot));
+        assert!(
+            exposed
+                .release_after_fence(Err(io::Error::other("destroy failed")))
+                .is_err()
+        );
+        assert!(rdma_broken.load(Ordering::Relaxed));
+        // Even if the engine later releases the slot on `Closed`, it stays quarantined.
+        rig.staging.release(slot);
+        assert_eq!(rig.staging.free_slots(), 3);
+        assert!(Arc::strong_count(&rig.staging) > 1);
+    }
+
+    #[tokio::test]
+    async fn successful_rdma_put_fencing_allows_engine_slot_release() {
+        let rig = rig(4, None);
+        let slot = rig.staging.take_now().unwrap();
+        let mut exposed = Exposed::new(None, rig.staging.clone(), Arc::default());
+        exposed.track(0, slot).unwrap();
+        exposed.release_after_fence(Ok(())).unwrap();
+        assert!(exposed.in_flight.lock().unwrap().is_empty());
+        rig.staging.release(slot);
+        assert_eq!(rig.staging.free_slots(), 4);
+    }
+
+    #[tokio::test]
+    async fn rdma_put_handles_grant_burst_larger_than_staging_without_deadlock() {
+        let rig = rig(2, None);
+        let (client, mut manager) = tokio::io::duplex(64 * 1024);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            address: String::new(),
+            tls: None,
+            token: [0; TOKEN_BYTES],
+            staging: rig.staging.clone(),
+            events: rig.events.clone(),
+            rdma: true,
+            rdma_broken: Arc::default(),
+        };
+        let mut conn: Box<dyn Conn> = Box::new(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut exposed = Exposed::new(None, rig.staging.clone(), Arc::default());
+        const TOTAL_WINDOWS: u32 = 6;
+
+        let engine_task = tokio::spawn({
+            let events = rig.events.clone();
+            let wake = rig.wake.clone();
+            let staging = rig.staging.clone();
+            async move {
+                let mut granted = 0u32;
+                let mut sent = 0u32;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while sent < TOTAL_WINDOWS {
+                    let batch = events.take();
+                    if batch.is_empty() {
+                        tokio::time::timeout_at(deadline, wake.notified())
+                            .await
+                            .expect("progress in time");
+                        continue;
+                    }
+                    for event in batch {
+                        match event {
+                            Event::Granted {
+                                id: Id::Export(21),
+                                shape,
+                                slot,
+                            } => {
+                                assert_eq!(shape.index, granted);
+                                granted += 1;
+                                tx.send(Filled {
+                                    index: shape.index,
+                                    row_xxh3: None,
+                                    page_xxh3: vec![u64::from(shape.index) + 1],
+                                    slot,
+                                    length: shape.length,
+                                })
+                                .unwrap();
+                            }
+                            Event::Sent {
+                                id: Id::Export(21),
+                                index,
+                                slot,
+                            } => {
+                                assert_eq!(index, sent);
+                                sent += 1;
+                                staging.release(slot);
+                            }
+                            other => panic!("unexpected event {other:?}"),
+                        }
+                    }
+                }
+                drop(tx);
+                assert_eq!(granted, TOTAL_WINDOWS);
+            }
+        });
+
+        let manager_task = async {
+            // Burst all grants upfront (3x the 2-slot staging pool) before reading or releasing.
+            for index in 0..TOTAL_WINDOWS {
+                ToInstance::Grant(shape(index, 1, false))
+                    .write(&mut manager)
+                    .await
+                    .unwrap();
+            }
+            manager.flush().await.unwrap();
+            for index in 0..TOTAL_WINDOWS {
+                let frame = timeout(
+                    Duration::from_secs(5),
+                    ToManager::read(&mut manager, MAX_WINDOW_PAGES),
+                )
+                .await
+                .expect("FilledRdma in time")
+                .unwrap();
+                assert!(matches!(
+                    frame,
+                    ToManager::FilledRdma { index: i, .. } if i == index
+                ));
+                ToInstance::Released(index)
+                    .write(&mut manager)
+                    .await
+                    .unwrap();
+                manager.flush().await.unwrap();
+            }
+            drop(manager);
+        };
+
+        let (fill_res, ()) = tokio::join!(
+            fill_windows(&target, Id::Export(21), &mut conn, rx, Some(&exposed)),
+            manager_task
+        );
+        fill_res.unwrap();
+        engine_task.await.unwrap();
+        assert!(!exposed.has_in_flight());
+        exposed.close().unwrap();
+        assert_eq!(rig.staging.free_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn rdma_put_times_out_when_manager_never_releases_in_flight_slot() {
+        let rig = rig(2, None);
+        let (client, mut manager) = tokio::io::duplex(4096);
+        let rdma_broken = Arc::new(AtomicBool::new(false));
+        let target = Target {
+            host: "127.0.0.1".into(),
+            address: String::new(),
+            tls: None,
+            token: [0; TOKEN_BYTES],
+            staging: rig.staging.clone(),
+            events: rig.events.clone(),
+            rdma: true,
+            rdma_broken: rdma_broken.clone(),
+        };
+        let mut conn: Box<dyn Conn> = Box::new(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut exposed = Exposed::new(None, rig.staging.clone(), rdma_broken.clone());
+        let release_timeout = Duration::from_millis(80);
+
+        let manager_task = async {
+            // Stay idle longer than `release_timeout` before granting: idle waits must not time out.
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            ToInstance::Grant(shape(0, 1, false))
+                .write(&mut manager)
+                .await
+                .unwrap();
+            manager.flush().await.unwrap();
+            let frame = timeout(
+                Duration::from_secs(5),
+                ToManager::read(&mut manager, MAX_WINDOW_PAGES),
+            )
+            .await
+            .expect("FilledRdma in time")
+            .unwrap();
+            assert!(matches!(frame, ToManager::FilledRdma { index: 0, .. }));
+            // Intentionally never send `ToInstance::Released(0)` and keep socket open.
+            manager
+        };
+
+        let engine_task = tokio::spawn({
+            let events = rig.events.clone();
+            let wake = rig.wake.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    for event in events.take() {
+                        if let Event::Granted {
+                            id: Id::Export(22),
+                            shape,
+                            slot,
+                        } = event
+                        {
+                            tx.send(Filled {
+                                index: shape.index,
+                                row_xxh3: None,
+                                page_xxh3: vec![7],
+                                slot,
+                                length: shape.length,
+                            })
+                            .unwrap();
+                            return (slot, tx);
+                        }
+                    }
+                    tokio::time::timeout_at(deadline, wake.notified())
+                        .await
+                        .expect("grant in time");
+                }
+            }
+        });
+
+        let (fill_res, _manager) = tokio::join!(
+            fill_windows_with_timeout(
+                &target,
+                Id::Export(22),
+                &mut conn,
+                rx,
+                Some(&exposed),
+                release_timeout,
+            ),
+            manager_task
+        );
+        let err = fill_res.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        note_failure(&target, true, &Err(err));
+        assert!(rdma_broken.load(Ordering::Relaxed));
+        let (slot, _tx) = engine_task.await.unwrap();
+        exposed.close().unwrap();
+        rig.staging.release(slot);
+        assert_eq!(rig.staging.free_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn rdma_put_clean_eof_with_in_flight_slot_errors_and_latches_rdma_broken() {
+        let rig = rig(2, None);
+        let (client, mut manager) = tokio::io::duplex(4096);
+        let rdma_broken = Arc::new(AtomicBool::new(false));
+        let target = Target {
+            host: "127.0.0.1".into(),
+            address: String::new(),
+            tls: None,
+            token: [0; TOKEN_BYTES],
+            staging: rig.staging.clone(),
+            events: rig.events.clone(),
+            rdma: true,
+            rdma_broken: rdma_broken.clone(),
+        };
+        let mut conn: Box<dyn Conn> = Box::new(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut exposed = Exposed::new(None, rig.staging.clone(), rdma_broken.clone());
+
+        let manager_task = async {
+            ToInstance::Grant(shape(0, 1, false))
+                .write(&mut manager)
+                .await
+                .unwrap();
+            manager.flush().await.unwrap();
+            let frame = timeout(
+                Duration::from_secs(5),
+                ToManager::read(&mut manager, MAX_WINDOW_PAGES),
+            )
+            .await
+            .expect("FilledRdma in time")
+            .unwrap();
+            assert!(matches!(frame, ToManager::FilledRdma { index: 0, .. }));
+            // Close cleanly (TCP FIN) without sending `ToInstance::Released(0)` or `Abort`.
+            manager.shutdown().await.unwrap();
+            drop(manager);
+        };
+
+        let engine_task = tokio::spawn({
+            let events = rig.events.clone();
+            let wake = rig.wake.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    for event in events.take() {
+                        if let Event::Granted {
+                            id: Id::Export(23),
+                            shape,
+                            slot,
+                        } = event
+                        {
+                            tx.send(Filled {
+                                index: shape.index,
+                                row_xxh3: None,
+                                page_xxh3: vec![9],
+                                slot,
+                                length: shape.length,
+                            })
+                            .unwrap();
+                            return (slot, tx);
+                        }
+                    }
+                    tokio::time::timeout_at(deadline, wake.notified())
+                        .await
+                        .expect("grant in time");
+                }
+            }
+        });
+
+        let (fill_res, ()) = tokio::join!(
+            fill_windows(&target, Id::Export(23), &mut conn, rx, Some(&exposed)),
+            manager_task
+        );
+        let err = fill_res.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        let result = exposed.close().and(Err(err));
+        note_failure(&target, true, &result);
+        assert!(rdma_broken.load(Ordering::Relaxed));
+        let (slot, _tx) = engine_task.await.unwrap();
+        rig.staging.release(slot);
+        assert_eq!(rig.staging.free_slots(), 2);
     }
 }

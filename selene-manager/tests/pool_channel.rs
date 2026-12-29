@@ -660,4 +660,42 @@ mod over_rdma {
             v2::ClaimState::Copied as i32
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3_a_record_is_put_over_rdma_and_restored_over_rdma() {
+        let net = rdma_net();
+        let mut tcp = net.tcp().await;
+        let instance = Instance::new();
+        let mut writer = open(&mut tcp, "writer").await;
+        let tokens = [1024u64, 2048];
+        let mut parent: Option<Key> = None;
+        for (index, token) in tokens.iter().enumerate() {
+            let record = key(*token);
+            let stored = instance
+                .put_record(&mut writer, 1 + index as u64, record, parent)
+                .await;
+            assert!(stored > 0);
+            parent = Some(record);
+        }
+        let mut reader = open(&mut tcp, "reader").await;
+        let candidate = reader.manager_candidate(1, 2048).await;
+        reader.claim(data_claim(&reader, 1, &candidate, 0)).await;
+        let granted = reader.claim_granted(1).await;
+        let reference = granted.channel.clone().unwrap();
+        assert_eq!(reference.transport, v2::DataTransport::Rdma as i32);
+        let mut dialed = instance.dial(&reference).await;
+        let (windows, ended) = instance.read_windows(&mut dialed).await;
+        assert!(ended);
+        let mut got = vec![Vec::new(); 2];
+        for received in &windows {
+            got[received.window.shape.record as usize].extend_from_slice(&received.payload);
+        }
+        assert_eq!(got, expected(&tokens, 1, 0, true));
+        reader.copy_result(1, v2::CopyOutcome::CopyOk).await;
+        assert_eq!(
+            reader.claim_terminal(1).await.state,
+            v2::ClaimState::Copied as i32
+        );
+        reader.fence(1, v2::FenceOutcome::Drained).await;
+    }
 }

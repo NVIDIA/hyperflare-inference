@@ -2821,19 +2821,14 @@ fn put_then_restore(manager: &Manager, carrier: &str) {
     restore(&mut requester, &history, 5, &[300, 301, 302, 303, 304]);
     writer.client.close().unwrap();
     requester.client.close().unwrap();
-    // RDMA writes restore windows; uploads use the stream.
-    let copies = if carrier == "rdma" { 2 } else { 3 };
+    // Both puts and claims move over the active carrier (RDMA or TCP stream).
+    let copies = 3;
     let expected_bytes = copies * (5 * PAGE + ROW) as u64;
     let (windows, bytes) = wait_moved(manager, carrier, copies, expected_bytes);
     assert!(windows >= copies, "{carrier}: {windows} windows");
     assert_eq!(bytes, expected_bytes, "{carrier}");
-    if carrier == "rdma" {
-        let (windows, bytes) = wait_moved(manager, "stream", 1, (5 * PAGE + ROW) as u64);
-        assert!(windows >= 1, "stream: {windows} windows");
-        assert_eq!(bytes, (5 * PAGE + ROW) as u64);
-    } else {
-        assert_eq!(moved(manager, "rdma"), (0, 0), "nothing went by RDMA");
-    }
+    let other = if carrier == "rdma" { "stream" } else { "rdma" };
+    assert_eq!(moved(manager, other), (0, 0), "nothing went by {other}");
 }
 
 #[test]
@@ -3047,12 +3042,11 @@ fn a_host_record_is_relayed_between_two_instances_on_other_hosts_over_tcp() {
 fn a_host_record_is_relayed_between_two_instances_on_other_hosts_over_rdma() {
     let manager = network_manager_with(false, true);
     relay_host_record(&manager, false, false, 700);
-    let (windows, bytes) = wait_moved(&manager, "rdma", 4, (700 * PAGE + ROW) as u64);
-    assert!(windows >= 4, "{windows} windows crossed the manager twice");
-    assert_eq!(bytes, (700 * PAGE + ROW) as u64);
-    let (windows, bytes) = wait_moved(&manager, "stream", 4, (700 * PAGE + ROW) as u64);
-    assert!(windows >= 4, "{windows} upload windows crossed the manager");
-    assert_eq!(bytes, (700 * PAGE + ROW) as u64);
+    let expected = 2 * (700 * PAGE + ROW) as u64;
+    let (windows, bytes) = wait_moved(&manager, "rdma", 8, expected);
+    assert!(windows >= 8, "{windows} RDMA windows crossed the manager twice");
+    assert_eq!(bytes, expected);
+    assert_eq!(moved(&manager, "stream"), (0, 0), "nothing went by stream");
 }
 
 #[test]

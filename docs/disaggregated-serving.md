@@ -222,6 +222,11 @@ Monitor disaggregated health via:
   `--hosts`, `--rendezvous`, or multi-host cores) are rejected during CLI and
   core validation; diffusion-only and encode-only cores reject `prefill_servers`
   at server bootstrap.
-- **Unimplemented scope (not implemented):** Cross-host RDMA `Put`, multi-Decode
-  (`M > 1`) front-end routing, and Orbit disaggregated-group supervision
-  (`designed, not implemented`; tracked in [TODO.txt](TODO.txt)).
+- **Unimplemented scope (not implemented):** Multi-Decode
+  (`M > 1`) front-end routing and Orbit disaggregated-group supervision
+  (`designed, not implemented`; tracked in [TODO.txt](TODO.txt)). Cross-host
+  RDMA `Put` and multi-rank RDMA are implemented in `selene/` and
+  `selene-manager/` for cross-node Selene prefix-cache sharing and verified
+  with CPU/mock tests and single-host ConnectX-7 RoCEv2 loopback tests; live
+  multi-host RoCEv2 hardware qualification remains open in
+  [TODO.txt](TODO.txt).

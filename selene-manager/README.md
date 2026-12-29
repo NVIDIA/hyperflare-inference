@@ -40,7 +40,8 @@ specified in [prefix-cache-offload.md](../docs/prefix-cache-offload.md#215-shari
   second and drains and exits with a `RemoveIPC` error if any disappears or is replaced.
 - **Multi-process instances.** For tensor-parallel ranks in separate processes, rank 0 opens the
   sole `Session` and peers attach on `Rank` streams, moving only their own slices (shared memory
-  when on the manager's host with rank 0 in shared memory, else per-transfer TCP data channels).
+  when on the manager's host with rank 0 in shared memory, else per-transfer data channels over
+  TCP streams or experimental RDMA when `--rdma` is enabled).
   Claims, exports, and puts refuse (`RANKS_DETACHED` / `PUT_NOT_READY`) until every rank
   attaches. Replaced ranks keep their `(instance_id, agent_nonce)` obligations until fenced or
   exited; after rank 0 dies, peers remain attached only to drain. Each peer holds one persistent
@@ -279,8 +280,10 @@ files outside images and mounted read-only (`deploy/compose-network.yaml`).
   asymmetric routing where the peer's RoCE GID differs from the TCP peer IP fail RDMA negotiation
   and fall back to the TCP stream carrier. The manager registers its regions for local
   access only, advertises no memory keys or region addresses, and performs one-sided RDMA WRITEs
-  for unsliced claim windows into private staging slots lent by the instance (`CREDIT`); puts
-  and rank legs always use TCP. Clients without an RDMA device (or after one RDMA failure) fall
+  for claims into private staging slots lent by the instance (`CREDIT`) and one-sided RDMA READs
+  for puts and relayed exports from private staging slots named by `FILLED_RDMA` (acknowledging
+  each slot with `RELEASED` once read), covering both single-rank and multi-rank legs. Clients
+  without an RDMA device (or after one RDMA failure) fall
   back to the stream carrier. Path MTU is 1024. Soft-RoCE
   (`sudo modprobe rdma_rxe && sudo rdma link add rxe0 type rxe netdev <ifname>`) supports
   functional tests and sending, but a Soft-RoCE receiver drops packets from hardware RoCE NICs

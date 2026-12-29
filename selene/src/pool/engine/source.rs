@@ -1135,10 +1135,11 @@ impl Engine {
         };
         run.out.channel = None;
         run.out.channel_open = false;
+        let unfinished = run.out.sends_outstanding > 0;
         // Nothing sends from a slot any more.
         run.out.sends_outstanding = 0;
         let complete = run.coverage.as_ref().is_some_and(|c| c.complete());
-        if !complete && !run.cancelled && !run.lost {
+        if (!complete || unfinished) && !run.cancelled && !run.lost {
             run.failed = true;
         }
         self.drive_export(export);

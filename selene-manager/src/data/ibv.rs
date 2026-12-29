@@ -3,19 +3,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Registered manager regions and one signalled RDMA write per window (experimental).
+//! Registered manager regions and signalled RDMA writes and reads (experimental).
 
-use super::channel::{Pair, Rdma};
+use super::channel::{Pair, Rdma, RdmaSlice};
 use super::{Region, invalid};
 use crate::regions::LocalRegions;
 use flare_selene::shared::rdma::{self, Handshake, Qp, ffi};
 use std::{io, mem, net::IpAddr, ptr, sync::Arc};
+
+/// Send-queue depth for pipelined multi-rank RDMA transfers, clamped to device limits.
+const SEND_WR_DEPTH: u32 = 64;
 
 /// One transfer's queue pair and the registrations it keeps alive.
 pub struct LocalRdma {
     pair: Qp,
     device: Arc<Device>,
     peer: Option<Handshake>,
+    max_send_wr: usize,
+    max_rd_atomic: u8,
 }
 
 /// The device context, protection domain and both registered regions. Shared by every
@@ -71,10 +76,14 @@ impl Device {
 
     /// A queue pair for one transfer, in INIT.
     pub fn pair(self: &Arc<Self>) -> io::Result<LocalRdma> {
+        let send_wr = self.device.max_qp_wr().clamp(1, SEND_WR_DEPTH);
+        let cq_entries = (send_wr as i32).max(16);
         Ok(LocalRdma {
-            pair: Qp::new(&self.device, 1, 16, 0)?,
+            pair: Qp::new(&self.device, send_wr, cq_entries, 0)?,
             device: self.clone(),
             peer: None,
+            max_send_wr: send_wr as usize,
+            max_rd_atomic: 0,
         })
     }
 }
@@ -118,7 +127,144 @@ fn interpret_poll_completion(rc: i32, completion: &ffi::ibv_wc) -> io::Result<bo
     interpret_poll_result(rc, completion.error())
 }
 
+/// Link `count` initialized work requests and scatter-gather entries into a singly linked
+/// libibverbs batch chain using raw base pointers only, avoiding intervening `&mut` reborrows
+/// that would invalidate stored `sg_list` / `next` pointer provenance.
+///
+/// # Safety
+/// `wrs_ptr` and `sges_ptr` must each point to at least `count > 0` valid, initialized elements
+/// within single allocations that remain live and unaliased through `ibv_post_send`.
+unsafe fn link_rdma_batch(
+    wrs_ptr: *mut ffi::ibv_send_wr,
+    sges_ptr: *mut ffi::ibv_sge,
+    count: usize,
+) {
+    debug_assert!(count > 0);
+    // Only the final WR in an RC batch requests a completion; its CQE proves every earlier
+    // unsignalled WR in the batch has finished in order and released its send-queue entry.
+    for index in 0..count {
+        // SAFETY: `index < count`, and all pointers derive directly from `wrs_ptr`/`sges_ptr`.
+        unsafe {
+            let wr = wrs_ptr.add(index);
+            (*wr).sg_list = sges_ptr.add(index);
+            (*wr).next = if index + 1 < count {
+                wrs_ptr.add(index + 1)
+            } else {
+                ptr::null_mut()
+            };
+            if index + 1 == count {
+                (*wr).send_flags = ffi::ibv_send_flags::IBV_SEND_SIGNALED.0;
+            }
+        }
+    }
+}
+
+impl LocalRdma {
+    fn post_rdma_batch(
+        &mut self,
+        opcode: ffi::ibv_wr_opcode::Type,
+        slices: &[RdmaSlice],
+    ) -> io::Result<()> {
+        ensure_open(self.pair.qp, self.pair.cq)?;
+        let peer = self
+            .peer
+            .as_ref()
+            .ok_or_else(|| invalid("RDMA pair is not connected"))?;
+        if opcode == ffi::ibv_wr_opcode::IBV_WR_RDMA_READ && self.max_rd_atomic == 0 {
+            return Err(invalid(
+                "this RDMA pair does not support RDMA reads (negotiated max_rd_atomic == 0)",
+            ));
+        }
+        if slices.is_empty() {
+            return Err(invalid("RDMA batch must contain at least one slice"));
+        }
+        if slices.len() > self.max_send_wr {
+            return Err(invalid(format!(
+                "RDMA batch of {} slices exceeds QP send_wr capacity {}",
+                slices.len(),
+                self.max_send_wr
+            )));
+        }
+        let mut sges = Vec::with_capacity(slices.len());
+        let mut wrs = Vec::with_capacity(slices.len());
+        for slice in slices {
+            // Local packed windows and multi-rank gathered/scattered runs may carry arbitrary
+            // byte lengths and byte offsets within the 4096-aligned remote staging slot validated
+            // by the caller.
+            if slice.len == 0 {
+                return Err(invalid("RDMA range length must be non-zero"));
+            }
+            let mr = match slice.region {
+                Region::Arena => self.device.arena,
+                Region::Staging => self.device.staging,
+            };
+            // SAFETY: this pair retains the registration and its mappings.
+            let mr = unsafe { &*mr };
+            if slice
+                .offset
+                .checked_add(slice.len)
+                .is_none_or(|end| end > mr.length as u64)
+            {
+                return Err(invalid("local range is outside the region"));
+            }
+            let addr = (mr.addr as u64)
+                .checked_add(slice.offset)
+                .ok_or_else(|| invalid("local address overflow"))?;
+            addr.checked_add(slice.len)
+                .ok_or_else(|| invalid("local address end overflow"))?;
+            let remote_addr = peer
+                .staging_base
+                .checked_add(slice.remote_offset)
+                .ok_or_else(|| invalid("remote address overflow"))?;
+            remote_addr
+                .checked_add(slice.len)
+                .ok_or_else(|| invalid("remote address end overflow"))?;
+            sges.push(ffi::ibv_sge {
+                addr,
+                length: u32::try_from(slice.len)
+                    .map_err(|_| invalid("RDMA transfer is too large"))?,
+                lkey: mr.lkey,
+            });
+            let mut wr = unsafe { mem::zeroed::<ffi::ibv_send_wr>() };
+            wr.num_sge = 1;
+            wr.opcode = opcode;
+            wr.wr.rdma = ffi::ibv_send_wr__bindgen_ty_2__bindgen_ty_1 {
+                remote_addr,
+                rkey: peer.rkey_staging,
+            };
+            wrs.push(wr);
+        }
+        let count = wrs.len();
+        let wrs_ptr = wrs.as_mut_ptr();
+        let sges_ptr = sges.as_mut_ptr();
+        let mut bad: *mut ffi::ibv_send_wr = ptr::null_mut();
+        // SAFETY: `self.pair.qp` is live and RTS, `sges` and `wrs` stay alive and unborrowed
+        // until after `post_send` returns, all `sg_list`/`next` pointers derive from
+        // `wrs_ptr`/`sges_ptr`, and every SGE refers to registered memory.
+        let errno = unsafe {
+            link_rdma_batch(wrs_ptr, sges_ptr, count);
+            let context = (*self.pair.qp)
+                .context
+                .as_ref()
+                .ok_or_else(|| invalid("libibverbs QP has no device context"))?;
+            let post_send = context
+                .ops
+                .post_send
+                .ok_or_else(|| invalid("libibverbs has no post_send"))?;
+            post_send(self.pair.qp, wrs_ptr, &mut bad)
+        };
+        if errno != 0 {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        Ok(())
+    }
+}
+
 impl Pair for LocalRdma {
+    fn max_batch(&self) -> usize {
+        self.max_send_wr
+    }
+
     fn handshake(&self) -> Vec<u8> {
         assert!(
             ensure_open(self.pair.qp, self.pair.cq).is_ok(),
@@ -134,7 +280,9 @@ impl Pair for LocalRdma {
             return Err(invalid("the instance registered no staging"));
         }
         rdma::verify_peer_gid(peer.gid, peer_ip)?;
+        let negotiated = self.pair.negotiated_max_rd_atomic(&peer);
         self.pair.connect(&peer)?;
+        self.max_rd_atomic = negotiated;
         self.peer = Some(peer);
         Ok(())
     }
@@ -146,71 +294,35 @@ impl Pair for LocalRdma {
         len: u64,
         remote_offset: u64,
     ) -> io::Result<()> {
-        ensure_open(self.pair.qp, self.pair.cq)?;
-        let peer = self
-            .peer
-            .as_ref()
-            .ok_or_else(|| invalid("RDMA pair is not connected"))?;
-        // Local packed windows and multi-rank gathered runs may carry arbitrary byte lengths
-        // and byte offsets within the 4096-aligned remote staging slot validated by the caller.
-        if len == 0 {
-            return Err(invalid("RDMA range length must be non-zero"));
-        }
-        let mr = match region {
-            Region::Arena => self.device.arena,
-            Region::Staging => self.device.staging,
-        };
-        // SAFETY: this pair retains the registration and its mappings.
-        let mr = unsafe { &*mr };
-        if offset
-            .checked_add(len)
-            .is_none_or(|end| end > mr.length as u64)
-        {
-            return Err(invalid("local range is outside the region"));
-        }
-        let addr = (mr.addr as u64)
-            .checked_add(offset)
-            .ok_or_else(|| invalid("local address overflow"))?;
-        addr.checked_add(len)
-            .ok_or_else(|| invalid("local address end overflow"))?;
-        let mut sge = ffi::ibv_sge {
-            addr,
-            length: u32::try_from(len).map_err(|_| invalid("RDMA write is too large"))?,
-            lkey: mr.lkey,
-        };
-        let mut wr = unsafe { mem::zeroed::<ffi::ibv_send_wr>() };
-        wr.sg_list = &mut sge;
-        wr.num_sge = 1;
-        wr.opcode = ffi::ibv_wr_opcode::IBV_WR_RDMA_WRITE;
-        wr.send_flags = ffi::ibv_send_flags::IBV_SEND_SIGNALED.0;
-        let remote_addr = peer
-            .staging_base
-            .checked_add(remote_offset)
-            .ok_or_else(|| invalid("remote address overflow"))?;
-        remote_addr
-            .checked_add(len)
-            .ok_or_else(|| invalid("remote address end overflow"))?;
-        wr.wr.rdma = ffi::ibv_send_wr__bindgen_ty_2__bindgen_ty_1 {
-            remote_addr,
-            rkey: peer.rkey_staging,
-        };
-        let mut bad: *mut ffi::ibv_send_wr = ptr::null_mut();
-        // SAFETY: `self.pair.qp` is live and RTS, and the work request refers to registered memory.
-        let errno = unsafe {
-            let context = (*self.pair.qp)
-                .context
-                .as_ref()
-                .ok_or_else(|| invalid("libibverbs QP has no device context"))?;
-            let post_send = context
-                .ops
-                .post_send
-                .ok_or_else(|| invalid("libibverbs has no post_send"))?;
-            post_send(self.pair.qp, &mut wr, &mut bad)
-        };
-        if errno != 0 {
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        Ok(())
+        self.write_batch(&[RdmaSlice {
+            region,
+            offset,
+            len,
+            remote_offset,
+        }])
+    }
+
+    fn write_batch(&mut self, slices: &[RdmaSlice]) -> io::Result<()> {
+        self.post_rdma_batch(ffi::ibv_wr_opcode::IBV_WR_RDMA_WRITE, slices)
+    }
+
+    fn read(
+        &mut self,
+        region: Region,
+        offset: u64,
+        len: u64,
+        remote_offset: u64,
+    ) -> io::Result<()> {
+        self.read_batch(&[RdmaSlice {
+            region,
+            offset,
+            len,
+            remote_offset,
+        }])
+    }
+
+    fn read_batch(&mut self, slices: &[RdmaSlice]) -> io::Result<()> {
+        self.post_rdma_batch(ffi::ibv_wr_opcode::IBV_WR_RDMA_READ, slices)
     }
 
     fn poll_done(&mut self) -> io::Result<bool> {
@@ -233,6 +345,7 @@ impl Pair for LocalRdma {
 
     fn close(&mut self) -> io::Result<()> {
         self.peer = None;
+        self.max_rd_atomic = 0;
         self.pair.close()
     }
 }
@@ -305,9 +418,14 @@ pub(crate) mod tests {
         .unwrap();
         let b = flare_selene::pool::rdma::Pair::new(&device_b).unwrap();
         let handshake_a = Handshake::decode(&a.handshake()).unwrap();
+        let handshake_b = b.handshake();
         assert_eq!(handshake_a.rkey_staging, 0);
         assert_eq!(handshake_a.staging_base, 0);
-        a.connect(&b.handshake().encode(), local_address).unwrap();
+        assert_eq!(handshake_a.max_dest_rd_atomic, 0);
+        assert!(handshake_b.max_dest_rd_atomic >= 1);
+        a.connect(&handshake_b.encode(), local_address).unwrap();
+        assert!(a.max_rd_atomic >= 1);
+        assert!(a.max_rd_atomic <= handshake_b.max_dest_rd_atomic);
         b.connect(&handshake_a).unwrap();
         // SAFETY: the test owns both allocations.
         unsafe {
@@ -321,12 +439,26 @@ pub(crate) mod tests {
             (0, 0, 0),
         ] {
             assert!(a.write(Region::Arena, offset, len, remote).is_err());
+            assert!(a.read(Region::Staging, offset, len, remote).is_err());
         }
         a.write(Region::Arena, 0, 4096, 0).unwrap();
         wait(&mut a);
         assert_eq!(
             unsafe { regions_b.bytes(Region::Staging, 0, 4096).unwrap() },
             unsafe { regions_a.bytes(Region::Arena, 0, 4096).unwrap() }
+        );
+        // Exercise RDMA READ back from the instance's private staging into the manager's staging.
+        unsafe {
+            for index in 0..4096 {
+                *regions_b.mapping(Region::Staging).0.add(8192 + index) =
+                    ((index * 13 + 5) % 251) as u8;
+            }
+        }
+        a.read(Region::Staging, 4096, 4096, 8192).unwrap();
+        wait(&mut a);
+        assert_eq!(
+            unsafe { regions_a.bytes(Region::Staging, 4096, 4096).unwrap() },
+            unsafe { regions_b.bytes(Region::Staging, 8192, 4096).unwrap() }
         );
         // Packed compressed windows carry arbitrary byte lengths and local arena offsets.
         let unaligned_off = 17usize;
@@ -454,6 +586,166 @@ pub(crate) mod tests {
                 .kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn link_rdma_batch_chains_wrs_and_sges_via_raw_pointers_and_signals_last() {
+        let mut sges = vec![
+            ffi::ibv_sge {
+                addr: 0x1000,
+                length: 64,
+                lkey: 1,
+            },
+            ffi::ibv_sge {
+                addr: 0x2000,
+                length: 128,
+                lkey: 2,
+            },
+            ffi::ibv_sge {
+                addr: 0x3000,
+                length: 256,
+                lkey: 3,
+            },
+        ];
+        let mut wrs = vec![unsafe { mem::zeroed::<ffi::ibv_send_wr>() }; sges.len()];
+        let count = wrs.len();
+        let wrs_ptr = wrs.as_mut_ptr();
+        let sges_ptr = sges.as_mut_ptr();
+        // SAFETY: `wrs_ptr` and `sges_ptr` have `count` initialized entries and are only
+        // traversed via raw pointers derived from those base pointers.
+        unsafe {
+            link_rdma_batch(wrs_ptr, sges_ptr, count);
+            let mut cur = wrs_ptr;
+            for i in 0..count {
+                assert_eq!(cur, wrs_ptr.add(i));
+                assert_eq!((*cur).sg_list, sges_ptr.add(i));
+                assert_eq!((*(*cur).sg_list).addr, (i as u64 + 1) * 0x1000);
+                let expected_flags = if i + 1 == count {
+                    ffi::ibv_send_flags::IBV_SEND_SIGNALED.0
+                } else {
+                    0
+                };
+                assert_eq!((*cur).send_flags, expected_flags);
+                cur = (*cur).next;
+            }
+            assert!(cur.is_null());
+        }
+    }
+
+    #[test]
+    fn a_loopback_pair_pipelines_multi_slice_write_and_read_batches() {
+        let regions_a = regions();
+        let regions_b = regions();
+        let Some(local_address) = crate::testing::rdma_address() else {
+            assert!(
+                std::env::var_os("SELENE_RDMA_REQUIRED").is_none(),
+                "no local address has an active RoCE v2 GID"
+            );
+            eprintln!("skipping: no local address has an active RoCE v2 GID");
+            return;
+        };
+        let device_a = Device::open(regions_a.clone(), local_address).unwrap();
+        let mut a = device_a.pair().unwrap();
+        let max_batch = a.max_batch();
+        assert!(max_batch >= 1);
+        // SAFETY: `regions_b` owns this private destination mapping until `device_b` drops.
+        let device_b = unsafe {
+            flare_selene::pool::rdma::Device::open_owned(
+                regions_b.mapping(Region::Staging).0,
+                BYTES,
+                regions_b.clone(),
+                local_address,
+            )
+        }
+        .unwrap();
+        let b = flare_selene::pool::rdma::Pair::new(&device_b).unwrap();
+        let handshake_a = Handshake::decode(&a.handshake()).unwrap();
+        let mut peer_hs = b.handshake();
+        // Exercise heterogeneous responder clamping by advertising a smaller responder limit
+        // than ConnectX-7's 16 while pipelining 65 RDMA READ WRs.
+        let clamped_responder = peer_hs.max_dest_rd_atomic.min(4);
+        peer_hs.max_dest_rd_atomic = clamped_responder;
+        a.connect(&peer_hs.encode(), local_address).unwrap();
+        assert_eq!(a.max_rd_atomic, clamped_responder);
+        b.connect(&handshake_a).unwrap();
+
+        // 65 strided 4 KiB slices (64 pages + 1 row) exercise multi-WR pipelining and
+        // multi-batch chunking on both RDMA WRITE and RDMA READ.
+        const SLICES: usize = 65;
+        const SLICE_LEN: usize = 4096;
+        const STRIDE: usize = 8192;
+        let mut write_slices = Vec::with_capacity(SLICES);
+        let mut read_slices = Vec::with_capacity(SLICES);
+        // SAFETY: the test owns both allocations within `BYTES` (4 MiB > 65 * 8 KiB).
+        unsafe {
+            let arena_a = regions_a.mapping(Region::Arena).0;
+            let staging_a = regions_a.mapping(Region::Staging).0;
+            let staging_b = regions_b.mapping(Region::Staging).0;
+            ptr::write_bytes(arena_a, 0, BYTES);
+            ptr::write_bytes(staging_a, 0, BYTES);
+            ptr::write_bytes(staging_b, 0, BYTES);
+            for i in 0..SLICES {
+                let local_off = i * STRIDE;
+                let remote_off = i * SLICE_LEN;
+                ptr::write_bytes(arena_a.add(local_off), (i as u8).wrapping_add(17), SLICE_LEN);
+                write_slices.push(RdmaSlice {
+                    region: Region::Arena,
+                    offset: local_off as u64,
+                    len: SLICE_LEN as u64,
+                    remote_offset: remote_off as u64,
+                });
+                read_slices.push(RdmaSlice {
+                    region: Region::Staging,
+                    offset: local_off as u64,
+                    len: SLICE_LEN as u64,
+                    remote_offset: remote_off as u64,
+                });
+            }
+        }
+        for chunk in write_slices.chunks(max_batch) {
+            a.write_batch(chunk).unwrap();
+            wait(&mut a);
+        }
+        for chunk in read_slices.chunks(max_batch) {
+            a.read_batch(chunk).unwrap();
+            wait(&mut a);
+        }
+        // SAFETY: both batched transfers completed and no RDMA work remains in flight.
+        unsafe {
+            let staging_a = regions_a.mapping(Region::Staging).0;
+            let staging_b = regions_b.mapping(Region::Staging).0;
+            for i in 0..SLICES {
+                let expected = (i as u8).wrapping_add(17);
+                let got_b = std::slice::from_raw_parts(staging_b.add(i * SLICE_LEN), SLICE_LEN);
+                let got_a = std::slice::from_raw_parts(staging_a.add(i * STRIDE), SLICE_LEN);
+                assert!(got_b.iter().all(|&byte| byte == expected), "write slice {i}");
+                assert!(got_a.iter().all(|&byte| byte == expected), "read slice {i}");
+                // Untouched gap between strided local slices stays zeroed.
+                let gap =
+                    std::slice::from_raw_parts(staging_a.add(i * STRIDE + SLICE_LEN), SLICE_LEN);
+                assert!(gap.iter().all(|&byte| byte == 0), "gap after slice {i}");
+            }
+        }
+        a.close().unwrap();
+
+        // A peer advertising `max_dest_rd_atomic == 0` still permits RDMA WRITE but rejects READ.
+        let mut write_only = device_a.pair().unwrap();
+        let b_write_only = flare_selene::pool::rdma::Pair::new(&device_b).unwrap();
+        let hs_wo = Handshake::decode(&write_only.handshake()).unwrap();
+        let mut peer_zero = b_write_only.handshake();
+        peer_zero.max_dest_rd_atomic = 0;
+        write_only
+            .connect(&peer_zero.encode(), local_address)
+            .unwrap();
+        b_write_only.connect(&hs_wo).unwrap();
+        assert_eq!(write_only.max_rd_atomic, 0);
+        assert_eq!(
+            write_only.read(Region::Staging, 0, 4096, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        write_only.write(Region::Arena, 0, 4096, 0).unwrap();
+        wait(&mut write_only);
+        write_only.close().unwrap();
     }
 
     fn wait(channel: &mut LocalRdma) {

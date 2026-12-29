@@ -235,6 +235,7 @@ impl RankAgent {
             staging: None,
             net_events: net::Events::new(wake.clone()),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -441,6 +442,7 @@ struct Agent {
     staging: Option<Arc<Staging>>,
     net_events: Arc<net::Events>,
     dial: Option<Arc<dyn Dial>>,
+    rdma_broken: Arc<AtomicBool>,
     xfers: HashMap<u64, Xfer>,
     /// Transfers at or below this have been opened; a lower id is a replay.
     high: u64,
@@ -1068,7 +1070,7 @@ impl Agent {
             address,
             staging.clone(),
             self.net_events.clone(),
-            Arc::default(),
+            self.rdma_broken.clone(),
             hello
                 .data_transports
                 .contains(&(wire::DataTransport::Rdma as i32)),
@@ -2462,6 +2464,7 @@ mod tests {
             staging: Some(staging.clone()),
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -2592,6 +2595,7 @@ mod tests {
             staging: None,
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -2763,6 +2767,7 @@ mod tests {
             staging: None,
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -3048,6 +3053,7 @@ mod tests {
             staging: Some(staging.clone()),
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -3527,6 +3533,7 @@ mod tests {
             staging: Some(staging),
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -3728,6 +3735,7 @@ mod tests {
             staging: None,
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -4147,6 +4155,7 @@ mod tests {
             staging: Some(Arc::clone(&staging)),
             net_events: net::Events::new(wake),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -4400,6 +4409,7 @@ mod tests {
             staging: Some(Arc::clone(&staging)),
             net_events: net::Events::new(wake2),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -4540,6 +4550,7 @@ mod tests {
             staging: Some(staging),
             net_events: net::Events::new(wake3),
             dial: None,
+            rdma_broken: Arc::default(),
             xfers: HashMap::new(),
             high: 0,
             jobs: HashMap::new(),
@@ -4700,5 +4711,30 @@ mod tests {
         agent.closing = false;
         agent.stop.store(true, Ordering::SeqCst);
         assert!(rt.block_on(agent.serve_loop()).is_err());
+    }
+
+    #[test]
+    fn make_dial_persists_rdma_broken_across_reattaches() {
+        let (_zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+        let staging = Arc::new(Staging::new(agent.registrar.as_ref(), 0, 2, 4 << 20).unwrap());
+        agent.staging = Some(staging);
+        let hello = wire::HelloReply {
+            limits: Some(wire::Limits {
+                max_window_bytes: 16384,
+                ..Default::default()
+            }),
+            data_transports: vec![wire::DataTransport::Rdma as i32],
+            ..Default::default()
+        };
+        let flag = agent.rdma_broken.clone();
+        agent.make_dial(None, &hello).unwrap();
+        flag.store(true, Ordering::Relaxed);
+        agent.make_dial(None, &hello).unwrap();
+        assert!(
+            agent.rdma_broken.load(Ordering::Relaxed),
+            "peer rank agent must preserve rdma_broken across re-attaches"
+        );
+        assert!(Arc::ptr_eq(&flag, &agent.rdma_broken));
     }
 }

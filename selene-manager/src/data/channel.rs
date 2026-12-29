@@ -138,8 +138,27 @@ pub trait Rdma: Send + Sync {
     fn pair(&self) -> io::Result<Box<dyn Pair>>;
 }
 
+/// One RDMA transfer segment between a manager region and the peer's staging slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdmaSlice {
+    pub region: Region,
+    pub offset: u64,
+    pub len: u64,
+    pub remote_offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RdmaDir {
+    Write,
+    Read,
+}
+
 /// A queue pair made for one transfer, not yet connected.
 pub trait Pair: Send {
+    /// Maximum number of WRs that may be posted in one pipelined batch.
+    fn max_batch(&self) -> usize {
+        1
+    }
     /// This end's description for the peer.
     fn handshake(&self) -> Vec<u8>;
     fn connect(&mut self, peer: &[u8], peer_ip: std::net::IpAddr) -> io::Result<()>;
@@ -151,6 +170,30 @@ pub trait Pair: Send {
         len: u64,
         remote_offset: u64,
     ) -> io::Result<()>;
+    /// Post a pipelined batch of writes; only the final WR is signalled.
+    fn write_batch(&mut self, slices: &[RdmaSlice]) -> io::Result<()> {
+        if slices.len() != 1 {
+            return Err(invalid("default Pair::write_batch supports one slice"));
+        }
+        let s = slices[0];
+        self.write(s.region, s.offset, s.len, s.remote_offset)
+    }
+    /// Post one signalled read from the peer's staging into `region`. Poll it before posting another.
+    fn read(
+        &mut self,
+        region: Region,
+        offset: u64,
+        len: u64,
+        remote_offset: u64,
+    ) -> io::Result<()>;
+    /// Post a pipelined batch of reads; only the final WR is signalled.
+    fn read_batch(&mut self, slices: &[RdmaSlice]) -> io::Result<()> {
+        if slices.len() != 1 {
+            return Err(invalid("default Pair::read_batch supports one slice"));
+        }
+        let s = slices[0];
+        self.read(s.region, s.offset, s.len, s.remote_offset)
+    }
     fn poll_done(&mut self) -> io::Result<bool>;
     /// Destroy the QP before any window is released.
     fn close(&mut self) -> io::Result<()>;
@@ -265,14 +308,7 @@ impl Hub {
             && state
                 .tokens
                 .get(token)
-                .and_then(|id| state.transfers.get(id))
-                .is_some_and(|entry| {
-                    entry.kind == Kind::Get
-                        && entry
-                            .slicing
-                            .as_ref()
-                            .is_none_or(|(layout, _)| layout.world() == 1)
-                })
+                .is_some_and(|id| state.transfers.contains_key(id))
     }
 
     /// Whether instances may ask for the RDMA carrier.
@@ -572,6 +608,14 @@ fn close_rdma(mut channel: Box<dyn Pair>) -> io::Result<()> {
     }
 }
 
+async fn send_abort(conn: &mut Box<dyn Conn>, error: &io::Error) {
+    let _ = timeout(GOODBYE, async {
+        ToInstance::Abort(error.to_string()).write(conn).await?;
+        conn.flush().await
+    })
+    .await;
+}
+
 async fn run(
     inner: &Inner,
     transfer: u64,
@@ -587,38 +631,30 @@ async fn run(
     };
     match hello {
         ToManager::Hello(Carrier::Stream) => {}
-        ToManager::Hello(Carrier::Rdma(peer))
-            if entry.kind == Kind::Get
-                && entry
-                    .slicing
-                    .as_ref()
-                    .is_none_or(|(layout, _)| layout.world() == 1) =>
-        {
+        ToManager::Hello(Carrier::Rdma(peer)) => {
             match open_rdma(inner, conn, &peer, peer_ip).await {
                 Ok(channel) => *rdma = Some(channel),
                 Err(error) => {
                     // Say why before the connection closes, so the instance falls back.
-                    let _ = ToInstance::Abort(error.to_string()).write(conn).await;
-                    let _ = conn.flush().await;
+                    send_abort(conn, &error).await;
                     return failure(error);
                 }
             }
-        }
-        ToManager::Hello(Carrier::Rdma(_)) => {
-            let message = "RDMA carries only unsliced claim windows";
-            let _ = ToInstance::Abort(message.into()).write(conn).await;
-            let _ = conn.flush().await;
-            return End::Failed(message.into());
         }
         _ => return End::Failed("the instance did not open with a hello".into()),
     }
     let result = match entry.kind {
         Kind::Get => send_windows(inner, transfer, entry, conn, rdma.as_mut()).await,
-        Kind::Put => receive_windows(inner, transfer, entry, conn).await,
+        Kind::Put => receive_windows(inner, transfer, entry, conn, rdma.as_mut()).await,
     };
     match result {
         Ok(()) => End::Done,
-        Err(error) => failure(error),
+        Err(error) => {
+            // Best-effort diagnostic abort before teardown so RDMA failures never look
+            // like a clean TCP EOF on the instance.
+            send_abort(conn, &error).await;
+            failure(error)
+        }
     }
 }
 
@@ -643,6 +679,161 @@ async fn open_rdma(
     })
     .await?;
     Ok(pair)
+}
+
+/// Validate an unpacked rank window's slice length and whole-window extent inside `regions`.
+fn validate_rank_window(
+    regions: &LocalRegions,
+    region: Region,
+    offset: u64,
+    shape: &Shape,
+    layout: &SliceLayout,
+    rank: usize,
+) -> io::Result<()> {
+    let (pages, row) = (shape.page_count, shape.row);
+    let expected = layout
+        .checked_slice_bytes(rank, pages, row)
+        .ok_or_else(|| invalid("a rank window's length overflows"))?;
+    if shape.length != expected {
+        return Err(invalid("a rank window's length is not its slice's"));
+    }
+    let whole_len = layout
+        .checked_window_bytes(pages, row)
+        .ok_or_else(|| invalid("a rank window's total length overflows"))?;
+    let _ = regions.ptr_mut(region, offset, whole_len)?;
+    Ok(())
+}
+
+/// Coalesce contiguous packed unit extents `(offset_in_window, unit)` into
+/// `(window_offset, byte_length)` runs, rejecting length overflow.
+fn coalesced_packed_runs(
+    parts: &[(u64, &flare_selene::shared::wire::PackedUnit)],
+) -> io::Result<Vec<(u64, u64)>> {
+    let mut runs = Vec::new();
+    let mut current: Option<(u64, u64)> = None;
+    for &(at, unit) in parts {
+        let len = unit.stored_length;
+        if len == 0 {
+            continue;
+        }
+        match current {
+            Some((start, rlen)) if start.checked_add(rlen) == Some(at) => {
+                let next_rlen = rlen
+                    .checked_add(len)
+                    .ok_or_else(|| invalid("packed RDMA run length overflow"))?;
+                current = Some((start, next_rlen));
+            }
+            Some(run) => {
+                runs.push(run);
+                current = Some((at, len));
+            }
+            None => current = Some((at, len)),
+        }
+    }
+    if let Some(run) = current {
+        runs.push(run);
+    }
+    Ok(runs)
+}
+
+/// Build offset-checked RDMA slices for coalesced packed unit runs within a window.
+fn packed_rdma_slices(
+    region: Region,
+    base_offset: u64,
+    slot: u64,
+    parts: &[(u64, &flare_selene::shared::wire::PackedUnit)],
+) -> io::Result<Vec<RdmaSlice>> {
+    let runs = coalesced_packed_runs(parts)?;
+    let mut slices = Vec::with_capacity(runs.len());
+    let mut cursor = 0u64;
+    for (start, rlen) in runs {
+        let offset = base_offset
+            .checked_add(start)
+            .ok_or_else(|| invalid("packed RDMA local offset overflow"))?;
+        let remote_offset = slot
+            .checked_add(cursor)
+            .ok_or_else(|| invalid("packed RDMA slot offset overflow"))?;
+        slices.push(RdmaSlice {
+            region,
+            offset,
+            len: rlen,
+            remote_offset,
+        });
+        cursor = cursor
+            .checked_add(rlen)
+            .ok_or_else(|| invalid("packed RDMA cursor overflow"))?;
+    }
+    Ok(slices)
+}
+
+/// Build offset-checked RDMA slices for a multi-rank unpacked window's pages and optional row.
+fn strided_rank_rdma_slices(
+    region: Region,
+    base_offset: u64,
+    slot: u64,
+    layout: &SliceLayout,
+    rank: usize,
+    pages: u32,
+    row: bool,
+) -> io::Result<Vec<RdmaSlice>> {
+    let r = layout.rank(rank);
+    let mut slices = Vec::with_capacity(pages as usize + usize::from(row));
+    let mut cursor = 0u64;
+    for page in 0..pages {
+        let page_at = layout
+            .checked_page_at(rank, page)
+            .ok_or_else(|| invalid("rank page offset overflow"))?;
+        let offset = base_offset
+            .checked_add(page_at)
+            .ok_or_else(|| invalid("rank RDMA local offset overflow"))?;
+        let remote_offset = slot
+            .checked_add(cursor)
+            .ok_or_else(|| invalid("rank RDMA slot offset overflow"))?;
+        slices.push(RdmaSlice {
+            region,
+            offset,
+            len: r.page_len,
+            remote_offset,
+        });
+        cursor = cursor
+            .checked_add(r.page_len)
+            .ok_or_else(|| invalid("rank RDMA cursor overflow"))?;
+    }
+    if row {
+        let row_at = layout
+            .checked_row_at(rank, pages)
+            .ok_or_else(|| invalid("rank row offset overflow"))?;
+        let offset = base_offset
+            .checked_add(row_at)
+            .ok_or_else(|| invalid("rank RDMA local row offset overflow"))?;
+        let remote_offset = slot
+            .checked_add(cursor)
+            .ok_or_else(|| invalid("rank RDMA slot row offset overflow"))?;
+        slices.push(RdmaSlice {
+            region,
+            offset,
+            len: r.row_len,
+            remote_offset,
+        });
+    }
+    Ok(slices)
+}
+
+/// Pipeline RDMA slices in bounded batches (one signalled completion per batch).
+async fn rdma_transfer_slices(
+    channel: &mut Box<dyn Pair>,
+    dir: RdmaDir,
+    slices: &[RdmaSlice],
+) -> io::Result<()> {
+    let batch_size = channel.max_batch().max(1);
+    for chunk in slices.chunks(batch_size) {
+        match dir {
+            RdmaDir::Write => channel.write_batch(chunk)?,
+            RdmaDir::Read => channel.read_batch(chunk)?,
+        }
+        rdma_done(channel).await?;
+    }
+    Ok(())
 }
 
 async fn send_windows(
@@ -703,53 +894,10 @@ async fn send_windows(
                 {
                     return Err(invalid("a window does not fit the slot the instance lent"));
                 }
-                // Coalesce contiguous runs of `parts` and RDMA-write each run into the lent slot
-                // at `offset + dst_cursor` (1 write when world == 1; exact rank gather when world > 1).
-                let mut dst_cursor = 0u64;
-                let mut run: Option<(u64, u64)> = None;
-                for &(at, u) in &parts {
-                    let len = u.stored_length;
-                    if len == 0 {
-                        continue;
-                    }
-                    match run {
-                        Some((start, rlen)) if start.checked_add(rlen) == Some(at) => {
-                            let next_rlen = rlen
-                                .checked_add(len)
-                                .ok_or_else(|| invalid("packed RDMA run length overflow"))?;
-                            run = Some((start, next_rlen));
-                        }
-                        Some((start, rlen)) => {
-                            let local_offset = window
-                                .offset
-                                .checked_add(start)
-                                .ok_or_else(|| invalid("packed RDMA local offset overflow"))?;
-                            let remote_offset = offset
-                                .checked_add(dst_cursor)
-                                .ok_or_else(|| invalid("packed RDMA slot offset overflow"))?;
-                            channel.write(window.region, local_offset, rlen, remote_offset)?;
-                            rdma_done(channel).await?;
-                            dst_cursor = dst_cursor
-                                .checked_add(rlen)
-                                .ok_or_else(|| invalid("packed RDMA cursor overflow"))?;
-                            run = Some((at, len));
-                        }
-                        None => {
-                            run = Some((at, len));
-                        }
-                    }
-                }
-                if let Some((start, rlen)) = run {
-                    let local_offset = window
-                        .offset
-                        .checked_add(start)
-                        .ok_or_else(|| invalid("packed RDMA local offset overflow"))?;
-                    let remote_offset = offset
-                        .checked_add(dst_cursor)
-                        .ok_or_else(|| invalid("packed RDMA slot offset overflow"))?;
-                    channel.write(window.region, local_offset, rlen, remote_offset)?;
-                    rdma_done(channel).await?;
-                }
+                // Coalesce contiguous runs of `parts` and pipeline RDMA-writes into the lent slot
+                // (1 write when world == 1; batched rank gather when world > 1).
+                let slices = packed_rdma_slices(window.region, window.offset, offset, &parts)?;
+                rdma_transfer_slices(channel, RdmaDir::Write, &slices).await?;
                 within(IO_TIMEOUT, "the instance stopped reading", async {
                     ToInstance::Window(Window::packed_in_slot(shape, units, offset))
                         .write(conn)
@@ -799,8 +947,34 @@ async fn send_windows(
             {
                 return Err(invalid("a window does not fit the slot the instance lent"));
             }
-            channel.write(window.region, window.offset, window.shape.length, offset)?;
-            rdma_done(channel).await?;
+            if let Some((layout, rank)) = &entry.slicing {
+                validate_rank_window(
+                    &inner.regions,
+                    window.region,
+                    window.offset,
+                    &window.shape,
+                    layout,
+                    *rank,
+                )?;
+            }
+            match &entry.slicing {
+                Some((layout, rank)) if layout.world() > 1 => {
+                    let slices = strided_rank_rdma_slices(
+                        window.region,
+                        window.offset,
+                        offset,
+                        layout,
+                        *rank,
+                        window.shape.page_count,
+                        window.shape.row,
+                    )?;
+                    rdma_transfer_slices(channel, RdmaDir::Write, &slices).await?;
+                }
+                _ => {
+                    channel.write(window.region, window.offset, window.shape.length, offset)?;
+                    rdma_done(channel).await?;
+                }
+            }
             offset
         } else {
             NO_SLOT
@@ -892,25 +1066,62 @@ async fn receive_windows(
     transfer: u64,
     entry: &Transfer,
     conn: &mut Box<dyn Conn>,
+    mut rdma: Option<&mut Box<dyn Pair>>,
 ) -> io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(conn);
     let (expect, mut expected) = mpsc::unbounded_channel::<GrantOut>();
+    let (release_tx, mut release_rx) =
+        mpsc::unbounded_channel::<(u32, tokio::sync::oneshot::Sender<()>)>();
     let writing = async {
         loop {
-            let grants: Vec<GrantOut> = entry.queues.lock().unwrap().grants.drain(..).collect();
-            if grants.is_empty() {
-                entry.wake.notified().await;
-                continue;
+            let mut grants: Vec<GrantOut> = entry.queues.lock().unwrap().grants.drain(..).collect();
+            let mut releases = Vec::new();
+            while let Ok(item) = release_rx.try_recv() {
+                releases.push(item);
             }
-            for grant in grants {
-                // Tell the reader first: the instance may answer before this write returns.
-                let shape = grant.shape;
-                let _ = expect.send(grant);
-                within(IO_TIMEOUT, "the instance stopped reading", async {
+            if grants.is_empty() && releases.is_empty() {
+                tokio::select! {
+                    _ = entry.wake.notified() => {
+                        grants = entry.queues.lock().unwrap().grants.drain(..).collect();
+                        while let Ok(item) = release_rx.try_recv() {
+                            releases.push(item);
+                        }
+                    }
+                    released = release_rx.recv() => {
+                        match released {
+                            Some(item) => {
+                                releases.push(item);
+                                while let Ok(item) = release_rx.try_recv() {
+                                    releases.push(item);
+                                }
+                                grants = entry.queues.lock().unwrap().grants.drain(..).collect();
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }
+                }
+                if grants.is_empty() && releases.is_empty() {
+                    continue;
+                }
+            }
+            let acks = within(IO_TIMEOUT, "the instance stopped reading", async {
+                let mut acks = Vec::with_capacity(releases.len());
+                for (index, ack) in releases {
+                    ToInstance::Released(index).write(&mut writer).await?;
+                    acks.push(ack);
+                }
+                for grant in grants {
+                    // Tell the reader first: the instance may answer before this write returns.
+                    let shape = grant.shape;
+                    let _ = expect.send(grant);
                     ToInstance::Grant(shape).write(&mut writer).await?;
-                    writer.flush().await
-                })
-                .await?;
+                }
+                writer.flush().await?;
+                Ok::<_, io::Error>(acks)
+            })
+            .await?;
+            for ack in acks {
+                let _ = ack.send(());
             }
         }
     };
@@ -922,13 +1133,19 @@ async fn receive_windows(
                 ToManager::read(&mut reader, inner.max_pages),
             )
             .await?;
-            let ToManager::Filled {
-                index,
-                row_xxh3,
-                page_xxh3,
-            } = frame
-            else {
-                return Err(invalid("the instance sent a frame a put does not take"));
+            let (index, row_xxh3, page_xxh3, slot) = match frame {
+                ToManager::Filled {
+                    index,
+                    row_xxh3,
+                    page_xxh3,
+                } => (index, row_xxh3, page_xxh3, NO_SLOT),
+                ToManager::FilledRdma {
+                    index,
+                    slot,
+                    row_xxh3,
+                    page_xxh3,
+                } => (index, row_xxh3, page_xxh3, slot),
+                _ => return Err(invalid("the instance sent a frame a put does not take")),
             };
             let sums_ok = if grant.packed.is_some() {
                 page_xxh3.is_empty() && row_xxh3.is_none()
@@ -939,85 +1156,181 @@ async fn receive_windows(
             if index != grant.shape.index || !sums_ok {
                 return Err(invalid("a filled window does not match its grant"));
             }
-            match (&grant.packed, entry.slicing.as_ref()) {
-                (Some(manifest), Some((layout, rank))) if layout.world() > 1 => {
-                    let expected = flare_selene::shared::packed::owner_leg_bytes(
-                        manifest,
-                        Some(*rank as u32),
-                    )
-                    .map_err(|error| invalid(error.to_string()))?;
-                    if grant.shape.length != expected {
-                        return Err(invalid("a packed rank window's length is not its slice's"));
-                    }
-                    let leg_len = usize::try_from(grant.shape.length)
-                        .map_err(|_| invalid("packed rank window length exceeds usize"))?;
-                    let mut buf = vec![0u8; leg_len];
-                    within(
-                        IO_TIMEOUT,
-                        "the instance stopped writing",
-                        reader.read_exact(&mut buf),
-                    )
-                    .await?;
-                    let total_len = flare_selene::shared::packed::owner_leg_bytes(manifest, None)
-                        .map_err(|error| invalid(error.to_string()))?;
-                    if total_len != grant.window_len {
-                        return Err(invalid(
-                            "a packed rank window manifest disagrees with its leased window length",
-                        ));
-                    }
-                    let (base, len) =
-                        inner.regions.ptr_mut(grant.region, grant.offset, total_len)?;
-                    // SAFETY: the put owns the granted window until fenced, and each rank
-                    // writes only its own disjoint owned units within `base..base + len`.
-                    unsafe {
-                        flare_selene::shared::packed::scatter_leg_disjoint(
+            if let Some(channel) = rdma.as_mut() {
+                if slot == NO_SLOT
+                    || !slot.is_multiple_of(4096)
+                    || slot.checked_add(grant.shape.length).is_none()
+                {
+                    return Err(invalid(
+                        "an RDMA filled window names an unusable staging slot",
+                    ));
+                }
+                match (&grant.packed, entry.slicing.as_ref()) {
+                    (Some(manifest), Some((layout, rank))) if layout.world() > 1 => {
+                        let expected = flare_selene::shared::packed::owner_leg_bytes(
                             manifest,
-                            *rank as u32,
-                            base,
-                            len,
-                            &buf,
+                            Some(*rank as u32),
                         )
-                    }
-                    .map_err(|error| invalid(error.to_string()))?;
-                }
-                (Some(_), _) | (None, None) => {
-                    // SAFETY: the handler owns this window until `Closed`; the store leased this window to the put.
-                    let payload = unsafe {
-                        inner
-                            .regions
-                            .bytes(grant.region, grant.offset, grant.shape.length)?
-                    };
-                    within(
-                        IO_TIMEOUT,
-                        "the instance stopped writing",
-                        reader.read_exact(payload),
-                    )
-                    .await?;
-                }
-                (None, Some((layout, rank))) => {
-                    let (pages, row) = (grant.shape.page_count, grant.shape.row);
-                    if grant.shape.length != layout.slice_bytes(*rank, pages, row) {
-                        return Err(invalid("a rank window's length is not its slice's"));
-                    }
-                    let mut packed = vec![0u8; grant.shape.length as usize];
-                    within(
-                        IO_TIMEOUT,
-                        "the instance stopped writing",
-                        reader.read_exact(&mut packed),
-                    )
-                    .await?;
-                    let (base, len) = inner.regions.ptr_mut(
-                        grant.region,
-                        grant.offset,
-                        layout.window_bytes(pages, row),
-                    )?;
-                    // SAFETY: the put owns the granted window until fenced, and each rank
-                    // writes only its own disjoint slices within `base..base + len`.
-                    unsafe { layout.scatter_disjoint(*rank, base, len, pages, row, &packed) }
                         .map_err(|error| invalid(error.to_string()))?;
+                        if grant.shape.length != expected {
+                            return Err(invalid(
+                                "a packed rank window's length is not its slice's",
+                            ));
+                        }
+                        let total_len =
+                            flare_selene::shared::packed::owner_leg_bytes(manifest, None)
+                                .map_err(|error| invalid(error.to_string()))?;
+                        if total_len != grant.window_len {
+                            return Err(invalid(
+                                "a packed rank window manifest disagrees with its leased window length",
+                            ));
+                        }
+                        // Validate the full leased extent lies in `grant.region`.
+                        let _ = inner.regions.ptr_mut(grant.region, grant.offset, total_len)?;
+                        let parts: Vec<_> = flare_selene::shared::packed::owner_leg_units(
+                            manifest,
+                            Some(*rank as u32),
+                        )
+                        .collect();
+                        let slices =
+                            packed_rdma_slices(grant.region, grant.offset, slot, &parts)?;
+                        rdma_transfer_slices(channel, RdmaDir::Read, &slices).await?;
+                    }
+                    (Some(_), _) | (None, None) => {
+                        if grant.shape.length > 0 {
+                            let _ = inner.regions.ptr_mut(
+                                grant.region,
+                                grant.offset,
+                                grant.shape.length,
+                            )?;
+                            channel.read(
+                                grant.region,
+                                grant.offset,
+                                grant.shape.length,
+                                slot,
+                            )?;
+                            rdma_done(channel).await?;
+                        }
+                    }
+                    (None, Some((layout, rank))) => {
+                        validate_rank_window(
+                            &inner.regions,
+                            grant.region,
+                            grant.offset,
+                            &grant.shape,
+                            layout,
+                            *rank,
+                        )?;
+                        if layout.world() > 1 {
+                            let slices = strided_rank_rdma_slices(
+                                grant.region,
+                                grant.offset,
+                                slot,
+                                layout,
+                                *rank,
+                                grant.shape.page_count,
+                                grant.shape.row,
+                            )?;
+                            rdma_transfer_slices(channel, RdmaDir::Read, &slices).await?;
+                        } else if grant.shape.length > 0 {
+                            channel.read(grant.region, grant.offset, grant.shape.length, slot)?;
+                            rdma_done(channel).await?;
+                        }
+                    }
                 }
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                let _ = release_tx.send((index, ack_tx));
+                ack_rx
+                    .await
+                    .map_err(|_| invalid("the put writer closed before releasing the slot"))?;
+                inner.counters.add(1, grant.shape.length);
+            } else {
+                if slot != NO_SLOT {
+                    return Err(invalid("a filled window names a slot on the stream carrier"));
+                }
+                match (&grant.packed, entry.slicing.as_ref()) {
+                    (Some(manifest), Some((layout, rank))) if layout.world() > 1 => {
+                        let expected = flare_selene::shared::packed::owner_leg_bytes(
+                            manifest,
+                            Some(*rank as u32),
+                        )
+                        .map_err(|error| invalid(error.to_string()))?;
+                        if grant.shape.length != expected {
+                            return Err(invalid(
+                                "a packed rank window's length is not its slice's",
+                            ));
+                        }
+                        let leg_len = usize::try_from(grant.shape.length)
+                            .map_err(|_| invalid("packed rank window length exceeds usize"))?;
+                        let mut buf = vec![0u8; leg_len];
+                        within(
+                            IO_TIMEOUT,
+                            "the instance stopped writing",
+                            reader.read_exact(&mut buf),
+                        )
+                        .await?;
+                        let total_len =
+                            flare_selene::shared::packed::owner_leg_bytes(manifest, None)
+                                .map_err(|error| invalid(error.to_string()))?;
+                        if total_len != grant.window_len {
+                            return Err(invalid(
+                                "a packed rank window manifest disagrees with its leased window length",
+                            ));
+                        }
+                        let (base, len) =
+                            inner.regions.ptr_mut(grant.region, grant.offset, total_len)?;
+                        // SAFETY: the put owns the granted window until fenced, and each rank
+                        // writes only its own disjoint owned units within `base..base + len`.
+                        unsafe {
+                            flare_selene::shared::packed::scatter_leg_disjoint(
+                                manifest,
+                                *rank as u32,
+                                base,
+                                len,
+                                &buf,
+                            )
+                        }
+                        .map_err(|error| invalid(error.to_string()))?;
+                    }
+                    (Some(_), _) | (None, None) => {
+                        // SAFETY: the handler owns this window until `Closed`; the store leased this window to the put.
+                        let payload = unsafe {
+                            inner
+                                .regions
+                                .bytes(grant.region, grant.offset, grant.shape.length)?
+                        };
+                        within(
+                            IO_TIMEOUT,
+                            "the instance stopped writing",
+                            reader.read_exact(payload),
+                        )
+                        .await?;
+                    }
+                    (None, Some((layout, rank))) => {
+                        let (pages, row) = (grant.shape.page_count, grant.shape.row);
+                        if grant.shape.length != layout.slice_bytes(*rank, pages, row) {
+                            return Err(invalid("a rank window's length is not its slice's"));
+                        }
+                        let mut packed = vec![0u8; grant.shape.length as usize];
+                        within(
+                            IO_TIMEOUT,
+                            "the instance stopped writing",
+                            reader.read_exact(&mut packed),
+                        )
+                        .await?;
+                        let (base, len) = inner.regions.ptr_mut(
+                            grant.region,
+                            grant.offset,
+                            layout.window_bytes(pages, row),
+                        )?;
+                        // SAFETY: the put owns the granted window until fenced, and each rank
+                        // writes only its own disjoint slices within `base..base + len`.
+                        unsafe { layout.scatter_disjoint(*rank, base, len, pages, row, &packed) }
+                            .map_err(|error| invalid(error.to_string()))?;
+                    }
+                }
+                inner.counters.add(0, grant.shape.length);
             }
-            inner.counters.add(0, grant.shape.length);
             let _ = inner.events.send(Event::Filled {
                 transfer,
                 index,
@@ -1903,16 +2216,21 @@ mod tests {
         );
     }
 
-    /// An RDMA WRITE device backed by ordinary memory for CPU tests.
+    /// An RDMA WRITE/READ device backed by ordinary memory for CPU tests.
     mod fake_rdma {
         use super::*;
-        use crate::data::channel::{Pair, Rdma};
+        use crate::data::channel::{Pair, Rdma, RdmaSlice};
 
         pub struct Device {
             pub remote: Arc<Mutex<Vec<u8>>>,
             pub regions: Arc<LocalRegions>,
             pub fail_close: bool,
             pub fail_connect: bool,
+            pub fail_write: bool,
+            pub fail_read: bool,
+            pub max_batch: usize,
+            pub write_batches: Arc<Mutex<Vec<usize>>>,
+            pub read_batches: Arc<Mutex<Vec<usize>>>,
         }
 
         struct Queue {
@@ -1921,6 +2239,11 @@ mod tests {
             done: bool,
             fail_close: bool,
             fail_connect: bool,
+            fail_write: bool,
+            fail_read: bool,
+            max_batch: usize,
+            write_batches: Arc<Mutex<Vec<usize>>>,
+            read_batches: Arc<Mutex<Vec<usize>>>,
         }
 
         impl Rdma for Device {
@@ -1931,11 +2254,19 @@ mod tests {
                     done: false,
                     fail_close: self.fail_close,
                     fail_connect: self.fail_connect,
+                    fail_write: self.fail_write,
+                    fail_read: self.fail_read,
+                    max_batch: self.max_batch,
+                    write_batches: self.write_batches.clone(),
+                    read_batches: self.read_batches.clone(),
                 }))
             }
         }
 
         impl Pair for Queue {
+            fn max_batch(&self) -> usize {
+                self.max_batch
+            }
             fn handshake(&self) -> Vec<u8> {
                 vec![7]
             }
@@ -1952,13 +2283,88 @@ mod tests {
                 len: u64,
                 remote_offset: u64,
             ) -> io::Result<()> {
-                let remote = self.remote.clone();
-                // SAFETY: the test owns this window for the borrow.
-                unsafe {
-                    let bytes = self.regions.bytes(region, offset, len)?;
-                    let at = remote_offset as usize;
-                    remote.lock().unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
+                self.write_batch(&[RdmaSlice {
+                    region,
+                    offset,
+                    len,
+                    remote_offset,
+                }])
+            }
+            fn write_batch(&mut self, slices: &[RdmaSlice]) -> io::Result<()> {
+                if self.fail_write {
+                    return Err(io::Error::other("injected RDMA WRITE completion failure"));
                 }
+                if slices.is_empty() || slices.len() > self.max_batch {
+                    return Err(invalid("invalid RDMA write batch size"));
+                }
+                for slice in slices {
+                    if slice.len == 0 {
+                        return Err(invalid("RDMA range length must be non-zero"));
+                    }
+                    let remote = self.remote.clone();
+                    // SAFETY: the test owns this window for the borrow.
+                    unsafe {
+                        let bytes = self.regions.bytes_read(slice.region, slice.offset, slice.len)?;
+                        let at = usize::try_from(slice.remote_offset)
+                            .map_err(|_| invalid("remote offset overflow"))?;
+                        let mut dst = remote.lock().unwrap();
+                        let end = at
+                            .checked_add(bytes.len())
+                            .ok_or_else(|| invalid("remote range overflow"))?;
+                        if end > dst.len() {
+                            return Err(invalid("remote range is outside staging"));
+                        }
+                        dst[at..end].copy_from_slice(bytes);
+                    }
+                }
+                self.write_batches.lock().unwrap().push(slices.len());
+                self.done = true;
+                Ok(())
+            }
+            fn read(
+                &mut self,
+                region: Region,
+                offset: u64,
+                len: u64,
+                remote_offset: u64,
+            ) -> io::Result<()> {
+                self.read_batch(&[RdmaSlice {
+                    region,
+                    offset,
+                    len,
+                    remote_offset,
+                }])
+            }
+            fn read_batch(&mut self, slices: &[RdmaSlice]) -> io::Result<()> {
+                if self.fail_read {
+                    return Err(io::Error::other("injected RDMA READ completion failure"));
+                }
+                if slices.is_empty() || slices.len() > self.max_batch {
+                    return Err(invalid("invalid RDMA read batch size"));
+                }
+                for slice in slices {
+                    if slice.len == 0 {
+                        return Err(invalid("RDMA range length must be non-zero"));
+                    }
+                    let remote = self.remote.clone();
+                    let (dst_ptr, dst_len) =
+                        self.regions.ptr_mut(slice.region, slice.offset, slice.len)?;
+                    let at = usize::try_from(slice.remote_offset)
+                        .map_err(|_| invalid("remote offset overflow"))?;
+                    let src = remote.lock().unwrap();
+                    let end = at
+                        .checked_add(dst_len)
+                        .ok_or_else(|| invalid("remote range overflow"))?;
+                    if end > src.len() {
+                        return Err(invalid("remote range is outside staging"));
+                    }
+                    // SAFETY: `ptr_mut` validated `dst_ptr..dst_ptr + dst_len` in `region`, and
+                    // multi-rank puts read strictly disjoint slices into `dst_ptr`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src[at..end].as_ptr(), dst_ptr, dst_len);
+                    }
+                }
+                self.read_batches.lock().unwrap().push(slices.len());
                 self.done = true;
                 Ok(())
             }
@@ -2005,8 +2411,13 @@ mod tests {
         let device = fake_rdma::Device {
             fail_close,
             fail_connect: false,
+            fail_write: false,
+            fail_read: false,
             remote: remote.clone(),
             regions: regions.clone(),
+            max_batch: 64,
+            write_batches: Arc::default(),
+            read_batches: Arc::default(),
         };
         let listener = StdListener::bind("127.0.0.1:0").unwrap();
         let (hub, events) = Hub::start(
@@ -2060,15 +2471,18 @@ mod tests {
     }
 
     #[test]
-    fn writes_land_before_the_window_is_named_and_only_scalar_claims_offer_rdma() {
+    fn writes_land_before_the_window_is_named_and_rdma_covers_claims_puts_and_ranks() {
         bounded(async {
             let (hub, mut events, address, regions, _, remote) = start_fake_rdma();
             let (transfer, token) = hub.open(Kind::Get).unwrap();
             assert!(hub.rdma_transfer(&token));
             let (_, put_token) = hub.open(Kind::Put).unwrap();
-            assert!(!hub.rdma_transfer(&put_token));
+            assert!(hub.rdma_transfer(&put_token));
             let (_, rank_token) = hub.open_rank(Kind::Get, rank_layout(2), 1).unwrap();
-            assert!(!hub.rdma_transfer(&rank_token));
+            assert!(hub.rdma_transfer(&rank_token));
+            let (_, rank_put_token) = hub.open_rank(Kind::Put, rank_layout(2), 0).unwrap();
+            assert!(hub.rdma_transfer(&rank_put_token));
+            assert!(!hub.rdma_transfer(&[0x55; TOKEN_BYTES]));
             let mut conn = dial_rdma(&address, &token).await;
             ToManager::Credit {
                 offset: 4096,
@@ -2164,6 +2578,575 @@ mod tests {
             let moved = hub.moved();
             assert_eq!(moved.windows, [0, 1]);
             assert_eq!(moved.bytes, [0, payload.len() as u64]);
+        });
+    }
+
+    #[test]
+    fn rdma_put_reads_staging_slot_releases_before_filled_and_counts_rdma_bytes() {
+        bounded(async {
+            let (hub, mut events, address, regions, _, remote) = start_fake_rdma();
+            let (transfer, token) = hub.open(Kind::Put).unwrap();
+            let mut conn = dial_rdma(&address, &token).await;
+
+            // Window 0: unpacked 2 pages + row.
+            let payload0: Vec<u8> = (0..3 * PAGE).map(|i| ((i * 19 + 7) % 251) as u8).collect();
+            remote.lock().unwrap()[4096..4096 + payload0.len()].copy_from_slice(&payload0);
+            hub.push_grant(
+                transfer,
+                GrantOut {
+                    shape: shape(0, 2, true),
+                    region: Region::Staging,
+                    offset: 4096,
+                    window_len: payload0.len() as u64,
+                    packed: None,
+                },
+            );
+            let ToInstance::Grant(g0) = frame(&mut conn).await else {
+                panic!("expected grant 0");
+            };
+            assert_eq!(g0.index, 0);
+            ToManager::FilledRdma {
+                index: 0,
+                slot: 4096,
+                row_xxh3: Some(99),
+                page_xxh3: vec![11, 22],
+            }
+            .write(&mut conn)
+            .await
+            .unwrap();
+            conn.flush().await.unwrap();
+            assert_eq!(frame(&mut conn).await, ToInstance::Released(0));
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Filled {
+                    index: 0,
+                    row_xxh3: Some(99),
+                    ref page_xxh3,
+                    ..
+                } if page_xxh3 == &[11, 22]
+            ));
+            unsafe {
+                assert_eq!(
+                    regions
+                        .bytes_read(Region::Staging, 4096, payload0.len() as u64)
+                        .unwrap(),
+                    &payload0[..]
+                );
+            }
+
+            // Window 1: packed compressed bytes at unaligned manager offset.
+            let payload1: Vec<u8> = (0..1377).map(|i| ((i * 29 + 3) % 241) as u8).collect();
+            remote.lock().unwrap()[16384..16384 + payload1.len()].copy_from_slice(&payload1);
+            let packed = flare_selene::shared::wire::PackedWindow {
+                units: vec![flare_selene::shared::wire::PackedUnit {
+                    kind: 0,
+                    logical_index: 0,
+                    original_length: PAGE as u64,
+                    stored_length: payload1.len() as u64,
+                    representation: 1,
+                    stored_crc: flare_selene::shared::packed::crc32(&payload1),
+                    original_crc: 7,
+                    profile: vec![2; 32],
+                    ..Default::default()
+                }],
+            };
+            hub.push_grant(
+                transfer,
+                GrantOut {
+                    shape: Shape {
+                        index: 1,
+                        record: 0,
+                        first_page: 2,
+                        page_count: 1,
+                        row: false,
+                        length: payload1.len() as u64,
+                    },
+                    region: Region::Arena,
+                    offset: 123,
+                    window_len: payload1.len() as u64,
+                    packed: Some(packed),
+                },
+            );
+            let ToInstance::Grant(g1) = frame(&mut conn).await else {
+                panic!("expected grant 1");
+            };
+            assert_eq!(g1.index, 1);
+            ToManager::FilledRdma {
+                index: 1,
+                slot: 16384,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+            .write(&mut conn)
+            .await
+            .unwrap();
+            conn.flush().await.unwrap();
+            assert_eq!(frame(&mut conn).await, ToInstance::Released(1));
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Filled {
+                    index: 1,
+                    row_xxh3: None,
+                    ref page_xxh3,
+                    ..
+                } if page_xxh3.is_empty()
+            ));
+            unsafe {
+                assert_eq!(
+                    regions
+                        .bytes_read(Region::Arena, 123, payload1.len() as u64)
+                        .unwrap(),
+                    &payload1[..]
+                );
+            }
+            assert!(!hub.stop(transfer));
+            assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+            let moved = hub.moved();
+            assert_eq!(moved.windows, [0, 2]);
+            assert_eq!(moved.bytes, [0, (payload0.len() + payload1.len()) as u64]);
+        });
+    }
+
+    #[test]
+    fn rdma_multirank_unpacked_get_and_put_transfer_disjoint_slices() {
+        bounded(async {
+            let (hub, mut events, address, regions, _, remote) = start_fake_rdma();
+            let layout = rank_layout(2);
+            let whole_len = layout.window_bytes(2, true) as usize;
+            let whole: Vec<u8> = (0..whole_len).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+
+            // 1. Multi-rank RDMA Get: each rank gets its exact gathered pages + row.
+            fill(&regions, Region::Arena, 0, &whole);
+            let mut get_legs = Vec::new();
+            for rank in 0..2 {
+                let (transfer, token) = hub.open_rank(Kind::Get, layout.clone(), rank).unwrap();
+                let mut conn = dial_rdma(&address, &token).await;
+                let slot_off = (rank as u64 + 1) * 65536;
+                let slice_len = layout.slice_bytes(rank, 2, true);
+                ToManager::Credit {
+                    offset: slot_off,
+                    length: slice_len,
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                hub.push_window(
+                    transfer,
+                    WindowOut {
+                        packed: None,
+                        shape: Shape {
+                            index: 0,
+                            record: 0,
+                            first_page: 0,
+                            page_count: 2,
+                            row: true,
+                            length: slice_len,
+                        },
+                        page_xxh3: vec![1, 2],
+                        row_xxh3: 3,
+                        region: Region::Arena,
+                        offset: 0,
+                    },
+                );
+                hub.finish(transfer);
+                get_legs.push((rank, slot_off, slice_len as usize, conn));
+            }
+            for (rank, slot_off, slice_len, mut conn) in get_legs {
+                let ToInstance::Window(w) = frame(&mut conn).await else {
+                    panic!("expected rank {rank} window");
+                };
+                assert_eq!(w.slot, slot_off);
+                assert_eq!(frame(&mut conn).await, ToInstance::End);
+                let mut expected_slice = vec![0u8; slice_len];
+                layout
+                    .gather(rank, &whole, 2, true, &mut expected_slice)
+                    .unwrap();
+                assert_eq!(
+                    &remote.lock().unwrap()[slot_off as usize..slot_off as usize + slice_len],
+                    &expected_slice[..]
+                );
+            }
+            let mut closed = 0;
+            while closed < 2 {
+                if matches!(next(&mut events).await, Event::Closed { .. }) {
+                    closed += 1;
+                }
+            }
+
+            // 2. Multi-rank RDMA Put: both ranks scatter directly into one shared Staging window.
+            let mut put_transfers = Vec::new();
+            for rank in 0..2 {
+                let (transfer, token) = hub.open_rank(Kind::Put, layout.clone(), rank).unwrap();
+                let conn = dial_rdma(&address, &token).await;
+                let slice_len = layout.slice_bytes(rank, 2, true);
+                let slot_off = (rank as u64 + 4) * 65536;
+                let mut rank_bytes = vec![0u8; slice_len as usize];
+                layout
+                    .gather(rank, &whole, 2, true, &mut rank_bytes)
+                    .unwrap();
+                remote.lock().unwrap()[slot_off as usize..slot_off as usize + rank_bytes.len()]
+                    .copy_from_slice(&rank_bytes);
+                hub.push_grant(
+                    transfer,
+                    GrantOut {
+                        shape: Shape {
+                            index: 0,
+                            record: 0,
+                            first_page: 0,
+                            page_count: 2,
+                            row: true,
+                            length: slice_len,
+                        },
+                        region: Region::Staging,
+                        offset: 0,
+                        window_len: whole_len as u64,
+                        packed: None,
+                    },
+                );
+                put_transfers.push((transfer, slot_off, conn));
+            }
+            for (_transfer, slot_off, conn) in &mut put_transfers {
+                assert!(matches!(frame(conn).await, ToInstance::Grant(_)));
+                ToManager::FilledRdma {
+                    index: 0,
+                    slot: *slot_off,
+                    row_xxh3: Some(7),
+                    page_xxh3: vec![5, 6],
+                }
+                .write(conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+            }
+            for (_transfer, _slot_off, conn) in &mut put_transfers {
+                assert_eq!(frame(conn).await, ToInstance::Released(0));
+            }
+            let mut filled_count = 0;
+            while filled_count < 2 {
+                if matches!(next(&mut events).await, Event::Filled { index: 0, .. }) {
+                    filled_count += 1;
+                }
+            }
+            for (transfer, _, _) in put_transfers {
+                let _ = hub.stop(transfer);
+            }
+            unsafe {
+                assert_eq!(
+                    regions
+                        .bytes_read(Region::Staging, 0, whole_len as u64)
+                        .unwrap(),
+                    &whole[..]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rdma_multirank_packed_get_and_put_handle_coalesced_units_and_zero_byte_replica_leg() {
+        bounded(async {
+            let (hub, mut events, address, regions, _, remote) = start_fake_rdma();
+            let layout = rank_layout(2);
+            let u0: Vec<u8> = (0..500).map(|i| ((i * 7 + 1) % 251) as u8).collect();
+            let u1: Vec<u8> = (0..700).map(|i| ((i * 11 + 2) % 251) as u8).collect();
+            let u2: Vec<u8> = (0..300).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&u0);
+            combined.extend_from_slice(&u1);
+            combined.extend_from_slice(&u2);
+            // Rank 0 owns u0 (replicated to rank 1) and u2; rank 1 owns u1 (only for Put test below).
+            let packed_get = flare_selene::shared::wire::PackedWindow {
+                units: vec![
+                    flare_selene::shared::wire::PackedUnit {
+                        kind: 0,
+                        logical_index: 0,
+                        stored_rank: 0,
+                        replicas: vec![1],
+                        original_length: PAGE as u64,
+                        stored_length: u0.len() as u64,
+                        representation: 1,
+                        stored_crc: flare_selene::shared::packed::crc32(&u0),
+                        original_crc: 1,
+                        profile: vec![1; 32],
+                        ..Default::default()
+                    },
+                    flare_selene::shared::wire::PackedUnit {
+                        kind: 0,
+                        logical_index: 1,
+                        stored_rank: 1,
+                        replicas: vec![],
+                        original_length: PAGE as u64,
+                        stored_length: u1.len() as u64,
+                        representation: 1,
+                        stored_crc: flare_selene::shared::packed::crc32(&u1),
+                        original_crc: 2,
+                        profile: vec![1; 32],
+                        ..Default::default()
+                    },
+                    flare_selene::shared::wire::PackedUnit {
+                        kind: 0,
+                        logical_index: 1,
+                        stored_rank: 0,
+                        replicas: vec![],
+                        original_length: PAGE as u64,
+                        stored_length: u2.len() as u64,
+                        representation: 1,
+                        stored_crc: flare_selene::shared::packed::crc32(&u2),
+                        original_crc: 3,
+                        profile: vec![1; 32],
+                        ..Default::default()
+                    },
+                ],
+            };
+            // Multi-rank packed RDMA Get: rank 0 receives u0 + u2 (non-contiguous); rank 1 receives u0 + u1 (coalesced).
+            fill(&regions, Region::Arena, 64, &combined);
+            for (rank, slot_off, want) in [
+                (0usize, 4096u64, [u0.as_slice(), u2.as_slice()].concat()),
+                (1usize, 16384u64, [u0.as_slice(), u1.as_slice()].concat()),
+            ] {
+                let (transfer, token) = hub.open_rank(Kind::Get, layout.clone(), rank).unwrap();
+                let mut conn = dial_rdma(&address, &token).await;
+                ToManager::Credit {
+                    offset: slot_off,
+                    length: 4096,
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                hub.push_window(
+                    transfer,
+                    WindowOut {
+                        packed: Some(packed_get.clone()),
+                        shape: Shape {
+                            index: 0,
+                            record: 0,
+                            first_page: 0,
+                            page_count: 2,
+                            row: false,
+                            length: combined.len() as u64,
+                        },
+                        page_xxh3: Vec::new(),
+                        row_xxh3: 0,
+                        region: Region::Arena,
+                        offset: 64,
+                    },
+                );
+                hub.finish(transfer);
+                let ToInstance::Window(w) = frame(&mut conn).await else {
+                    panic!("expected packed rank {rank} window");
+                };
+                assert_eq!(w.slot, slot_off);
+                assert_eq!(w.shape.length, want.len() as u64);
+                assert_eq!(
+                    &remote.lock().unwrap()[slot_off as usize..slot_off as usize + want.len()],
+                    &want[..]
+                );
+                assert_eq!(frame(&mut conn).await, ToInstance::End);
+            }
+
+            // Multi-rank packed RDMA Put where rank 0 owns the only unit and rank 1 is a 0-byte replica-only leg.
+            let replica_manifest = flare_selene::shared::wire::PackedWindow {
+                units: vec![flare_selene::shared::wire::PackedUnit {
+                    kind: 1,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    replicas: vec![1],
+                    original_length: PAGE as u64,
+                    stored_length: u0.len() as u64,
+                    representation: 1,
+                    stored_crc: flare_selene::shared::packed::crc32(&u0),
+                    original_crc: 9,
+                    profile: vec![3; 32],
+                    ..Default::default()
+                }],
+            };
+            remote.lock().unwrap()[32768..32768 + u0.len()].copy_from_slice(&u0);
+            let (t0, tok0) = hub.open_rank(Kind::Put, layout.clone(), 0).unwrap();
+            let (t1, tok1) = hub.open_rank(Kind::Put, layout.clone(), 1).unwrap();
+            let mut c0 = dial_rdma(&address, &tok0).await;
+            let mut c1 = dial_rdma(&address, &tok1).await;
+            hub.push_grant(
+                t0,
+                GrantOut {
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: 0,
+                        row: true,
+                        length: u0.len() as u64,
+                    },
+                    region: Region::Staging,
+                    offset: 128,
+                    window_len: u0.len() as u64,
+                    packed: Some(replica_manifest.clone()),
+                },
+            );
+            hub.push_grant(
+                t1,
+                GrantOut {
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: 0,
+                        row: true,
+                        length: 0,
+                    },
+                    region: Region::Staging,
+                    offset: 128,
+                    window_len: u0.len() as u64,
+                    packed: Some(replica_manifest),
+                },
+            );
+            assert!(matches!(frame(&mut c0).await, ToInstance::Grant(_)));
+            assert!(matches!(frame(&mut c1).await, ToInstance::Grant(_)));
+            ToManager::FilledRdma {
+                index: 0,
+                slot: 32768,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+            .write(&mut c0)
+            .await
+            .unwrap();
+            c0.flush().await.unwrap();
+            ToManager::FilledRdma {
+                index: 0,
+                slot: 40960,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+            .write(&mut c1)
+            .await
+            .unwrap();
+            c1.flush().await.unwrap();
+            assert_eq!(frame(&mut c0).await, ToInstance::Released(0));
+            assert_eq!(frame(&mut c1).await, ToInstance::Released(0));
+            let mut filled_puts = 0;
+            while filled_puts < 2 {
+                if matches!(next(&mut events).await, Event::Filled { index: 0, .. }) {
+                    filled_puts += 1;
+                }
+            }
+            let _ = hub.stop(t0);
+            let _ = hub.stop(t1);
+            unsafe {
+                assert_eq!(
+                    regions
+                        .bytes_read(Region::Staging, 128, u0.len() as u64)
+                        .unwrap(),
+                    &u0[..]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rdma_put_and_stream_put_reject_mismatched_filled_frames_and_unaligned_slots() {
+        bounded(async {
+            let (hub, mut events, address, _, _, _) = start_fake_rdma();
+            // 1. RDMA put rejects stream `Filled`.
+            {
+                let (transfer, token) = hub.open(Kind::Put).unwrap();
+                let mut conn = dial_rdma(&address, &token).await;
+                hub.push_grant(
+                    transfer,
+                    GrantOut {
+                        shape: shape(0, 1, false),
+                        region: Region::Staging,
+                        offset: 0,
+                        window_len: PAGE as u64,
+                        packed: None,
+                    },
+                );
+                assert!(matches!(frame(&mut conn).await, ToInstance::Grant(_)));
+                ToManager::Filled {
+                    index: 0,
+                    row_xxh3: None,
+                    page_xxh3: vec![1],
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                assert!(matches!(next(&mut events).await, Event::Failed { .. }));
+                assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+            }
+            // 2. RDMA put rejects unaligned `FilledRdma` slot.
+            {
+                let (transfer, token) = hub.open(Kind::Put).unwrap();
+                let mut conn = dial_rdma(&address, &token).await;
+                hub.push_grant(
+                    transfer,
+                    GrantOut {
+                        shape: shape(0, 1, false),
+                        region: Region::Staging,
+                        offset: 0,
+                        window_len: PAGE as u64,
+                        packed: None,
+                    },
+                );
+                assert!(matches!(frame(&mut conn).await, ToInstance::Grant(_)));
+                ToManager::FilledRdma {
+                    index: 0,
+                    slot: 123,
+                    row_xxh3: None,
+                    page_xxh3: vec![1],
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                assert!(matches!(next(&mut events).await, Event::Failed { .. }));
+                assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+            }
+            // 3. Stream put rejects `FilledRdma`.
+            {
+                let (transfer, token) = hub.open(Kind::Put).unwrap();
+                let mut conn = connect(&address, &token).await;
+                hub.push_grant(
+                    transfer,
+                    GrantOut {
+                        shape: shape(0, 1, false),
+                        region: Region::Staging,
+                        offset: 0,
+                        window_len: PAGE as u64,
+                        packed: None,
+                    },
+                );
+                assert!(matches!(frame(&mut conn).await, ToInstance::Grant(_)));
+                ToManager::FilledRdma {
+                    index: 0,
+                    slot: 4096,
+                    row_xxh3: None,
+                    page_xxh3: vec![1],
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                assert!(matches!(next(&mut events).await, Event::Failed { .. }));
+                assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+            }
+        });
+    }
+
+    #[test]
+    fn failed_rdma_put_teardown_withholds_closed_and_quarantines_transfer() {
+        bounded(async {
+            let (hub, mut events, address, regions, _, _) =
+                start_fake_rdma_with_close_failure(true);
+            let (transfer, token) = hub.open(Kind::Put).unwrap();
+            let _conn = dial_rdma(&address, &token).await;
+            assert!(!hub.stop(transfer));
+            assert!(
+                matches!(next(&mut events).await, Event::Quarantined { transfer: id, .. } if id == transfer)
+            );
+            assert!(!hub.stop(transfer));
+            assert!(events.try_recv().is_err());
+            assert!(Arc::strong_count(&regions) > 2);
         });
     }
 
@@ -2312,14 +3295,68 @@ mod tests {
                     next(&mut events).await,
                     Event::Sent { index: 0, .. }
                 ));
-                assert!(matches!(
-                    next(&mut events).await,
-                    Event::Sent { index: 1, .. }
-                ));
+                assert!(matches!(next(&mut events).await, Event::Sent { index: 1, .. }));
                 assert!(matches!(next(&mut events).await, Event::Closed { .. }));
                 let moved = hub.moved();
                 assert_eq!(moved.windows, [0, 2]);
                 assert_eq!(moved.bytes, [0, 3 * PAGE as u64]);
+                drop(pair);
+            })
+        }
+
+        #[test]
+        fn a_puts_windows_are_read_from_staging_slots_and_released() {
+            bounded(async {
+                let regions = regions();
+                let (hub, mut events, address) = start_rdma(regions.clone());
+                let instance = Instance::new();
+                let (transfer, token) = hub.open(Kind::Put).unwrap();
+                let (mut stream, pair) = instance.dial(&address, &token).await;
+                let payload: Vec<u8> = (0..2 * PAGE).map(|i| ((i * 23 + 1) % 251) as u8).collect();
+                instance.bytes(4096, payload.len()).copy_from_slice(&payload);
+                hub.push_grant(
+                    transfer,
+                    GrantOut {
+                        shape: shape(0, 2, false),
+                        region: Region::Staging,
+                        offset: 0,
+                        window_len: payload.len() as u64,
+                        packed: None,
+                    },
+                );
+                let ToInstance::Grant(grant) = ToInstance::read(&mut stream, 64).await.unwrap()
+                else {
+                    panic!("expected grant");
+                };
+                assert_eq!(grant.index, 0);
+                ToManager::FilledRdma {
+                    index: 0,
+                    slot: 4096,
+                    row_xxh3: None,
+                    page_xxh3: vec![1, 2],
+                }
+                .write(&mut stream)
+                .await
+                .unwrap();
+                stream.flush().await.unwrap();
+                assert_eq!(
+                    ToInstance::read(&mut stream, 64).await.unwrap(),
+                    ToInstance::Released(0)
+                );
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Filled { index: 0, .. }
+                ));
+                unsafe {
+                    assert_eq!(
+                        regions
+                            .bytes_read(Region::Staging, 0, payload.len() as u64)
+                            .unwrap(),
+                        &payload[..]
+                    );
+                }
+                assert!(!hub.stop(transfer));
+                assert!(matches!(next(&mut events).await, Event::Closed { .. }));
                 drop(pair);
             })
         }
@@ -2491,8 +3528,13 @@ mod tests {
             let device = fake_rdma::Device {
                 fail_close: false,
                 fail_connect: true,
+                fail_write: false,
+                fail_read: false,
                 remote: Arc::new(Mutex::new(vec![0u8; 4096])),
                 regions: regions.clone(),
+                max_batch: 64,
+                write_batches: Arc::default(),
+                read_batches: Arc::default(),
             };
             let listener = StdListener::bind("127.0.0.1:0").unwrap();
             let (hub, mut events) = Hub::start(
@@ -2624,6 +3666,272 @@ mod tests {
                 Event::Sent { index: 0, .. }
             ));
             assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+        });
+    }
+
+    #[test]
+    fn multirank_rdma_get_and_put_pipeline_strided_slices_in_batches() {
+        bounded(async {
+            let staging = Arena::new(1 << 20).unwrap();
+            let regions = Arc::new(LocalRegions::new(
+                Arena::new(1 << 20).unwrap(),
+                staging.clone(),
+            ));
+            let remote = Arc::new(Mutex::new(vec![0u8; 1 << 20]));
+            let write_batches = Arc::new(Mutex::new(Vec::new()));
+            let read_batches = Arc::new(Mutex::new(Vec::new()));
+            // Cap batch size to 3 so a 4-page + 1-row (5-slice) multi-rank window exercises
+            // both pipelining (>1 WR/batch) and multi-batch chunking ([3, 2]).
+            let device = fake_rdma::Device {
+                fail_close: false,
+                fail_connect: false,
+                fail_write: false,
+                fail_read: false,
+                remote: remote.clone(),
+                regions: regions.clone(),
+                max_batch: 3,
+                write_batches: write_batches.clone(),
+                read_batches: read_batches.clone(),
+            };
+            let listener = StdListener::bind("127.0.0.1:0").unwrap();
+            let (hub, mut events) = Hub::start(
+                &Handle::current(),
+                listener,
+                regions.clone(),
+                None,
+                64,
+                Some(Arc::new(device)),
+            )
+            .unwrap();
+            let address = hub.address().to_string();
+            let layout = rank_layout(2);
+            let pages = 4u32;
+            let row = true;
+            let slice_len = layout.slice_bytes(1, pages, row);
+            let whole_len = layout.window_bytes(pages, row);
+
+            // Populate rank 1's 4 pages + row inside the manager arena window.
+            let mut expected = vec![0u8; slice_len as usize];
+            let r1 = layout.rank(1);
+            unsafe {
+                let whole = regions.bytes(Region::Arena, 0, whole_len).unwrap();
+                whole.fill(0xee);
+                let mut cursor = 0usize;
+                for p in 0..pages {
+                    let at = layout.page_at(1, p) as usize;
+                    let fill = (p as u8).wrapping_add(0x30);
+                    whole[at..at + r1.page_len as usize].fill(fill);
+                    expected[cursor..cursor + r1.page_len as usize].fill(fill);
+                    cursor += r1.page_len as usize;
+                }
+                let row_at = layout.row_at(1, pages) as usize;
+                whole[row_at..row_at + r1.row_len as usize].fill(0x99);
+                expected[cursor..cursor + r1.row_len as usize].fill(0x99);
+            }
+
+            // 1. Multi-rank RDMA Get: 5 slices -> batches [3, 2].
+            let (get_id, get_token) = hub.open_rank(Kind::Get, layout.clone(), 1).unwrap();
+            let mut get_conn = dial_rdma(&address, &get_token).await;
+            ToManager::Credit {
+                offset: 0,
+                length: slice_len,
+            }
+            .write(&mut get_conn)
+            .await
+            .unwrap();
+            get_conn.flush().await.unwrap();
+            hub.push_window(
+                get_id,
+                WindowOut {
+                    packed: None,
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: pages,
+                        row,
+                        length: slice_len,
+                    },
+                    page_xxh3: vec![1; pages as usize],
+                    row_xxh3: 2,
+                    region: Region::Arena,
+                    offset: 0,
+                },
+            );
+            hub.finish(get_id);
+            let ToInstance::Window(win) = frame(&mut get_conn).await else {
+                panic!("expected RDMA window");
+            };
+            assert_eq!(win.slot, 0);
+            assert_eq!(&remote.lock().unwrap()[..slice_len as usize], &expected[..]);
+            assert_eq!(*write_batches.lock().unwrap(), vec![3, 2]);
+            assert_eq!(frame(&mut get_conn).await, ToInstance::End);
+            assert!(matches!(next(&mut events).await, Event::Sent { transfer, .. } if transfer == get_id));
+            assert!(matches!(next(&mut events).await, Event::Closed { transfer } if transfer == get_id));
+
+            // 2. Multi-rank RDMA Put: 5 slices -> batches [3, 2].
+            let (put_id, put_token) = hub.open_rank(Kind::Put, layout.clone(), 1).unwrap();
+            let mut put_conn = dial_rdma(&address, &put_token).await;
+            let put_offset = 64 * 1024;
+            unsafe {
+                regions
+                    .bytes(Region::Staging, put_offset, whole_len)
+                    .unwrap()
+                    .fill(0x55);
+            }
+            hub.push_grant(
+                put_id,
+                GrantOut {
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: pages,
+                        row,
+                        length: slice_len,
+                    },
+                    region: Region::Staging,
+                    offset: put_offset,
+                    window_len: whole_len,
+                    packed: None,
+                },
+            );
+            assert!(matches!(frame(&mut put_conn).await, ToInstance::Grant(_)));
+            ToManager::FilledRdma {
+                index: 0,
+                slot: 0,
+                row_xxh3: Some(2),
+                page_xxh3: vec![1; pages as usize],
+            }
+            .write(&mut put_conn)
+            .await
+            .unwrap();
+            put_conn.flush().await.unwrap();
+            assert_eq!(frame(&mut put_conn).await, ToInstance::Released(0));
+            assert_eq!(*read_batches.lock().unwrap(), vec![3, 2]);
+            let mut gathered = vec![0u8; slice_len as usize];
+            unsafe {
+                let whole = regions
+                    .bytes_read(Region::Staging, put_offset, whole_len)
+                    .unwrap();
+                layout.gather(1, whole, pages, row, &mut gathered).unwrap();
+                // Rank 0's untouched slices stay 0x55.
+                let mut rank0 = vec![0u8; layout.slice_bytes(0, pages, row) as usize];
+                layout.gather(0, whole, pages, row, &mut rank0).unwrap();
+                assert!(rank0.iter().all(|&b| b == 0x55));
+            }
+            assert_eq!(gathered, expected);
+            assert!(matches!(next(&mut events).await, Event::Filled { transfer, .. } if transfer == put_id));
+            drop(put_conn);
+            assert!(!hub.stop(put_id));
+            assert!(matches!(next(&mut events).await, Event::Closed { transfer } if transfer == put_id));
+        });
+    }
+
+    #[test]
+    fn rdma_read_and_write_failures_send_abort_before_closing() {
+        bounded(async {
+            let regions = regions();
+            let device = fake_rdma::Device {
+                fail_close: false,
+                fail_connect: false,
+                fail_write: true,
+                fail_read: true,
+                remote: Arc::new(Mutex::new(vec![0u8; 64 * 1024])),
+                regions: regions.clone(),
+                max_batch: 64,
+                write_batches: Arc::default(),
+                read_batches: Arc::default(),
+            };
+            let listener = StdListener::bind("127.0.0.1:0").unwrap();
+            let (hub, mut events) = Hub::start(
+                &Handle::current(),
+                listener,
+                regions.clone(),
+                None,
+                64,
+                Some(Arc::new(device)),
+            )
+            .unwrap();
+            let address = hub.address().to_string();
+
+            // 1. Failed RDMA READ on Put sends ToInstance::Abort before closing.
+            {
+                let (put_id, put_token) = hub.open(Kind::Put).unwrap();
+                let mut conn = dial_rdma(&address, &put_token).await;
+                hub.push_grant(
+                    put_id,
+                    GrantOut {
+                        shape: shape(0, 1, false),
+                        region: Region::Staging,
+                        offset: 0,
+                        window_len: PAGE as u64,
+                        packed: None,
+                    },
+                );
+                assert!(matches!(frame(&mut conn).await, ToInstance::Grant(_)));
+                ToManager::FilledRdma {
+                    index: 0,
+                    slot: 0,
+                    row_xxh3: None,
+                    page_xxh3: vec![1],
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                let reply = frame(&mut conn).await;
+                assert!(
+                    matches!(reply, ToInstance::Abort(ref msg) if msg.contains("injected RDMA READ completion failure")),
+                    "expected RDMA READ Abort, got {reply:?}"
+                );
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Failed { transfer, .. } if transfer == put_id
+                ));
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Closed { transfer } if transfer == put_id
+                ));
+            }
+
+            // 2. Failed RDMA WRITE on Get sends ToInstance::Abort before closing.
+            {
+                let (get_id, get_token) = hub.open(Kind::Get).unwrap();
+                let mut conn = dial_rdma(&address, &get_token).await;
+                ToManager::Credit {
+                    offset: 0,
+                    length: PAGE as u64,
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+                hub.push_window(
+                    get_id,
+                    WindowOut {
+                        packed: None,
+                        shape: shape(0, 1, false),
+                        page_xxh3: vec![1],
+                        row_xxh3: 0,
+                        region: Region::Arena,
+                        offset: 0,
+                    },
+                );
+                let reply = frame(&mut conn).await;
+                assert!(
+                    matches!(reply, ToInstance::Abort(ref msg) if msg.contains("injected RDMA WRITE completion failure")),
+                    "expected RDMA WRITE Abort, got {reply:?}"
+                );
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Failed { transfer, .. } if transfer == get_id
+                ));
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Closed { transfer } if transfer == get_id
+                ));
+            }
         });
     }
 }
