@@ -1306,7 +1306,11 @@ fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>
         let flags = libc::O_RDONLY
             | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
-            | if intermediate { libc::O_DIRECTORY } else { 0 };
+            | if intermediate {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_NONBLOCK
+            };
         let raw = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if raw < 0 {
             let context = if intermediate {
@@ -1320,7 +1324,17 @@ fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>
         if intermediate {
             directory = opened;
         } else {
-            return Ok((root.join(relative), Arc::new(File::from(opened))));
+            let file = File::from(opened);
+            if !file
+                .metadata()
+                .map_err(|e| io("read core payload metadata", e))?
+                .is_file()
+            {
+                return Err(invalid(format!(
+                    "core path is not a regular file: {relative:?}"
+                )));
+            }
+            return Ok((root.join(relative), Arc::new(file)));
         }
     }
     Err(invalid("core path must name a file"))
@@ -2166,6 +2180,56 @@ mod tests {
         fs::write(outside_dir.join("payload.safetensors"), b"y").unwrap();
         std::os::unix::fs::symlink(&outside_dir, root.join("linked")).unwrap();
         assert!(open_relative(&root, "linked/payload.safetensors").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_relative_rejects_fifo_and_directory_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let scratch = Scratch::new("non-regular");
+        let root = scratch.join("root");
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        fs::write(root.join("regular.safetensors"), b"ok").unwrap();
+
+        let fifo = root.join("pipe.safetensors");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let root_for_thread = root.clone();
+        let handle = std::thread::spawn(move || {
+            let result = open_relative(&root_for_thread, "pipe.safetensors").map(|_| ());
+            let _ = tx.send(result);
+        });
+        let fifo_result = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(error) => {
+                // Unblock a stuck O_RDONLY FIFO open before failing the test.
+                let _unblock = std::fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("open_relative blocked on FIFO: {error}");
+            }
+        };
+        handle.join().unwrap();
+        let fifo_error = fifo_result.unwrap_err().to_string();
+        assert!(
+            fifo_error.contains("core path is not a regular file"),
+            "unexpected FIFO error: {fifo_error}"
+        );
+
+        let dir_error = open_relative(&root, "subdir").unwrap_err().to_string();
+        assert!(
+            dir_error.contains("core path is not a regular file"),
+            "unexpected directory error: {dir_error}"
+        );
+
+        let (_, file) = open_relative(&root, "regular.safetensors").unwrap();
+        let mut content = [0u8; 2];
+        file.read_exact_at(&mut content, 0).unwrap();
+        assert_eq!(&content, b"ok");
     }
 
     #[test]
