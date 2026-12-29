@@ -21,8 +21,8 @@ use super::{
     NativeResources,
     cache_memory::{ChunkTier, SharedCachePlan, subtract_zero_range},
     driver::{
-        Access, AllocationProperties, CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, Driver, Handle,
-        Location, TensorMap,
+        Access, AllocationProperties, CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_STREAM_NON_BLOCKING,
+        CUDA_ERROR_NOT_READY, Driver, Handle, Location, TensorMap,
     },
     format::{Memory, RelocationKind, invalid},
     memory::MemorySnapshot,
@@ -105,11 +105,52 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 drained: true,
             });
         }
+        let mut d2h_tail_fence = 0u64;
+        if crate::cuda::detect_pcie_relaxed_ordering_d2h_fence() {
+            let mut device_ordinal = 0;
+            if let Err(error) = driver.check(
+                "cuCtxGetDevice(tuning)",
+                (driver.context_device)(&mut device_ordinal),
+            ) {
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+            let mut integrated = 0;
+            if let Err(error) = driver.check(
+                "cuDeviceGetAttribute(INTEGRATED, tuning)",
+                (driver.device_attribute)(
+                    &mut integrated,
+                    CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                    device_ordinal,
+                ),
+            ) {
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+            if integrated == 0
+                && let Err(error) = driver.check(
+                    "cuMemAlloc_v2(tuning_d2h_fence)",
+                    (driver.allocate)(&mut d2h_tail_fence, crate::cuda::D2H_TAIL_FENCE_BYTES),
+                )
+            {
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+        }
         let mut stream = null_mut();
         if let Err(error) = driver.check(
             "cuStreamCreate(tuning)",
             (driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING),
         ) {
+            if d2h_tail_fence != 0 {
+                let _ = (driver.free)(d2h_tail_fence);
+            }
             return Err(TuningLaunchError {
                 error,
                 drained: true,
@@ -121,6 +162,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
             (driver.event_create)(&mut completed, 0x2),
         ) {
             let _ = (driver.stream_destroy)(stream);
+            if d2h_tail_fence != 0 {
+                let _ = (driver.free)(d2h_tail_fence);
+            }
             return Err(TuningLaunchError {
                 error,
                 drained: true,
@@ -136,6 +180,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
         ) {
             let _ = (driver.event_destroy)(completed);
             let _ = (driver.stream_destroy)(stream);
+            if d2h_tail_fence != 0 {
+                let _ = (driver.free)(d2h_tail_fence);
+            }
             return Err(TuningLaunchError {
                 error,
                 drained: true,
@@ -158,6 +205,15 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 "cuMemcpyDtoHAsync_v2(tuning_status)",
                 (driver.download_async)(readback_ptr.cast(), status_address, 4, stream),
             )?;
+            // Under discrete-Linux PCIe Relaxed Ordering, drain the 4-byte posted
+            // D2H write with a same-stream non-posted H2D read before recording
+            // `completed` so `cuEventQuery` cannot overtake the status word.
+            if d2h_tail_fence != 0 {
+                driver.check(
+                    "cuMemcpyHtoDAsync_v2(tuning_d2h_fence)",
+                    (driver.upload_async)(d2h_tail_fence, readback_ptr.cast(), 4, stream),
+                )?;
+            }
             driver.check(
                 "cuEventRecord(tuning)",
                 (driver.event_record)(completed, stream),
@@ -189,6 +245,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 let _ = (driver.host_free)(status_host);
                 let _ = (driver.event_destroy)(completed);
                 let _ = (driver.stream_destroy)(stream);
+                if d2h_tail_fence != 0 {
+                    let _ = (driver.free)(d2h_tail_fence);
+                }
                 if status != 0 {
                     return Err(TuningLaunchError {
                         error: Error::execution(
@@ -222,6 +281,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                     let _ = (driver.host_free)(status_host);
                     let _ = (driver.event_destroy)(completed);
                     let _ = (driver.stream_destroy)(stream);
+                    if d2h_tail_fence != 0 {
+                        let _ = (driver.free)(d2h_tail_fence);
+                    }
                 }
                 Err(TuningLaunchError { error, drained })
             }

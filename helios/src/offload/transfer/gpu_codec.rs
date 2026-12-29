@@ -385,6 +385,7 @@ mod imp {
         // [16..20] err_flag (u32), [20..24] low_base (u32).
         d_scalars: DeviceBuffer,
         d_batch_meta: DeviceBuffer,
+        d2h_tail_fence: Option<DeviceBuffer>,
         dev_plans: Vec<DevicePlan>,
         h_pinned: PinnedHost,
         d2h_event: Event,
@@ -531,6 +532,7 @@ mod imp {
                 d_crc_part_lens: stream.alloc_device(CRC_BLOCKS * 8).map_err(io_err)?,
                 d_scalars: stream.alloc_device(64).map_err(io_err)?,
                 d_batch_meta: stream.alloc_device(BATCH_META_BYTES).map_err(io_err)?,
+                d2h_tail_fence: stream.alloc_d2h_tail_fence().map_err(io_err)?,
                 dev_plans,
                 h_pinned: stream.mapped_host_buffer(max_pkt).map_err(io_err)?,
                 d2h_event: stream.blocking_event().map_err(io_err)?,
@@ -593,6 +595,9 @@ mod imp {
             for buf in self.workspace_buffers_mut() {
                 freed = freed.saturating_add(buf.release()?);
             }
+            if let Some(fence) = &mut self.d2h_tail_fence {
+                freed = freed.saturating_add(fence.release()?);
+            }
             for plan in &mut self.dev_plans {
                 freed = freed.saturating_add(plan.release()?);
             }
@@ -606,6 +611,9 @@ mod imp {
             let result = (|| -> crate::Result<u64> {
                 for buf in self.workspace_buffers_mut() {
                     allocated = allocated.saturating_add(buf.reallocate()?);
+                }
+                if let Some(fence) = &mut self.d2h_tail_fence {
+                    allocated = allocated.saturating_add(fence.reallocate()?);
                 }
                 for plan in &mut self.dev_plans {
                     allocated = allocated.saturating_add(plan.reallocate()?);
@@ -633,8 +641,24 @@ mod imp {
                 .into_iter()
                 .map(DeviceBuffer::allocated_bytes)
                 .sum();
+            let fence_bytes = self
+                .d2h_tail_fence
+                .as_ref()
+                .map_or(0, DeviceBuffer::allocated_bytes);
             let plans_bytes: usize = self.dev_plans.iter().map(DevicePlan::allocated_bytes).sum();
-            (workspace_bytes + plans_bytes) as u64
+            (workspace_bytes + fence_bytes + plans_bytes) as u64
+        }
+
+        unsafe fn fence_d2h(&self, stream: &Stream, host_base: usize, len: usize) -> Result<()> {
+            if let Some(fence) = self.d2h_tail_fence.as_ref() {
+                // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live
+                // pinned host buffer and `fence` lives until `stream` drains.
+                unsafe {
+                    crate::cuda::flush_d2h_tail(stream, fence, host_base as u64, len)
+                        .map_err(io_err)?;
+                }
+            }
+            Ok(())
         }
 
         fn device_plan_index(&self, plan: &GpuPlan) -> Result<usize> {
@@ -1114,6 +1138,7 @@ mod imp {
                 stream
                     .copy_dtoh_async(self.h_scalars.address() as _, self.d_scalars.ptr(), 16)
                     .map_err(io_err)?;
+                self.fence_d2h(stream, self.h_scalars.address(), 16)?;
             }
             sync_stream(stream, event)?;
             let sc = &self.h_scalars.bytes()[..16];
@@ -1136,6 +1161,7 @@ mod imp {
                     stream
                         .copy_dtoh_async(self.h_pinned.address() as _, lit_src, n)
                         .map_err(io_err)?;
+                    self.fence_d2h(stream, self.h_pinned.address(), n)?;
                 }
                 sync_stream(stream, event)?;
                 on_d2h_complete();
@@ -1152,6 +1178,7 @@ mod imp {
                     stream
                         .copy_dtoh_async(self.h_pinned.address() as _, self.buf_b.ptr(), total_pkt)
                         .map_err(io_err)?;
+                    self.fence_d2h(stream, self.h_pinned.address(), total_pkt)?;
                 }
                 sync_stream(stream, event)?;
                 on_d2h_complete();
@@ -1389,6 +1416,7 @@ mod imp {
                         12,
                     )
                     .map_err(io_err)?;
+                self.fence_d2h(stream, self.h_scalars.address() + 8, 12)?;
             }
             sync_stream(stream, event)?;
             let sc = &self.h_scalars.bytes()[..20];
@@ -1781,7 +1809,8 @@ mod imp {
                         self.d_batch_meta.ptr(),
                         BATCH_OFF_TOTAL_BYTES + 8,
                     )
-                    .map_err(io_err)
+                    .map_err(io_err)?;
+                self.fence_d2h(stream, self.h_batch_meta.address(), BATCH_OFF_TOTAL_BYTES + 8)
             }
         }
 
@@ -1897,6 +1926,7 @@ mod imp {
                                 total_batch_bytes,
                             )
                             .map_err(io_err)?;
+                        self.fence_d2h(stream, self.h_pinned.address(), total_batch_bytes)?;
                     }
                     stream.record(&self.d2h_event).map_err(io_err)?;
                 }
@@ -1967,6 +1997,7 @@ mod imp {
                             total_batch_bytes,
                         )
                         .map_err(io_err)?;
+                    self.fence_d2h(stream, self.h_pinned.address(), total_batch_bytes)?;
                 }
                 stream.record(&self.d2h_event).map_err(io_err)?;
                 self.d2h_event.synchronize().map_err(io_err)?;
@@ -2302,6 +2333,12 @@ mod imp {
                         4,
                     )
                     .map_err(io_err)?;
+                self.fence_d2h(
+                    stream,
+                    self.h_batch_meta.address() + BATCH_OFF_ORIG_CRC,
+                    batch * 4,
+                )?;
+                self.fence_d2h(stream, self.h_scalars.address() + 16, 4)?;
             }
             sync_stream(stream, event)?;
             let err_val =

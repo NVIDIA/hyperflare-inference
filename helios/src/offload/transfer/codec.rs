@@ -196,6 +196,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        d2h_tail_fence: Option<&DeviceBuffer>,
         copy_gate: Option<&TimedGate<'_>>,
         job: &Job,
         window: &Window,
@@ -219,6 +220,7 @@ impl RankCodec {
                 layout,
                 stream,
                 event,
+                d2h_tail_fence,
                 copy_gate,
                 job,
                 window,
@@ -263,6 +265,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        d2h_tail_fence: Option<&DeviceBuffer>,
         copy_gate: Option<&TimedGate<'_>>,
         job: &Job,
         window: &Window,
@@ -511,6 +514,7 @@ impl RankCodec {
                         event,
                         copy_gate,
                         Direction::Out,
+                        d2h_tail_fence,
                         &batch_spans,
                         &mut self.cpu.staging,
                     )?;
@@ -582,6 +586,7 @@ impl RankCodec {
                         event,
                         copy_gate,
                         Direction::Out,
+                        d2h_tail_fence,
                         &[(0, spans)],
                         &mut self.cpu.staging,
                     )?;
@@ -691,6 +696,7 @@ impl RankCodec {
             event,
             copy_gate,
             Direction::In,
+            None,
             batch_spans,
             &mut self.cpu.staging,
         )
@@ -770,6 +776,7 @@ impl RankCodec {
                 event,
                 copy_gate,
                 Direction::In,
+                None,
                 &[(0, spans)],
                 &mut self.cpu.staging,
             )?;
@@ -1290,12 +1297,20 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     event: &Event,
     copy_gate: Option<&TimedGate<'_>>,
     direction: Direction,
+    d2h_tail_fence: Option<&DeviceBuffer>,
     batch: &[(usize, S)],
     staging: &mut CpuStaging,
 ) -> Result<()> {
     let max_batch = copy_batch_limit_for_gate(direction, copy_gate.map(TimedGate::gate));
     let (host, pageable) = staging.host_address();
-    let mut copies = GatedCopies::new(stream, event, copy_gate, direction, pageable);
+    let mut copies = GatedCopies::new(
+        stream,
+        event,
+        copy_gate,
+        direction,
+        pageable,
+        d2h_tail_fence,
+    );
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();

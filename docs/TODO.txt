@@ -503,17 +503,15 @@
     groups. Close when multi-Decode routing and Orbit group supervision are
     implemented and tested.
 
-[ ] Audit and fence remaining discrete-Linux PCIe Relaxed Ordering D2H
-    completion paths outside `GraphExecutor`:
-    `helios/src/offload/transfer.rs`,
+[ ] Consolidate `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing
+    between `helios/src/cuda.rs` and `flare-cli/src/doctor.rs` into one shared
+    parser after `#1215` and `#1436` land, and qualify the discrete-Linux
+    `RO=1` D2H tail fences in `helios/src/offload/transfer.rs`,
     `helios/src/offload/transfer/gpu_codec.rs`, and
-    `helios/src/runtime_core/sleep.rs` (`launch_tuning_graph` 4-byte status
-    D2H followed by `cuEventQuery`). Also consolidate
-    `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing between
-    `helios/src/execution/transport.rs` and `flare-cli/src/doctor.rs` into one
-    shared parser after `#1215` and `#1436` land. Close when those remaining
-    discrete-Linux D2H paths are fenced or proven safe under `RO=1` and the
-    params parser lives in a single shared module.
+    `helios/src/runtime_core/sleep.rs` on discrete Linux hardware with
+    `EnablePCIERelaxedOrderingMode=1`. Close when the params parser lives in a
+    single shared module and the discrete-Linux `RO=1` offload and sleep tuning
+    paths are hardware-qualified.
 
 [ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) across
     full-model SM120 TP1 export and `flare run` serving under CAPMERC parity
