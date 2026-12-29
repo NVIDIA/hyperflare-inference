@@ -1805,12 +1805,15 @@ pub(crate) fn pcie_relaxed_ordering_requires_d2h_fence(params: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
-    match std::fs::read_to_string("/proc/driver/nvidia/params") {
-        Ok(params) => pcie_relaxed_ordering_requires_d2h_fence(&params),
-        // Fail-safe on Linux when driver parameters cannot be read (for example,
-        // inside a restricted container where /proc/driver/nvidia is masked).
-        Err(_) => true,
-    }
+    static REQUIRES_D2H_FENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUIRES_D2H_FENCE.get_or_init(|| {
+        match std::fs::read_to_string("/proc/driver/nvidia/params") {
+            Ok(params) => pcie_relaxed_ordering_requires_d2h_fence(&params),
+            // Fail-safe on Linux when driver parameters cannot be read (for example,
+            // inside a restricted container where /proc/driver/nvidia is masked).
+            Err(_) => true,
+        }
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1847,47 +1850,50 @@ pub(crate) fn d2h_tail_fence_span(
     }
 }
 
-/// Sort and coalesce adjacent or overlapping `(base, len)` D2H destination spans
-/// in place so a multi-descriptor batch issues one trailing fence read per
-/// contiguous destination range instead of one per descriptor.
-pub(crate) fn coalesce_d2h_tail_spans(spans: &mut Vec<(u64, usize)>) -> Result<()> {
-    spans.retain(|&(_, len)| len > 0);
-    if spans.is_empty() {
+/// Compute distinct `(tail_addr, count)` PCIe Relaxed Ordering tail-fence reads
+/// for a slice of `(base, len)` D2H copy descriptors.
+///
+/// Every non-empty descriptor keeps its own trailing `min(len, 64)`-byte read
+/// in issue order; adjacent descriptors are never merged because
+/// `cuMemcpyBatchAsync_v2` can execute entries concurrently or out of order,
+/// and sequential ungated batches can target lower addresses after higher
+/// addresses. Only identical `(tail_addr, count)` pairs are deduplicated.
+pub(crate) fn distinct_d2h_tail_fences(
+    spans: &[(u64, usize)],
+    fence_device_ptr: u64,
+) -> Result<Vec<(u64, usize)>> {
+    let mut fences = Vec::with_capacity(spans.len());
+    let mut seen = std::collections::HashSet::with_capacity(spans.len());
+    for &(base, len) in spans {
+        let Some(fence_span) = d2h_tail_fence_span(base, len, fence_device_ptr)? else {
+            continue;
+        };
+        if seen.insert(fence_span) {
+            fences.push(fence_span);
+        }
+    }
+    Ok(fences)
+}
+
+fn flush_d2h_tail_with(
+    kind: &str,
+    fence: &DeviceBuffer,
+    base: u64,
+    len: usize,
+    copy: impl FnOnce(u64, usize) -> Result<()>,
+) -> Result<()> {
+    let Some((tail, count)) = d2h_tail_fence_span(base, len, fence.ptr())? else {
         return Ok(());
-    }
-    for &(base, len) in spans.iter() {
-        if base == 0 || base.checked_add(len as u64).is_none() {
-            return Err(Error::execution(
-                ExecutionError::State,
-                format!("invalid D2H tail span ({len} bytes at {base:#x})"),
-            ));
-        }
-    }
-    spans.sort_unstable_by_key(|&(base, len)| (base, len));
-    let mut write = 0usize;
-    for read in 1..spans.len() {
-        let (next_base, next_len) = spans[read];
-        let (cur_base, cur_len) = spans[write];
-        let cur_end = cur_base + cur_len as u64;
-        let next_end = next_base + next_len as u64;
-        if next_base <= cur_end {
-            let merged_end = cur_end.max(next_end);
-            let merged_len = usize::try_from(merged_end - cur_base).map_err(|_| {
-                Error::execution(
-                    ExecutionError::State,
-                    format!(
-                        "merged D2H tail span ({cur_base:#x}..{merged_end:#x}) exceeds usize"
-                    ),
-                )
-            })?;
-            spans[write] = (cur_base, merged_len);
-        } else {
-            write += 1;
-            spans[write] = (next_base, next_len);
-        }
-    }
-    spans.truncate(write + 1);
-    Ok(())
+    };
+    copy(tail, count).map_err(|error| {
+        Error::Execution(ExecutionError::State(Failure::caused_by(
+            format!(
+                "flushing {count}-byte {kind} tail from {tail:#x} (span {len} bytes at {base:#x}) into fence {:#x}: {error}",
+                fence.ptr()
+            ),
+            error,
+        )))
+    })
 }
 
 /// Drain posted PCIe device-to-host writes into coherent host memory before
@@ -1906,23 +1912,11 @@ pub(crate) unsafe fn flush_d2h_tail(
     host_base: u64,
     len: usize,
 ) -> Result<()> {
-    let Some((tail, count)) = d2h_tail_fence_span(host_base, len, fence.ptr())? else {
-        return Ok(());
-    };
     // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live pinned
     // host range and `fence` is a live `>= D2H_TAIL_FENCE_BYTES`-byte device
     // buffer retained until `stream` drains.
-    unsafe {
+    flush_d2h_tail_with("D2H", fence, host_base, len, |tail, count| unsafe {
         stream.copy_htod_async(fence.ptr(), tail as usize as *const c_void, count)
-    }
-    .map_err(|error| {
-        Error::Execution(ExecutionError::State(Failure::caused_by(
-            format!(
-                "flushing {count}-byte D2H tail from {tail:#x} (span {len} bytes at {host_base:#x}) into fence {:#x}: {error}",
-                fence.ptr()
-            ),
-            error,
-        )))
     })
 }
 
@@ -1935,20 +1929,11 @@ pub(crate) unsafe fn flush_d2h_tail_uva(
     dst_base: u64,
     len: usize,
 ) -> Result<()> {
-    let Some((tail, count)) = d2h_tail_fence_span(dst_base, len, fence.ptr())? else {
-        return Ok(());
-    };
     // SAFETY: Caller guarantees `[dst_base, dst_base + len)` is a live
     // CUDA-addressable host range and `fence` is a live
     // `>= D2H_TAIL_FENCE_BYTES`-byte device buffer retained until `stream` drains.
-    unsafe { stream.copy_async_uva(fence.ptr(), tail, count) }.map_err(|error| {
-        Error::Execution(ExecutionError::State(Failure::caused_by(
-            format!(
-                "flushing {count}-byte UVA D2H tail from {tail:#x} (span {len} bytes at {dst_base:#x}) into fence {:#x}: {error}",
-                fence.ptr()
-            ),
-            error,
-        )))
+    flush_d2h_tail_with("UVA D2H", fence, dst_base, len, |tail, count| unsafe {
+        stream.copy_async_uva(fence.ptr(), tail, count)
     })
 }
 
@@ -2483,29 +2468,140 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_d2h_tail_spans_merges_contiguous_and_overlapping_ranges() {
-        let mut empty: Vec<(u64, usize)> = vec![(0x1000, 0), (0, 0)];
-        coalesce_d2h_tail_spans(&mut empty).unwrap();
-        assert!(empty.is_empty());
+    fn distinct_d2h_tail_fences_preserves_adjacent_descriptors_and_dedups_identical_tails() {
+        let fence = 0xdead_beef;
+        assert!(distinct_d2h_tail_fences(&[(0x1000, 0), (0, 0)], fence).unwrap().is_empty());
 
-        // Unsorted adjacent + overlapping spans collapse into minimal disjoint ranges.
-        let mut spans = vec![
-            (0x4000, 1024),
-            (0x1000, 4096),
-            (0x2000, 2048),
-            (0x8000, 512),
-            (0x2400, 1024),
-            (0x8200, 256),
-            (0x9000, 0),
+        // Adjacent descriptors from one unordered batch or across sequential
+        // ungated batches must each keep their own trailing 64-byte fence read;
+        // only identical `(tail, count)` pairs collapse.
+        let spans = [
+            (0x2000, 4096), // tail 0x2fc0..0x3000
+            (0x1000, 4096), // adjacent lower address: tail 0x1fc0..0x2000 (must NOT merge)
+            (0x3000, 2048), // adjacent higher address: tail 0x37c0..0x3800 (must NOT merge)
+            (0x2800, 2048), // identical tail 0x2fc0..0x3000 -> deduplicated
+            (0x5000, 16),   // sub-64-byte descriptor: tail 0x5000, len 16
+            (0x5000, 16),   // identical tail -> deduplicated
+            (0x9000, 0),    // empty -> skipped
         ];
-        coalesce_d2h_tail_spans(&mut spans).unwrap();
-        assert_eq!(spans, vec![(0x1000, 6144), (0x4000, 1024), (0x8000, 768)]);
+        assert_eq!(
+            distinct_d2h_tail_fences(&spans, fence).unwrap(),
+            vec![
+                (0x3000 - D2H_TAIL_FENCE_BYTES as u64, D2H_TAIL_FENCE_BYTES),
+                (0x2000 - D2H_TAIL_FENCE_BYTES as u64, D2H_TAIL_FENCE_BYTES),
+                (0x3800 - D2H_TAIL_FENCE_BYTES as u64, D2H_TAIL_FENCE_BYTES),
+                (0x5000, 16),
+            ]
+        );
 
-        // Null base or address overflow fails closed.
-        let mut null_base = vec![(0, 64)];
-        assert!(coalesce_d2h_tail_spans(&mut null_base).is_err());
-        let mut overflow = vec![(u64::MAX - 16, 32)];
-        assert!(coalesce_d2h_tail_spans(&mut overflow).is_err());
+        // Null base, null fence, or address overflow fails closed.
+        assert!(distinct_d2h_tail_fences(&[(0, 64)], fence).is_err());
+        assert!(distinct_d2h_tail_fences(&[(0x1000, 64)], 0).is_err());
+        assert!(distinct_d2h_tail_fences(&[(u64::MAX - 16, 32)], fence).is_err());
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn d2h_tail_fences_round_trip_uva_and_pinned_host_on_gpu() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let mut queried_device = -1;
+        unsafe {
+            loader
+                .check("cuCtxGetDevice", (loader.context_device)(&mut queried_device))
+                .unwrap();
+        }
+        assert_eq!(queried_device, 0);
+
+        let stream = Stream::open(context as usize, 0).unwrap();
+        let event = stream.event().unwrap();
+        let fence = stream.alloc_device(D2H_TAIL_FENCE_BYTES).unwrap();
+        let src_dev = stream.alloc_device(256).unwrap();
+        let mut host_a = stream.mapped_host_buffer(128).unwrap();
+        let mut host_b = stream.mapped_host_buffer(128).unwrap();
+        let host_a_uva = stream.mapped_address(&host_a).unwrap() as u64;
+        let host_b_uva = stream.mapped_address(&host_b).unwrap() as u64;
+        let src_bytes: Vec<u8> = (0u8..=255).collect();
+        host_a.bytes_mut().copy_from_slice(&src_bytes[..128]);
+        host_b.bytes_mut().copy_from_slice(&src_bytes[128..]);
+        // Upload pattern into src_dev, zero both host buffers, then copy back via
+        // copy_batch and issue both UVA and pinned H2D tail fences before event sync.
+        unsafe {
+            stream
+                .copy_htod_async(src_dev.ptr(), host_a.address() as *const c_void, 128)
+                .unwrap();
+            stream
+                .copy_htod_async(src_dev.ptr() + 128, host_b.address() as *const c_void, 128)
+                .unwrap();
+            stream.synchronize().unwrap();
+            host_a.bytes_mut().fill(0);
+            host_b.bytes_mut().fill(0);
+
+            let dsts = [host_a_uva, host_b_uva];
+            let srcs = [src_dev.ptr(), src_dev.ptr() + 128];
+            let sizes = [128usize, 128usize];
+            stream.copy_batch(&dsts, &srcs, &sizes).unwrap();
+            let fences =
+                distinct_d2h_tail_fences(&[(dsts[0], sizes[0]), (dsts[1], sizes[1])], fence.ptr())
+                    .unwrap();
+            assert_eq!(fences.len(), 2);
+            for (tail, count) in fences {
+                flush_d2h_tail_uva(&stream, &fence, tail, count).unwrap();
+            }
+            // Exercise cuMemcpyHtoDAsync_v2 tail fence as well.
+            flush_d2h_tail(&stream, &fence, host_a.address() as u64, sizes[0]).unwrap();
+            stream.record(&event).unwrap();
+            event.synchronize().unwrap();
+        }
+        assert_eq!(host_a.bytes(), &src_bytes[..128]);
+        assert_eq!(host_b.bytes(), &src_bytes[128..]);
+
+        // Confirm the final fence copy landed the trailing 64 bytes of host_a into fence.
+        let mut fence_readback = stream.host_buffer(D2H_TAIL_FENCE_BYTES).unwrap();
+        fence_readback.bytes_mut().fill(0);
+        unsafe {
+            stream
+                .copy_dtoh_async(
+                    fence_readback.address() as *mut c_void,
+                    fence.ptr(),
+                    D2H_TAIL_FENCE_BYTES,
+                )
+                .unwrap();
+            stream.synchronize().unwrap();
+        }
+        assert_eq!(fence_readback.bytes(), &src_bytes[64..128]);
+
+        // Exercise Stream::alloc_d2h_tail_fence on live device 0.
+        let _opt_fence = stream.alloc_d2h_tail_fence().unwrap();
+
+        drop(fence_readback);
+        drop(host_b);
+        drop(host_a);
+        drop(src_dev);
+        drop(fence);
+        drop(event);
+        drop(stream);
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
     }
 }
 

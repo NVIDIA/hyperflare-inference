@@ -425,29 +425,8 @@ impl<'a> TimedGate<'a> {
     }
 }
 
-/// Record non-empty D2H destination spans that need a trailing PCIe Relaxed
-/// Ordering fence before the stream completion event is recorded. Only
-/// non-pageable outbound (`Direction::Out`) batches with an allocated fence
-/// buffer record spans; inbound H2D copies, pageable copies, and hosts without
-/// a fence buffer record nothing.
-fn record_d2h_tail_spans(
-    d2h_tails: &mut Vec<(u64, usize)>,
-    direction: Direction,
-    pageable: bool,
-    has_fence: bool,
-    destinations: &[u64],
-    sizes: &[usize],
-) {
-    if direction != Direction::Out || pageable || !has_fence {
-        return;
-    }
-    d2h_tails.extend(
-        destinations
-            .iter()
-            .copied()
-            .zip(sizes.iter().copied())
-            .filter(|&(_, size)| size > 0),
-    );
+fn d2h_tail_fence_applies(direction: Direction, pageable: bool) -> bool {
+    direction == Direction::Out && !pageable
 }
 
 /// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
@@ -466,7 +445,6 @@ pub(super) struct GatedCopies<'a, 'g> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'g>>,
-    direction: Direction,
     priority: super::OffloadPriority,
     lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     pageable: Option<Direction>,
@@ -508,11 +486,10 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             stream,
             event,
             copy_gate,
-            direction,
             priority: offload_priority(direction),
             lease,
             pageable: pageable.then_some(direction),
-            d2h_tail_fence: (direction == Direction::Out && !pageable)
+            d2h_tail_fence: d2h_tail_fence_applies(direction, pageable)
                 .then_some(d2h_tail_fence)
                 .flatten(),
             d2h_tails: Vec::new(),
@@ -521,20 +498,20 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
     }
 
     fn flush_d2h_tails(&mut self) -> Result<()> {
+        let tails = std::mem::take(&mut self.d2h_tails);
         let Some(fence) = self.d2h_tail_fence else {
-            self.d2h_tails.clear();
             return Ok(());
         };
-        if self.d2h_tails.is_empty() {
+        if tails.is_empty() {
             return Ok(());
         }
-        crate::cuda::coalesce_d2h_tail_spans(&mut self.d2h_tails)?;
-        for (base, len) in self.d2h_tails.drain(..) {
+        let fences = crate::cuda::distinct_d2h_tail_fences(&tails, fence.ptr())?;
+        for (tail, count) in fences {
             // SAFETY: Every recorded destination range was passed to `batch`
             // and remains mapped until `self.event` completes; `fence` lives on
             // `RankWorker` until stream drain.
             unsafe {
-                crate::cuda::flush_d2h_tail_uva(self.stream, fence, base, len)?;
+                crate::cuda::flush_d2h_tail_uva(self.stream, fence, tail, count)?;
             }
         }
         Ok(())
@@ -566,14 +543,15 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             unsafe {
                 self.stream.copy_batch(destinations, sources, sizes)?;
             }
-            record_d2h_tail_spans(
-                &mut self.d2h_tails,
-                self.direction,
-                false,
-                self.d2h_tail_fence.is_some(),
-                destinations,
-                sizes,
-            );
+            if self.d2h_tail_fence.is_some() {
+                self.d2h_tails.extend(
+                    destinations
+                        .iter()
+                        .copied()
+                        .zip(sizes.iter().copied())
+                        .filter(|&(_, size)| size > 0),
+                );
+            }
         }
         Ok(())
     }
@@ -3746,36 +3724,27 @@ mod tests {
     }
 
     #[test]
-    fn record_d2h_tail_spans_gates_on_pinned_outbound_with_fence_and_coalesces() {
-        let mut tails = Vec::new();
-        let destinations = [0x4000u64, 0x1000, 0x2000, 0x8000, 0x9000];
-        let sizes = [1024usize, 4096, 2048, 512, 0];
+    fn gated_copies_fence_selection_matches_pinned_outbound_only() {
+        assert!(!d2h_tail_fence_applies(Direction::In, false));
+        assert!(!d2h_tail_fence_applies(Direction::Out, true));
+        assert!(d2h_tail_fence_applies(Direction::Out, false));
 
-        // Inbound H2D, pageable D2H, and disabled fence record nothing.
-        record_d2h_tail_spans(&mut tails, Direction::In, false, true, &destinations, &sizes);
-        record_d2h_tail_spans(&mut tails, Direction::Out, true, true, &destinations, &sizes);
-        record_d2h_tail_spans(&mut tails, Direction::Out, false, false, &destinations, &sizes);
-        assert!(tails.is_empty());
-
-        // Non-pageable outbound D2H with an active fence records non-empty spans
-        // and coalesces contiguous planes/pages into minimal tail fences.
-        record_d2h_tail_spans(&mut tails, Direction::Out, false, true, &destinations, &sizes);
-        crate::cuda::coalesce_d2h_tail_spans(&mut tails).unwrap();
-        assert_eq!(tails, vec![(0x1000, 6144), (0x4000, 1024), (0x8000, 512)]);
-
-        let fence_spans: Vec<(u64, usize)> = tails
-            .iter()
-            .map(|&(base, len)| {
-                crate::cuda::d2h_tail_fence_span(base, len, 0xdead_beef)
-                    .unwrap()
-                    .unwrap()
-            })
-            .collect();
+        // Adjacent descriptors in one unordered `cuMemcpyBatchAsync_v2` call or
+        // across sequential ungated batches keep separate trailing 64-byte fences.
+        let descriptors = [
+            (0x4000u64, 1024usize),
+            (0x2000, 2048),
+            (0x1000, 4096),
+            (0x8000, 512),
+            (0x9000, 0),
+        ];
+        let fences = crate::cuda::distinct_d2h_tail_fences(&descriptors, 0xdead_beef).unwrap();
         assert_eq!(
-            fence_spans,
+            fences,
             vec![
-                (0x1000 + 6144 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
                 (0x4000 + 1024 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x2000 + 2048 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x1000 + 4096 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
                 (0x8000 + 512 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
             ]
         );
