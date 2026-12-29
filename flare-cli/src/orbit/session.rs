@@ -1233,6 +1233,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("empty frame body record"), "{err}");
+        assert_read_poisoned(&mut server);
 
         // 2. skip_body (via read_header) must reject a 0-byte continuation record instead of
         // spinning forever with remaining > 0.
@@ -1246,6 +1247,7 @@ mod tests {
         assert_eq!(server2.read_header().unwrap(), (frame::OK, 100));
         let err = server2.read_header().unwrap_err().to_string();
         assert!(err.contains("empty frame body record"), "{err}");
+        assert_read_poisoned(&mut server2);
     }
 
     #[test]
@@ -1507,6 +1509,133 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("length mismatch"), "{err}");
+        assert_read_poisoned(&mut server);
+    }
+
+    fn assert_read_poisoned(session: &mut Session) {
+        assert!(session.incomplete_read);
+        assert_eq!(session.remaining, 0);
+        assert!(session.pending.is_empty());
+        let header_err = session.read_header().unwrap_err().to_string();
+        assert!(
+            header_err.contains("corrupted by prior incomplete read"),
+            "{header_err}"
+        );
+        let body_err = session.read_body(1, FRAME_LIMIT).unwrap_err().to_string();
+        assert!(
+            body_err.contains("corrupted by prior incomplete read"),
+            "{body_err}"
+        );
+        let over_body_err = session
+            .read_body(FRAME_LIMIT + 1, FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            over_body_err.contains("corrupted by prior incomplete read"),
+            "{over_body_err}"
+        );
+        let zero_err = session.body().read(&mut []).unwrap_err().to_string();
+        assert!(
+            zero_err.contains("corrupted by prior incomplete read"),
+            "{zero_err}"
+        );
+        let mut scratch = [0u8; 8];
+        let stream_err = session.body().read(&mut scratch).unwrap_err().to_string();
+        assert!(
+            stream_err.contains("corrupted by prior incomplete read"),
+            "{stream_err}"
+        );
+    }
+
+    #[test]
+    fn malformed_frame_and_boundary_oversize_rejections_poison_receive_stream() {
+        // 1. Truncated header (< HEADER_LEN) poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let short = client.send.seal(&[frame::OK, 1, 2, 3]).unwrap();
+        write_record(&mut raw, &short, None).unwrap();
+        let err = server.read_header().unwrap_err().to_string();
+        assert!(err.contains("truncated frame header"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 2. Inline body exceeding declared length poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut inline_excess = Vec::with_capacity(HEADER_LEN + 8);
+        inline_excess.push(frame::OK);
+        inline_excess.extend_from_slice(&4u64.to_le_bytes());
+        inline_excess.extend_from_slice(b"01234567");
+        let rec = client.send.seal(&inline_excess).unwrap();
+        write_record(&mut raw, &rec, None).unwrap();
+        let err = server.read_header().unwrap_err().to_string();
+        assert!(err.contains("exceeds its declared length"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 3. skip_body excess continuation record poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.push(frame::OK);
+        header.extend_from_slice(&4u64.to_le_bytes());
+        let r1 = client.send.seal(&header).unwrap();
+        let r2 = client.send.seal(b"01234567").unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        write_record(&mut raw, &r2, None).unwrap();
+        assert_eq!(server.read_header().unwrap(), (frame::OK, 4));
+        let err = server.read_header().unwrap_err().to_string();
+        assert!(err.contains("exceeds its declared length"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 4. Body::read excess continuation record poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let r1 = client.send.seal(&header).unwrap();
+        let r2 = client.send.seal(b"01234567").unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        write_record(&mut raw, &r2, None).unwrap();
+        assert_eq!(server.read_header().unwrap(), (frame::OK, 4));
+        let mut buf = [0u8; 8];
+        let err = server.body().read(&mut buf).unwrap_err().to_string();
+        assert!(err.contains("exceeds its declared length"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 5. Header-only u64::MAX oversized frame (remaining > 0 && pending.is_empty())
+        //    exercises the left operand of `self.remaining > 0 || !self.pending.is_empty()`.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut header_only = Vec::with_capacity(HEADER_LEN);
+        header_only.push(frame::HELLO);
+        header_only.extend_from_slice(&u64::MAX.to_le_bytes());
+        let r1 = client.send.seal(&header_only).unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::HELLO, u64::MAX));
+        assert!(server.pending.is_empty());
+        assert_eq!(server.remaining, u64::MAX);
+        let err = server
+            .read_body(length, PREAUTH_FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 6. Single-record oversized frame (remaining == 0 && !pending.is_empty())
+        //    exercises the right operand of `self.remaining > 0 || !self.pending.is_empty()`.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut inline_oversize = Vec::with_capacity(HEADER_LEN + 16);
+        inline_oversize.push(frame::OK);
+        inline_oversize.extend_from_slice(&16u64.to_le_bytes());
+        inline_oversize.extend_from_slice(&[b'y'; 16]);
+        let r1 = client.send.seal(&inline_oversize).unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::OK, 16));
+        assert_eq!(server.remaining, 0);
+        assert_eq!(server.pending.len(), 16);
+        let err = server.read_body(length, 8).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_read_poisoned(&mut server);
     }
 
     #[test]
@@ -1527,28 +1656,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("exceeds"), "{err}");
-        assert!(server.incomplete_read);
-        assert_eq!(server.remaining, 0);
-        assert!(server.pending.is_empty());
-
         // Follow-up reads must fail immediately without entering skip_body() over u64::MAX.
         let started = Instant::now();
-        let header_err = server.read_header().unwrap_err().to_string();
-        assert!(
-            header_err.contains("corrupted by prior incomplete read"),
-            "{header_err}"
-        );
-        let body_err = server.read_body(1, FRAME_LIMIT).unwrap_err().to_string();
-        assert!(
-            body_err.contains("corrupted by prior incomplete read"),
-            "{body_err}"
-        );
-        let mut scratch = [0u8; 8];
-        let stream_err = server.body().read(&mut scratch).unwrap_err().to_string();
-        assert!(
-            stream_err.contains("corrupted by prior incomplete read"),
-            "{stream_err}"
-        );
+        assert_read_poisoned(&mut server);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "poisoned follow-up reads stalled for {:?}",
