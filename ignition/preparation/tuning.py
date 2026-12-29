@@ -94,7 +94,7 @@ class RecordedPreparationSession(PreparationSession):
     def __init__(self, *, device, checkpoint: str, workload_schema: str,
                  numerical_policy: str, search_limits=None, namespace=None, forward_namespace=None,
                  race_budget=None, coordinator=None, headroom_bytes=0, benchmark_storage=None,
-                 compile_workers=None, tuning_replica=None, autotune_effort="default",
+                 compile_workers=None, compile_gpus=None, tuning_replica=None, autotune_effort="default",
                  native_dense_activations=False, lock_gpu_clocks=False):
         if not isinstance(checkpoint, str) or not checkpoint:
             raise ValueError("tuning requires an exact checkpoint revision")
@@ -123,6 +123,7 @@ class RecordedPreparationSession(PreparationSession):
         self.headroom_bytes = headroom_bytes
         cpu_workers(compile_workers)
         self.requested_compile_workers = compile_workers
+        self.compile_gpus = compile_gpus
         self.tuning_replica = tuning_replica
         self._replica_coordinator = None
         self._coordinator = coordinator
@@ -139,7 +140,14 @@ class RecordedPreparationSession(PreparationSession):
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
         self._extra_auxiliary_streams = []
+        self._skip_arena_aux_cublas_seed = False
         self.tuning_report = None
+
+    def set_skip_arena_aux_cublas_seed(self, skip: bool = True) -> None:
+        """Control whether ``_scratch_arena._auxiliary_stream`` is seeded with a cuBLAS workspace."""
+        if not isinstance(skip, bool):
+            raise TypeError(f"skip must be a bool, got {type(skip).__name__}")
+        self._skip_arena_aux_cublas_seed = skip
 
     def add_auxiliary_streams(self, streams) -> None:
         """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""
@@ -495,7 +503,7 @@ class RecordedPreparationSession(PreparationSession):
                 # whether the catalog is fully sharded or partially sharded, so
                 # independent host caches cannot diverge on warm retries.
                 if self._coordinator.spans_hosts:
-                    self._coordinator.share_selections(self.selection_cache())
+                    self._coordinator.share_selections(self.selection_cache(), device=self.device)
                 if self._sharded:
                     shard_rank = dist.get_rank()
                     shard_ranks = self._coordinator.ranks

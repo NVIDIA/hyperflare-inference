@@ -62,23 +62,35 @@ pub fn run(mut args: Inspect) -> Result<()> {
     let mut value = root.inspect(&source, &inspect_options)?;
     value["core"]["path"] = Value::String(args.core.display().to_string());
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        let json = serde_json::to_string_pretty(&value)? + "\n";
+        write_output(&mut io::stdout().lock(), &json)?;
         return Ok(());
     }
     if args.unverified && value["core"]["format"] == "payload" {
-        print!("{}", render_payload(&value, Canvas::terminal(args.plain)));
+        let payload = render_payload(&value, Canvas::terminal(args.plain));
+        write_output(&mut io::stdout().lock(), &payload)?;
         return Ok(());
     }
-    let stdout = std::io::stdout();
-    let color =
-        !args.plain && stdout.is_terminal() && !std::env::var("TERM").is_ok_and(|t| t == "dumb");
-    let width = if stdout.is_terminal() {
+    let terminal = io::stdout().is_terminal();
+    let color = !args.plain && terminal && !std::env::var("TERM").is_ok_and(|t| t == "dumb");
+    let width = if terminal {
         terminal_width().clamp(MIN_WIDTH, MAX_WIDTH)
     } else {
         DEFAULT_WIDTH
     };
-    print!("{}", render(&value, width, color));
+    let rendered = render(&value, width, color);
+    write_output(&mut io::stdout().lock(), &rendered)?;
     Ok(())
+}
+
+fn write_output(output: &mut impl io::Write, text: &str) -> io::Result<()> {
+    let result = output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush());
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 fn deployment_capability_label(deployment: &DeploymentCapabilities) -> &'static str {
@@ -430,7 +442,8 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
             "unverified"
         },
     );
-    if let Some(publisher) = value["core"]["publisher"].as_object() {
+    let publisher = &value["core"]["publisher"];
+    if publisher.is_object() {
         canvas.row("Publisher", &text(&publisher["namespace"]));
         canvas.row("Source", &text(&publisher["official_source"]));
     }
@@ -650,6 +663,19 @@ fn f64_of(value: &Value) -> f64 {
     value.as_f64().unwrap_or(0.0)
 }
 
+/// Each captured draft depth with the batch capacities of its speculative graphs, or `None` for
+/// cores that record none.
+fn depth_batches(speculation: &Value) -> Option<String> {
+    let depths = speculation["captured_draft_depths"].as_array().filter(|d| !d.is_empty())?;
+    Some(
+        depths
+            .iter()
+            .map(|d| format!("{} at batch {}", text(&d["draft_tokens"]), list(&d["batch_capacities"])))
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
+}
+
 fn list(value: &Value) -> String {
     value
         .as_array()
@@ -659,23 +685,39 @@ fn list(value: &Value) -> String {
 
 fn reproduction_command(rebuild: &Value) -> Option<String> {
     let args = rebuild.get("reproduction_args")?.as_array()?;
-    if args.is_empty() {
-        return None;
-    }
-    let formatted: Vec<String> = args
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|arg| {
-            if arg.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b"-_./@:=,+".contains(&b)
-            }) {
-                arg.to_owned()
-            } else {
-                format!("'{}'", arg.replace('\'', "'\\''"))
+    let mut command = String::new();
+    for arg in args.iter().filter_map(Value::as_str) {
+        if !command.is_empty() {
+            command.push(' ');
+        }
+        if !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./@:=,+".contains(&b))
+        {
+            command.push_str(arg);
+            continue;
+        }
+        let ansi_c = arg.chars().any(char::is_control);
+        command.push_str(if ansi_c { "$'" } else { "'" });
+        for c in arg.chars() {
+            match c {
+                '\'' => command.push_str(if ansi_c { "\\'" } else { "'\\''" }),
+                '\\' if ansi_c => command.push_str("\\\\"),
+                '\n' => command.push_str("\\n"),
+                '\r' => command.push_str("\\r"),
+                '\t' => command.push_str("\\t"),
+                c if !c.is_control() => command.push(c),
+                c => {
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        write!(command, "\\{b:03o}").unwrap();
+                    }
+                }
             }
-        })
-        .collect();
-    (!formatted.is_empty()).then(|| formatted.join(" "))
+        }
+        command.push('\'');
+    }
+    (!command.is_empty()).then_some(command)
 }
 
 pub(crate) struct Canvas {
@@ -832,26 +874,74 @@ impl Canvas {
     /// Lines of at most `width` characters, broken at spaces where there are any.
     fn wrap(value: &str, width: usize) -> Vec<String> {
         let width = width.max(1);
+        let leading = value.bytes().take_while(|&b| b == b' ').count();
+        if leading == value.len() {
+            if value.is_empty() {
+                return vec![String::new()];
+            }
+            return (0..leading)
+                .step_by(width)
+                .map(|i| " ".repeat((leading - i).min(width)))
+                .collect();
+        }
         let mut lines = Vec::new();
         let mut current = String::new();
-        for word in value.split(' ') {
-            let mut word = word.to_string();
-            while visible(&word) > width {
-                if !current.is_empty() {
-                    lines.push(std::mem::take(&mut current));
+        let mut words = value[leading..].split(' ');
+        if let Some(first) = words.next() {
+            if leading > 0 && leading + visible(first) <= width {
+                current = format!("{}{first}", " ".repeat(leading));
+            } else {
+                if leading > 0 {
+                    for i in (0..leading).step_by(width) {
+                        lines.push(" ".repeat((leading - i).min(width)));
+                    }
                 }
-                let head: String = word.chars().take(width).collect();
-                word = word.chars().skip(width).collect();
-                lines.push(head);
+                let mut rest = first;
+                while visible(rest) > width {
+                    let Some((end, _)) = rest.char_indices().nth(width) else {
+                        break;
+                    };
+                    lines.push(rest[..end].to_owned());
+                    rest = &rest[end..];
+                }
+                current = rest.to_owned();
+            }
+        }
+        for word in words {
+            if word.is_empty() && visible(&current) + 1 > width {
+                continue;
+            }
+            if visible(word) > width {
+                if !current.is_empty() {
+                    lines.push(
+                        std::mem::take(&mut current)
+                            .trim_end_matches(' ')
+                            .to_owned(),
+                    );
+                }
+                let mut rest = word;
+                while visible(rest) > width {
+                    let Some((end, _)) = rest.char_indices().nth(width) else {
+                        break;
+                    };
+                    lines.push(rest[..end].to_owned());
+                    rest = &rest[end..];
+                }
+                current = rest.to_owned();
+                continue;
             }
             let joined = if current.is_empty() {
-                word.clone()
+                word.to_owned()
             } else {
                 format!("{current} {word}")
             };
             if visible(&joined) > width {
-                lines.push(std::mem::take(&mut current));
-                current = word;
+                lines.push(
+                    std::mem::take(&mut current)
+                        .trim_end_matches(' ')
+                        .to_owned(),
+                );
+                current = word.to_owned();
             } else {
                 current = joined;
             }
@@ -997,21 +1087,29 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
     if !fingerprint.is_empty() {
         canvas.row("signing key", &format!("{fingerprint} · {key_kind}"));
     }
-    if let Some(license) = core["license"].as_object() {
+    let license = &core["license"];
+    let license_label = if license.is_object() {
+        let mut label = text(&license["name"]);
         let link = text(&license["link"]);
         if !link.is_empty() {
-            canvas.row("license", &format!("{} · {link}", text(&license["name"])));
-        } else {
-            canvas.row("license", &text(&license["name"]));
+            write!(label, " · {link}").unwrap();
         }
-    }
+        canvas.row("license", &label);
+        Some(label)
+    } else {
+        None
+    };
     if let Some(deployments) = value["deployments"].as_array()
         && let Some(selected) = deployments
             .iter()
             .find(|deployment| deployment["selected"] == true)
     {
         let label = if deployments.len() > 1 {
-            format!("{} ({} available)", text(&selected["id"]), deployments.len())
+            format!(
+                "{} ({} available)",
+                text(&selected["id"]),
+                deployments.len()
+            )
         } else {
             text(&selected["id"])
         };
@@ -1074,6 +1172,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             format!("widths {}", list(&speculation["widths"]))
         },
     );
+    if let Some(batches) = depth_batches(speculation) {
+        canvas.row("draft depths", &batches);
+    }
     if value["sampling_defaults"].is_object() {
         sampling(&mut canvas, &value["sampling_defaults"]);
     }
@@ -1129,8 +1230,14 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
     if value.get("contract").is_some() {
         canvas.open("CORE");
         canvas.row("file", &text(&core["path"]));
-        let companions = core["companions"].as_array().cloned().unwrap_or_default();
-        let companion_bytes: u64 = companions.iter().map(|c| u64_of(&c["bytes"])).sum();
+        let companions = core["companions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let companion_bytes = companions
+            .iter()
+            .map(|c| u64_of(&c["bytes"]))
+            .fold(0, u64::saturating_add);
         canvas.number(
             "size",
             &format!(
@@ -1152,22 +1259,22 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             "format version",
             &u64_of(&core["format_version"]).to_string(),
         );
-        match core["cluster"].as_object() {
-            Some(cluster) => {
-                canvas.row(
-                    "ranks",
-                    &format!(
-                        "{} on separate hosts, {} verified in this copy",
-                        u64_of(&cluster["world"]),
-                        ranks.len()
-                    ),
-                );
-                canvas.row("export", &text(&cluster["export_id"]));
-            }
-            None => canvas.row(
+        let cluster = &core["cluster"];
+        if cluster.is_object() {
+            canvas.row(
+                "ranks",
+                &format!(
+                    "{} on separate hosts, {} verified in this copy",
+                    u64_of(&cluster["world"]),
+                    ranks.len()
+                ),
+            );
+            canvas.row("export", &text(&cluster["export_id"]));
+        } else {
+            canvas.row(
                 "ranks",
                 &format!("{} on one host (tensor parallel)", ranks.len()),
-            ),
+            );
         }
         canvas.row(
             "publisher",
@@ -1182,14 +1289,10 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             &format!("{} · {key_kind}", text(&publisher["fingerprint"])),
         );
         canvas.row("source", &text(&core["official_source"]));
-        match core["license"].as_object() {
-            Some(license) if !text(&license["link"]).is_empty() => canvas.row(
-                "license",
-                &format!("{} · {}", text(&license["name"]), text(&license["link"])),
-            ),
-            Some(license) => canvas.row("license", &text(&license["name"])),
-            None => canvas.row("license", "not recorded"),
-        }
+        canvas.row(
+            "license",
+            license_label.as_deref().unwrap_or("not recorded"),
+        );
         canvas.close();
 
         canvas.open("MODEL");
@@ -1441,8 +1544,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                 u64_of(&tokenizer["additional_special_tokens"])
             ),
         );
-        match frontend["tools"].as_object() {
-            Some(tools) => canvas.row(
+        let tools = &frontend["tools"];
+        if tools.is_object() {
+            canvas.row(
                 "tool calls",
                 &format!(
                     "{} parser{}",
@@ -1452,11 +1556,13 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                         n => format!(" · {n} wrapping newlines"),
                     }
                 ),
-            ),
-            None => canvas.row("tool calls", "no parser"),
+            );
+        } else {
+            canvas.row("tool calls", "no parser");
         }
-        match frontend["reasoning"].as_object() {
-            Some(reasoning) => canvas.row(
+        let reasoning = &frontend["reasoning"];
+        if reasoning.is_object() {
+            canvas.row(
                 "reasoning",
                 &format!(
                     "{} parser · {} … {}",
@@ -1464,8 +1570,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                     text(&reasoning["open"]),
                     text(&reasoning["close"])
                 ),
-            ),
-            None => canvas.row("reasoning", "no parser"),
+            );
+        } else {
+            canvas.row("reasoning", "no parser");
         }
         let marker = text(&frontend["assistant_marker"]);
         if !marker.is_empty() {
@@ -1475,7 +1582,8 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         if !ends.is_empty() {
             canvas.row("message end markers", &ends);
         }
-        if let Some(boundary) = frontend["prefix_boundary"].as_object() {
+        let boundary = &frontend["prefix_boundary"];
+        if boundary.is_object() {
             let roles = list(&boundary["roles"]);
             if !roles.is_empty() {
                 canvas.row(
@@ -1511,7 +1619,7 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         }
         canvas.close();
 
-        if let Some(vision) = vision.as_object() {
+        if vision.is_object() {
             canvas.open("VISION");
             let image = &vision["image"];
             canvas.row("image profile", &text(&image["profile"]));
@@ -1566,7 +1674,7 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             canvas.close();
         }
 
-        if let Some(engram) = engram.as_object() {
+        if engram.is_object() {
             canvas.open("ENGRAM");
             canvas.number(
                 "compressed vocabulary",
@@ -1995,6 +2103,142 @@ mod tests {
     }
 
     #[test]
+    fn model_panel_lists_captured_draft_depths_only_when_recorded() {
+        let mut value = document();
+        assert!(!render(&value, 100, false).contains("draft depths"));
+        value["speculation"]["captured_draft_depths"] = json!([
+            {"draft_tokens": 4, "batch_capacities": [1, 2, 8, 32]},
+            {"draft_tokens": 2, "batch_capacities": [1, 2]},
+        ]);
+        let rendered = render(&value, 100, false);
+        let model = rendered.split("╭─ Model ").nth(1).unwrap().split('╰').next().unwrap();
+        assert!(model.contains("draft depths"), "{rendered}");
+        assert!(model.contains("4 at batch 1, 2, 8, 32 · 2 at batch 1, 2"), "{rendered}");
+        for width in [MIN_WIDTH, 80] {
+            let narrow = render(&value, width, false);
+            assert!(narrow.contains("draft depths"), "{narrow}");
+            assert!(narrow.lines().all(|line| visible(line) <= width), "{narrow}");
+            let words = narrow.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(words.contains("· 2 at batch 1, 2"), "{narrow}");
+        }
+        value["speculation"]["captured_draft_depths"] = json!([]);
+        assert!(!render(&value, 100, false).contains("draft depths"));
+    }
+
+    #[test]
+    fn sparse_metadata_uses_missing_field_defaults() {
+        let payload = render_payload(
+            &json!({"core": {"publisher": {}}}),
+            Canvas::sized(DEFAULT_WIDTH, false),
+        );
+        for key in ["Publisher", "Source"] {
+            assert!(payload.lines().any(|line| line.trim() == key), "{payload}");
+        }
+
+        let value = json!({
+            "core": {"license": {}, "cluster": {}},
+            "contract": {},
+            "frontend": {"tools": {}, "reasoning": {}, "prefix_boundary": {}},
+            "vision": {"image": {}},
+            "engram": {},
+        });
+        let rendered = render(&value, MAX_WIDTH, false);
+        assert_eq!(rendered.matches("license").count(), 2, "{rendered}");
+        assert!(
+            rendered.contains("0 on separate hosts, 0 verified in this copy"),
+            "{rendered}"
+        );
+        for key in ["tool calls", "reasoning"] {
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.contains(key) && line.contains("parser")),
+                "{rendered}"
+            );
+        }
+        assert!(!rendered.contains("prefix boundary"), "{rendered}");
+        for key in ["image tokens per prompt", "images per prompt"] {
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.contains(key) && line.contains("not declared")),
+                "{rendered}"
+            );
+        }
+        assert!(rendered.contains("0 entries"), "{rendered}");
+    }
+
+    #[test]
+    fn reproduction_command_preserves_empty_arguments_and_escapes_controls() {
+        let command = reproduction_command(&json!({
+            "reproduction_args": [
+                "--suffix", "", "--out", "x", "a b", "it's", "a\nb", "\r", "\t",
+                "\x1b[31m", "\x1babc", "\x1b7", "\u{0085}", "a\\b'c\x7f"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            command,
+            concat!(
+                r"--suffix '' --out x 'a b' 'it'\''s' ",
+                r"$'a\nb' $'\r' $'\t' $'\033[31m' $'\033abc' $'\0337' $'\302\205' $'a\\b\'c\177'"
+            )
+        );
+        assert!(!command.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn wrapping_preserves_indentation_and_splits_oversized_words() {
+        for value in ["", " ", " foo", "  foo"] {
+            assert_eq!(Canvas::wrap(value, 5), vec![value]);
+        }
+        assert_eq!(Canvas::wrap("  foo bar baz", 9), vec!["  foo bar", "baz"]);
+        assert_eq!(Canvas::wrap(" abcd", 4), vec![" ", "abcd"]);
+        assert_eq!(Canvas::wrap("    x", 3), vec!["   ", " ", "x"]);
+        assert_eq!(Canvas::wrap("     x", 3), vec!["   ", "  ", "x"]);
+        assert_eq!(Canvas::wrap(" abcdefgh", 4), vec![" ", "abcd", "efgh"]);
+        assert_eq!(
+            Canvas::wrap("ab cdefghij k", 4),
+            vec!["ab", "cdef", "ghij", "k"]
+        );
+        assert_eq!(Canvas::wrap("foo  bar", 10), vec!["foo  bar"]);
+        assert_eq!(Canvas::wrap("foo ", 3), vec!["foo"]);
+        assert_eq!(Canvas::wrap("foo  bar", 3), vec!["foo", "bar"]);
+        assert_eq!(Canvas::wrap("foo  ", 3), vec!["foo"]);
+    }
+
+    #[test]
+    fn output_flushes_and_ignores_only_broken_pipes() {
+        let mut output = io::BufWriter::new(Vec::new());
+        write_output(&mut output, "report\n").unwrap();
+        assert_eq!(output.get_ref().as_slice(), b"report\n");
+
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        write_output(&mut writer, "report").unwrap();
+        write_output(&mut io::BufWriter::new(writer), "report").unwrap();
+
+        let mut full: &mut [u8] = &mut [];
+        let error = write_output(&mut full, "report").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let error = write_output(&mut io::BufWriter::new(full), "report").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn companion_size_saturates_at_the_largest_byte_count() {
+        let value = json!({
+            "core": {"companions": [{"bytes": u64::MAX}, {"bytes": 1}]},
+            "contract": {},
+        });
+        let rendered = render(&value, MAX_WIDTH, false);
+        assert!(
+            rendered.contains(&format!("{} in 2 companion files", bytes(u64::MAX))),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn formatting_helpers() {
         assert_eq!(thousands(0), "0");
         assert_eq!(thousands(999), "999");
@@ -2098,11 +2342,28 @@ mod tests {
                 .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
                 .collect::<Vec<_>>()
                 .join(" ");
-            assert!(rendered.contains("╭─ Dynamic pools & transfers ─"), "{rendered}");
-            assert!(normalized.contains("tiered_moe_device_pool · 2.0 MiB × 24,576 (up to 48.00 GiB)"), "{rendered}");
-            assert!(normalized.contains("ring 1,024 · slots 8,192 · host cap 64.00 GiB"), "{rendered}");
-            assert!(normalized.contains("2 segments (5.00 GiB) · dir 576 KiB"), "{rendered}");
-            assert!(normalized.contains("tiered_moe_init -> [tiered_moe_dir_meta] (status tiered_moe_init_status)"), "{rendered}");
+            assert!(
+                rendered.contains("╭─ Dynamic pools & transfers ─"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("tiered_moe_device_pool · 2.0 MiB × 24,576 (up to 48.00 GiB)"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("ring 1,024 · slots 8,192 · host cap 64.00 GiB"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("2 segments (5.00 GiB) · dir 576 KiB"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains(
+                    "tiered_moe_init -> [tiered_moe_dir_meta] (status tiered_moe_init_status)"
+                ),
+                "{rendered}"
+            );
             assert!(normalized.contains("worker_graph · 2 SMs"), "{rendered}");
             for line in rendered.lines() {
                 assert!(visible(line) <= width, "{width}: {line:?}");
@@ -2142,7 +2403,10 @@ mod tests {
             diverging_rendered.contains("Dynamic pools & transfers · rank 1"),
             "{diverging_rendered}"
         );
-        assert!(diverging_rendered.contains("4 segments"), "{diverging_rendered}");
+        assert!(
+            diverging_rendered.contains("4 segments"),
+            "{diverging_rendered}"
+        );
     }
 
     #[test]
@@ -2220,6 +2484,7 @@ mod tests {
             page_tokens: 128,
             logical_page_tokens: 128,
             reserve_bytes: 0,
+            transient_video_headroom_bytes: 0,
             engram: Default::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,

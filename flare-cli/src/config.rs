@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
     offload::{parse_drain_on_shutdown, parse_max_age},
-    runtime_core::{KvCacheExtend, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{KvCacheExtend, PoolMemoryLimit},
 };
 
 use crate::cli;
@@ -54,112 +54,23 @@ impl Configuration {
         let hub_cache = self
             .hub_cache(home)
             .unwrap_or_else(|| crate::cache_support::hub_cache_default(home));
-        match &mut cli.command {
+        let settings = match &mut cli.command {
             cli::Command::Run(run) => {
-                let matches = matches.subcommand_matches("run").expect("run matches");
-                if matches.value_source("host") != Some(ValueSource::CommandLine) {
-                    if let Some(host) = self.server.host {
-                        run.host = host;
-                    }
+                let run_matches = matches.subcommand_matches("run").expect("run matches");
+                if run_matches.value_source("allow_origin") != Some(ValueSource::CommandLine) {
+                    run.allow_origin = self.allowed_origins()?;
                 }
-                if matches.value_source("port") != Some(ValueSource::CommandLine) {
-                    if let Some(port) = self.server.port {
-                        run.port = port.get();
-                    }
+                if run.no_prefill_server {
+                    run.prefill_server.clear();
+                } else if run_matches.value_source("prefill_server") != Some(ValueSource::CommandLine)
+                {
+                    run.prefill_server = self.prefill_servers()?;
+                }
+                if !run.prefill_server.is_empty() && run.prefill_handoff_policy.is_none() {
+                    run.prefill_handoff_policy = self.prefill_handoff_policy()?;
                 }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
-                }
-                if run.scheduler_checkpoint_extra_work_fraction.is_none() {
-                    run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
-                }
-                if run.sleep_on_idle.is_none() {
-                    run.sleep_on_idle = self.sleep_on_idle()?;
-                }
-                if run.sleep_on_idle_level.is_none() {
-                    run.sleep_on_idle_level = self.sleep_on_idle_level()?;
-                }
-                if !run.wake_on_request && !run.no_wake_on_request && self.wake_on_request() {
-                    run.wake_on_request = true;
-                }
-                let serving = &mut run.serving;
-                if serving.memory_limit.is_none() {
-                    serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
-                        .map(MemoryLimit::Reserve);
-                }
-                if serving.pool_vram.is_none() {
-                    serving.pool_vram = nonempty(self.memory.pool_vram.as_deref())
-                        .map(|value| {
-                            value
-                                .parse::<PoolMemoryLimit>()
-                                .map_err(|error| format!("memory.pool_vram: {error}"))
-                        })
-                        .transpose()?;
-                }
-                if serving.pool_ram.is_none() {
-                    serving.pool_ram = nonempty(self.memory.pool_ram.as_deref())
-                        .map(|value| {
-                            value
-                                .parse::<PoolMemoryLimit>()
-                                .map_err(|error| format!("memory.pool_ram: {error}"))
-                        })
-                        .transpose()?;
-                }
-                if serving.kv_cache_extend.is_none() {
-                    serving.kv_cache_extend = nonempty(self.memory.kv_cache_extend.as_deref())
-                        .map(|value| {
-                            value
-                                .parse::<KvCacheExtend>()
-                                .map_err(|error| format!("memory.kv_cache_extend: {error}"))
-                        })
-                        .transpose()?;
-                }
-                if serving.prefix_cache_memory.is_none() {
-                    serving.prefix_cache_memory = size(
-                        nonempty(self.prefix_cache.memory.as_deref()),
-                        "prefix_cache.memory",
-                    )?;
-                }
-                if serving.prefix_cache_background_batch_bytes.is_none() {
-                    serving.prefix_cache_background_batch_bytes = nonempty(
-                        self.prefix_cache.background_batch_bytes.as_deref(),
-                    )
-                    .map(|value| {
-                        cli::parse_background_batch_bytes(value)
-                            .map_err(|error| format!("prefix_cache.background_batch_bytes: {error}"))
-                    })
-                    .transpose()?;
-                }
-                if serving.prefix_cache_disk_limit.is_none() {
-                    serving.prefix_cache_disk_limit = size(
-                        nonempty(self.prefix_cache.disk_limit.as_deref()),
-                        "prefix_cache.disk_limit",
-                    )?;
-                }
-                if serving.prefix_cache_drain_on_shutdown.is_none() {
-                    serving.prefix_cache_drain_on_shutdown =
-                        nonempty(self.prefix_cache.drain_on_shutdown.as_deref())
-                            .map(parse_drain_on_shutdown)
-                            .transpose()?;
-                }
-                if serving.prefix_cache_max_age.is_none() {
-                    serving.prefix_cache_max_age = nonempty(self.prefix_cache.max_age.as_deref())
-                        .map(parse_max_age)
-                        .transpose()?;
-                }
-                if serving.lossless_kv_compression.is_none() {
-                    serving.lossless_kv_compression =
-                        nonempty(self.prefix_cache.compression.as_deref())
-                            .map(|value| {
-                                value
-                                    .parse()
-                                    .map_err(|error| format!("prefix_cache.compression: {error}"))
-                            })
-                            .transpose()?;
-                }
-                if serving.prefix_cache_disk.is_none() {
-                    serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
-                        .map(|path| expand(home, Path::new(path)));
                 }
                 run.video_dir = Some(match run.video_dir.take() {
                     Some(dir) => expand(home, &dir),
@@ -167,10 +78,172 @@ impl Configuration {
                         .video_dir(home)
                         .unwrap_or_else(|| crate::cache_support::default_video_root(home)),
                 });
-                serving.roce = self.roce_selection();
-                serving.hub.core_cache.get_or_insert(cache);
-                serving.hub.hub_cache = Some(hub_cache.clone());
+                run.audio_voices_dir = Some(match run.audio_voices_dir.take() {
+                    Some(dir) => expand(home, &dir),
+                    None => self
+                        .audio_voices_dir(home)
+                        .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home)),
+                });
+                run.serving.roce = self.roce_selection();
+                Some((&mut run.server, &mut run.serving.load))
             }
+            cli::Command::Plan(plan) => Some((&mut plan.server, &mut plan.load)),
+            _ => None,
+        };
+        if let Some((run, serving)) = settings {
+            let (_, matches) = matches.subcommand().expect("serving command");
+            if matches.value_source("host") != Some(ValueSource::CommandLine) {
+                if let Some(host) = self.server.host {
+                    run.host = host;
+                }
+            }
+            if matches.value_source("port") != Some(ValueSource::CommandLine) {
+                if let Some(port) = self.server.port {
+                    run.port = port.get();
+                }
+            }
+            if matches.value_source("scheduler_policy") != Some(ValueSource::CommandLine) {
+                if let Some(policy) = self.scheduler_policy()? {
+                    run.scheduler_policy = policy.to_owned();
+                }
+            }
+            if run.sleep_on_idle.is_none() {
+                if let Some(idle) = self.sleep_on_idle()? {
+                    run.sleep_on_idle = Some(idle);
+                    run.sleep_on_idle_from_config = true;
+                }
+            }
+            if run.sleep_on_idle_level.is_none() {
+                run.sleep_on_idle_level = self.sleep_on_idle_level()?;
+            }
+            if !run.wake_on_request && !run.no_wake_on_request {
+                match self.wake_on_request_override() {
+                    Some(true) => {
+                        run.wake_on_request = true;
+                        run.wake_on_request_from_config = true;
+                    }
+                    Some(false) => {
+                        run.no_wake_on_request = true;
+                        run.wake_on_request_from_config = true;
+                    }
+                    None => {}
+                }
+            }
+            if serving.memory_limit.is_none() {
+                run.config_memory_limit = self.memory_limit()?;
+            }
+            if matches.value_source("kv_cache_limit") != Some(ValueSource::CommandLine) {
+                if let Some(limit) = self.kv_cache_limit()? {
+                    serving.kv_cache_limit = limit;
+                }
+            }
+            if serving.pool_vram.is_none() {
+                serving.pool_vram = nonempty(self.memory.pool_vram.as_deref())
+                    .map(|value| {
+                        value
+                            .parse::<PoolMemoryLimit>()
+                            .map_err(|error| format!("memory.pool_vram: {error}"))
+                    })
+                    .transpose()?;
+            }
+            if serving.pool_ram.is_none() {
+                serving.pool_ram = nonempty(self.memory.pool_ram.as_deref())
+                    .map(|value| {
+                        value
+                            .parse::<PoolMemoryLimit>()
+                            .map_err(|error| format!("memory.pool_ram: {error}"))
+                    })
+                    .transpose()?;
+            }
+            if serving.kv_cache_extend.is_none() {
+                serving.kv_cache_extend = nonempty(self.memory.kv_cache_extend.as_deref())
+                    .map(|value| {
+                        value
+                            .parse::<KvCacheExtend>()
+                            .map_err(|error| format!("memory.kv_cache_extend: {error}"))
+                    })
+                    .transpose()?;
+            }
+            if serving.prefix_cache_memory.is_none() {
+                serving.prefix_cache_memory = size(
+                    nonempty(self.prefix_cache.memory.as_deref()),
+                    "prefix_cache.memory",
+                )?;
+            }
+            if serving.prefix_cache_background_batch_bytes.is_none() {
+                serving.prefix_cache_background_batch_bytes = nonempty(
+                    self.prefix_cache.background_batch_bytes.as_deref(),
+                )
+                .map(|value| {
+                    cli::parse_background_batch_bytes(value)
+                        .map_err(|error| format!("prefix_cache.background_batch_bytes: {error}"))
+                })
+                .transpose()?;
+            }
+            if serving.prefix_cache_disk_limit.is_none() {
+                serving.prefix_cache_disk_limit = size(
+                    nonempty(self.prefix_cache.disk_limit.as_deref()),
+                    "prefix_cache.disk_limit",
+                )?;
+            }
+            if serving.prefix_cache_drain_on_shutdown.is_none() {
+                serving.prefix_cache_drain_on_shutdown =
+                    nonempty(self.prefix_cache.drain_on_shutdown.as_deref())
+                        .map(parse_drain_on_shutdown)
+                        .transpose()?;
+            }
+            if serving.prefix_cache_max_age.is_none() {
+                serving.prefix_cache_max_age = nonempty(self.prefix_cache.max_age.as_deref())
+                    .map(parse_max_age)
+                    .transpose()?;
+            }
+            if serving.lossless_kv_compression.is_none() {
+                serving.lossless_kv_compression =
+                    nonempty(self.prefix_cache.compression.as_deref())
+                        .map(|value| {
+                            value
+                                .parse()
+                                .map_err(|error| format!("prefix_cache.compression: {error}"))
+                        })
+                        .transpose()?;
+            }
+            if serving.prefix_cache_disk.is_none() {
+                serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
+                    .map(|path| expand(home, Path::new(path)));
+            }
+            if serving.no_embedding_table_share_directory {
+                serving.embedding_table_share_directory = None;
+                serving.embedding_table_share_from_config = false;
+            } else if serving.embedding_table_share_directory.is_none() {
+                if let Some(path) = nonempty(self.paths.embedding_table_share.as_deref())
+                    .map(|path| expand(home, Path::new(path)))
+                {
+                    serving.embedding_table_share_directory = Some(path);
+                    serving.embedding_table_share_from_config = true;
+                }
+            }
+            if serving.prefix_cache_pool.is_none() {
+                if let Some(pool) = self.prefix_cache_pool(home)? {
+                    serving.prefix_cache_pool = Some(pool.address);
+                    if serving.prefix_cache_pool_ca.is_none() {
+                        serving.prefix_cache_pool_ca = pool.ca;
+                    }
+                    if serving.prefix_cache_pool_cert.is_none()
+                        && serving.prefix_cache_pool_key.is_none()
+                    {
+                        serving.prefix_cache_pool_cert = pool.cert;
+                        serving.prefix_cache_pool_key = pool.key;
+                    }
+                    if serving.prefix_cache_pool_token_file.is_none() {
+                        serving.prefix_cache_pool_token_file = pool.token_file;
+                    }
+                }
+            }
+            serving.hub.core_cache.get_or_insert(cache);
+            serving.hub.hub_cache = Some(hub_cache);
+            return Ok(());
+        }
+        match &mut cli.command {
             cli::Command::Download(args) => {
                 args.hub.core_cache.get_or_insert(cache);
                 args.hub.hub_cache = Some(hub_cache.clone());
@@ -205,9 +278,7 @@ impl Configuration {
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
                     if run.serving.memory_limit.is_none() {
-                        run.config_memory_limit =
-                            size(self.memory.reserve.as_deref(), "memory.reserve")?
-                                .map(MemoryLimit::Reserve);
+                        run.config_memory_limit = self.memory_limit()?;
                     }
                     run.serving.hub.core_cache.get_or_insert(cache);
                     run.serving.hub.hub_cache = Some(hub_cache.clone());
@@ -226,28 +297,61 @@ impl Configuration {
     pub(crate) fn apply_model(
         &self,
         serving: &mut cli::ServingOptions,
+        served_model_name: Option<&mut Option<String>>,
         names: &[&str],
     ) -> Result<(), Failure> {
-        if serving.max_concurrency.is_some() {
-            return Ok(());
-        }
-        let mut selected = None;
-        for name in names {
-            if let Some(value) = self
-                .models
-                .get(*name)
-                .and_then(|model| model.max_concurrency)
-            {
-                if selected.is_some_and(|previous| previous != value) {
-                    return Err(
-                        "conflicting max_concurrency settings for the core's model ID and aliases"
-                            .into(),
-                    );
+        if serving.max_concurrency.is_none() {
+            let mut selected = None;
+            for name in names {
+                if let Some(value) = self
+                    .models
+                    .get(*name)
+                    .and_then(|model| model.max_concurrency)
+                {
+                    if selected.is_some_and(|previous| previous != value) {
+                        return Err(
+                            "conflicting max_concurrency settings for the core's model ID and aliases"
+                                .into(),
+                        );
+                    }
+                    selected = Some(value);
                 }
-                selected = Some(value);
             }
+            serving.max_concurrency = selected.or(self.defaults.max_concurrency);
         }
-        serving.max_concurrency = selected.or(self.defaults.max_concurrency);
+        if serving.embedding_table_storage.is_none() {
+            let mut selected = None;
+            for name in names {
+                if let Some(value) = self.model_embedding_table_storage(name)? {
+                    if selected.is_some_and(|previous| previous != value) {
+                        return Err(
+                            "conflicting embedding_table_storage settings for the core's model ID and aliases"
+                                .into(),
+                        );
+                    }
+                    selected = Some(value);
+                }
+            }
+            let effective = selected.or(self.default_embedding_table_storage()?);
+            serving.embedding_table_storage = effective.map(cli::EmbeddingStorageArg::from_storage);
+        }
+        if let Some(target_name) = served_model_name
+            && target_name.is_none()
+        {
+            let mut selected: Option<&str> = None;
+            for name in names {
+                if let Some(value) = self.served_model_name(name) {
+                    if selected.is_some_and(|previous| previous != value) {
+                        return Err(
+                            "conflicting served_model_name settings for the core's model ID and aliases"
+                                .into(),
+                        );
+                    }
+                    selected = Some(value);
+                }
+            }
+            *target_name = selected.map(str::to_owned);
+        }
         Ok(())
     }
 }
@@ -256,7 +360,10 @@ impl Configuration {
 mod tests {
     use super::*;
     use clap::{CommandFactory, FromArgMatches, Parser};
-    use flare_helios::execution::roce_fabric::Selection;
+    use flare_helios::{
+        execution::roce_fabric::Selection,
+        runtime_core::{KvCacheLimit, MemoryLimit},
+    };
     use std::{fs, num::NonZeroUsize};
 
     fn configured(text: &str, arguments: &[&str], names: &[&str]) -> (Configuration, cli::Run) {
@@ -269,7 +376,9 @@ mod tests {
         let cli::Command::Run(mut run) = cli.command else {
             panic!()
         };
-        config.apply_model(&mut run.serving, names).unwrap();
+        config
+            .apply_model(&mut run.serving, Some(&mut run.server.served_model_name), names)
+            .unwrap();
         (config, *run)
     }
 
@@ -277,18 +386,18 @@ mod tests {
     fn sleep_on_idle_and_wake_on_request_configuration_and_flag_precedence() {
         let args = ["flare", "run", "model.safetensors"];
         let (_, defaults) = configured("", &args, &[]);
-        assert_eq!(defaults.sleep_on_idle, None);
-        assert_eq!(defaults.sleep_on_idle_level, None);
-        assert!(!defaults.wake_on_request);
+        assert_eq!(defaults.server.sleep_on_idle, None);
+        assert_eq!(defaults.server.sleep_on_idle_level, None);
+        assert!(!defaults.server.wake_on_request);
 
         let text = "[server]\nsleep_on_idle = '5m'\nsleep_on_idle_level = '2'\nwake_on_request = true\n";
         let (_, from_cfg) = configured(text, &args, &[]);
-        assert_eq!(from_cfg.sleep_on_idle, Some(std::time::Duration::from_secs(300)));
+        assert_eq!(from_cfg.server.sleep_on_idle, Some(std::time::Duration::from_secs(300)));
         assert_eq!(
-            from_cfg.sleep_on_idle_level,
+            from_cfg.server.sleep_on_idle_level,
             Some(flare_helios::execution::IdleSleepLevel::Level2)
         );
-        assert!(from_cfg.wake_on_request);
+        assert!(from_cfg.server.wake_on_request);
 
         let override_args = [
             "flare",
@@ -301,13 +410,13 @@ mod tests {
             "--no-wake-on-request",
         ];
         let (_, overridden) = configured(text, &override_args, &[]);
-        assert_eq!(overridden.sleep_on_idle, Some(std::time::Duration::ZERO));
+        assert_eq!(overridden.server.sleep_on_idle, Some(std::time::Duration::ZERO));
         assert_eq!(
-            overridden.sleep_on_idle_level,
+            overridden.server.sleep_on_idle_level,
             Some(flare_helios::execution::IdleSleepLevel::Level1)
         );
-        assert!(!overridden.wake_on_request);
-        assert!(overridden.no_wake_on_request);
+        assert!(!overridden.server.wake_on_request);
+        assert!(overridden.server.no_wake_on_request);
 
         let orbit_no_wake = <cli::Cli as clap::Parser>::try_parse_from([
             "flare",
@@ -351,14 +460,88 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_extra_work_fraction_configuration_and_flag_precedence() {
+    fn allowed_origins_configuration_flag_precedence_and_orbit_forwarding() {
         let args = ["flare", "run", "model.safetensors"];
-        assert_eq!(configured("", &args, &[]).1.scheduler_checkpoint_extra_work_fraction, None);
+        let (_, defaults) = configured("", &args, &[]);
+        assert!(defaults.allow_origin.is_empty());
+
+        let text = "[server]\nallowed_origins = ['HTTP://LOCALHOST:3000', 'https://ui.example:443']\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(
+            from_cfg.allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+
+        let override_args = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--allow-origin",
+            "http://127.0.0.1:5173",
+        ];
+        let (_, overridden) = configured(text, &override_args, &[]);
+        assert_eq!(overridden.allow_origin, vec!["http://127.0.0.1:5173"]);
+
+        let orbit = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--allow-origin",
+            "HTTP://localhost:3000",
+            "--allow-origin",
+            "https://ui.example:443",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = orbit.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert_eq!(
+            orbit_run.allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+        let rank_zero = orbit_run.rank_zero_options();
+        assert!(
+            rank_zero
+                .windows(2)
+                .any(|w| w == ["--allow-origin", "http://localhost:3000"])
+        );
+        assert!(
+            rank_zero
+                .windows(2)
+                .any(|w| w == ["--allow-origin", "https://ui.example"])
+        );
+        assert_eq!(
+            orbit_run.run_args().allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+
+        assert!(Configuration::parse("[server]\nallowed_origins = ['*']\n").is_err());
+        assert!(Configuration::parse("[server]\nallowed_origins = ['null']\n").is_err());
+    }
+
+    #[test]
+    fn checkpoint_extra_work_fraction_configuration_is_retained_without_cli_flag() {
+        assert_eq!(
+            Configuration::parse("")
+                .unwrap()
+                .server
+                .scheduler_checkpoint_extra_work_fraction,
+            None
+        );
         for fraction in [0.0, 0.05, 1.0] {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={fraction}");
-            assert_eq!(configured(&text, &args, &[]).1.scheduler_checkpoint_extra_work_fraction, Some(fraction));
-            let explicit = ["flare", "run", "model.safetensors", "--scheduler-checkpoint-extra-work-fraction", "0"];
-            assert_eq!(configured(&text, &explicit, &[]).1.scheduler_checkpoint_extra_work_fraction, Some(0.0));
+            assert_eq!(
+                Configuration::parse(&text)
+                    .unwrap()
+                    .server
+                    .scheduler_checkpoint_extra_work_fraction,
+                Some(fraction)
+            );
         }
         for invalid in ["-0.01", "1.01", "nan", "inf", "'0.05'", "true"] {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={invalid}");
@@ -521,7 +704,8 @@ namespace = "publisher"
         assert_eq!(run.bind_address().to_string(), "[::1]:9001");
         assert_eq!(config.api_key(None).unwrap(), "configured-secret");
         assert_eq!(config.thinking_token_budget(), Some(1536));
-        assert_eq!(run.memory_limit, Some(MemoryLimit::Reserve(2 << 30)));
+        assert_eq!(run.memory_limit, None);
+        assert_eq!(run.server.config_memory_limit, Some(MemoryLimit::Reserve(2 << 30)));
         assert_eq!(run.max_concurrency.unwrap().get(), 4);
         assert_eq!(run.prefix_cache_memory, Some(3 << 29));
         assert_eq!(run.prefix_cache_disk_limit, Some(20 << 30));
@@ -553,9 +737,7 @@ namespace = "publisher"
         );
         let options = run.load_options();
         assert_eq!(options.max_concurrency, Some(4));
-        assert_eq!(options.memory_limit, run.memory_limit);
-        assert!(run.mtp_max_verification_token_budget.is_none());
-        assert!(run.mtp_verification_token_budget.is_none());
+        assert_eq!(options.memory_limit, Some(MemoryLimit::Reserve(2 << 30)));
     }
 
     #[test]
@@ -644,9 +826,15 @@ namespace = "publisher"
         else {
             panic!()
         };
-        assert!(config.apply_model(&mut run.serving, &["a", "b"]).is_err());
+        assert!(
+            config
+                .apply_model(&mut run.serving, Some(&mut run.server.served_model_name), &["a", "b"])
+                .is_err()
+        );
         run.serving.max_concurrency = NonZeroUsize::new(1);
-        config.apply_model(&mut run.serving, &["a", "b"]).unwrap();
+        config
+            .apply_model(&mut run.serving, Some(&mut run.server.served_model_name), &["a", "b"])
+            .unwrap();
         assert_eq!(run.max_concurrency.unwrap().get(), 1);
     }
 
@@ -709,7 +897,7 @@ namespace = "publisher"
     }
 
     #[test]
-    fn configured_rank_options_round_trip_including_zero_reserve() {
+    fn configured_rank_options_isolate_host_memory_config_and_forward_explicit_cli_limit() {
         for text in [
             SETTINGS.to_owned(),
             SETTINGS.replace("reserve = \"2G\"", "reserve = \"0\""),
@@ -725,12 +913,243 @@ namespace = "publisher"
             let cli::Command::Run(peer) = cli::Cli::try_parse_from(argv).unwrap().command else {
                 panic!()
             };
-            assert_eq!(peer.memory_limit, root.memory_limit);
+            // Rank-zero host `[memory]` configuration applies locally without leaking to peers.
+            assert_eq!(peer.memory_limit, None);
+            assert!(root.load_options().memory_limit.is_some());
             assert_eq!(peer.max_concurrency, root.max_concurrency);
             assert_eq!(peer.prefix_cache_memory, root.prefix_cache_memory);
             assert_eq!(peer.prefix_cache_disk, root.prefix_cache_disk);
             assert_eq!(peer.prefix_cache_disk_limit, root.prefix_cache_disk_limit);
         }
+        // Explicit CLI `--memory-limit` still forwards to peers.
+        let (_, explicit) = configured(
+            SETTINGS,
+            &["flare", "run", "model", "--memory-limit=0.8"],
+            &["recipe"],
+        );
+        let mut argv = vec![
+            "flare".to_owned(),
+            "run".into(),
+            "--rank".into(),
+            "1".into(),
+        ];
+        argv.extend(explicit.rank_options());
+        let cli::Command::Run(peer) = cli::Cli::try_parse_from(argv).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(peer.memory_limit, Some(MemoryLimit::Fraction(0.8)));
+    }
+
+    #[test]
+    fn embedding_table_share_directory_from_config_toml_and_cli_precedence() {
+        // Storage can arrive only from `config.toml`, which is applied after clap parsing, so
+        // the share directory must resolve against the merged serving options rather than
+        // through a clap-level `requires`; explicit flags reach rank forwarding, the
+        // advisory config-sourced path stays host-local.
+        let text = "[defaults]\nembedding_table_storage = \"ram\"\n\n[paths]\nembedding_table_share = \"~/flare-tables\"\n";
+        let (_, defaulted) = configured(text, &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(
+            defaulted.load_options().embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
+        assert_eq!(
+            defaulted.load_options().embedding_table_share_directory.as_deref(),
+            Some(Path::new("/home/test/flare-tables"))
+        );
+        assert!(defaulted.load_options().embedding_table_share_from_config);
+        // A per-invocation storage override stays possible: the advisory host key rides along
+        // and the load degrades to private tables instead of failing.
+        let (_, overridden) = configured(
+            text,
+            &["flare", "run", "model", "--embedding-table-storage", "disk"],
+            &["recipe"],
+        );
+        assert_eq!(
+            overridden.load_options().embedding_table_storage,
+            Some(flare_helios::engram::Storage::Disk)
+        );
+        assert_eq!(
+            overridden
+                .load_options()
+                .embedding_table_share_directory
+                .as_deref(),
+            Some(Path::new("/home/test/flare-tables"))
+        );
+        assert!(overridden.load_options().embedding_table_share_from_config);
+        // The explicit opt-out suppresses the host key for one launch.
+        let (_, opted_out) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--no-embedding-table-share-directory",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(
+            opted_out.load_options().embedding_table_share_directory,
+            None
+        );
+        assert!(!opted_out.load_options().embedding_table_share_from_config);
+        let (_, cli) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--embedding-table-share-directory",
+                "/run/tables",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(
+            cli.load_options()
+                .embedding_table_share_directory
+                .as_deref(),
+            Some(Path::new("/run/tables"))
+        );
+        assert!(!cli.load_options().embedding_table_share_from_config);
+        let forwarded = cli.rank_options();
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair[0] == "--embedding-table-storage" && pair[1] == "ram")
+        );
+        assert!(forwarded.windows(2).any(|pair| {
+            pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/tables"
+        }));
+        // The advisory host key is host-local and never rides rank forwarding as an
+        // explicit flag (that would make it fail-closed on peers, whose own `config.toml`
+        // supplies the key); explicit choices forward verbatim, including the opt-out.
+        let forwarded = defaulted.rank_options();
+        assert!(
+            !forwarded
+                .iter()
+                .any(|arg| arg == "--embedding-table-share-directory"),
+            "{forwarded:?}"
+        );
+        let forwarded = overridden.rank_options();
+        assert!(
+            !forwarded
+                .iter()
+                .any(|arg| arg == "--embedding-table-share-directory"),
+            "{forwarded:?}"
+        );
+        assert!(overridden
+            .rank_options()
+            .iter()
+            .any(|arg| arg == "--embedding-table-storage"));
+        assert!(opted_out
+            .rank_options()
+            .iter()
+            .any(|arg| arg == "--no-embedding-table-share-directory"));
+    }
+
+    #[test]
+    fn greedy_overrides_config_and_can_be_overridden_by_a_numeric_limit() {
+        let config = "[memory]\nlimit = \"greedy\"\n";
+        let (_, inherited) = configured(config, &["flare", "run", "model"], &[]);
+        assert_eq!(inherited.load_options().memory_limit, Some(MemoryLimit::Greedy));
+        let (_, capped) = configured(config, &["flare", "run", "model", "--memory-limit=0.5"], &[]);
+        assert_eq!(capped.load_options().memory_limit, Some(MemoryLimit::Fraction(0.5)));
+        for value in ["reserve = \"8G\"", "limit = \"16G\""] {
+            let (_, run) = configured(
+                &format!("[memory]\n{value}"),
+                &["flare", "run", "model", "--memory-limit", "greedy"],
+                &[],
+            );
+            assert_eq!(run.load_options().memory_limit, Some(MemoryLimit::Greedy));
+        }
+    }
+
+    #[test]
+    fn parity_keys_apply_and_cli_overrides_win() {
+        let text = r#"
+[server]
+scheduler_policy = "throughput"
+sleep_on_idle = "2m"
+wake_on_request = false
+
+[defaults]
+embedding_table_storage = "disk"
+
+[memory]
+limit = "48G"
+kv_cache_limit = "concurrency"
+
+[prefix_cache]
+pool = "tls:127.0.0.1:9443"
+pool_ca = "~/ca.pem"
+pool_cert = "~/client.pem"
+pool_key = "~/client.key"
+pool_token_file = "~/pool.token"
+
+[models."recipe"]
+served_model_name = "my-recipe"
+embedding_table_storage = "ram"
+"#;
+        let (_, run) = configured(text, &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(run.server.scheduler_policy, "throughput");
+        assert!(run.server.sleep_on_idle_from_config);
+        assert!(run.server.wake_on_request_from_config);
+        assert!(run.server.no_wake_on_request);
+        assert_eq!(run.load_options().memory_limit, Some(MemoryLimit::Bytes(48 << 30)));
+        assert_eq!(run.load_options().kv_cache_limit, KvCacheLimit::Concurrency);
+        assert_eq!(run.server.served_model_name.as_deref(), Some("my-recipe"));
+        assert_eq!(
+            run.load_options().embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
+        assert_eq!(run.prefix_cache_pool.as_deref(), Some("tls:127.0.0.1:9443"));
+        assert_eq!(
+            run.prefix_cache_pool_ca.as_deref(),
+            Some(Path::new("/home/test/ca.pem"))
+        );
+        assert_eq!(
+            run.prefix_cache_pool_cert.as_deref(),
+            Some(Path::new("/home/test/client.pem"))
+        );
+        assert_eq!(
+            run.prefix_cache_pool_key.as_deref(),
+            Some(Path::new("/home/test/client.key"))
+        );
+        assert_eq!(
+            run.prefix_cache_pool_token_file.as_deref(),
+            Some(Path::new("/home/test/pool.token"))
+        );
+
+        let (_, other_model) = configured(text, &["flare", "run", "model"], &["other"]);
+        assert_eq!(other_model.server.served_model_name, None);
+        assert_eq!(
+            other_model.load_options().embedding_table_storage,
+            Some(flare_helios::engram::Storage::Disk)
+        );
+
+        let (_, overridden) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--scheduler-policy",
+                "balanced",
+                "--kv-cache-limit",
+                "auto",
+                "--embedding-table-storage",
+                "auto",
+                "--served-model-name",
+                "cli-alias",
+                "--wake-on-request",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(overridden.server.scheduler_policy, "balanced");
+        assert_eq!(overridden.load_options().kv_cache_limit, KvCacheLimit::Auto);
+        assert_eq!(overridden.load_options().embedding_table_storage, None);
+        assert_eq!(overridden.server.served_model_name.as_deref(), Some("cli-alias"));
+        assert!(overridden.server.wake_on_request);
+        assert!(!overridden.server.wake_on_request_from_config);
     }
 
     #[test]
@@ -1297,5 +1716,81 @@ namespace = "publisher"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn disaggregated_prefill_config_loads_and_cli_overrides() {
+        let toml = "[server]\n\
+             prefill_servers = [\"http://127.0.0.1:8001\"]\n\
+             prefill_handoff_policy = \"strict\"\n\
+             [prefix_cache]\n\
+             pool = \"unix:/run/selene/pool.sock\"\n";
+        let (_, run) = configured(toml, &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(run.prefill_server, vec!["http://127.0.0.1:8001"]);
+        assert_eq!(
+            run.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Strict)
+        );
+        run.validate_disaggregated().unwrap();
+
+        // Explicit CLI --prefill-server and --prefill-handoff-policy override config.
+        let (_, run_override) = configured(
+            toml,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--prefill-server",
+                "http://127.0.0.1:8009",
+                "--prefill-handoff-policy",
+                "fallback",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(run_override.prefill_server, vec!["http://127.0.0.1:8009"]);
+        assert_eq!(
+            run_override.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Fallback)
+        );
+        run_override.validate_disaggregated().unwrap();
+
+        // --no-prefill-server opts out of [server].prefill_servers on the same host
+        // without failing validation from config.toml's prefill_handoff_policy.
+        let (_, run_disabled) = configured(
+            toml,
+            &["flare", "run", "model", "--no-prefill-server"],
+            &["recipe"],
+        );
+        assert!(run_disabled.prefill_server.is_empty());
+        assert_eq!(run_disabled.prefill_handoff_policy, None);
+        run_disabled.validate_disaggregated().unwrap();
+
+        // Setting prefill_handoff_policy alone in config.toml never breaks bare `flare run`.
+        let (_, run_policy_only) = configured(
+            "[server]\nprefill_handoff_policy = \"strict\"\n",
+            &["flare", "run", "model"],
+            &["recipe"],
+        );
+        assert!(run_policy_only.prefill_server.is_empty());
+        assert_eq!(run_policy_only.prefill_handoff_policy, None);
+        run_policy_only.validate_disaggregated().unwrap();
+
+        // [server].prefill_api_key_file expands `~` relative to home.
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("prefill.secret");
+        std::fs::write(&key_path, "disagg-secret\n").unwrap();
+        let cfg = Configuration::parse("[server]\nprefill_api_key_file = \"~/prefill.secret\"\n")
+            .unwrap();
+        assert_eq!(
+            cfg.prefill_api_key_with_home(None, Some(tmp.path()))
+                .unwrap()
+                .as_deref(),
+            Some("disagg-secret")
+        );
+
+        // Invalid policy in config is rejected at parse time.
+        assert!(
+            Configuration::parse("[server]\nprefill_handoff_policy = \"bogus\"\n").is_err()
+        );
     }
 }

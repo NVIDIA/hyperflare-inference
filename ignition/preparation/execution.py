@@ -105,7 +105,7 @@ class GraphSignature:
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "speculative", "mixed", *_DIFFUSION_KINDS):
+                             "decode", "resume", "vision", "audio_encode", "encode", "speculative", "mixed", *_DIFFUSION_KINDS):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64
@@ -123,6 +123,8 @@ class GraphSignature:
             raise ValueError("ordinary decode graphs require disabled speculation")
         if self.kind in _DIFFUSION_KINDS and self.speculation_enabled is True:
             raise ValueError("diffusion graphs cannot enable speculation")
+        if self.kind == "encode" and self.speculation_enabled is True:
+            raise ValueError("encode graphs cannot enable speculation")
         if type(self.grammar_delivery) is not bool:
             raise TypeError("graph grammar_delivery must be a bool")
         if self.grammar_delivery and self.kind not in (
@@ -133,6 +135,13 @@ class GraphSignature:
             raise ValueError("graph capacities must be positive integers")
         if self.kind in _DIFFUSION_KINDS and not 1 <= self.batch_capacity <= MAX_CONCURRENCY:
             raise ValueError(f"diffusion graphs require batch capacities in [1, {MAX_CONCURRENCY}]")
+        if self.kind == "encode" and (
+            not 1 <= self.batch_capacity <= MAX_CONCURRENCY
+            or not 1 <= self.token_capacity < 1 << 31
+        ):
+            raise ValueError(
+                f"encode graphs require batch capacities in [1, {MAX_CONCURRENCY}] and positive Int32 token capacities"
+            )
         if not isinstance(self.output_bindings, tuple) or any(
             not isinstance(binding, OutputReadback) for binding in self.output_bindings
         ):
@@ -147,6 +156,8 @@ class GraphSignature:
                 raise ValueError(f"output_binding {output_name!r} cannot be listed in graph inputs")
         if self.kind == "diffusion_decode" and not self.output_bindings:
             raise ValueError("diffusion_decode graphs require at least one output_binding")
+        if self.kind == "encode" and not self.output_bindings:
+            raise ValueError("encode graphs require at least one output_binding")
         if self.kind == "speculative" and (
                 not 1 <= self.batch_capacity <= MAX_CONCURRENCY or not 1 <= self.token_capacity < 1 << 31):
             raise ValueError(f"speculative graphs require batch capacities in [1, {MAX_CONCURRENCY}] and positive Int32 verification widths")
@@ -187,6 +198,21 @@ class GraphSignature:
             if any(name in self.inputs for name in (
                     "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right")):
                 raise ValueError("packed prefill graphs do not support vision inputs")
+        elif self.kind == "encode":
+            eff_packed = (
+                self.batch_capacity * self.token_capacity
+                if not self.packed_token_capacity
+                else self.packed_token_capacity
+            )
+            if (
+                eff_packed >= 1 << 31
+                or eff_packed < self.batch_capacity
+                or eff_packed < self.token_capacity
+                or eff_packed > self.batch_capacity * self.token_capacity
+            ):
+                raise ValueError(
+                    "encode packed_token_capacity must lie within [max(batch, tokens), min(batch * tokens, Int32 max)]"
+                )
         elif self.packed_token_capacity and (
                 self.kind != "speculative"
                 or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
@@ -892,7 +918,7 @@ class PreparedExecution(PreparedGraphBundle):
                     }
                 )}
 
-    def start_executor(self, *, peers=None):
+    def start_executor(self, *, peers=None, contract_json=None):
         """Synchronize preparation and consume the bundle into the native executor."""
         if self.persistent_workers:
             raise ValueError(
@@ -908,11 +934,13 @@ class PreparedExecution(PreparedGraphBundle):
             manifest = self.manifest()
             torch.cuda.synchronize(self.device)
             arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
+            if contract_json is not None:
+                arguments["contract_json"] = contract_json
             executor = flare_heliopause.GraphExecutor(self, manifest, **arguments)
             self._consumed = True
             return executor
 
-    def serve_rank(self, socket, *, rank, world):
+    def serve_rank(self, socket, *, rank, world, contract_json=None):
         """Hand a peer to Rust until every rank drains; Python does no step work."""
         if self.persistent_workers:
             raise ValueError(
@@ -928,4 +956,7 @@ class PreparedExecution(PreparedGraphBundle):
             manifest = self.manifest()
             torch.cuda.synchronize(self.device)
             self._consumed = True
-        flare_heliopause.serve_tensor_parallel_rank(self, manifest, socket.fileno(), rank, world)
+        arguments = {} if contract_json is None else {"contract_json": contract_json}
+        flare_heliopause.serve_tensor_parallel_rank(
+            self, manifest, socket.fileno(), rank, world, **arguments
+        )

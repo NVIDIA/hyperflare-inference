@@ -13,12 +13,16 @@ fencing before memory reuse. `selene-manager/` implements the manager side; `fla
   `session_incarnation` is a manager counter. `instance_id` is stable across restarts
   (BLAKE2b-128 of pool name, model identity, layout fingerprint, sorted GPU UUIDs);
   `process_nonce` is random per process and constant across reconnects.
-- **Encryption & host proof.** Clients declare connection mode upfront
+- **Encryption, client auth, & host proof.** Clients declare connection mode upfront
   ([`README.md#network-and-rdma`](README.md#network-and-rdma)); TCP clients require exact
   `Hello.encryption` match (TLS managers omit RDMA from `data_transports`), while Unix-socket
-  clients accept either mode. `shared_memory` is granted only on a Unix socket with matching
-  uid/gid and watchable exit (nonzero pid or `SO_PEERPIDFD` on Linux 6.5+); other sessions use
-  `DATA_CHANNEL` only.
+  clients accept either mode. When `--tls-client-ca` is configured, both `--listen` and
+  `--listen-data` require a client certificate chained to that CA; when `--auth-token-file` is
+  configured, every non-Unix `Hello`, `Session`, and `Rank` RPC must carry a matching
+  `authorization: Bearer <token>` header (verified in constant time before session permits are
+  acquired, returning gRPC `UNAUTHENTICATED` on mismatch). `shared_memory` is granted only on a
+  Unix socket with matching uid/gid and watchable exit (nonzero pid or `SO_PEERPIDFD` on Linux
+  6.5+); other sessions use `DATA_CHANNEL` only.
 - **Keys, checksums, & admission.** Index entries are unpinned hints; claims run after admission
   in `PooledStore::fetch` (`selene/src/pool/store.rs`) and validate/pin by scoped prefix key.
   `COPIED` requires requester-verified exact coverage; all other terminal states are `FAILED`.
@@ -63,6 +67,9 @@ client                                         manager
 - `STALE_MANAGER`: manager restarted between `Hello` and `OpenSession`; redo `Hello`.
 - `SHUTTING_DOWN`: returned while the manager is draining/shutting down or when fail-closed
   shared-memory holder registration cannot persist (clients retry).
+- **Concurrency cap.** The manager bounds total concurrent open `Session` and `Rank` streams at
+  1,024 (`MAX_SESSIONS` in `selene-manager/src/pool/service.rs`). Streams opened while all 1,024
+  permits are held fail immediately with gRPC `RESOURCE_EXHAUSTED` until an active stream closes.
 - **Supersession.** A second `Session` for an active `instance_id` supersedes the older
   incarnation (`SessionClosing{CLOSING_SUPERSEDED}`), drops old hints immediately (`STALE_SOURCE`),
   and treats the old stream as lost (Section 8.5). Same `process_nonce` is a reconnect (old fence
@@ -84,6 +91,19 @@ snapshots holdings and clears its unsent queue under one lock so later deltas fo
 chunk; queue overflow or lost GPU eviction notices schedule another snapshot without blocking the
 worker. Stream order is total: no sequence numbers, delta buffers, watermarks, or timeouts exist.
 
+Index memory is bounded at two levels:
+
+- **Per-source cap (`max_resync_entries`).** If one instance's announced entries exceed
+  `max_resync_entries`, the manager clears that source's hints and sends
+  `ResyncRequired{RESYNC_OVERFLOW}` to recover per-source drift.
+- **Global instance-hint cap (`8,000,000` entries across all scopes).** Total instance-announced
+  entries are capped independently of `SourceId::Manager` store catalog entries (which are bounded
+  by `--memory` and `--nvme`). Once the global instance-hint cap is full, excess new instance
+  upserts are dropped at insertion time while removals, spills that remove an existing entry before
+  upserting the destination tier, and in-place updates continue. Exceeding the global cap never
+  triggers `ResyncRequired`, so sessions complete `ResyncAck`, remain installed, and continue
+  serving lookups and claims.
+
 ## 4. Lookup
 
 Lookup supplies aligned history boundary keys (capped), `before_tokens`, and `resident_tokens`.
@@ -103,12 +123,17 @@ candidate endpoint `E`:
    qualify); order by longest match, fixed copy level, then stable source ID, capped at
    `max_candidates` and `max_chain_nodes`.
 
-Replies are `LOOKUP_OK`, `LOOKUP_NOT_READY` (`retry_after_ms`), `LOOKUP_OVERLOADED` (immediate
-when `max_concurrent_lookups` wait), or `LOOKUP_INVALID`. Any non-OK reply, timeout, or session
-loss yields no pool candidates. On `LOOKUP_OK`, the client verifies every node with
-`history.key_at` and drops mismatches. Lookup reserves no export slot (transient `SOURCE_LIMIT`
-retries within the restore deadline); pending host writes are not announced as ready, though a
-GPU holding may be offered while its host copy runs.
+Replies are `LOOKUP_OK`, `LOOKUP_NOT_READY` (`retry_after_ms`), `LOOKUP_OVERLOADED`
+(`retry_after_ms`; returned immediately when `max_concurrent_lookups` wait, or during queued
+processing when lookup work bounds `SCAN_BUDGET` or `WALK_STEP_BUDGET` end a scan with no
+selected candidates; if at least one candidate was already selected before hitting a work
+bound, `LOOKUP_OK` returns the selected candidates), or `LOOKUP_INVALID`. Any non-OK reply
+immediately completes the affected lookup without pool candidates and pauses new lookups across
+all histories for `max(retry_after_ms, 100)` milliseconds. Timeouts and session loss also yield
+no pool candidates. On `LOOKUP_OK`, the client verifies every node with `history.key_at` and
+drops mismatches. Lookup reserves no export slot (transient `SOURCE_LIMIT` retries within the
+restore deadline); pending host writes are not announced as ready, though a GPU holding may be
+offered while its host copy runs.
 
 ## 5. The claim state machine
 
@@ -344,9 +369,10 @@ quarantine. Holds protect against eviction only, never source death.
 
 ### 8.5 Session loss summary
 
-Source session loss closes unanswered `Requested` exports (no windows issued). Shared-memory
-pinned exports keep drain/quarantine rules; channel-source exports end with the session because
-manager handler exit fences their windows. Terminal claims keep their original reason.
+Source session loss closes unanswered `Requested` exports (no windows issued) and purges any
+queued lookups belonging to the ended or superseded session. Shared-memory pinned exports keep
+drain/quarantine rules; channel-source exports end with the session because manager handler
+exit fences their windows. Terminal claims keep their original reason.
 
 | Event | Claims as requester | Claims as source | Entries | Windows |
 |---|---|---|---|---|
@@ -415,7 +441,10 @@ one failed `Fetched`, and may try an equivalent local copy without replanning ot
 
 Normative limit fields and defaults live in [`selene.proto`](../selene/proto/selene.proto)
 (`Limits`, returned in `Hello`) and [`selene/src/shared/limits.rs`](../selene/src/shared/limits.rs)
-(`Limits::default()`; no CLI overrides outside `test-support`). Limits do not scale with
+(`Limits::default()`: `max_open_puts = 16`, `max_claims_in_flight = 16`,
+`MAX_HANDOFF_LEASE_MS = 60_000`, `DEFAULT_HANDOFF_LEASE_MS = 30_000`,
+`PROGRESS_TIMEOUT = 5 s`; no CLI overrides outside `test-support`). Limits do
+not scale with
 concurrency, and exports use the lowest-priority copy stream. Stored chains cap at 2,048 records
 (half of `MAX_CHAIN_NODES = 4,096`): at >= 2,048 records, a row-bearing put starts a new root
 while a page-only put fails `INVALID` (`page-only put has no held ancestor it can link to`).
@@ -470,17 +499,44 @@ writer                          manager
 - **Pressure policy and validation.** DRAM handoff runs root-first. Ancestor `INVALID`/`OVERSIZE`
   falls back to leaf-only; `BUDGET`/`INFLIGHT` retry once (50 ms) before the same fallback; leaf
   exhaustion or leaf-only refusal drops the leaf, keeping shared forks intact. With `--root`,
-  clean arena duplicates reclaim first, dirty evictions flush undurable ancestors first, records
-  exceeding arena stream through staging, and full/pinned storage returns `BUDGET`. `PutCommit`
+  `--nvme` bounds exact logical disk lengths of disk-backed, writing, promoted, and NVMe-bound
+  records (excluding unpromoted RAM-only records and DRAM buddy slack); unpromoted zero-hit
+  leaves and clean durable arena copies reclaim in RAM without NVMe writes, promotion on `Get`
+  hit or child extension charges newly promoted records and evicts cold durable NVMe leaves if
+  needed, dirty evictions flush promoted undurable ancestors first, records exceeding arena
+  stream through staging, and full/pinned storage returns `BUDGET`. `PutCommit`
   is validated against geometry, scope, parent, `first_page`, length, and manager-verified
   checksums (`INVALID` on mismatch); `Stored` means servable (arena puts ack before write-back).
+- **Handoff leases, ephemeral records, and direct manager claims.**
+  - `PutBegin.handoff_lease_ms` (tag `16`, clamped to `0..=60_000 ms`) attaches a bounded,
+    reference-counted DRAM eviction-protection lease to the committed record (and increments the
+    reference count + extends the deadline when a DRAM record returns `PRESENT`). The manager caps
+    aggregate leased + in-flight leased arena bytes at 80% of `--memory` (leaving 20% open for
+    ordinary best-effort cache traffic) and refuses overflow with `BUDGET` rather than silently
+    dropping protection; each `Claim` reaching `COPIED` decrements the reference count and releases
+    the lease when it reaches zero, or the 10 ms expiry tick clears expired leases.
+  - `PutBegin.ephemeral` (tag `17`) stores a volatile consume-once DRAM record: never queued for
+    NVMe write-back or shutdown drain, excluded from `LookupReply`, never selected as an ancestor
+    for non-ephemeral puts, and removed immediately upon first `COPIED` completion (with arena
+    memory deferred via `pending_invalidated` until window holds drop) or lease expiry (defaulting
+    to `30_000 ms` when `handoff_lease_ms == 0`). `ephemeral && !row` and
+    `(ephemeral || handoff_lease_ms > 0) && packed.is_some()` fail `INVALID`.
+  - A requester may issue a direct `Claim` against `SourceId::Manager` (empty `source.instance_id`
+    and `session_incarnation == 0`) without a prior `Lookup` for full chains, partial
+    `begin_tokens > 0` deltas, and 0-page row-only records. Claiming an ephemeral manager record
+    requires `Claim.consume_ephemeral = true` (tag `11`); omitting it refuses `UNKNOWN_SOURCE`,
+    and setting `consume_ephemeral = true` on a non-manager source refuses `INVALID_CLAIM`.
+    Requesters validate every granted `Record.key` against their local `PrefixHistory` before
+    initiating any H2D transfer.
 
 ## 12. Manager implementation notes
 
 `selene-manager` embeds `store::Store` in-process (pool protocol is the sole wire service).
-Queued lookups drain up to 64 per pass on idle and on the 10 ms tick (bursts past
-`max_concurrent_lookups` answer `LOOKUP_OVERLOADED` at once). Remote sessions open pid-0 store
-connections; `DATA_CHANNEL` without `--listen` fails `INVALID_CLAIM` / `PutRefused{INVALID}`.
+Queued lookups drain up to 64 per pass on idle and on the 10 ms tick; bursts past
+`max_concurrent_lookups` and work-bound empty scans answer `LOOKUP_OVERLOADED` with
+`retry_after_ms = 50`, and session loss purges queued lookups for the ended session. Remote
+sessions open pid-0 store connections; `DATA_CHANNEL` without `--listen` fails `INVALID_CLAIM`
+/ `PutRefused{INVALID}`.
 Only committed NVMe records and shared-region files (`generation`, `holders`) persist across
 restart. See [`README.md#network-and-rdma`](README.md#network-and-rdma) for listeners, TLS, and
 RDMA.

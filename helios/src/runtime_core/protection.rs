@@ -243,13 +243,27 @@ impl AuthorizedCore {
 
     /// Canonical model ID followed by serving aliases from the signed serving contract.
     pub fn model_names(&self) -> Result<Vec<&str>> {
-        let contract = match &self.kind {
+        let contract = self.serving_contract()?;
+        Ok(std::iter::once(contract.model_id.as_str())
+            .chain(contract.served_names.iter().map(String::as_str)).collect())
+    }
+
+    /// Validated core parameters declared by the signed serving contract.
+    pub fn core_parameters(&self) -> Result<Vec<crate::model::contract::CoreParameter>> {
+        let contract = self.serving_contract()?;
+        let model_contract = contract.model_contract.as_ref().ok_or_else(|| {
+            invalid("unsupported prepared model contract version; re-export the model core")
+        })?;
+        super::protobuf::parse_core_parameter_declarations(model_contract)
+    }
+
+    fn serving_contract(&self) -> Result<&wire::ServingContract> {
+        match &self.kind {
             AuthorizedKind::Legacy { index, .. } => index.contract.as_ref(),
             AuthorizedKind::Payload(core) => core.source.authorized.verified()
                 .deployment().and_then(|deployment| deployment.contract.as_ref()),
-        }.ok_or_else(|| invalid("core has no serving contract"))?;
-        Ok(std::iter::once(contract.model_id.as_str())
-            .chain(contract.served_names.iter().map(String::as_str)).collect())
+        }
+        .ok_or_else(|| invalid("core has no serving contract"))
     }
 
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
@@ -270,19 +284,7 @@ impl AuthorizedCore {
     pub fn deployment_capabilities(&self) -> Result<Option<super::DeploymentCapabilities>> {
         match &self.kind {
             AuthorizedKind::Legacy { .. } => Ok(None),
-            AuthorizedKind::Payload(core) => {
-                let verified = core.source.authorized.verified();
-                let Some(deployment) = verified.deployment() else {
-                    return Ok(None);
-                };
-                super::DeploymentCapabilities::from_bodies(
-                    0,
-                    &verified.core().hardware_identity,
-                    deployment,
-                    verified.ranks(),
-                )
-                .map(Some)
-            }
+            AuthorizedKind::Payload(core) => selected_capabilities(core.source.authorized.verified()),
         }
     }
 
@@ -487,25 +489,6 @@ impl PayloadSource {
             }
         }
         unique
-    }
-
-    fn token_span(&self, use_: &crate::core::schema::wire::PayloadUse) -> Result<wire::Span> {
-        let slice = use_
-            .slice
-            .as_ref()
-            .ok_or_else(|| invalid("payload use has no slice"))?;
-        let placement = self
-            .placements
-            .get(&slice.payload_id)
-            .ok_or_else(|| invalid("payload has no physical placement"))?;
-        Ok(wire::Span {
-            filename: placement.token.clone(),
-            offset: placement
-                .offset
-                .checked_add(slice.offset)
-                .ok_or_else(|| invalid("payload span overflow"))?,
-            nbytes: slice.nbytes,
-        })
     }
 }
 
@@ -797,11 +780,11 @@ impl LegacyVerified {
     }
     /// Digest the stored data of every verified rank against the signed index.
     pub fn verify_stored_data(&self) -> Result<()> {
-        self.archive.protection.verify_data(&self.archive)
+        self.archive.protection.verify_data(&self.archive, None)
     }
     /// Require explicit acceptance of the authenticated publisher namespace.
     pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
-        self.authorize_with_loadable(accepted, verify_weights, true)
+        self.authorize_with_loadable(accepted, verify_weights, true, None)
     }
 
     fn authorize_with_loadable(
@@ -809,12 +792,13 @@ impl LegacyVerified {
         accepted: &str,
         verify_weights: bool,
         loadable: bool,
+        phase: Option<&crate::startup::Phase>,
     ) -> Result<AuthorizedCore> {
         if accepted != self.archive.protection.publisher.namespace {
             return Err(invalid("publisher namespace acceptance does not match"));
         }
         if verify_weights {
-            self.archive.protection.verify_data(&self.archive)?;
+            self.archive.protection.verify_data(&self.archive, phase)?;
         }
         self.archive.protection.accepted = Some(accepted.to_owned());
         Ok(AuthorizedCore {
@@ -827,6 +811,49 @@ impl LegacyVerified {
     }
 }
 
+fn selected_capabilities(
+    verified: &payload_auth::VerifiedCore,
+) -> Result<Option<super::DeploymentCapabilities>> {
+    let Some(deployment) = verified.deployment() else {
+        return Ok(None);
+    };
+    super::DeploymentCapabilities::from_bodies(
+        0,
+        &verified.core().hardware_identity,
+        deployment,
+        verified.ranks(),
+    )
+    .map(Some)
+}
+
+fn payload_rank_needs(
+    verified: &payload_auth::VerifiedCore,
+    cores: &[super::format::Core],
+) -> Vec<super::RankNeeds> {
+    let architecture = verified
+        .deployment()
+        .map(|deployment| {
+            [
+                deployment.architecture.first().copied().unwrap_or(0),
+                deployment.architecture.get(1).copied().unwrap_or(0),
+            ]
+        })
+        .unwrap_or_default();
+    cores
+        .iter()
+        .map(|core| crate::runtime_core::RankNeeds {
+            architecture,
+            device_bytes: core
+                .allocations
+                .iter()
+                .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
+                .map(|allocation| allocation.nbytes as u64)
+                .sum::<u64>()
+                .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
+        })
+        .collect()
+}
+
 /// An authenticated prepared core, whichever on-disk format it uses.
 pub enum VerifiedCore {
     Legacy(LegacyVerified),
@@ -834,6 +861,37 @@ pub enum VerifiedCore {
 }
 
 impl VerifiedCore {
+    /// Placement and sizing inputs from the selected signed metadata, before execution consent.
+    pub fn serving_profile(&self) -> Result<super::plan::ServingProfile<'_>> {
+        let (contract, ranks, deployment, cores, embedding_groups) = match self {
+            Self::Legacy(core) => (
+                core.index.contract.as_ref(),
+                super::model::legacy_rank_needs(&core.index),
+                None,
+                &[][..],
+                Vec::new(),
+            ),
+            Self::Payload(core) => (
+                core.verified.deployment().and_then(|d| d.contract.as_ref()),
+                payload_rank_needs(&core.verified, &core.cores),
+                selected_capabilities(&core.verified)?,
+                core.cores.as_slice(),
+                core.embedding_groups()?,
+            ),
+        };
+        Ok(super::plan::ServingProfile {
+            candidates: match self {
+                Self::Legacy(_) => &[],
+                Self::Payload(core) => &core.decisions,
+            },
+            contract: contract.ok_or_else(|| invalid("core has no serving contract"))?,
+            ranks,
+            deployment,
+            cores,
+            embedding_groups,
+        })
+    }
+
     /// Read-only identity of this core's selected deployment.
     ///
     /// Extracted from verified typed metadata after signature verification, before
@@ -1054,13 +1112,13 @@ impl VerifiedCore {
                         tensor_parallel.unwrap()
                     )));
                 }
-                let chosen = super::deployment_select::select_deployment(
+                let (chosen, decisions) = super::deployment_select::select_deployment_with_decisions(
                     &candidates,
                     tensor_parallel,
                     rank_u32,
                     selection,
                 )?;
-                let opened = Self::open_selected(
+                let mut opened = PayloadVerifiedCore::open(
                     path,
                     &profiles,
                     payload_auth::Selection::Deployment {
@@ -1068,7 +1126,8 @@ impl VerifiedCore {
                         rank: rank_u32,
                     },
                 )?;
-                Ok((opened, Some(chosen)))
+                opened.decisions = decisions;
+                Ok((Self::Payload(opened), Some(chosen)))
             }
         }
     }
@@ -1226,13 +1285,16 @@ impl VerifiedCore {
         verify_payloads: bool,
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<AuthorizedCore> {
+        if let Some(progress) = progress {
+            progress.check_cancelled()?;
+        }
         match self {
             Self::Legacy(core) => {
                 let verify = verify_weights && verify_payloads;
                 let phase = progress
                     .filter(|_| verify)
                     .map(|progress| progress.phase("Verify stored data", None));
-                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads)?;
+                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads, phase.as_ref())?;
                 if let Some(phase) = phase {
                     phase.finish("stored-data contents");
                 }
@@ -1689,7 +1751,7 @@ impl Protection {
     pub fn data_parts(&self) -> impl Iterator<Item = &wire::Span> {
         self.data.iter().flat_map(|data| &data.parts)
     }
-    fn verify_data(&self, archive: &Archive) -> Result<()> {
+    fn verify_data(&self, archive: &Archive, phase: Option<&crate::startup::Phase>) -> Result<()> {
         // Scope guard: releases page cache on function exit (success or error).
         struct ReleaseOnDrop<'a>(&'a Archive);
         impl<'a> Drop for ReleaseOnDrop<'a> {
@@ -1711,6 +1773,9 @@ impl Protection {
             for part in &range.parts {
                 let mut pos = 0;
                 while pos < part.nbytes {
+                    if let Some(phase) = phase {
+                        phase.check_cancelled()?;
+                    }
                     let count = (part.nbytes - pos).min(block.len() as u64) as usize;
                     archive.read_logical(part, pos, &mut block[..count])?;
                     hash.update(&block[..count]);
@@ -2209,6 +2274,51 @@ impl PayloadSource {
     }
 }
 
+fn token_span(
+    placements: &BTreeMap<Vec<u8>, super::format::Placement>,
+    use_: &crate::core::schema::wire::PayloadUse,
+) -> Result<wire::Span> {
+    let slice = use_
+        .slice
+        .as_ref()
+        .ok_or_else(|| invalid("payload use has no slice"))?;
+    let placement = placements
+        .get(&slice.payload_id)
+        .ok_or_else(|| invalid("payload has no physical placement"))?;
+    Ok(wire::Span {
+        filename: placement.token.clone(),
+        offset: placement
+            .offset
+            .checked_add(slice.offset)
+            .ok_or_else(|| invalid("payload span overflow"))?,
+        nbytes: slice.nbytes,
+    })
+}
+
+fn payload_location<'a>(
+    files: &'a BTreeMap<String, super::archive::PayloadFile>,
+    span: &wire::Span,
+) -> Result<(&'a super::archive::PayloadFile, u64)> {
+    let file = files
+        .get(&span.filename)
+        .ok_or_else(|| invalid("payload container is not open"))?;
+    let offset = file
+        .start
+        .checked_add(span.offset)
+        .ok_or_else(|| invalid("payload offset overflow"))?;
+    Ok((file, offset))
+}
+
+fn payload_source_index(
+    files: &BTreeMap<String, super::archive::PayloadFile>,
+    span: &wire::Span,
+) -> Result<usize> {
+    files
+        .keys()
+        .position(|token| token == &span.filename)
+        .ok_or_else(|| invalid("payload container is not open"))
+}
+
 impl super::payload::Files for PayloadSource {
     fn span<'a>(&self, core: &'a super::format::Core, key: &str) -> Result<&'a wire::Span> {
         core
@@ -2217,15 +2327,7 @@ impl super::payload::Files for PayloadSource {
             .ok_or_else(|| invalid(format!("missing core resource {key}")))
     }
     fn source(&self, span: &wire::Span) -> Result<(&super::archive::PayloadFile, u64)> {
-        let file = self
-            .files
-            .get(&span.filename)
-            .ok_or_else(|| invalid("payload container is not open"))?;
-        let offset = file
-            .start
-            .checked_add(span.offset)
-            .ok_or_else(|| invalid("payload offset overflow"))?;
-        Ok((file, offset))
+        payload_location(&self.files, span)
     }
     fn read(&self, core: &super::format::Core, key: &str) -> Result<Vec<u8>> {
         if let Some(resource) = self.executables.get(key) {
@@ -2268,10 +2370,7 @@ impl super::payload::Files for PayloadSource {
         &self.path
     }
     fn source_index(&self, span: &wire::Span) -> Result<usize> {
-        self.files
-            .keys()
-            .position(|token| token == &span.filename)
-            .ok_or_else(|| invalid("payload container is not open"))
+        payload_source_index(&self.files, span)
     }
     fn asset_path(&self, span: &wire::Span) -> Result<PathBuf> {
         let (file, _) = self.source(span)?;
@@ -2403,6 +2502,7 @@ impl super::payload::Files for PayloadSource {
 
 /// An authenticated payload-format core with one prepared deployment adapted for the loader.
 pub struct PayloadVerifiedCore {
+    decisions: Vec<super::plan::DeploymentDecision>,
     metadata: payload_reader::Metadata,
     verified: payload_auth::VerifiedCore,
     cores: Vec<super::format::Core>,
@@ -2620,29 +2720,32 @@ impl PayloadVerifiedCore {
         ))
     }
 
-    #[cfg(test)]
-    fn token_span(&self, use_: &crate::core::schema::wire::PayloadUse) -> Result<wire::Span> {
-        let slice = use_
-            .slice
-            .as_ref()
-            .ok_or_else(|| invalid("payload use has no slice"))?;
-        let placement = self
-            .placements
-            .get(&slice.payload_id)
-            .ok_or_else(|| invalid("payload has no physical placement"))?;
-        Ok(wire::Span {
-            filename: placement.token.clone(),
-            offset: placement
-                .offset
-                .checked_add(slice.offset)
-                .ok_or_else(|| invalid("payload span overflow"))?,
-            nbytes: slice.nbytes,
-        })
+    fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
+        build_loaded_descriptor(&self.verified, |use_| token_span(&self.placements, use_))
     }
 
-    #[cfg(test)]
-    fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
-        build_loaded_descriptor(&self.verified, |use_| self.token_span(use_))
+    fn embedding_groups(&self) -> Result<Vec<super::model::EmbeddingGroup>> {
+        if self.verified.deployment().is_none_or(|d| d.cluster.is_some() || d.engram.is_none()) {
+            return Ok(Vec::new());
+        }
+        let descriptor = self.loaded_descriptor()?;
+        let Some(catalog) = descriptor.engram else {
+            return Ok(Vec::new());
+        };
+        let mut prefetch = vec![None; catalog.tables.len()];
+        super::model::embedding_groups(&self.cores, |local, core| {
+            super::engram::decode_with_locations(
+                catalog.clone(),
+                core,
+                local,
+                self.cores.len(),
+                &mut prefetch,
+                |span| Ok((
+                    payload_source_index(&self.files, span)?,
+                    payload_location(&self.files, span)?.1,
+                )),
+            )
+        })
     }
 
     pub fn open(
@@ -2719,6 +2822,7 @@ impl PayloadVerifiedCore {
                 link: publisher.license_link.clone(),
             });
         Ok(Self {
+            decisions: Vec::new(),
             metadata,
             verified,
             cores,
@@ -3149,6 +3253,7 @@ impl PayloadVerifiedCore {
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<PayloadAuthorizedCore> {
         let Self {
+            decisions: _,
             metadata,
             verified,
             cores,
@@ -3254,7 +3359,9 @@ impl PayloadVerifiedCore {
             payloads.verify_with_progress(&|bytes| {
                 if let Some(phase) = &phase {
                     phase.advance_bytes(bytes);
+                    phase.check_cancelled()?;
                 }
+                Ok(())
             })?;
             if let Some(phase) = phase {
                 phase.finish(crate::core::progress::format_bytes(total));
@@ -3282,31 +3389,7 @@ impl PayloadAuthorizedCore {
             .unwrap_or(0)
     }
     pub(super) fn rank_needs(&self) -> Vec<crate::runtime_core::RankNeeds> {
-        let architecture = self
-            .source
-            .authorized
-            .verified()
-            .deployment()
-            .map(|deployment| {
-                [
-                    deployment.architecture.first().copied().unwrap_or(0),
-                    deployment.architecture.get(1).copied().unwrap_or(0),
-                ]
-            })
-            .unwrap_or_default();
-        self.cores
-            .iter()
-            .map(|core| crate::runtime_core::RankNeeds {
-                architecture,
-                device_bytes: core
-                    .allocations
-                    .iter()
-                    .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
-                    .map(|allocation| allocation.nbytes as u64)
-                    .sum::<u64>()
-                    .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
-            })
-            .collect()
+        payload_rank_needs(self.source.authorized.verified(), &self.cores)
     }
     pub(super) fn requires_closed_ring_proxy(&self) -> bool {
         self.cores
@@ -3379,7 +3462,7 @@ impl PayloadAuthorizedCore {
     }
     pub(super) fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
         build_loaded_descriptor(self.source.authorized.verified(), |use_| {
-            self.source.token_span(use_)
+            token_span(&self.source.placements, use_)
         })
     }
     #[cfg_attr(not(any(test, feature = "test-tools")), allow(dead_code))]
@@ -5161,6 +5244,34 @@ mod payload_core_tests {
             );
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancelled_startup_rejects_authorization_and_gpu_load() {
+        use crate::{Error, ExecutionError, startup::StartupProgress};
+
+        let (root, publishers) = two_initializer_core();
+        let _guard = TempDirGuard(root.clone());
+        let open = || VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let namespace = &publishers[0].namespace;
+        let (progress, _) = StartupProgress::observed_with_cancel(Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        assert!(matches!(
+            open().authorize_with_progress(namespace, true, true, Some(&progress)),
+            Err(Error::Execution(ExecutionError::LoadCancelled))
+        ));
+        let authorized = open().authorize(namespace, true).unwrap();
+        // Cancellation must precede device selection, even on a host without CUDA.
+        let result = unsafe {
+            super::super::NativeModel::load(
+                authorized,
+                &[],
+                &super::super::LoadOptions::default(),
+                &progress,
+            )
+        };
+        assert!(matches!(result, Err(Error::Execution(ExecutionError::LoadCancelled))));
     }
 
     #[test]

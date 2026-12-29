@@ -181,7 +181,82 @@ fn validate_prepared_catalog(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[derive(Clone, Copy)]
+enum GrammarControllerMode {
+    Coordinator,
+    Peer,
+    #[cfg(test)]
+    TestCoordinator,
+    #[cfg(test)]
+    TestPeer,
+}
+
+impl GrammarControllerMode {
+    fn from_role(peer_grammar_delivery: bool) -> Self {
+        if peer_grammar_delivery {
+            Self::Peer
+        } else {
+            Self::Coordinator
+        }
+    }
+
+    fn build(
+        self,
+        desc: helios_core::grammar_delivery::Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+        context: usize,
+        device: i32,
+    ) -> helios_core::Result<std::sync::Arc<helios_core::grammar_delivery::Controller>> {
+        match self {
+            Self::Coordinator => helios_core::grammar_delivery::Controller::new(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+                context,
+                device,
+            ),
+            Self::Peer => helios_core::grammar_delivery::Controller::new_peer(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+                context,
+                device,
+            ),
+            #[cfg(test)]
+            Self::TestCoordinator => helios_core::grammar_delivery::Controller::new_for_test(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+            ),
+            #[cfg(test)]
+            Self::TestPeer => helios_core::grammar_delivery::Controller::new_peer_for_test(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+            ),
+        }
+    }
+}
+
 pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<ExecutionManifest> {
+    execution_manifest_with_role(value, false)
+}
+
+pub(crate) fn execution_manifest_with_role(
+    value: &Bound<'_, PyAny>,
+    peer_grammar_delivery: bool,
+) -> PyResult<ExecutionManifest> {
+    execution_manifest_with_grammar_mode(
+        value,
+        GrammarControllerMode::from_role(peer_grammar_delivery),
+    )
+}
+
+fn execution_manifest_with_grammar_mode(
+    value: &Bound<'_, PyAny>,
+    grammar_mode: GrammarControllerMode,
+) -> PyResult<ExecutionManifest> {
     macro_rules! field {
         ($value:expr, $name:literal, $kind:ty) => {
             $value.get_item($name)?.extract::<$kind>()?
@@ -269,11 +344,19 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
     let mut tuning_graphs = Vec::new();
     for graph in value.get_item("tuning_graphs")?.try_iter()? {
         let graph = graph?;
+        let completed = graph
+            .get_item("completed")
+            .ok()
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract::<bool>())
+            .transpose()?
+            .unwrap_or(false);
         tuning_graphs.push(TuningGraphDescriptor {
             name: field!(graph, "name", String),
             handle: field!(graph, "handle", usize),
             outputs: field!(graph, "outputs", Vec<String>),
             status_buffer: field!(graph, "status_buffer", String),
+            completed,
         });
     }
     let mut persistent_workers = Vec::new();
@@ -399,15 +482,20 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                     "grammar_delivery ready_event_handle must be nonzero",
                 ));
             }
-            let controller = helios_core::grammar_delivery::Controller::new(
-                desc,
-                request_capacity,
-                completion_token_capacity,
-                context,
-                device,
-            )
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-            Some(helios_core::grammar_delivery::Binding { controller, event })
+            let controller = grammar_mode
+                .build(
+                    desc,
+                    request_capacity,
+                    completion_token_capacity,
+                    context,
+                    device,
+                )
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            Some(helios_core::grammar_delivery::Binding {
+                controller,
+                rank: 0,
+                event,
+            })
         }
         Ok(_) => None,
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => None,
@@ -419,6 +507,8 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         engram: crate::embedding_tables::binding(value)?,
         grammar_delivery,
         cache: None,
+        shared_host_kv: None,
+        copy_gate: None,
         offload: None,
         abi_version: field!(value, "abi_version", u32),
         completion_token_capacity,
@@ -432,6 +522,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         queued_upload_module: None,
         peer_copy_graphs: Vec::new(),
         video_outputs: Vec::new(),
+        audio_output_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })
@@ -477,22 +568,40 @@ fn reject_in_process_persistent_worker(manifest: &ExecutionManifest) -> PyResult
     Ok(())
 }
 
+fn bind_contract_outputs(
+    manifest: &mut ExecutionManifest,
+    contract_json: Option<&str>,
+) -> PyResult<()> {
+    let Some(contract_json) = contract_json else {
+        return Ok(());
+    };
+    let contract: crate::model::PreparedContract = serde_json::from_str(contract_json)
+        .map_err(|error| PyValueError::new_err(format!("invalid prepared storage contract: {error}")))?;
+    manifest
+        .bind_video_outputs(&contract)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    manifest.bind_audio_outputs(&contract);
+    Ok(())
+}
+
 #[pymethods]
 impl PreparedGraphExecutor {
     #[new]
-    #[pyo3(signature = (owner, manifest, *, peer_fds=None))]
+    #[pyo3(signature = (owner, manifest, *, peer_fds=None, contract_json=None))]
     fn new(
         py: Python<'_>,
         owner: Py<PyAny>,
         manifest: &Bound<'_, PyAny>,
         peer_fds: Option<Vec<i32>>,
+        contract_json: Option<&str>,
     ) -> PyResult<Self> {
         if owner.bind(py).is_none() {
             return Err(PyValueError::new_err(
                 "owner must retain prepared execution resources",
             ));
         }
-        let manifest = execution_manifest(manifest)?;
+        let mut manifest = execution_manifest(manifest)?;
+        bind_contract_outputs(&mut manifest, contract_json)?;
         manifest
             .validate()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -626,6 +735,7 @@ fn rank_socket(_fd: i32) -> PyResult<crate::execution::RankStream> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (owner, manifest, socket_fd, rank, world, *, contract_json=None))]
 fn serve_tensor_parallel_rank(
     py: Python<'_>,
     owner: Py<PyAny>,
@@ -633,13 +743,15 @@ fn serve_tensor_parallel_rank(
     socket_fd: i32,
     rank: usize,
     world: usize,
+    contract_json: Option<&str>,
 ) -> PyResult<()> {
     if owner.bind(py).is_none() {
         return Err(PyValueError::new_err(
             "owner must retain prepared rank resources",
         ));
     }
-    let manifest = execution_manifest(manifest)?;
+    let mut manifest = execution_manifest_with_role(manifest, true)?;
+    bind_contract_outputs(&mut manifest, contract_json)?;
     manifest
         .validate()
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -1023,6 +1135,268 @@ mod binding_tests {
             assert!(oob_err.is_instance_of::<PyValueError>(py));
         });
     }
+
+    #[test]
+    fn bind_contract_outputs_populates_audio_output_graphs_for_peer_ranks() {
+        use helios_core::model::contract::{
+            AudioInputCapabilities, CacheContract, FrontendContract, GraphContract, GraphOperation,
+            OutputBinding, OutputKind, PreparedContract,
+        };
+        use helios_core::model::VisionCapabilities;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "flare_heliopause").unwrap();
+            flare_heliopause(&module).unwrap();
+            let manifest = py
+                .eval(
+                    c"dict(
+                        abi_version=6,
+                        completion_token_capacity=8,
+                        context=0x1234,
+                        device=0,
+                        max_active=4,
+                        input_frame_bytes=16,
+                        buffers=[
+                            dict(name='frame_index', address=0x10000, nbytes=4, dtype='int32', shape=[1], strides=[1]),
+                            dict(name='submission_sequence', address=0x20000, nbytes=8, dtype='int64', shape=[1], strides=[1]),
+                            dict(name='completion_records', address=0x30000, nbytes=2*4*24*8, dtype='int64', shape=[2, 4, 24], strides=[96, 24, 1]),
+                            dict(name='audio_pcm', address=0x40000, nbytes=4*1*64*4, dtype='float32', shape=[4, 1, 64], strides=[64, 64, 1]),
+                        ],
+                        graphs=[
+                            dict(
+                                name='decode',
+                                kind='decode',
+                                sampling_mode='general',
+                                handle=101,
+                                batch_capacity=4,
+                                token_capacity=1,
+                                prefill_capacity=0,
+                                confidence_width=0,
+                                estimated_duration_ns=0,
+                                input_bindings=[
+                                    dict(buffer_name='frame_index', host_offset=0, nbytes=4),
+                                    dict(buffer_name='submission_sequence', host_offset=8, nbytes=8),
+                                ],
+                                output_bindings=[
+                                    dict(buffer_name='audio_pcm', rank_zero_only=True),
+                                ],
+                                tuned_bindings=[],
+                            )
+                        ],
+                        tuning_graphs=[],
+                        persistent_workers=[],
+                    )",
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let contract = PreparedContract {
+                version: 1,
+                vocabulary: 32,
+                input_vocabulary: 32,
+                vision: VisionCapabilities::disabled(),
+                cache: CacheContract {
+                    codec_layout: None,
+                    page_tokens: 16,
+                    regions: vec![],
+                    page_tables: vec![],
+                },
+                graphs: vec![GraphContract {
+                    graph: "decode".into(),
+                    kind: GraphOperation::Decode,
+                    inputs: vec![],
+                    state: vec![],
+                    state_rows_per_request: 1,
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    pending_token: None,
+                    tuned_bindings: vec![],
+                    outputs: vec![OutputBinding {
+                        buffer: "audio_pcm".into(),
+                        kind: OutputKind::AudioPcmF32,
+                        rate_hz: 24_000,
+                        default_variant: true,
+                    }],
+                }],
+                frontend: FrontendContract {
+                    tools: None,
+                    reasoning: None,
+                    image_preparation: None,
+                    image_layout: None,
+                    rejected_tokens: vec![],
+                    position_dimensions: 1,
+                    assistant_marker: String::new(),
+                    message_end_markers: vec![],
+                    prefix_boundary: None,
+                    image_tokens: None,
+                    speech: None,
+                    reasoning_effort: None,
+                    encode: None,
+                },
+                core_parameters: vec![],
+                iteration_bounds: None,
+                audio_input: AudioInputCapabilities::default(),
+            };
+            let contract_json = serde_json::to_string(&contract).unwrap();
+
+            let mut parsed = execution_manifest(&manifest).unwrap();
+            assert!(!parsed.allows_audio_output_samples(0));
+            bind_contract_outputs(&mut parsed, Some(&contract_json)).unwrap();
+            parsed.validate().unwrap();
+            assert!(parsed.allows_audio_output_samples(0));
+
+            // Invalid contract_json is rejected before socket or CUDA setup on both entry points.
+            let owner = py.eval(c"object()", None, None).unwrap();
+            let kwargs = pyo3::types::PyDict::new(py);
+            kwargs.set_item("contract_json", "not-json").unwrap();
+            let rank_err = module
+                .getattr("serve_tensor_parallel_rank")
+                .unwrap()
+                .call((&owner, &manifest, -1, 1usize, 2usize), Some(&kwargs))
+                .unwrap_err();
+            assert!(rank_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                rank_err
+                    .to_string()
+                    .contains("invalid prepared storage contract"),
+                "unexpected serve_tensor_parallel_rank error: {rank_err}"
+            );
+
+            let exec_err = module
+                .getattr("GraphExecutor")
+                .unwrap()
+                .call((&owner, &manifest), Some(&kwargs))
+                .unwrap_err();
+            assert!(exec_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                exec_err
+                    .to_string()
+                    .contains("invalid prepared storage contract"),
+                "unexpected GraphExecutor error: {exec_err}"
+            );
+
+            // Valid contract_json passes binding + validation and reaches socket validation.
+            kwargs.set_item("contract_json", &contract_json).unwrap();
+            let sock_err = module
+                .getattr("serve_tensor_parallel_rank")
+                .unwrap()
+                .call((&owner, &manifest, -1, 1usize, 2usize), Some(&kwargs))
+                .unwrap_err();
+            assert!(sock_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                sock_err
+                    .to_string()
+                    .contains("rank socket descriptor must be nonnegative"),
+                "expected socket validation after binding contract outputs, got: {sock_err}"
+            );
+        });
+    }
+
+    #[test]
+    fn execution_manifest_with_role_selects_peer_or_coordinator_grammar_delivery() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = pyo3::types::PyDict::new(py);
+            let manifest = py
+                .eval(
+                    c"dict(
+                        abi_version=6,
+                        completion_token_capacity=8,
+                        context=0x1234,
+                        device=0,
+                        max_active=2,
+                        input_frame_bytes=16,
+                        buffers=[
+                            dict(name='frame_index', address=0x10000, nbytes=4, dtype='int32', shape=[1], strides=[1]),
+                            dict(name='submission_sequence', address=0x20000, nbytes=8, dtype='int64', shape=[1], strides=[1]),
+                            dict(name='completion_records', address=0x30000, nbytes=2*2*24*8, dtype='int64', shape=[2, 2, 24], strides=[48, 24, 1]),
+                            dict(name='grammar_mailbox', address=0x40000, nbytes=1024, dtype='int64', shape=[128], strides=[1]),
+                            dict(name='grammar_row_mask_index', address=0x50000, nbytes=32, dtype='int32', shape=[8], strides=[1]),
+                            dict(name='grammar_masks', address=0x60000, nbytes=128, dtype='int32', shape=[8, 4], strides=[4, 1]),
+                        ],
+                        graphs=[
+                            dict(
+                                name='decode',
+                                kind='decode',
+                                sampling_mode='general',
+                                handle=201,
+                                batch_capacity=2,
+                                token_capacity=1,
+                                prefill_capacity=0,
+                                confidence_width=0,
+                                estimated_duration_ns=0,
+                                grammar_delivery=True,
+                                input_bindings=[
+                                    dict(buffer_name='frame_index', host_offset=0, nbytes=4),
+                                    dict(buffer_name='submission_sequence', host_offset=8, nbytes=8),
+                                ],
+                                tuned_bindings=[],
+                            )
+                        ],
+                        tuning_graphs=[],
+                        grammar_delivery=dict(
+                            mailbox_buffer='grammar_mailbox',
+                            row_mask_index_buffer='grammar_row_mask_index',
+                            masks_buffer='grammar_masks',
+                            ready_event='grammar_ready',
+                            ready_event_handle=77,
+                            max_packed_rows=8,
+                            mask_words=4,
+                            commit_token_capacity=8,
+                        ),
+                    )",
+                    None,
+                    Some(&locals),
+                )
+                .unwrap();
+
+            let coord = execution_manifest_with_grammar_mode(
+                &manifest,
+                GrammarControllerMode::TestCoordinator,
+            )
+            .unwrap();
+            let coord_gd = coord.grammar_delivery.as_ref().unwrap();
+            assert!(!coord_gd.controller.is_peer());
+            assert_eq!(coord_gd.rank, 0);
+            assert_eq!(coord_gd.event, 77);
+            coord.validate().unwrap();
+
+            let peer = execution_manifest_with_grammar_mode(
+                &manifest,
+                GrammarControllerMode::TestPeer,
+            )
+            .unwrap();
+            let peer_gd = peer.grammar_delivery.as_ref().unwrap();
+            assert!(peer_gd.controller.is_peer());
+            assert_eq!(peer_gd.rank, 0);
+            assert_eq!(peer_gd.event, 77);
+            peer.validate().unwrap();
+
+            // Zero ready_event_handle is rejected before controller creation for peer manifests.
+            let bad_manifest = manifest
+                .cast::<pyo3::types::PyDict>()
+                .unwrap()
+                .copy()
+                .unwrap();
+            let bad_gd = manifest
+                .get_item("grammar_delivery")
+                .unwrap()
+                .cast::<pyo3::types::PyDict>()
+                .unwrap()
+                .copy()
+                .unwrap();
+            bad_gd.set_item("ready_event_handle", 0usize).unwrap();
+            bad_manifest.set_item("grammar_delivery", bad_gd).unwrap();
+            let err = execution_manifest_with_role(bad_manifest.as_any(), true).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                err.to_string().contains("ready_event_handle must be nonzero"),
+                "unexpected error: {err}"
+            );
+        });
+    }
 }
 
 #[cfg(all(feature = "server", feature = "qualification"))]
@@ -1065,6 +1439,7 @@ impl NativeServer {
         manifest
             .bind_video_outputs(&bootstrap.model.contract)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        manifest.bind_audio_outputs(&bootstrap.model.contract);
         let server = match py.detach(|| {
             // SAFETY: The prepared owner retains every captured allocation and
             // handle and relinquishes external mutation during native execution.

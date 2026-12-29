@@ -65,7 +65,7 @@ pub fn pack_inputs(
         {
             return Err("model rows require unique physical slots".into());
         }
-        admissions[slot]
+        let admission = admissions[slot]
             .as_ref()
             .filter(|admission| admission.handle == lane.request)
             .ok_or("missing or stale native request admission")?;
@@ -86,8 +86,9 @@ pub fn pack_inputs(
             i32::try_from(lane.tokens).map_err(|_| "model row exceeds token capacity")?;
         frame.samples[row] = i32::from(
             !step.lane_kind(row).is_prefill()
-                || lane.start_position.checked_add(lane.tokens as u64)
-                    == Some(live.prompt_tokens as u64),
+                || (admission.max_new_tokens > 0
+                    && lane.start_position.checked_add(lane.tokens as u64)
+                        == Some(live.prompt_tokens as u64)),
         );
     }
     inputs.pack(&frame)
@@ -167,13 +168,41 @@ impl UploadBatch {
         self.put(name, offset, values.into_iter().flat_map(i64::to_le_bytes));
     }
     pub fn uploads(&self) -> Vec<Upload<'_>> {
-        self.uploads[..self.used]
-            .iter()
-            .map(|upload| Upload {
-                buffer: &upload.buffer,
-                offset: upload.offset,
-                bytes: &upload.bytes,
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.used);
+        self.uploads_into(&mut out);
+        out
+    }
+
+    pub fn uploads_into<'a>(&'a self, out: &mut Vec<Upload<'a>>) {
+        out.clear();
+        out.extend(self.uploads[..self.used].iter().map(|upload| Upload {
+            buffer: &upload.buffer,
+            offset: upload.offset,
+            bytes: &upload.bytes,
+        }));
+    }
+
+    pub fn with_uploads<R>(&self, f: impl FnOnce(&[Upload<'_>]) -> R) -> R {
+        const INLINE_CAP: usize = 16;
+        if self.used <= INLINE_CAP {
+            let inline: [Upload<'_>; INLINE_CAP] = std::array::from_fn(|i| {
+                self.uploads.get(i).filter(|_| i < self.used).map_or(
+                    Upload {
+                        buffer: "",
+                        offset: 0,
+                        bytes: &[],
+                    },
+                    |upload| Upload {
+                        buffer: &upload.buffer,
+                        offset: upload.offset,
+                        bytes: &upload.bytes,
+                    },
+                )
+            });
+            f(&inline[..self.used])
+        } else {
+            let uploads = self.uploads();
+            f(&uploads)
+        }
     }
 }

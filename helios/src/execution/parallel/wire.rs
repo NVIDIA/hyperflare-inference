@@ -37,6 +37,8 @@ pub(super) const PAUSE_ROCE: u8 = 20;
 pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
+pub(super) const GRAMMAR_MASKS: u8 = 24;
+pub(super) const DISK_PROGRESS: u8 = 25;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -44,7 +46,18 @@ pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
 pub(super) const REPLY_OK: u8 = 0;
 pub(super) const REPLY_RECOVERABLE_INVALID: u8 = 1;
 pub(super) const REPLY_RECOVERABLE_CAPACITY: u8 = 2;
+/// Priority byte carried in `MIGRATE_KV` requests.
+const MIGRATION_PRIORITY_BACKGROUND: u8 = 0;
+const MIGRATION_PRIORITY_URGENT: u8 = 1;
+/// Status byte carried in `MIGRATED_KV` replies.
+const MIGRATION_REPLY_OK: u8 = 0;
+const MIGRATION_REPLY_ERR_DRAINED: u8 = 1;
+const MIGRATION_REPLY_ERR_UNDRAINED: u8 = 2;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
+#[cfg(feature = "runtime-core")]
+const ENCRYPTED_FRAME: u8 = 0xff;
+#[cfg(feature = "runtime-core")]
+const ENCRYPTED_FRAME_OVERHEAD: usize = 1 + crate::execution::RankCipher::TAG_LEN;
 const INITIAL_RX_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_RX_CAPACITY: usize = 256 * 1024;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
@@ -116,6 +129,14 @@ impl Channel {
         Ok(())
     }
 
+    fn max_wire_packet(&self) -> usize {
+        #[cfg(feature = "runtime-core")]
+        if self.stream.is_encrypted() {
+            return MAX_PACKET + ENCRYPTED_FRAME_OVERHEAD;
+        }
+        MAX_PACKET
+    }
+
     /// True only when at least one complete framed packet (or an oversized header error)
     /// is already buffered in memory, so callers can process it without touching the socket
     /// and will never hot-spin on an incomplete fragment.
@@ -127,7 +148,7 @@ impl Channel {
         let size =
             u32::from_le_bytes(self.rx_buf[self.rx_head + 1..self.rx_head + 5].try_into().unwrap())
                 as usize;
-        size > MAX_PACKET || avail >= 5 + size
+        size > self.max_wire_packet() || avail >= 5 + size
     }
 
     /// Wait up to `timeout` for this channel to become readable, returning immediately if a
@@ -151,10 +172,27 @@ impl Channel {
                 "tensor-parallel control packet exceeds its size limit",
             ));
         }
+        #[cfg(feature = "runtime-core")]
+        let sealed_storage = if let Some(cipher) = self.stream.cipher_mut() {
+            let mut plaintext = Vec::with_capacity(1 + data.len());
+            plaintext.push(tag);
+            plaintext.extend_from_slice(data);
+            Some(cipher.seal(&plaintext).map_err(io)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "runtime-core")]
+        let (wire_tag, wire_data, is_encrypted) = match &sealed_storage {
+            Some(ciphertext) => (ENCRYPTED_FRAME, ciphertext.as_slice(), true),
+            None => (tag, data, false),
+        };
+        #[cfg(not(feature = "runtime-core"))]
+        let (wire_tag, wire_data, is_encrypted) = (tag, data, false);
+
         let mut header = [0u8; 5];
-        header[0] = tag;
-        header[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        let total = 5 + data.len();
+        header[0] = wire_tag;
+        header[1..].copy_from_slice(&(wire_data.len() as u32).to_le_bytes());
+        let total = 5 + wire_data.len();
         let deadline = Instant::now() + TIMEOUT;
         let mut written = 0usize;
         let mut retrying = false;
@@ -177,10 +215,10 @@ impl Channel {
                     }
                 }
                 let step = if written < 5 {
-                    let slices = [IoSlice::new(&header[written..]), IoSlice::new(data)];
+                    let slices = [IoSlice::new(&header[written..]), IoSlice::new(wire_data)];
                     self.stream.write_vectored(&slices)
                 } else {
-                    self.stream.write(&data[written - 5..])
+                    self.stream.write(&wire_data[written - 5..])
                 };
                 match step {
                     Ok(0) => {
@@ -247,7 +285,7 @@ impl Channel {
             }
             Ok(())
         })();
-        if result.is_err() && written > 0 && written < total {
+        if result.is_err() && (is_encrypted || (written > 0 && written < total)) {
             self.write_corrupted = true;
         }
         if adjusted_write_timeout {
@@ -265,7 +303,7 @@ impl Channel {
         let size =
             u32::from_le_bytes(self.rx_buf[self.rx_head + 1..self.rx_head + 5].try_into().unwrap())
                 as usize;
-        if size > MAX_PACKET {
+        if size > self.max_wire_packet() {
             return Err(invalid("oversized tensor-parallel control packet"));
         }
         let frame_len = 5 + size;
@@ -274,6 +312,24 @@ impl Channel {
         }
         let payload_start = self.rx_head + 5;
         let payload_end = self.rx_head + frame_len;
+        #[cfg(feature = "runtime-core")]
+        if let Some(cipher) = self.stream.cipher_mut() {
+            if tag != ENCRYPTED_FRAME {
+                return Err(invalid(
+                    "unencrypted tensor-parallel control frame on authenticated stream",
+                ));
+            }
+            let plaintext = cipher.open(&self.rx_buf[payload_start..payload_end]).map_err(io)?;
+            self.consume_rx(frame_len);
+            let Some((&inner_tag, inner_payload)) = plaintext.split_first() else {
+                return Err(invalid("empty authenticated tensor-parallel control frame"));
+            };
+            if inner_tag == FAILED {
+                let message = String::from_utf8_lossy(inner_payload).into_owned();
+                return Err(invalid(format!("tensor-parallel peer failed: {message}")));
+            }
+            return Ok(Some((inner_tag, inner_payload.to_vec())));
+        }
         if tag == FAILED {
             let message = String::from_utf8_lossy(&self.rx_buf[payload_start..payload_end])
                 .into_owned();
@@ -336,7 +392,7 @@ impl Channel {
         self.wait_until((!idle).then(|| Instant::now() + TIMEOUT))
     }
 
-    fn wait_until(&mut self, deadline: Option<Instant>) -> Result<(u8, Vec<u8>)> {
+    pub fn wait_until(&mut self, deadline: Option<Instant>) -> Result<(u8, Vec<u8>)> {
         if self.nonblocking || deadline.is_none() {
             return self.wait_for_packet(deadline);
         }
@@ -393,10 +449,17 @@ pub(super) fn number(bytes: &mut Vec<u8>, value: usize) {
     bytes.extend_from_slice(&(value as u64).to_le_bytes());
 }
 
-pub(super) fn encode_page_pairs(
+pub(super) fn encode_kv_migration_request(
     pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    priority: crate::offload::OffloadPriority,
+    required_fence: Fence,
 ) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(8 + pairs.len() * 8);
+    let mut bytes = Vec::with_capacity(1 + 8 + 8 + pairs.len() * 8);
+    bytes.push(match priority {
+        crate::offload::OffloadPriority::Background => MIGRATION_PRIORITY_BACKGROUND,
+        crate::offload::OffloadPriority::Urgent => MIGRATION_PRIORITY_URGENT,
+    });
+    bytes.extend_from_slice(&required_fence.0.to_le_bytes());
     number(&mut bytes, pairs.len());
     for &(src, dst) in pairs {
         bytes.extend_from_slice(&src.0.to_le_bytes());
@@ -405,10 +468,24 @@ pub(super) fn encode_page_pairs(
     bytes
 }
 
-pub(super) fn decode_page_pairs(
+pub(super) fn decode_kv_migration_request(
     bytes: &[u8],
-) -> Result<Vec<(crate::cache::PageId, crate::cache::PageId)>> {
+) -> Result<(
+    crate::offload::OffloadPriority,
+    Fence,
+    Vec<(crate::cache::PageId, crate::cache::PageId)>,
+)> {
     let mut reader = Reader(bytes);
+    let priority = match reader.bytes(1)?[0] {
+        MIGRATION_PRIORITY_BACKGROUND => crate::offload::OffloadPriority::Background,
+        MIGRATION_PRIORITY_URGENT => crate::offload::OffloadPriority::Urgent,
+        other => {
+            return Err(invalid(format!(
+                "invalid KV page migration priority {other}"
+            )));
+        }
+    };
+    let required_fence = Fence(u64::from_le_bytes(reader.bytes(8)?.try_into().unwrap()));
     let count = reader.number()?;
     let payload_len = count
         .checked_mul(8)
@@ -421,7 +498,56 @@ pub(super) fn decode_page_pairs(
         let dst = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
         pairs.push((crate::cache::PageId(src), crate::cache::PageId(dst)));
     }
-    Ok(pairs)
+    Ok((priority, required_fence, pairs))
+}
+
+pub(super) fn encode_kv_migration_outcome(
+    outcome: &crate::execution::kv_migration::KvMigrationOutcome,
+) -> Vec<u8> {
+    match &outcome.result {
+        Ok(()) => vec![MIGRATION_REPLY_OK],
+        Err(error) => {
+            let msg = error.to_string();
+            let mut out = Vec::with_capacity(1 + msg.len());
+            out.push(if outcome.drained {
+                MIGRATION_REPLY_ERR_DRAINED
+            } else {
+                MIGRATION_REPLY_ERR_UNDRAINED
+            });
+            out.extend_from_slice(msg.as_bytes());
+            out
+        }
+    }
+}
+
+pub(super) fn decode_kv_migration_outcome(
+    rank: usize,
+    bytes: &[u8],
+) -> Result<crate::execution::kv_migration::KvMigrationOutcome> {
+    let (&status, rest) = bytes.split_first().ok_or_else(|| {
+        invalid(format!("rank {rank} returned empty KV migration reply"))
+    })?;
+    match status {
+        MIGRATION_REPLY_OK => {
+            Reader(rest).end()?;
+            Ok(crate::execution::kv_migration::KvMigrationOutcome::ok())
+        }
+        MIGRATION_REPLY_ERR_DRAINED => Ok(
+            crate::execution::kv_migration::KvMigrationOutcome::err(
+                invalid(format!("rank {rank}: {}", String::from_utf8_lossy(rest))),
+                true,
+            ),
+        ),
+        MIGRATION_REPLY_ERR_UNDRAINED => Ok(
+            crate::execution::kv_migration::KvMigrationOutcome::err(
+                invalid(format!("rank {rank}: {}", String::from_utf8_lossy(rest))),
+                false,
+            ),
+        ),
+        other => Err(invalid(format!(
+            "rank {rank} returned unknown KV migration status {other}"
+        ))),
+    }
 }
 
 fn string(bytes: &mut Vec<u8>, value: &str) {
@@ -461,7 +587,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
         .and_then(|n| n.checked_mul(8))
         .and_then(|n| manifest.request_capacity().checked_mul(manifest.completion_token_capacity - 1)
             .and_then(|sidecar| sidecar.checked_mul(4 * sidecars)).and_then(|sidecar| n.checked_add(sidecar)))
-        .and_then(|n| n.checked_add((9 + 2 * readiness) * 8));
+        .and_then(|n| n.checked_add((11 + 2 * readiness) * 8));
     let too_large = || invalid("prepared completion frame exceeds the tensor-parallel control packet capacity");
     let room = bytes.and_then(|n| MAX_PACKET.checked_sub(n)).ok_or_else(too_large)?;
     // Only the completing graph contributes a trailer: an 8-byte count word plus 40 bytes
@@ -478,14 +604,35 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
             }
         }
     }
+    if let Some(gd) = &manifest.grammar_delivery {
+        let desc = gd.controller.descriptor();
+        let index_bytes = desc
+            .row_mask_index_bytes()
+            .ok_or_else(|| invalid("grammar delivery row_mask_index size overflow"))?;
+        let masks_bytes = desc
+            .masks_bytes()
+            .ok_or_else(|| invalid("grammar delivery masks size overflow"))?;
+        if grammar_masks_packet_bytes(index_bytes, masks_bytes).is_none() {
+            return Err(invalid(
+                "grammar delivery compact mask payload exceeds the tensor-parallel control packet capacity",
+            ));
+        }
+    }
     Ok(())
+}
+
+fn grammar_masks_packet_bytes(index_bytes: usize, masks_bytes: usize) -> Option<usize> {
+    24usize
+        .checked_add(index_bytes)?
+        .checked_add(masks_bytes)
+        .filter(|&n| n <= MAX_PACKET)
 }
 
 /// Logical I/O schema only; CUDA addresses and handles never cross processes.
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        11,
+        16,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -515,6 +662,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             graph.confidence_width,
             graph.packed_token_capacity,
             graph.prefill_capacity,
+            usize::from(graph.grammar_delivery),
             graph.input_bindings.len(),
         ] {
             number(&mut bytes, value);
@@ -542,6 +690,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     for graph in &manifest.tuning_graphs {
         string(&mut bytes, &graph.name);
         string(&mut bytes, &graph.status_buffer);
+        number(&mut bytes, usize::from(graph.completed));
         number(&mut bytes, graph.outputs.len());
         for output in &graph.outputs { string(&mut bytes, output); }
     }
@@ -551,6 +700,24 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         string(&mut bytes, &worker.graph);
         number(&mut bytes, worker.metrics_count);
     }
+    number(&mut bytes, usize::from(manifest.grammar_delivery.is_some()));
+    if let Some(gd) = &manifest.grammar_delivery {
+        let d = gd.controller.descriptor();
+        string(&mut bytes, &d.mailbox_buffer);
+        string(&mut bytes, &d.row_mask_index_buffer);
+        string(&mut bytes, &d.masks_buffer);
+        string(&mut bytes, &d.ready_event);
+        for value in [
+            d.max_packed_rows,
+            d.mask_words,
+            d.commit_token_capacity,
+            d.readiness_interval.unwrap_or(usize::MAX),
+        ] {
+            number(&mut bytes, value);
+        }
+    }
+    number(&mut bytes, usize::from(manifest.async_transfers.is_some()));
+    number(&mut bytes, manifest.async_transfer_channels);
     number(&mut bytes, usize::from(manifest.cache.is_some()));
     if let Some(cache) = &manifest.cache {
         for value in [cache.page_tokens, cache.page_capacity, cache.row_capacity] {
@@ -568,35 +735,48 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
 /// Split validated uploads into bounded packets while preserving element alignment,
 /// reusing `packet` across steps.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_into(
+pub(super) fn prepare_with_grammar_into(
     packet: &mut Vec<u8>,
     manifest: &ExecutionManifest,
     fence: Fence,
     graph: usize,
     requires_empty_queue: bool,
     blocks_following: bool,
+    grammar_dma_rows: usize,
     uploads: &[Upload<'_>],
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let capacity = uploads.iter().fold(32usize, |size, upload| {
-        size.saturating_add(24).saturating_add(upload.bytes.len())
-    }).min(MAX_PACKET);
+    let has_grammar = manifest.grammar_delivery.is_some();
+    let header_bytes = if has_grammar { 40usize } else { 32usize };
+    let count_offset = header_bytes - 8;
+    let capacity = uploads
+        .iter()
+        .fold(header_bytes, |size, upload| {
+            size.saturating_add(24).saturating_add(upload.bytes.len())
+        })
+        .min(MAX_PACKET);
     packet.clear();
     packet.reserve(capacity);
     let step_flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
-    for value in [fence.0 as usize, graph, step_flags, 0] {
+    for value in [fence.0 as usize, graph, step_flags] {
         number(packet, value);
     }
+    if has_grammar {
+        number(packet, grammar_dma_rows);
+    }
+    number(packet, 0);
     let mut count = 0;
     let mut flush = |packet: &mut Vec<u8>, count: &mut usize, tag| -> Result<()> {
-        packet[24..32].copy_from_slice(&(*count as u64).to_le_bytes());
+        packet[count_offset..header_bytes].copy_from_slice(&(*count as u64).to_le_bytes());
         send(tag, packet)?;
-        packet.truncate(32);
+        packet.truncate(header_bytes);
         *count = 0;
         Ok(())
     };
     for upload in uploads {
-        let index = manifest.buffers.iter()
+        let index = manifest
+            .buffers
+            .iter()
             .position(|buffer| buffer.name == upload.buffer)
             .ok_or_else(|| invalid("rank upload buffer is absent"))?;
         let alignment = manifest.buffers[index].dtype.size();
@@ -626,12 +806,13 @@ pub(super) fn prepare_into(
     Ok(())
 }
 
-pub(super) fn receive_prepare(
+pub(super) fn receive_prepare_with_grammar(
     channel: &mut Channel,
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
+) -> Result<(Fence, usize, bool, bool, usize, Vec<OwnedUpload>)> {
+    let has_grammar = manifest.grammar_delivery.is_some();
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
@@ -649,7 +830,14 @@ pub(super) fn receive_prepare(
             3 => (true, true),
             _ => return Err(invalid("invalid step barrier flags")),
         };
-        let received = (fence, graph, requires_empty_queue, blocks_following);
+        let grammar_dma_rows = if has_grammar { reader.number()? } else { 0 };
+        let received = (
+            fence,
+            graph,
+            requires_empty_queue,
+            blocks_following,
+            grammar_dma_rows,
+        );
         if identity.is_some_and(|expected| expected != received) {
             return Err(invalid("rank prepare packet identity differs"));
         }
@@ -670,10 +858,79 @@ pub(super) fn receive_prepare(
             }
         }
         if tag == PREPARE {
-            return Ok((fence, graph, requires_empty_queue, blocks_following, owned));
+            return Ok((
+                fence,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                grammar_dma_rows,
+                owned,
+            ));
         }
         (tag, bytes) = channel.wait(false)?;
     }
+}
+
+pub(super) fn encode_grammar_masks_into(
+    bytes: &mut Vec<u8>,
+    frame: &crate::grammar_delivery::ReplicatedFrame,
+) {
+    bytes.clear();
+    let total = 24
+        + frame.row_mask_index.len() * 4
+        + frame.compact_masks.len() * 4;
+    bytes.reserve(total);
+    number(bytes, frame.sequence as usize);
+    number(bytes, frame.dma_rows);
+    number(bytes, frame.used_compact_rows);
+    for &idx in &frame.row_mask_index {
+        bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+    for &word in &frame.compact_masks {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+pub(super) fn decode_grammar_masks_into(
+    bytes: &[u8],
+    manifest: &ExecutionManifest,
+    row_mask_index: &mut Vec<i32>,
+    compact_masks: &mut Vec<i32>,
+) -> Result<(Fence, usize, usize)> {
+    let gd = manifest
+        .grammar_delivery
+        .as_ref()
+        .ok_or_else(|| invalid("unexpected grammar masks without Execution.grammar_delivery"))?;
+    let desc = gd.controller.descriptor();
+    let mut reader = Reader(bytes);
+    let fence = Fence(reader.number()? as u64);
+    let dma_rows = reader.number()?;
+    let used_compact_rows = reader.number()?;
+    if dma_rows > desc.max_packed_rows || used_compact_rows > dma_rows {
+        return Err(invalid("replicated grammar mask row count exceeds descriptor bounds"));
+    }
+    let index_bytes = desc
+        .row_mask_index_bytes()
+        .ok_or_else(|| invalid("grammar delivery row_mask_index size overflow"))?;
+    let masks_bytes = used_compact_rows
+        .checked_mul(desc.mask_row_bytes().ok_or_else(|| invalid("grammar mask row overflow"))?)
+        .ok_or_else(|| invalid("replicated grammar masks size overflow"))?;
+    let raw_index = reader.bytes(index_bytes)?;
+    let raw_masks = reader.bytes(masks_bytes)?;
+    reader.end()?;
+    row_mask_index.clear();
+    row_mask_index.extend(
+        raw_index
+            .chunks_exact(4)
+            .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap())),
+    );
+    compact_masks.clear();
+    compact_masks.extend(
+        raw_masks
+            .chunks_exact(4)
+            .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap())),
+    );
+    Ok((fence, dma_rows, used_compact_rows))
 }
 
 pub(super) fn uploads(
@@ -721,6 +978,8 @@ pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
     number(bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
     number(bytes, value.timing.wall_ns as usize);
     number(bytes, usize::from(value.timing.queued));
+    number(bytes, usize::from(value.timing.grammar_wait_ns.is_some()));
+    number(bytes, value.timing.grammar_wait_ns.unwrap_or(0) as usize);
     number(bytes, value.timing.readiness.map_or(0, |samples| samples.len));
     if let Some(samples) = value.timing.readiness {
         for pair in &samples.intervals[..samples.len] {
@@ -780,7 +1039,14 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     let gpu_ns = reader.number()? as u64;
     let wall_ns = reader.number()? as u64;
     let queued = reader.number()?;
-    if present > 1 || queued > 1 || (present == 0 && gpu_ns != 0) {
+    let grammar_wait_present = reader.number()?;
+    let grammar_wait_ns = reader.number()? as u64;
+    if present > 1
+        || queued > 1
+        || (present == 0 && gpu_ns != 0)
+        || grammar_wait_present > 1
+        || (grammar_wait_present == 0 && grammar_wait_ns != 0)
+    {
         return Err(invalid("invalid rank timing interval"));
     }
     let count = reader.number()?;
@@ -799,7 +1065,7 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     };
     Ok(super::super::ExecutionTiming {
         readiness,
-        grammar_wait_ns: None,
+        grammar_wait_ns: (grammar_wait_present == 1).then_some(grammar_wait_ns),
         gpu_ns: [
             (present == 1).then_some(gpu_ns),
             None,
@@ -886,5 +1152,27 @@ fn end_without_outputs(reader: &mut Reader<'_>) -> Result<Vec<OutputDigest>> {
         Ok(Vec::new())
     } else {
         Err(invalid("rank completion size differs from its ABI"))
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn grammar_masks_packet_bounds_prevent_overflow_and_exceeding_max_packet() {
+        let index_bytes: usize = kani::any();
+        let masks_bytes: usize = kani::any();
+        match grammar_masks_packet_bytes(index_bytes, masks_bytes) {
+            Some(total) => {
+                assert!(total >= 24);
+                assert!(total <= MAX_PACKET);
+                assert_eq!(total - 24 - index_bytes, masks_bytes);
+            }
+            None => {
+                let exact = (24u128) + (index_bytes as u128) + (masks_bytes as u128);
+                assert!(exact > MAX_PACKET as u128);
+            }
+        }
     }
 }

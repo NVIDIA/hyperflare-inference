@@ -7,7 +7,15 @@
 use super::*;
 
 pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> cost::ActionCosts {
+    measured_costs_at(graphs, 0)
+}
+
+pub(super) fn measured_costs_at(
+    graphs: &[crate::execution::GraphDescriptor],
+    now_ns: u64,
+) -> cost::ActionCosts {
     let mut costs = cost::ActionCosts::prepared(graphs, 16).unwrap();
+    costs.advance_to(now_ns, PolicyConfig::default().estimate_ttl_ns);
     for graph in graphs {
         costs.observe(
             &ScheduledStep { draft_tokens: graph.draft_tokens, packed_token_capacity: graph.packed_token_capacity,
@@ -54,11 +62,33 @@ impl RequestScheduler {
         graphs: &[crate::execution::GraphDescriptor],
     ) -> Result<()> {
         self.graph_durations(graphs)?;
-        self.costs = measured_costs(graphs);
+        self.costs = measured_costs_at(graphs, self.now_ns);
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         Ok(())
     }
+}
+
+#[test]
+fn measured_graph_durations_stamps_seeded_costs_at_scheduler_now() {
+    let mut s = scheduler(4, 256, 64);
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(ttl + 10_000_000_000).unwrap();
+    s.measured_graph_durations(&duration_graphs(4)).unwrap();
+    let step = ScheduledStep {
+        kind: GraphKind::Init,
+        batch_capacity: 1,
+        token_capacity: 1,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![],
+        requires_feedback: false,
+    };
+    let mut timing = crate::execution::ExecutionTiming::default();
+    timing.gpu_ns[0] = Some(200);
+    s.costs.observe(&step, timing);
+    assert_eq!(s.estimated_duration_ns(&step), Some(600));
 }
 
 #[test]
@@ -356,9 +386,10 @@ fn promote_on_hit_restores_host_checkpoint_to_device_and_excludes_hit_from_demot
     let mut budget = s.free_device_page_count() - demand.tail_pages;
     while budget > 0 {
         let migration = s.begin_device_promotion(cp_a, budget.min(2)).unwrap().unwrap();
-        assert_eq!(migration.checkpoint, cp_a);
+        assert_eq!(migration.plans.len(), 1);
+        assert_eq!(migration.plans[0].checkpoint, cp_a);
         assert!(migration.pairs.iter().all(|&(src, dst)| src.0 >= 6 && dst.0 < 6));
-        budget -= s.commit_device_promotion(migration).unwrap();
+        budget -= s.commit_device_promotion_lenient(migration).unwrap();
     }
     assert_eq!(s.stats().device_pages_promoted, 4);
     assert_eq!(s.free_device_page_count(), 1);
@@ -448,7 +479,7 @@ fn coalesced_demotion_batch_moves_multiple_checkpoints_including_parent_and_chil
     assert_eq!(plan_cps, vec![cp_other, cp_child, cp_root]);
     assert!(batch.pairs.iter().all(|&(src, dst)| src.0 < 8 && dst.0 >= 8));
 
-    let moved = s.commit_device_demotion_batch(batch).unwrap();
+    let moved = s.commit_device_demotion_batch_lenient(batch).unwrap();
     assert_eq!(moved, 4);
     assert_eq!(s.stats().free_device_pages, 8);
     assert_eq!(s.stats().device_pages_demoted, 4);
@@ -489,7 +520,8 @@ fn commit_migration_restores_destination_pages_when_remap_fails() {
     assert_eq!(s.stats().device_pages_demoted, 0);
     s.cache.unpin(cp).unwrap();
 
-    // Demote cleanly, then verify the same zero-leak guarantee on a failing promotion commit.
+    // Demote cleanly, then verify that a promotion skipped because a reader pinned the
+    // checkpoint mid-copy returns its destination pages.
     let demote_ok = s.begin_device_demotion(2).unwrap().unwrap();
     assert_eq!(s.commit_device_demotion(demote_ok).unwrap(), 2);
     assert_eq!(s.free_page_count(), 14);
@@ -499,7 +531,7 @@ fn commit_migration_restores_destination_pages_when_remap_fails() {
     assert_eq!(s.free_page_count(), 12);
     assert_eq!(s.free_device_page_count(), 4);
     s.cache.pin(cp).unwrap();
-    assert!(s.commit_device_promotion(promote).is_err());
+    assert_eq!(s.commit_device_promotion_lenient(promote).unwrap(), 0);
     assert_eq!(s.free_page_count(), 14);
     assert_eq!(s.free_device_page_count(), 6);
     assert_eq!(s.stats().device_pages_promoted, 0);
@@ -720,8 +752,10 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         max_new_tokens: max_new,
         grammar_constrained: false,
         prompt_logprobs: false,
+        prefill_only: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     }
 }
 pub(super) fn records(
@@ -1393,6 +1427,8 @@ fn terminal_checkpoint_full_prompt_hit_restores_and_resumes_without_prefill() {
         (stats.cache_lookups, stats.cache_hits, stats.reused_tokens),
         (3, 2, 128)
     );
+    // Three admitted 64-token prompts were looked up, whether or not they hit.
+    assert_eq!(stats.cache_lookup_tokens, 192);
     assert_eq!(
         (
             stats.active_requests,
@@ -2995,8 +3031,10 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             max_new_tokens: 8,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     assert_eq!(s.request(handle).unwrap().state_slot, StateSlotId(1));
@@ -3140,6 +3178,8 @@ fn inbound(scheduler: &mut RequestScheduler, spec: RequestSpec, consumed: u64) -
                 key,
                 consumed_tokens: consumed,
                 pages,
+                split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap()
@@ -3413,6 +3453,8 @@ fn inbound_restore_above_a_resident_checkpoint_pins_the_ancestor_until_completio
                 key,
                 consumed_tokens: 128,
                 pages: 1,
+                split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();
@@ -3903,6 +3945,8 @@ fn finish_inbound_preempted_and_cancelled_tickets_remain_probationary() {
                 key,
                 consumed_tokens: 64,
                 pages: 1,
+                split_child: None,
+                ephemeral: false,
             }),
             Some(accounting),
         )
@@ -3955,6 +3999,8 @@ fn finish_inbound_cancelling_fresh_waiter_leaves_preempted_waiter_probationary()
                 key,
                 consumed_tokens: 64,
                 pages: 1,
+                split_child: None,
+                ephemeral: false,
             }),
             Some(accounting),
         )
@@ -4028,6 +4074,8 @@ fn finish_inbound_existing_checkpoint_requires_live_fresh_waiter_for_promotion()
                 key,
                 consumed_tokens: 64,
                 pages: 1,
+                split_child: None,
+                ephemeral: false,
             }),
             Some(accounting),
         )
@@ -4089,6 +4137,8 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
             key,
             consumed_tokens: 65,
             pages: 1,
+            split_child: None,
+            ephemeral: false,
         },
         InboundRequest {
             key: PrefixKey {
@@ -4097,16 +4147,22 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
             },
             consumed_tokens: 64,
             pages: 1,
+            split_child: None,
+            ephemeral: false,
         },
         InboundRequest {
             key,
             consumed_tokens: 64,
             pages: 2,
+            split_child: None,
+            ephemeral: false,
         },
         InboundRequest {
             key: root,
             consumed_tokens: 0,
             pages: 0,
+            split_child: None,
+            ephemeral: false,
         },
     ] {
         let plan = scheduler.plan_admission(&request).unwrap();
@@ -4123,11 +4179,16 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
     assert_eq!(plan.resident_tokens(), 0);
     // Lookups count once per admitted request; the failed attempts above count none.
     assert_eq!(scheduler.stats().cache_lookups, 0);
+    assert_eq!(scheduler.stats().cache_lookup_tokens, 0);
     let admitted = scheduler
         .admit_planned(request.clone(), plan, None)
         .unwrap();
     assert!(admitted.ticket.is_none());
     assert_eq!(scheduler.stats().cache_lookups, 1);
+    assert_eq!(
+        scheduler.stats().cache_lookup_tokens,
+        request.prompt.len() as u64
+    );
     let live = scheduler.request(admitted.handle).unwrap();
     assert_eq!(live.phase, RequestPhase::Initialize);
     assert_eq!(live.consumed_tokens, 0);
@@ -5063,7 +5124,6 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_pages, 16);
 }
 
-
 #[test]
 fn request_kv_pages_and_pinned_idle_split_track_prefix_sharing_and_non_request_pins() {
     let mut s = scheduler(4, 32, 8);
@@ -5343,4 +5403,3933 @@ fn request_kv_pages_tracks_inbound_restore_tickets_existing_adoption_and_cancell
     assert_eq!(s4.stats().active_requests, 0);
     assert_eq!(s4.stats().request_kv_pages, 0);
     assert_eq!(s4.stats().reserved_kv_pages, 0);
+}
+
+#[test]
+fn pipelined_errored_prefill_drains_without_resurrection() {
+    let make_scheduler = || {
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                request_slots: 2,
+                max_active: 2,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 512,
+                pages: 256,
+                snapshots: 8,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                async_grammar_graphs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        let graphs = duration_graphs(2);
+        s.measured_graph_durations(&graphs).unwrap();
+        s
+    };
+
+    // Case 1: Two pipelined Prefill chunks in flight (`pending == 2`); Frame 1 fails with
+    // status == 3 and error_code == 7, then pipelined Frame 2 drains with status 1, 2, or 3.
+    for (frame2_status, frame2_generated, frame2_token, frame2_err) in [
+        (1, 0, -1, 0),
+        (2, 1, 99, 0),
+        (3, 0, -1, 42),
+    ] {
+        let mut s = make_scheduler();
+        let h = s.admit(spec(2560, 8)).unwrap();
+        let init_plan = s.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        s.commit(&init_plan, Fence(1)).unwrap();
+        s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+            .unwrap();
+
+        let chunk0 = s.plan().unwrap();
+        assert_eq!(chunk0.kind, GraphKind::Prefill);
+        assert_eq!(chunk0.lanes[0].start_position, 0);
+        assert!(!s.plan_requires_feedback(&chunk0));
+        s.commit(&chunk0, Fence(2)).unwrap();
+
+        let chunk1 = s
+            .plan()
+            .expect("non-terminal Prefill chunk 0 must pipeline chunk 1");
+        assert_eq!(chunk1.kind, GraphKind::Prefill);
+        let chunk1_end = (chunk1.lanes[0].start_position + chunk1.lanes[0].tokens as u64) as i64;
+        s.commit(&chunk1, Fence(3)).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 (chunk 0) errors with error_code == 7.
+        let mut err_rec = records(h, 2, 0, 0, -1, 3);
+        err_rec[h.slot as usize].error_code = 7;
+        let out_err = s.complete(Fence(2), &err_rec, Default::default()).unwrap();
+        assert!(out_err.is_empty());
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().pending, 1);
+
+        // Frame 2 (pipelined chunk 1) drains cleanly without resurrecting or overwriting error_code.
+        let consumed = if frame2_status == 3 { 0 } else { chunk1_end };
+        let mut rec2 = records(
+            h,
+            3,
+            consumed,
+            frame2_generated,
+            frame2_token,
+            frame2_status,
+        );
+        rec2[h.slot as usize].error_code = frame2_err;
+        let out2 = s.complete(Fence(3), &rec2, Default::default()).unwrap();
+        assert!(
+            out2.is_empty(),
+            "errored request must not emit tokens on frame2_status={frame2_status}"
+        );
+        let req = s.request(h).unwrap();
+        assert_eq!(
+            req.phase,
+            RequestPhase::Finishing,
+            "pipelined chunk completion (status={frame2_status}) must not resurrect errored request"
+        );
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, 0);
+        assert_eq!(req.generated_tokens, 0);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), None);
+        s.assert_idle().unwrap();
+    }
+
+    // Case 2: Request already in error state (`error_code == Some(7)`, `phase == Finishing`,
+    // `deferred_prefill == true`) while an in-flight Prefill drains with non-error status
+    // (1 or 2) must stay in Finishing, preserve error_code/deferred_prefill, and emit no tokens.
+    // (Simulates an already-latched error directly rather than assuming `Init` pipelines on `main`.)
+    for (chunk0_status, chunk0_generated, chunk0_token) in [(1, 0, -1), (2, 1, 99)] {
+        let mut s = make_scheduler();
+        let h = s.admit(spec(2560, 8)).unwrap();
+        let init_plan = s.plan().unwrap();
+        s.commit(&init_plan, Fence(1)).unwrap();
+        s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+            .unwrap();
+
+        let chunk0 = s.plan().unwrap();
+        assert_eq!(chunk0.kind, GraphKind::Prefill);
+        let chunk_len = chunk0.lanes[0].tokens as i64;
+        s.commit(&chunk0, Fence(2)).unwrap();
+        {
+            let req = s.request_mut(h).unwrap();
+            req.error_code = Some(7);
+            req.phase = RequestPhase::Finishing;
+            req.deferred_prefill = true;
+        }
+
+        let chunk0_rec = records(
+            h,
+            2,
+            chunk_len,
+            chunk0_generated,
+            chunk0_token,
+            chunk0_status,
+        );
+        let out = s
+            .complete(Fence(2), &chunk0_rec, Default::default())
+            .unwrap();
+        assert!(out.is_empty());
+        let req = s.request(h).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert_eq!(req.error_code, Some(7));
+        assert!(req.deferred_prefill);
+        assert_eq!(req.consumed_tokens, 0);
+        assert_eq!(req.generated_tokens, 0);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), None);
+        s.assert_idle().unwrap();
+    }
+}
+
+#[test]
+fn async_migration_demand_proactive_watermark_and_lenient_commit_operate_under_active_load() {
+    let mut s = scheduler(4, 32, 6);
+    s.set_device_pages(10);
+
+    // Publish session A (256 tokens = 4 pages) and demote it to host VMM.
+    let a = s.admit(spec(256, 1)).unwrap();
+    init(&mut s, 1);
+    let prefill_a = s.plan().unwrap();
+    s.commit(&prefill_a, Fence(2)).unwrap();
+    for out in s
+        .complete(Fence(2), &records(a, 2, 256, 1, 42, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap_a = s.plan().unwrap();
+    s.commit(&snap_a, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap_a, 3), Default::default())
+        .unwrap();
+    let cp_a = s.finish(a).unwrap().unwrap();
+
+    let demote_a = s.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote_a.required_fence, Fence(3));
+    assert_eq!(s.commit_device_demotion(demote_a).unwrap(), 4);
+    assert_eq!(s.free_device_page_count(), 10);
+
+    // Publish two unrelated cold sessions B and C occupying 9 device pages (free_device = 1,
+    // right at 10% watermark -> no proactive trigger yet).
+    let mut prompt_b = spec(256, 1);
+    prompt_b.prompt[0] = 500;
+    let b = s.admit(prompt_b).unwrap();
+    init(&mut s, 4);
+    let prefill_b = s.plan().unwrap();
+    s.commit(&prefill_b, Fence(5)).unwrap();
+    for out in s
+        .complete(Fence(5), &records(b, 5, 256, 1, 51, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(5)).unwrap();
+    }
+    let snap_b = s.plan().unwrap();
+    s.commit(&snap_b, Fence(6)).unwrap();
+    s.complete(Fence(6), &state_records(&s, &snap_b, 6), Default::default())
+        .unwrap();
+    let cp_b = s.finish(b).unwrap().unwrap();
+
+    let mut prompt_c = spec(320, 1);
+    prompt_c.prompt[0] = 600;
+    let c = s.admit(prompt_c).unwrap();
+    init(&mut s, 7);
+    let prefill_c = s.plan().unwrap();
+    s.commit(&prefill_c, Fence(8)).unwrap();
+    for out in s
+        .complete(Fence(8), &records(c, 8, 320, 1, 61, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(8)).unwrap();
+    }
+    let snap_c = s.plan().unwrap();
+    s.commit(&snap_c, Fence(9)).unwrap();
+    s.complete(Fence(9), &state_records(&s, &snap_c, 9), Default::default())
+        .unwrap();
+    let cp_c = s.finish(c).unwrap().unwrap();
+    assert_eq!(s.free_device_page_count(), 1);
+    assert_eq!(s.proactive_demotion_pages(), 0);
+
+    // Admit an unrelated active request D consuming the last free device page AND leave a GPU
+    // submission in flight!
+    let mut prompt_d = spec(64, 16);
+    prompt_d.prompt[0] = 700;
+    let d = s.admit(prompt_d).unwrap();
+    let init_d = s.plan().unwrap();
+    s.commit(&init_d, Fence(10)).unwrap();
+    assert_eq!(s.active_request_count(), 1);
+    assert_eq!(s.outstanding_frames(), 1);
+    assert_eq!(s.free_device_page_count(), 0);
+    // Below 10% watermark (0 < 1) -> proactive demotion requests 2 pages (20% target).
+    assert_eq!(s.proactive_demotion_pages(), 2);
+
+    // Even with active request D + in-flight submission Fence(10), returning turn on session A
+    // still computes non-None device admission demand!
+    let turn2_a = spec(260, 16);
+    let plan_a = s.plan_admission(&turn2_a).unwrap();
+    let demand_a = s
+        .device_admission_demand_for_plan(&turn2_a, &plan_a, None)
+        .expect("two-tier admission demand must stay active under continuous load");
+    assert_eq!(demand_a.hit_checkpoint, Some(cp_a));
+    assert_eq!(demand_a.promotable_host_pages, 4);
+
+    // Begin coalesced demotion covering cp_b and cp_c; concurrently pin cp_b while copy is in
+    // flight to prove commit_device_demotion_batch_lenient commits cp_c and releases cp_b's
+    // destination pages with zero leak and zero error.
+    let batch = s
+        .begin_device_demotion_batch_excluding(6, Some(cp_a))
+        .unwrap()
+        .unwrap();
+    assert!(batch.plans.iter().any(|p| p.checkpoint == cp_b));
+    assert!(batch.plans.iter().any(|p| p.checkpoint == cp_c));
+    let free_before = s.free_page_count();
+    s.cache.pin(cp_b).unwrap();
+    let moved = s.commit_device_demotion_batch_lenient(batch).unwrap();
+    assert_eq!(moved, 2, "only unpinned cp_c pages in the batch should commit");
+    assert_eq!(
+        s.free_page_count(),
+        free_before + 6,
+        "skipped cp_b destinations and committed cp_c old device pages must all return"
+    );
+    s.cache.unpin(cp_b).unwrap();
+
+    // Clean up in-flight submission and request D.
+    s.complete(Fence(10), &state_records(&s, &init_d, 10), Default::default())
+        .unwrap();
+    s.cancel(d).unwrap();
+}
+
+
+#[test]
+fn shared_host_kv_restricts_writable_allocations_to_device_pages_and_budgets_inbound() {
+    // 12 total pages: 0..4 device VRAM, 4..12 shared read-only peer host-VMM.
+    let mut s = scheduler(4, 12, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    assert!(s.has_shared_host_kv());
+    assert_eq!(s.free_writable_page_count(), 4);
+
+    // Admit 2 active requests (`spec(64, 1)` reserves 2 pages each = 4 pages), consuming all
+    // 4 writable device pages (0..4).
+    let mut active = Vec::new();
+    for idx in 0..2u32 {
+        let mut req = spec(64, 1);
+        req.prompt[0] = 900 + idx;
+        let h = s.admit(req).unwrap();
+        let live = s.request(h).unwrap();
+        assert!(
+            live.reserved_pages.iter().all(|p| p.0 < 4),
+            "shared host-VMM must only assign writable device pages (< 4)"
+        );
+        active.push(h);
+    }
+    assert_eq!(s.free_device_page_count(), 0);
+    assert_eq!(s.free_writable_page_count(), 0);
+    assert_eq!(s.free_page_count(), 8);
+
+    // Even with 8 free host pages (4..12), a 3rd request requiring writable pages MUST be
+    // rejected rather than overflowing into PROT_READ peer host-VMM pages!
+    let mut overflow = spec(64, 1);
+    overflow.prompt[0] = 999;
+    let plan = s.plan_admission(&overflow).unwrap();
+    assert!(!s.can_admit_planned(&overflow, &plan, None));
+    assert!(s.admit(overflow).is_err());
+
+    // Cancel 1 active request to free 2 device pages; inbound restore requesting >2 writable
+    // pages must NOT fit even though 8 host pages are free, while inbound requesting 1 ticket
+    // page + 1 tail page (2 writable total) fits and budgets both into
+    // `device_admission_demand_for_plan`.
+    s.cancel(active.pop().unwrap()).unwrap();
+    assert_eq!(s.free_writable_page_count(), 2);
+
+    let mut inbound_spec = spec(192, 1);
+    inbound_spec.prompt[0] = 888;
+    let inbound_plan = s.plan_admission(&inbound_spec).unwrap();
+    let key_2p = inbound_plan.history.key_at(128).unwrap();
+    let inbound_2p = InboundRequest {
+        key: key_2p,
+        consumed_tokens: 128,
+        pages: 2,
+        split_child: None,
+        ephemeral: false,
+    };
+    // 2 ticket pages + 1 tail page = 3 > 2 writable device pages -> cannot admit!
+    assert!(!s.can_admit_planned(&inbound_spec, &inbound_plan, Some(&inbound_2p)));
+
+    let key_1p = inbound_plan.history.key_at(64).unwrap();
+    let inbound_1p = InboundRequest {
+        key: key_1p,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: false,
+    };
+    // 1 ticket page + 2 tail pages = 3 > 2 -> cannot admit; shrink prompt to 128 tokens (1 ticket + 1 tail = 2).
+    assert!(!s.can_admit_planned(&inbound_spec, &inbound_plan, Some(&inbound_1p)));
+    let mut inbound_spec_2 = spec(127, 1);
+    inbound_spec_2.prompt[0] = 889;
+    let inbound_plan_2 = s.plan_admission(&inbound_spec_2).unwrap();
+    let key_fit = inbound_plan_2.history.key_at(64).unwrap();
+    let inbound_fit = InboundRequest {
+        key: key_fit,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&inbound_spec_2, &inbound_plan_2, Some(&inbound_fit)));
+    let demand = s
+        .device_admission_demand_for_plan(&inbound_spec_2, &inbound_plan_2, Some(&inbound_fit))
+        .expect("feasible inbound admission must report device page demand including inbound pages");
+    assert_eq!(demand.tail_pages, 2);
+
+    let admitted = s
+        .admit_planned(inbound_spec_2, inbound_plan_2, Some(inbound_fit))
+        .unwrap();
+    let ticket = admitted.ticket.expect("expected inbound ticket");
+    assert!(
+        ticket.pages.iter().all(|p| p.0 < 4),
+        "inbound restore ticket pages must stay strictly inside writable device VRAM (< 4)"
+    );
+    let live = s.request(admitted.handle).unwrap();
+    assert!(
+        live.reserved_pages.iter().all(|p| p.0 < 4),
+        "inbound request reserved pages must stay strictly inside writable device VRAM (< 4)"
+    );
+    s.cancel(admitted.handle).unwrap();
+    for h in active {
+        s.cancel(h).unwrap();
+    }
+}
+
+#[test]
+fn shared_host_kv_rejects_oversized_cold_request_with_terminal_context_error() {
+    let mut s = scheduler(2, 8, 4);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    // 5 pages needed (page_tokens=64 -> 260 tokens > 4 writable device pages, <= 8 total pages).
+    let oversized = spec(260, 1);
+    let err = s.admit(oversized).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Admission(crate::AdmissionError::Context(_))),
+        "expected terminal Context rejection for oversized cold request, got {err:?}"
+    );
+    assert_eq!(s.active_request_count(), 0);
+}
+
+/// Publishes `request` as a ready idle checkpoint through Init, Prefill, and Snapshot frames
+/// at fences `fence_base..fence_base + 3`.
+fn publish_idle_checkpoint(
+    s: &mut RequestScheduler,
+    request: RequestSpec,
+    fence_base: u64,
+) -> CheckpointId {
+    let prompt_len = request.prompt.len() as i64;
+    let h = s.admit(request).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(fence_base)).unwrap();
+    s.complete(Fence(fence_base), &state_records(s, &init, fence_base), Default::default())
+        .unwrap();
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(fence_base + 1)).unwrap();
+    for out in s
+        .complete(
+            Fence(fence_base + 1),
+            &records(h, fence_base + 1, prompt_len, 1, 42, 1),
+            Default::default(),
+        )
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(fence_base + 1)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(fence_base + 2)).unwrap();
+    s.complete(
+        Fence(fence_base + 2),
+        &state_records(s, &snap, fence_base + 2),
+        Default::default(),
+    )
+    .unwrap();
+    s.finish(h).unwrap().unwrap()
+}
+
+#[test]
+fn shared_host_kv_oversized_inbound_admission_fails_without_evicting_checkpoints() {
+    // 16 total pages: 0..4 writable device VRAM, 4..16 shared read-only host VMM.
+    let mut s = scheduler(4, 16, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+
+    // One cold checkpoint in the host tier and one in device VRAM.
+    let cp_host = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let demote = s.begin_device_demotion(1).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(demote).unwrap(), 1);
+    let mut device_prompt = spec(64, 1);
+    device_prompt.prompt = vec![77; 64];
+    let cp_device = publish_idle_checkpoint(&mut s, device_prompt, 4);
+    assert_eq!(s.free_writable_page_count(), 3);
+
+    // An inbound restore whose request pages fit the writable range on their own, but whose
+    // request pages plus ticket pages exceed it.
+    let mut inbound_spec = spec(300, 1);
+    inbound_spec.prompt = vec![55; 300];
+    let plan = s.plan_admission(&inbound_spec).unwrap();
+    assert_eq!(plan.resident_tokens(), 0);
+    let inbound = InboundRequest {
+        key: plan.history.key_at(128).unwrap(),
+        consumed_tokens: 128,
+        pages: 2,
+        split_child: None,
+        ephemeral: false,
+    };
+    let reserved = s.admission_pages(300, 1, false, 128);
+    assert!(reserved <= s.writable_page_limit());
+    assert!(reserved + inbound.pages > s.writable_page_limit());
+    assert!(!s.can_admit_planned(&inbound_spec, &plan, Some(&inbound)));
+
+    let evictions_before = s.stats().snapshot_evictions;
+    let err = s.admit_planned(inbound_spec, plan, Some(inbound)).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))),
+        "oversized inbound admission must fail with Capacity, got {err:?}"
+    );
+    assert_eq!(s.stats().snapshot_evictions, evictions_before);
+    assert!(s.cache().checkpoint(cp_host).is_ok());
+    assert!(s.cache().checkpoint(cp_device).is_ok());
+    assert_eq!(s.free_writable_page_count(), 3);
+    assert_eq!(s.active_request_count(), 0);
+}
+
+#[test]
+fn promotion_coalesces_host_resident_ancestor_chain_shallowest_first() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(8);
+    let cp_root = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let cp_mid = publish_idle_checkpoint(&mut s, spec(128, 1), 4);
+    let cp_leaf = publish_idle_checkpoint(&mut s, spec(192, 1), 7);
+
+    let demote = s.begin_device_demotion_batch_excluding(8, None).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion_batch_lenient(demote).unwrap(), 3);
+    for cp in [cp_root, cp_mid, cp_leaf] {
+        assert!(s.cache().checkpoint(cp).unwrap().tail_pages().iter().all(|p| p.0 >= 8));
+    }
+
+    // A one-page budget promotes only the shallowest ancestor.
+    let short = s.begin_device_promotion(cp_leaf, 1).unwrap().unwrap();
+    let short_cps: Vec<CheckpointId> = short.plans.iter().map(|p| p.checkpoint).collect();
+    assert_eq!(short_cps, vec![cp_root]);
+    s.abort_kv_migration_batch(short, true).unwrap();
+
+    // A sufficient budget moves the whole chain in one batch, root first.
+    let batch = s.begin_device_promotion(cp_leaf, 8).unwrap().unwrap();
+    let plan_cps: Vec<CheckpointId> = batch.plans.iter().map(|p| p.checkpoint).collect();
+    assert_eq!(plan_cps, vec![cp_root, cp_mid, cp_leaf]);
+    assert_eq!(batch.pairs.len(), 3);
+    assert!(batch.pairs.iter().all(|&(src, dst)| src.0 >= 8 && dst.0 < 8));
+    assert_eq!(s.commit_device_promotion_lenient(batch).unwrap(), 3);
+    assert_eq!(s.stats().device_pages_promoted, 3);
+    for cp in [cp_root, cp_mid, cp_leaf] {
+        let node = s.cache().checkpoint(cp).unwrap();
+        assert_eq!(node.pin_count(), 0);
+        assert!(node.tail_pages().iter().all(|p| p.0 < 8));
+    }
+    assert!(s.begin_device_promotion(cp_leaf, 8).unwrap().is_none());
+}
+
+#[test]
+fn shared_host_kv_export_fits_ignores_free_read_only_host_pages() {
+    // 12 total pages: 0..4 writable device VRAM, 4..12 shared read-only host VMM.
+    let mut s = scheduler(4, 12, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    let cp = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut growing = spec(60, 400);
+    growing.prompt = vec![66; 60];
+    growing.growable_output = true;
+    let decoder = s.admit(growing).unwrap();
+    {
+        let req = s.request_mut(decoder).unwrap();
+        req.phase = RequestPhase::Decode;
+        req.scheduled_consumed = 255;
+    }
+    let growth = s.decode_growth_pages();
+    assert!(growth > s.free_writable_page_count());
+    assert!(growth <= s.free_page_count());
+
+    // Free host-tier pages cannot serve decode growth, so pinning `cp` for an export does not
+    // leave room for the running decoder.
+    assert!(!s.export_fits(cp, None));
+    s.cancel(decoder).unwrap();
+}
+
+#[test]
+fn shared_host_kv_pinned_prefix_shortfall_fails_without_evicting_unrelated_checkpoints() {
+    // 16 total pages: 0..4 writable device VRAM, 4..16 shared read-only host VMM.
+    let mut s = scheduler(4, 16, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    let prefix = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut unrelated_prompt = spec(64, 1);
+    unrelated_prompt.prompt = vec![77; 64];
+    let unrelated = publish_idle_checkpoint(&mut s, unrelated_prompt, 4);
+    assert_eq!(s.free_writable_page_count(), 2);
+
+    // The request reuses `prefix` and needs 4 more writable pages: within the writable range,
+    // but its own pinned prefix page leaves only 3 reclaimable writable pages.
+    let request = spec(65, 192);
+    assert_eq!(s.admission_pages(65, 192, false, 64), s.writable_page_limit());
+    let evictions_before = s.stats().snapshot_evictions;
+    let error = s.admit(request).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::Admission(_)),
+        "unexpected admission error: {error:?}"
+    );
+    assert_eq!(s.stats().snapshot_evictions, evictions_before);
+    assert!(s.cache().checkpoint(prefix).is_ok());
+    assert!(s.cache().checkpoint(unrelated).is_ok());
+    assert_eq!(s.free_writable_page_count(), 2);
+    assert_eq!(s.active_request_count(), 0);
+}
+
+#[test]
+fn snapshot_shortfall_after_reclaim_fails_without_evicting_checkpoints() {
+    // Snapshot 0 aliases pages 6..8 and snapshot 1 aliases pages 4..6.
+    let mut s = scheduler(4, 8, 2);
+    s.share_snapshot_pages(&[6..8, 4..6]).unwrap();
+    let pinned = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut unrelated_prompt = spec(64, 1);
+    unrelated_prompt.prompt = vec![77; 64];
+    let unrelated = publish_idle_checkpoint(&mut s, unrelated_prompt, 4);
+    assert_eq!(free(&s), (2, 0));
+    s.cache.pin(pinned).unwrap();
+
+    // Evicting `unrelated` frees five pages and snapshot 1, but reserving snapshot 1 takes
+    // back two of those pages, so five pages and one snapshot never fit together.
+    assert!(s.reclaim_fits(None, 5, 0));
+    let evictions_before = s.stats().snapshot_evictions;
+    let error = s.ensure_resources(5, 1).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_))),
+        "unexpected admission error: {error:?}"
+    );
+    assert_eq!(s.stats().snapshot_evictions, evictions_before);
+    assert!(s.cache().checkpoint(unrelated).is_ok());
+    assert_eq!(free(&s), (2, 0));
+    s.cache.unpin(pinned).unwrap();
+}
+
+#[test]
+fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
+    let mut s = scheduler(4, 16, 6);
+    s.set_device_pages(4);
+    publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut second_prompt = spec(64, 1);
+    second_prompt.prompt = vec![77; 64];
+    publish_idle_checkpoint(&mut s, second_prompt, 4);
+
+    // A shortfall while the first demotion holds its pin latches pinned eviction pressure.
+    let batch = s.begin_device_demotion_batch_excluding(1, None).unwrap().unwrap();
+    assert!(s.ensure_resources(15, 0).is_err());
+    assert!(s.has_pinned_eviction_pressure());
+    assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+
+    // The next demotion pins a checkpoint again, but no eviction shortfall has occurred since.
+    let batch = s.begin_device_demotion_batch_excluding(1, None).unwrap().unwrap();
+    assert!(s.has_pinned_checkpoints());
+    assert!(!s.has_pinned_eviction_pressure());
+    s.abort_kv_migration_batch(batch, true).unwrap();
+}
+
+#[test]
+fn cache_write_policy_no_store_skips_publication_and_preserves_shared_reads() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    s.policy.checkpoint_extra_work_fraction = 1.0;
+
+    // 1. Seed a shared 64-token prefix checkpoint via an ordinary Default request.
+    let seed_id = seed_checkpoint(&mut s, 1);
+    let seed_tokens = s.cache().checkpoint(seed_id).unwrap().prefix().consumed_tokens;
+    assert_eq!(seed_tokens, 64);
+    assert_eq!(s.stats().cached_checkpoints, 1);
+    let _ = s.take_publications();
+
+    // 2. A NoStore request extending the shared prefix still reuses the 64-token prefix,
+    //    skips all boundary and terminal snapshot captures, and publishes no new checkpoint.
+    let mut no_store = spec(128, 1);
+    no_store.message_boundaries = vec![64, 96];
+    no_store.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_ns = s.admit(no_store).unwrap();
+    assert_eq!(s.request(h_ns).unwrap().consumed_tokens, 64);
+    // require_prompt_endpoint_checkpoint is ignored for NoStore.
+    s.require_prompt_endpoint_checkpoint(h_ns).unwrap();
+    assert!(!s.request(h_ns).unwrap().capture_prompt_endpoint);
+
+    let mut fence = 10u64;
+    let mut saw_snapshot = false;
+    while s.request(h_ns).unwrap().phase != RequestPhase::Finishing {
+        let step = s.plan().unwrap();
+        if step.kind == GraphKind::Snapshot {
+            saw_snapshot = true;
+        }
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = match step.kind {
+            GraphKind::Restore | GraphKind::Init => state_records(&s, &step, fence),
+            GraphKind::Prefill => records(h_ns, fence, 128, 1, 99, 2),
+            _ => state_records(&s, &step, fence),
+        };
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    assert!(!saw_snapshot, "NoStore must never schedule a snapshot capture");
+    assert_eq!(s.finish(h_ns).unwrap(), Some(seed_id));
+    assert_eq!(s.stats().cached_checkpoints, 1);
+
+    // 3. Preempting a NoStore request also skips terminal snapshot retention.
+    let mut preempt_ns = spec(64, 4);
+    preempt_ns.prompt = vec![30; 64];
+    preempt_ns.growable_output = true;
+    preempt_ns.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_pre = s.admit(preempt_ns).unwrap();
+    init(&mut s, fence);
+    fence += 1;
+    let pref = s.plan().unwrap();
+    s.commit(&pref, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(h_pre, fence, 64, 1, 77, 1),
+        Default::default(),
+    )
+    .unwrap();
+    let reserved_before = s.request(h_pre).unwrap().reserved_pages.len();
+    let free_before = s.free_page_count();
+    assert!(reserved_before > 0);
+    s.finish_early(h_pre, true).unwrap();
+    assert_eq!(s.request(h_pre).unwrap().phase, RequestPhase::Finishing);
+    assert!(s.request(h_pre).unwrap().terminal_snapshot.is_none());
+    assert!(
+        s.request(h_pre).unwrap().reserved_pages.is_empty(),
+        "finish_early must immediately release unused reserved_pages for NoStore"
+    );
+    assert_eq!(s.free_page_count(), free_before + reserved_before);
+    assert!(s.finish(h_pre).unwrap().is_none());
+    assert_eq!(s.stats().cached_checkpoints, 1);
+}
+
+
+#[test]
+fn cache_write_policy_deferred_default_checkpoint_not_offered_by_no_store_hit() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[77u32; 64], &[]).unwrap();
+
+    // Publish an un-offered (deferred) Default terminal checkpoint in VRAM.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let page = s.pop_free_page().unwrap();
+    let snap = s.free_snapshots.pop_first().unwrap();
+    let deferred_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![page],
+                snapshot: StateSnapshot {
+                    id: snap,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    assert!(s.take_publications().is_empty());
+
+    // A NoStore hit (and its subsequent cancellation) must not trigger a host offer.
+    let mut req = spec(64, 1);
+    req.prompt = vec![77u32; 64];
+    req.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h = s.admit(req).unwrap();
+    assert_eq!(s.request(h).unwrap().prefix, Some(deferred_id));
+    assert!(s.take_publications().is_empty());
+    s.cancel(h).unwrap();
+    assert!(s.take_publications().is_empty());
+
+    // Direct admit_planned with an inbound restore must also reject NoStore.
+    let mut inbound_req = spec(128, 1);
+    inbound_req.prompt = vec![77u32; 128];
+    inbound_req.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let plan = s.plan_admission(&inbound_req).unwrap();
+    let key128 = plan.history().key_at(128).unwrap();
+    assert!(
+        s.admit_planned(
+            inbound_req,
+            plan,
+            Some(InboundRequest {
+                key: key128,
+                consumed_tokens: 128,
+                pages: 1,
+                split_child: None,
+                ephemeral: false,
+            }),
+        )
+        .is_err(),
+        "NoStore must reject direct inbound restore admission"
+    );
+
+    // A subsequent unrestricted Default hit offers the deferred checkpoint normally.
+    let mut def_req = spec(64, 1);
+    def_req.prompt = vec![77u32; 64];
+    let h_def = s.admit(def_req).unwrap();
+    let pubs = s.take_publications();
+    assert_eq!(pubs.len(), 1);
+    assert_eq!(pubs[0].key.consumed_tokens, 64);
+    s.cancel(h_def).unwrap();
+}
+
+#[test]
+fn cache_write_policy_promote_request_anchor_skips_no_store_and_preserves_anchor_reoffer() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(4, 32, 6);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[88u32; 128], &[]).unwrap();
+
+    // Publish an already-offered Endpoint checkpoint at 64 tokens.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let endpoint_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    s.record_publication(endpoint_id);
+    assert_eq!(s.take_publications().len(), 1);
+
+    // 1. A NoStore request passing promote_request_anchor must NOT promote Endpoint -> Anchor,
+    //    set preserve_boundary, or emit a re-offer.
+    let mut no_store = spec(128, 1);
+    no_store.prompt = vec![88u32; 128];
+    no_store.message_boundaries = vec![64];
+    no_store.preserve_message_anchor = true;
+    no_store.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_ns = s.admit(no_store).unwrap();
+    s.promote_request_anchor(h_ns).unwrap();
+    assert_eq!(
+        s.cache.checkpoint(endpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Endpoint,
+        "NoStore must not promote an existing Endpoint to Anchor"
+    );
+    assert!(
+        !s.cache.checkpoint(endpoint_id).unwrap().preserves_boundary(),
+        "NoStore must not set preserve_boundary on an existing checkpoint"
+    );
+    assert!(s.take_publications().is_empty());
+    s.cancel(h_ns).unwrap();
+
+    // 2. A subsequent Default request reaching promote_request_anchor must still observe
+    //    Endpoint -> Anchor promotion and emit the Anchor re-offer for host offload.
+    let mut default_req = spec(128, 1);
+    default_req.prompt = vec![88u32; 128];
+    default_req.message_boundaries = vec![64];
+    default_req.preserve_message_anchor = true;
+    let h_def = s.admit(default_req).unwrap();
+    assert!(s.take_publications().is_empty());
+    s.promote_request_anchor(h_def).unwrap();
+    assert_eq!(
+        s.cache.checkpoint(endpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Anchor
+    );
+    assert!(s.cache.checkpoint(endpoint_id).unwrap().preserves_boundary());
+    let reoffers = s.take_publications();
+    assert_eq!(
+        reoffers.len(),
+        1,
+        "Default request must still emit Endpoint -> Anchor re-offer after prior NoStore pass"
+    );
+    assert_eq!(reoffers[0].key.consumed_tokens, 64);
+    assert_eq!(
+        reoffers[0].capture_role,
+        flare_selene::CaptureRole::Anchor
+    );
+    s.cancel(h_def).unwrap();
+}
+
+#[test]
+fn cache_write_policy_gpu_only_suppresses_reoffer_on_default_boundary_and_anchor_promotion() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(4, 32, 8);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[77u32; 128], &[]).unwrap();
+
+    // Publish an already-offered Default Endpoint checkpoint at 64 tokens.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let default_endpoint_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    s.record_publication(default_endpoint_id);
+    assert_eq!(s.take_publications().len(), 1);
+
+    // 1. A GpuOnly prefill_only hit on the Default Endpoint checkpoint must NOT
+    //    promote Endpoint -> Anchor, set preserve_boundary, or emit a re-offer.
+    let mut gpu_only_prefill = spec(64, 0);
+    gpu_only_prefill.prompt = vec![77u32; 64];
+    gpu_only_prefill.prefill_only = true;
+    gpu_only_prefill.preserve_message_anchor = true;
+    gpu_only_prefill.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    let h_go_pf = s.admit(gpu_only_prefill).unwrap();
+    assert_eq!(
+        s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .retention_rank()
+            .role,
+        RetentionRole::Endpoint,
+        "GpuOnly must not promote an existing Default Endpoint to Anchor"
+    );
+    assert!(
+        !s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .preserves_boundary(),
+        "GpuOnly must not set preserve_boundary on an existing Default checkpoint"
+    );
+    assert!(
+        s.take_publications().is_empty(),
+        "GpuOnly prefill_only hit must not emit a host-offload re-offer"
+    );
+    s.cancel(h_go_pf).unwrap();
+
+    // 2. A GpuOnly request colliding with an existing Default checkpoint in
+    //    publish_boundary must NOT re-offer it to host storage.
+    let mut gpu_only_boundary = spec(128, 1);
+    gpu_only_boundary.prompt = vec![77u32; 128];
+    gpu_only_boundary.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    let h_go_b = s.admit(gpu_only_boundary).unwrap();
+    // Simulate a boundary capture landing on the already-existing 64-token Default checkpoint.
+    let cap_snap = s.free_snapshots.pop_first().unwrap();
+    let priv_page = s.free_pages.pop_first().unwrap();
+    let pinned_prefix = s.request(h_go_b).unwrap().prefix;
+    if let Some(prefix_id) = pinned_prefix {
+        s.cache.unpin(prefix_id).unwrap();
+    }
+    {
+        let req = s.request_mut(h_go_b).unwrap();
+        req.prefix = None;
+        req.prefix_tokens = 0;
+        req.prefix_snapshot = None;
+        req.shared_pages.clear();
+        req.private_pages.push(priv_page);
+        req.message_snapshot = Some(cap_snap);
+        req.boundary_capture = Some(BoundaryCapture {
+            kind: BoundaryKind::Message,
+            snapshot: cap_snap,
+            consumed_tokens: 64,
+            resume: RequestPhase::Decode,
+            role: RetentionRole::Message,
+        });
+    }
+    s.publish_boundary(h_go_b).unwrap();
+    assert!(
+        s.take_publications().is_empty(),
+        "GpuOnly publish_boundary on Existing Default checkpoint must not re-offer"
+    );
+    assert!(
+        !s.submitted_reoffer(default_endpoint_id, true),
+        "GpuOnly publish_boundary must not insert Existing Default checkpoint into pending_reoffers"
+    );
+    s.cancel(h_go_b).unwrap();
+
+    // 3. A subsequent Default request still observes < Anchor and emits the
+    //    Anchor re-offer for host offload.
+    let mut default_req = spec(128, 1);
+    default_req.prompt = vec![77u32; 128];
+    default_req.message_boundaries = vec![64];
+    default_req.preserve_message_anchor = true;
+    let h_def = s.admit(default_req).unwrap();
+    assert!(s.take_publications().is_empty());
+    s.promote_request_anchor(h_def).unwrap();
+    assert_eq!(
+        s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .retention_rank()
+            .role,
+        RetentionRole::Anchor
+    );
+    assert!(
+        s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .preserves_boundary()
+    );
+    let reoffers = s.take_publications();
+    assert_eq!(
+        reoffers.len(),
+        1,
+        "Default request must still emit Anchor re-offer after prior GpuOnly passes"
+    );
+    assert_eq!(reoffers[0].capture_role, flare_selene::CaptureRole::Anchor);
+    s.cancel(h_def).unwrap();
+
+    // 4. A GpuOnly request CAN still promote its own !offloadable VRAM Endpoint
+    //    checkpoint to Anchor without emitting any host-offload offer.
+    let mut go_history = crate::cache::PrefixHistory::new(s.identity);
+    go_history.append(&[99u32; 128], &[]).unwrap();
+    let epoch2 = s.cache.new_use_epoch().unwrap();
+    let p2 = s.pop_free_page().unwrap();
+    let s2 = s.free_snapshots.pop_first().unwrap();
+    let go_endpoint_id = s
+        .cache
+        .publish_with_retention_cost_and_offloadable(
+            &go_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p2],
+                snapshot: StateSnapshot {
+                    id: s2,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch2,
+            false,
+            crate::cache::CheckpointCost::default(),
+            false,
+        )
+        .unwrap()
+        .id();
+    assert!(!s.cache.checkpoint(go_endpoint_id).unwrap().offloadable());
+    let mut gpu_only_own = spec(128, 1);
+    gpu_only_own.prompt = vec![99u32; 128];
+    gpu_only_own.message_boundaries = vec![64];
+    gpu_only_own.preserve_message_anchor = true;
+    gpu_only_own.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    let h_go_own = s.admit(gpu_only_own).unwrap();
+    s.promote_request_anchor(h_go_own).unwrap();
+    assert_eq!(
+        s.cache
+            .checkpoint(go_endpoint_id)
+            .unwrap()
+            .retention_rank()
+            .role,
+        RetentionRole::Anchor,
+        "GpuOnly must still promote its own !offloadable VRAM checkpoint to Anchor"
+    );
+    assert!(
+        s.cache
+            .checkpoint(go_endpoint_id)
+            .unwrap()
+            .preserves_boundary()
+    );
+    assert!(
+        s.take_publications().is_empty(),
+        "Promoting a !offloadable checkpoint must not emit any host-offload offer"
+    );
+    s.cancel(h_go_own).unwrap();
+}
+
+#[test]
+fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_for_full_reuse() {
+    let mut s = scheduler(4, 32, 4);
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
+    s.enable_publications();
+
+    let prompt: Vec<u32> = (10..266).collect();
+    let prefill_spec = RequestSpec {
+        prompt: prompt.clone(),
+        message_boundaries: vec![128],
+        conditioning: Vec::new(),
+        max_new_tokens: 0,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: true,
+        growable_output: false,
+        preserve_message_anchor: true,
+        cache_write_policy: Default::default(),
+    };
+
+    // Contradictory specs (prefill_only with max_new_tokens > 0 or prompt_logprobs) must fail.
+    let mut bad = prefill_spec.clone();
+    bad.max_new_tokens = 1;
+    assert!(s.admit(bad).is_err());
+    let mut bad = prefill_spec.clone();
+    bad.prompt_logprobs = true;
+    assert!(s.admit(bad).is_err());
+
+    let handle = s.admit(prefill_spec.clone()).unwrap();
+    assert!(!s.has_active_age_priced_stream());
+    let (values, age_price, _) = s.lane_values(0);
+    assert_eq!(age_price, 0.0);
+    assert_eq!(values[handle.slot as usize].age_price, 0.0);
+
+    // Step 1: Init (GPU sets status=2 for max_new_tokens == 0).
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &records(handle, 1, 0, 0, -1, 2), Default::default())
+        .unwrap();
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Prefill);
+    assert!(!s.has_active_age_priced_stream());
+
+    // Step 2: Prefill through prompt end with status=2 and 0 generated tokens.
+    let mut fence = 2u64;
+    while s.request(handle).unwrap().phase == RequestPhase::Prefill {
+        let plan = s.plan().unwrap();
+        assert!(plan.kind.is_prefill());
+        let lane = &plan.lanes[0];
+        let end = (lane.start_position + lane.tokens as u64) as i64;
+        s.commit(&plan, Fence(fence)).unwrap();
+        s.complete(
+            Fence(fence),
+            &records(handle, fence, end, 0, -1, 2),
+            Default::default(),
+        )
+        .unwrap();
+        fence += 1;
+    }
+
+    // Must transition to Snapshot to publish the prompt-end Anchor, still with age_price == 0.0.
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+    assert!(!s.has_active_age_priced_stream());
+    let (values, age_price, _) = s.lane_values(0);
+    assert_eq!(age_price, 0.0);
+    assert_eq!(values[handle.slot as usize].age_price, 0.0);
+
+    // Step 3: Snapshot completes and publishes prompt-end Anchor, transitioning to Finishing.
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(handle, fence, 256, 0, -1, 2),
+        Default::default(),
+    )
+    .unwrap();
+    fence += 1;
+
+    let live = s.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Finishing);
+    assert_eq!(live.generated_tokens, 0);
+    assert_eq!(live.consumed_tokens, 256);
+    assert_eq!(live.reused_prompt_tokens(), 0);
+    s.finish(handle).unwrap();
+
+    assert_eq!(s.stats().checkpoint_anchor_captures, 1);
+    assert_eq!(s.stats().prompt_checkpoints, 1);
+    let pubs = s.take_publications();
+    assert!(
+        pubs.iter().any(|p| p.key.consumed_tokens == 256
+            && p.capture_role == flare_selene::CaptureRole::Anchor),
+        "expected prompt-end Anchor publication at 256 tokens, got {pubs:?}"
+    );
+
+    // Subsequent normal decode request with the exact same prompt reuses 100% of prompt tokens.
+    let decode_handle = s
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![128],
+            conditioning: Vec::new(),
+            max_new_tokens: 8,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(s.request(decode_handle).unwrap().reused_prompt_tokens(), 256);
+    s.cancel(decode_handle).unwrap();
+
+    // A second prefill_only request hitting 100% of the cached prompt completes via Restore -> Finishing
+    // without ever entering Resume or generating a token.
+    let cached_handle = s.admit(prefill_spec).unwrap();
+    assert_eq!(s.request(cached_handle).unwrap().reused_prompt_tokens(), 256);
+    assert_eq!(s.request(cached_handle).unwrap().phase, RequestPhase::Restore);
+    let restore = s.plan().unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    s.commit(&restore, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(cached_handle, fence, 256, 0, -1, 2),
+        Default::default(),
+    )
+    .unwrap();
+    let live_cached = s.request(cached_handle).unwrap();
+    assert_eq!(live_cached.phase, RequestPhase::Finishing);
+    assert_eq!(live_cached.generated_tokens, 0);
+    s.finish(cached_handle).unwrap();
+}
+
+#[test]
+fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
+    let mut s = scheduler(4, 32, 4);
+    let seed_prompt: Vec<u32> = vec![42u32; 64];
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&seed_prompt, &[]).unwrap();
+
+    // Publish an Endpoint checkpoint at 64 tokens.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let checkpoint_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    assert_eq!(
+        s.cache().checkpoint(checkpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Endpoint
+    );
+
+    // 1. A longer prefill_only request (128 tokens) that only partially hits the 64-token
+    //    Endpoint must NOT promote that interior Endpoint to Anchor on admission.
+    let mut extended_prompt = seed_prompt.clone();
+    extended_prompt.extend(std::iter::repeat_n(43u32, 64));
+    let partial = s
+        .admit(RequestSpec {
+            prompt: extended_prompt,
+            message_boundaries: vec![64],
+            conditioning: Vec::new(),
+            max_new_tokens: 0,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: true,
+            growable_output: false,
+            preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(s.request(partial).unwrap().reused_prompt_tokens(), 64);
+    assert_eq!(
+        s.cache().checkpoint(checkpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Endpoint,
+        "partial prefix hit must not promote interior Endpoint to Anchor"
+    );
+    s.cancel(partial).unwrap();
+
+    // 2. An exact-length prefill_only request (64 tokens) hitting 100% of the cached Endpoint
+    //    MUST promote it to Anchor on admission.
+    let exact = s
+        .admit(RequestSpec {
+            prompt: seed_prompt,
+            message_boundaries: Vec::new(),
+            conditioning: Vec::new(),
+            max_new_tokens: 0,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: true,
+            growable_output: false,
+            preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(s.request(exact).unwrap().reused_prompt_tokens(), 64);
+    assert_eq!(
+        s.cache().checkpoint(checkpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Anchor,
+        "full-prompt prefill_only hit must promote Endpoint to Anchor"
+    );
+    s.cancel(exact).unwrap();
+}
+
+#[test]
+fn inbound_gpu_cache_split_restores_row_only_with_zero_kv_pages_and_pins_child() {
+    let mut s = host_scheduler(2, 8, 4);
+    let mut full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    // Publish chain A (64) -> B (128) -> C (192) on pages [0, 1, 2].
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+
+    // Compact A and B into C; reclaim their snapshots so C holds [PageId(0), PageId(1), PageId(2)].
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    assert!(s.cache.checkpoint(a).is_err());
+    assert!(s.cache.checkpoint(b).is_err());
+    assert_eq!(s.cache.page_chain(c).unwrap(), vec![PageId(0), PageId(1), PageId(2)]);
+
+    // Admit a diverging request sharing 128 tokens (B) via zero-copy split of C.
+    full_tokens.truncate(128);
+    full_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 1);
+    branch_spec.prompt = full_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    assert_eq!(plan.resident_tokens(), 0);
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 0, u64::MAX)
+        .unwrap()
+        .expect("compacted B must be discovered inside C");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, full_history.key_at(128).unwrap());
+
+    let inbound = InboundRequest {
+        key: found.key,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
+    let free_pages_before = s.free_page_count();
+    let admitted = s.admit_planned(branch_spec, plan, Some(inbound)).unwrap();
+    let ticket = admitted.ticket.expect("new row-only split ticket");
+    assert!(ticket.pages.is_empty(), "split ticket must reserve zero KV pages");
+    // Only the request's own tail reservation (not B's 2 pages!) came from free_pages.
+    let expected_reserved = s.admission_pages(192, 1, false, 128);
+    assert_eq!(s.free_page_count(), free_pages_before - expected_reserved);
+    // C must be pinned while the row-only fetch is in flight.
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 1);
+    let _ = s.stats(); // asserts active_request_kv_pages consistency in debug builds.
+
+    // Completing the row-only fetch splits B back out of C with zero KV page copies.
+    assert!(s.finish_inbound(ticket.key, true).unwrap().is_empty());
+    let live = s.request(admitted.handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_b = live.prefix().unwrap();
+    assert_eq!(live.shared_pages, vec![PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(new_b));
+    assert_eq!(s.cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 1);
+    assert_eq!(s.cache.page_chain(c).unwrap(), vec![PageId(0), PageId(1), PageId(2)]);
+    s.cancel(admitted.handle).unwrap();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+}
+
+#[test]
+fn concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error() {
+    let mut s = host_scheduler(4, 16, 8);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..320).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    // Publish chain G(64) -> A(128) -> B(192) -> D(256) -> C(320) on pages [0..5].
+    let mut snaps = Vec::new();
+    for _ in 0..5 {
+        snaps.push(s.reserve_snapshot(0).unwrap());
+    }
+    for p in 0..5u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let publish_one = |s: &mut RequestScheduler,
+                       parent: Option<CheckpointId>,
+                       consumed: u64,
+                       page: u32,
+                       snap: SnapshotId| {
+        let id = s
+            .cache
+            .publish(
+                &full_history,
+                &Publication {
+                    parent,
+                    consumed_tokens: consumed,
+                    tail_pages: vec![PageId(page)],
+                    snapshot: StateSnapshot {
+                        id: snap,
+                        consumed_tokens: consumed,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id();
+        s.record_publication(id);
+        id
+    };
+    let g = publish_one(&mut s, None, 64, 0, snaps[0]);
+    let a = publish_one(&mut s, Some(g), 128, 1, snaps[1]);
+    let b = publish_one(&mut s, Some(a), 192, 2, snaps[2]);
+    let d = publish_one(&mut s, Some(b), 256, 3, snaps[3]);
+    let c = publish_one(&mut s, Some(d), 320, 4, snaps[4]);
+    let _ = s.take_publications();
+
+    // Compact A, B, and D into C (keeping G pinned so only A, B, D compact).
+    s.cache.pin(g).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 3,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    s.cache.unpin(g).unwrap();
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(g));
+    assert_eq!(
+        s.cache.checkpoint(c).unwrap().tail_pages(),
+        &[PageId(1), PageId(2), PageId(3), PageId(4)]
+    );
+    let key_a = full_history.key_at(128).unwrap();
+    let key_b = full_history.key_at(192).unwrap();
+    let key_d = full_history.key_at(256).unwrap();
+    assert_eq!(s.compacted_ancestors(c), vec![key_d, key_b, key_a]);
+
+    // Concurrently admit three row-only split tickets (D, B, A) all targeting `split_child = C`.
+    let admit_split = |s: &mut RequestScheduler, prefix_len: usize, suffix_start: u32| {
+        let mut tokens = full_tokens[..prefix_len].to_vec();
+        tokens.extend(suffix_start..suffix_start + 64);
+        let mut req = spec(tokens.len(), 1);
+        req.prompt = tokens;
+        let plan = s.plan_admission(&req).unwrap();
+        assert_eq!(plan.resident_tokens(), 64);
+        let found = s
+            .lookup_compacted_ancestor(plan.history(), 64, u64::MAX)
+            .unwrap()
+            .expect("compacted ancestor must match inside C");
+        assert_eq!(found.child, c);
+        assert_eq!(found.key.consumed_tokens, prefix_len as u64);
+        let inbound = InboundRequest {
+            key: found.key,
+            consumed_tokens: prefix_len as u64,
+            pages: 0,
+            split_child: Some(c),
+            ephemeral: false,
+        };
+        assert!(s.can_admit_planned(&req, &plan, Some(&inbound)));
+        let admitted = s.admit_planned(req, plan, Some(inbound)).unwrap();
+        let ticket = admitted.ticket.expect("distinct split ticket");
+        assert!(ticket.pages.is_empty());
+        (admitted.handle, ticket)
+    };
+
+    let (h_d, t_d) = admit_split(&mut s, 256, 700);
+    let (h_b, t_b) = admit_split(&mut s, 192, 800);
+    let (h_a, t_a) = admit_split(&mut s, 128, 900);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 3);
+
+    // Complete deeper split D first, then shallowest A, then middle B: every
+    // split must resolve its current holder along `chain(C)` without error.
+    assert!(s.finish_inbound(t_d.key, true).unwrap().is_empty());
+    let new_d = s.request(h_d).unwrap().prefix().unwrap();
+    assert_eq!(s.request(h_d).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(
+        s.request(h_d).unwrap().shared_pages,
+        vec![PageId(0), PageId(1), PageId(2), PageId(3)]
+    );
+    assert!(s.compacted_ancestors(c).is_empty());
+    assert_eq!(s.compacted_ancestors(new_d), vec![key_b, key_a]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 2);
+
+    assert!(
+        s.finish_inbound(t_a.key, true)
+            .expect("concurrent split of transferred ancestor must resolve holder along chain")
+            .is_empty()
+    );
+    let new_a = s.request(h_a).unwrap().prefix().unwrap();
+    assert_eq!(s.request(h_a).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(
+        s.request(h_a).unwrap().shared_pages,
+        vec![PageId(0), PageId(1)]
+    );
+    assert_eq!(
+        s.compacted_ancestors(new_d),
+        vec![key_b],
+        "concurrent split must partition transferred compacted ancestors on resolved holder"
+    );
+    assert!(s.compacted_ancestors(new_a).is_empty());
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 1);
+
+    assert!(s.finish_inbound(t_b.key, true).unwrap().is_empty());
+    let new_b = s.request(h_b).unwrap().prefix().unwrap();
+    assert_eq!(s.request(h_b).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(
+        s.request(h_b).unwrap().shared_pages,
+        vec![PageId(0), PageId(1), PageId(2)]
+    );
+    assert!(s.compacted_ancestors(new_d).is_empty());
+    assert!(s.compacted_ancestors(new_b).is_empty());
+    assert!(s.compacted_ancestors(new_a).is_empty());
+
+    // Exact chain, pins, and stats invariants across all checkpoints.
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+    assert_eq!(s.cache.checkpoint(new_d).unwrap().pin_count(), 1);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 2);
+    assert_eq!(s.cache.checkpoint(new_a).unwrap().pin_count(), 3);
+    assert_eq!(s.cache.checkpoint(g).unwrap().pin_count(), 3);
+    assert_eq!(
+        s.cache.page_chain(c).unwrap(),
+        vec![PageId(0), PageId(1), PageId(2), PageId(3), PageId(4)]
+    );
+    let _ = s.stats();
+    let _ = s.cache.stats();
+
+    s.cancel(h_d).unwrap();
+    s.cancel(h_b).unwrap();
+    s.cancel(h_a).unwrap();
+    assert_eq!(s.cache.checkpoint(g).unwrap().pin_count(), 0);
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn kv_migration_commit_lenient_handles_concurrent_split_of_migrated_pages() {
+    let mut s = host_scheduler(2, 16, 6);
+    s.set_device_pages(8);
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    // Publish A(64) -> B(128) -> C(192) on device pages [0, 1, 2], then compact A and B into C.
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        s.remove_free_page(PageId(p));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+
+    // Reserve a demotion batch covering C's tail pages [0, 1, 2].
+    let batch = s
+        .begin_device_demotion_batch_excluding(3, None)
+        .unwrap()
+        .expect("demotion batch for C");
+    assert_eq!(batch.plans.len(), 1);
+    assert_eq!(batch.plans[0].checkpoint, c);
+    let free_before_commit = s.free_page_count();
+    let dst_count = batch.plans[0].pairs.len();
+
+    // While the demotion copy is in flight, split B(128) out of C, moving pages [0, 1] onto new_b.
+    let snap_split = s.reserve_snapshot(0).unwrap();
+    let new_b = s
+        .cache
+        .split_compacted_ancestor(
+            c,
+            &full_history,
+            128,
+            StateSnapshot {
+                id: snap_split,
+                consumed_tokens: 128,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            crate::cache::CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().tail_pages(), &[PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+
+    // Lenient commit must detect the moved tail pages, release all destination pages, and return Ok(0).
+    let moved = s
+        .commit_device_demotion_batch_lenient(batch)
+        .expect("lenient migration commit must skip checkpoint whose migrated pages moved in a concurrent split");
+    assert_eq!(moved, 0);
+    assert_eq!(s.free_page_count(), free_before_commit + dst_count);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn split_inbound_rejects_nonzero_pages_and_excludes_split_child_from_device_demotion() {
+    let mut s = host_scheduler(4, 16, 8);
+    s.set_device_pages(8);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        s.remove_free_page(PageId(p));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+
+    let mut branch_tokens = full_tokens[..128].to_vec();
+    branch_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 16);
+    branch_spec.prompt = branch_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 0, u64::MAX)
+        .unwrap()
+        .expect("compacted B must match inside C");
+    assert_eq!(found.child, c);
+
+    // Split inbound requests must carry pages == 0; nonzero pages fail both
+    // `can_admit_planned` and `admit_planned` without mutating pins or free pages.
+    let bad_inbound = InboundRequest {
+        key: found.key,
+        consumed_tokens: 128,
+        pages: 1,
+        split_child: Some(c),
+        ephemeral: false,
+    };
+    let free_before = s.free_page_count();
+    assert!(!s.can_admit_planned(&branch_spec, &plan, Some(&bad_inbound)));
+    assert!(s.device_admission_demand_for_plan(&branch_spec, &plan, Some(&bad_inbound)).is_none());
+    assert!(s.admit_planned(branch_spec.clone(), plan.clone(), Some(bad_inbound)).is_err());
+    assert_eq!(s.free_page_count(), free_before);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 0);
+
+    // Valid row-only split reports `split_child` as `hit_checkpoint` so urgent
+    // device demotion excludes `c` rather than demoting its pages before split.
+    let good_inbound = InboundRequest {
+        key: found.key,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+        ephemeral: false,
+    };
+    let demand = s
+        .device_admission_demand_for_plan(&branch_spec, &plan, Some(&good_inbound))
+        .expect("two-tier demand for valid split");
+    assert_eq!(demand.hit_checkpoint, Some(c));
+    assert_eq!(demand.promotable_host_pages, 0);
+    assert!(
+        s.begin_device_demotion_excluding(3, demand.hit_checkpoint)
+            .unwrap()
+            .is_none(),
+        "urgent demotion must exclude split_child"
+    );
+}
+
+#[test]
+fn split_admission_succeeds_when_ensure_resources_compacts_lookup_ancestor_under_snapshot_pressure() {
+    // 3 snapshots total: publish P(64) -> B(128) -> C(192), compact B into C, then
+    // occupy the freed snapshot with a pinned unrelated checkpoint U so 0 snapshots are free.
+    let mut s = host_scheduler(4, 16, 3);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    let snap_p = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let p = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_p,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(p);
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(p),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(b);
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(c);
+    let _ = s.take_publications();
+
+    // Compact only B into C while keeping P alive.
+    s.cache.pin(p).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    s.cache.unpin(p).unwrap();
+    assert!(s.cache.checkpoint(b).is_err());
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(p));
+
+    // Occupy the single reclaimed snapshot with a pinned unrelated checkpoint U so
+    // `ensure_resources` must compact P into C to satisfy the split ticket's snapshot.
+    let other_tokens: Vec<u32> = (5000..5064).collect();
+    let mut other_history = PrefixHistory::new(s.identity);
+    other_history.append(&other_tokens, &[]).unwrap();
+    let snap_u = s.reserve_snapshot(0).unwrap();
+    assert!(s.free_pages.remove(&PageId(3)));
+    let u = s
+        .cache
+        .publish(
+            &other_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_u,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.cache.pin(u).unwrap();
+    assert!(s.free_snapshots.is_empty());
+
+    let key_p = full_history.key_at(64).unwrap();
+    let key_b = full_history.key_at(128).unwrap();
+    let mut branch_tokens = full_tokens[..128].to_vec();
+    branch_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 1);
+    branch_spec.prompt = branch_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    assert_eq!(plan.lookup.checkpoint, Some(p));
+    assert_eq!(plan.resident_tokens(), 64);
+
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 64, u64::MAX)
+        .unwrap()
+        .expect("compacted B must match inside C");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, key_b);
+
+    let inbound = InboundRequest {
+        key: key_b,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
+    let admitted = s
+        .admit_planned(branch_spec, plan, Some(inbound))
+        .expect("split admission must succeed when ensure_resources compacts lookup.checkpoint");
+    let ticket = admitted.ticket.expect("new row-only split ticket");
+    assert!(ticket.pages.is_empty());
+    assert!(s.cache.checkpoint(p).is_err(), "P must have been compacted into C");
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), None);
+    assert_eq!(s.cache.checkpoint(c).unwrap().pin_count(), 1);
+    assert_eq!(s.tickets[&key_b].parent, None);
+    assert_eq!(s.tickets[&key_b].split_child, Some(c));
+    let _ = s.stats();
+
+    assert!(s.finish_inbound(key_b, true).unwrap().is_empty());
+    let live = s.request(admitted.handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_b = live.prefix().unwrap();
+    assert_eq!(live.shared_pages, vec![PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().parent(), None);
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().tail_pages(), &[PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(new_b));
+    assert_eq!(s.cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+    assert_eq!(s.compacted_ancestors(new_b), vec![key_p]);
+    assert!(s.compacted_ancestors(c).is_empty());
+
+    // Compacted P transferred onto new_b must remain discoverable for a deeper-to-shallower split.
+    let mut p_branch_tokens = full_tokens[..64].to_vec();
+    p_branch_tokens.extend(1200..1264);
+    let mut p_spec = spec(128, 1);
+    p_spec.prompt = p_branch_tokens;
+    let p_plan = s.plan_admission(&p_spec).unwrap();
+    let found_p = s
+        .lookup_compacted_ancestor(p_plan.history(), 0, u64::MAX)
+        .unwrap()
+        .expect("compacted P must transfer onto new_b");
+    assert_eq!(found_p.child, new_b);
+    assert_eq!(found_p.key, key_p);
+
+    s.cancel(admitted.handle).unwrap();
+    s.cache.unpin(u).unwrap();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+    let _ = s.stats();
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn split_admission_succeeds_when_ensure_resources_evicts_sibling_lookup_checkpoint() {
+    // Publish A(64) -> B(128) -> C(192), compact A and B into C, then re-publish A as
+    // a standalone sibling root `a_sibling` and occupy the third snapshot with pinned U.
+    let mut s = host_scheduler(4, 16, 3);
+    s.enable_evictions();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    for p in 0..3u32 {
+        assert!(s.free_pages.remove(&PageId(p)));
+    }
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let c = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: Some(b),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    assert!(s.cache.checkpoint(a).is_err());
+    assert!(s.cache.checkpoint(b).is_err());
+
+    // Re-publish A(64) as an unpinned sibling branch (not in chain(C)), plus pinned U
+    // so 0 free snapshots remain.
+    let snap_a_sib = s.reserve_snapshot(0).unwrap();
+    assert!(s.free_pages.remove(&PageId(3)));
+    let a_sibling = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_a_sib,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let other_tokens: Vec<u32> = (6000..6064).collect();
+    let mut other_history = PrefixHistory::new(s.identity);
+    other_history.append(&other_tokens, &[]).unwrap();
+    let snap_u = s.reserve_snapshot(0).unwrap();
+    assert!(s.free_pages.remove(&PageId(4)));
+    let u = s
+        .cache
+        .publish(
+            &other_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(4)],
+                snapshot: StateSnapshot {
+                    id: snap_u,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.cache.pin(u).unwrap();
+    assert!(s.free_snapshots.is_empty());
+
+    let key_b = full_history.key_at(128).unwrap();
+    let mut branch_tokens = full_tokens[..128].to_vec();
+    branch_tokens.extend(900..964);
+    let mut branch_spec = spec(192, 1);
+    branch_spec.prompt = branch_tokens;
+    let plan = s.plan_admission(&branch_spec).unwrap();
+    assert_eq!(plan.lookup.checkpoint, Some(a_sibling));
+    assert_eq!(plan.resident_tokens(), 64);
+
+    let found = s
+        .lookup_compacted_ancestor(plan.history(), 64, u64::MAX)
+        .unwrap()
+        .expect("compacted B must match inside C");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, key_b);
+
+    let inbound = InboundRequest {
+        key: key_b,
+        consumed_tokens: 128,
+        pages: 0,
+        split_child: Some(c),
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&branch_spec, &plan, Some(&inbound)));
+    let admitted = s
+        .admit_planned(branch_spec, plan, Some(inbound))
+        .expect("split admission must succeed when ensure_resources evicts sibling lookup.checkpoint");
+    let ticket = admitted.ticket.expect("new row-only split ticket");
+    assert!(ticket.pages.is_empty());
+    assert!(
+        s.cache.checkpoint(a_sibling).is_err(),
+        "unpinned sibling lookup.checkpoint must have been evicted to free the ticket snapshot"
+    );
+    assert_eq!(s.tickets[&key_b].parent, None);
+    assert_eq!(s.tickets[&key_b].split_child, Some(c));
+    let _ = s.stats();
+
+    assert!(s.finish_inbound(key_b, true).unwrap().is_empty());
+    let live = s.request(admitted.handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_b = live.prefix().unwrap();
+    assert_eq!(live.shared_pages, vec![PageId(0), PageId(1)]);
+    assert_eq!(s.cache.checkpoint(c).unwrap().parent(), Some(new_b));
+
+    s.cancel(admitted.handle).unwrap();
+    s.cache.unpin(u).unwrap();
+    assert_eq!(s.cache.checkpoint(new_b).unwrap().pin_count(), 0);
+    let _ = s.stats();
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn joining_inbound_ticket_succeeds_when_ensure_resources_evicts_unpinned_lookup_checkpoint() {
+    // Request 1 creates an ordinary inbound ticket for K(192) from cold (parent = None).
+    // Before K finishes, an unpinned leaf A(64) is published, leaving too few free pages
+    // for Request 2's writable tail without evicting A(64). Request 2 plans lookup = Some(A)
+    // and joins the existing ticket (`creating == false`, `pinned == None`); `ensure_resources`
+    // evicts A(64) and admission must complete without failing on `touch_hit(A)`.
+    let mut s = host_scheduler(4, 6, 4);
+    let full_tokens: Vec<u32> = (0..256).collect();
+    let mut full_history = PrefixHistory::new(s.identity);
+    full_history.append(&full_tokens, &[]).unwrap();
+    let key_k = full_history.key_at(192).unwrap();
+
+    // Request 1 reserves 3 inbound pages (for K=192) + 2 writable pages (tokens 192..256 + 1) = 5 pages,
+    // leaving 1 free page.
+    let mut req1 = spec(256, 1);
+    req1.prompt = full_tokens.clone();
+    let plan1 = s.plan_admission(&req1).unwrap();
+    assert_eq!(plan1.lookup.checkpoint, None);
+    let inbound1 = InboundRequest {
+        key: key_k,
+        consumed_tokens: 192,
+        pages: 3,
+        split_child: None,
+        ephemeral: false,
+    };
+    let adm1 = s.admit_planned(req1, plan1, Some(inbound1)).unwrap();
+    assert!(adm1.ticket.is_some());
+    assert_eq!(s.free_page_count(), 1);
+
+    // Publish unpinned A(64) using the last free page so free_page_count == 0.
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let page_a = s.pop_free_writable_page().unwrap();
+    let a = s
+        .cache
+        .publish(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![page_a],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    assert_eq!(s.free_page_count(), 0);
+
+    // Request 2 shares the same 192-token prefix and needs 1 writable page (prompt 192 + 1 token).
+    // Joining the existing ticket leaves `a` unpinned, so `ensure_resources` evicts `a` to free `page_a`.
+    let mut req2 = spec(192, 1);
+    req2.prompt = full_tokens[..192].to_vec();
+    let plan2 = s.plan_admission(&req2).unwrap();
+    assert_eq!(plan2.lookup.checkpoint, Some(a));
+    let inbound2 = InboundRequest {
+        key: key_k,
+        consumed_tokens: 192,
+        pages: 2,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&req2, &plan2, Some(&inbound2)));
+    let adm2 = s
+        .admit_planned(req2, plan2, Some(inbound2))
+        .expect("joining an existing ticket must succeed when ensure_resources evicts lookup.checkpoint");
+    assert!(adm2.ticket.is_none());
+    assert!(s.cache.checkpoint(a).is_err(), "unpinned lookup.checkpoint must have been evicted");
+    assert_eq!(s.tickets[&key_k].waiters.len(), 2);
+    let _ = s.stats();
+
+    assert!(s.finish_inbound(key_k, true).unwrap().is_empty());
+    assert_eq!(s.request(adm1.handle).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(s.request(adm2.handle).unwrap().phase, RequestPhase::Restore);
+    s.cancel(adm1.handle).unwrap();
+    s.cancel(adm2.handle).unwrap();
+    let _ = s.stats();
+    let _ = s.cache.stats();
+}
+
+#[test]
+fn host_full_demotion_evicts_strictly_colder_host_checkpoints_and_protects_hotter_and_excluded() {
+    // 8 total pages: [0..4) device VRAM, [4..8) host VMM.
+    let mut s = scheduler(4, 8, 6);
+    s.set_device_pages(4);
+
+    let publish_pair = |s: &mut RequestScheduler, token: u32, fence_base: u64| -> CheckpointId {
+        let mut req = spec(128, 0);
+        req.prefill_only = true;
+        req.prompt[0] = token;
+        let h = s.admit(req).unwrap();
+        let init = s.plan().unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let prefill = s.plan().unwrap();
+        assert_eq!(prefill.kind, GraphKind::Prefill);
+        s.commit(&prefill, Fence(fence_base + 1)).unwrap();
+        s.complete(
+            Fence(fence_base + 1),
+            &records(h, fence_base + 1, 128, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+        let snap = s.plan().unwrap();
+        assert_eq!(snap.kind, GraphKind::Snapshot);
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // Publish two cold 2-page checkpoints and demote them to fill host VMM [4..8).
+    let host_cold_1 = publish_pair(&mut s, 101, 1);
+    let d1 = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(d1).unwrap(), 2);
+
+    let host_cold_2 = publish_pair(&mut s, 102, 4);
+    let d2 = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(d2).unwrap(), 2);
+    assert_eq!(s.stats().free_host_pages, 0);
+    assert_eq!(s.stats().free_device_pages, 4);
+
+    // Publish two warmer 2-page checkpoints filling device VRAM [0..4).
+    let dev_warm_1 = publish_pair(&mut s, 201, 7);
+    let dev_warm_2 = publish_pair(&mut s, 202, 10);
+    assert_eq!(s.stats().free_device_pages, 0);
+    assert_eq!(s.stats().free_host_pages, 0);
+
+    // Non-quiescent host checkpoint (last_use > completed) must not be evicted.
+    let future_fence = Fence(s.completed().0 + 1);
+    s.cache.mark_used(host_cold_1, future_fence).unwrap();
+    s.cache.mark_used(host_cold_2, future_fence).unwrap();
+    assert!(
+        s.begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .is_none(),
+        "host-full demotion must not evict non-quiescent host checkpoints"
+    );
+    assert!(s.cache().checkpoint(host_cold_1).is_ok());
+    assert!(s.cache().checkpoint(host_cold_2).is_ok());
+
+    // Advance completion so both host checkpoints become quiescent again.
+    let _ = s.cache.advance_completed(future_fence).unwrap();
+    s.completed = future_fence;
+
+    // Pinned host checkpoint must not be evicted.
+    s.cache.pin(host_cold_1).unwrap();
+    s.cache.pin(host_cold_2).unwrap();
+    assert!(
+        s.begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .is_none(),
+        "host-full demotion must not evict pinned host checkpoints"
+    );
+    s.cache.unpin(host_cold_1).unwrap();
+    s.cache.unpin(host_cold_2).unwrap();
+
+    // Excluding host_cold_1 (as an imminent prefix-hit candidate) must skip host_cold_1 and
+    // evict host_cold_2 instead to demote dev_warm_1.
+    let batch = s
+        .begin_device_demotion_batch_excluding(2, Some(host_cold_1))
+        .unwrap()
+        .expect("host-full demotion should evict unexcluded colder host checkpoint");
+    assert_eq!(batch.plans.len(), 1);
+    assert_eq!(batch.plans[0].checkpoint, dev_warm_1);
+    assert_eq!(batch.pairs.len(), 2);
+    assert!(s.cache().checkpoint(host_cold_1).is_ok());
+    assert!(s.cache().checkpoint(host_cold_2).is_err());
+    assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    assert_eq!(s.free_device_page_count(), 2);
+
+    // Promote host_cold_1's retention priority (reused + newer epoch) above dev_warm_2 and
+    // fill host VMM so every host checkpoint is warmer than dev_warm_2.
+    let new_epoch = s.cache.new_use_epoch().unwrap();
+    s.cache.touch_hit(host_cold_1, new_epoch).unwrap();
+    s.cache.touch_hit(dev_warm_1, new_epoch).unwrap();
+    assert_eq!(s.stats().free_host_pages, 0);
+    assert!(
+        s.begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .is_none(),
+        "host-full demotion must not evict hotter or reused host checkpoints for a colder VRAM checkpoint"
+    );
+    assert!(s.cache().checkpoint(host_cold_1).is_ok());
+    assert!(s.cache().checkpoint(dev_warm_1).is_ok());
+    assert!(s.cache().checkpoint(dev_warm_2).is_ok());
+}
+
+#[test]
+fn host_full_demotion_protects_own_hottest_descendant_and_equal_recency_anchor() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       role: RetentionRole,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                role,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case A: Multi-turn parent in device VRAM (`reused=true, accessed=2`) and its own latest
+    // turn leaf in host VMM (`reused=false, accessed=2`, long tail > 2x parent so reuse is not
+    // inherited). Neither single nor batch demotion may evict the latest turn to demote its
+    // ancestor.
+    {
+        let mut s = scheduler(4, 4, 4);
+        s.set_device_pages(1);
+        let mut hist = PrefixHistory::new([9; 32]);
+        let turn1: Vec<u32> = (0..64).collect();
+        hist.append(&turn1, &[]).unwrap();
+        let parent = publish_raw(
+            &mut s,
+            &hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.touch_hit(parent, 2).unwrap();
+        let turn2: Vec<u32> = (64..256).collect();
+        hist.append(&turn2, &[]).unwrap();
+        let child = publish_raw(
+            &mut s,
+            &hist,
+            Some(parent),
+            vec![PageId(1), PageId(2), PageId(3)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        assert_eq!(s.free_device_page_count(), 0);
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        assert!(
+            s.begin_device_demotion(1).unwrap().is_none(),
+            "single demotion must not cannibalize parent's own latest host-tier descendant"
+        );
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "batch demotion must not cannibalize parent's own latest host-tier descendant"
+        );
+        assert!(s.cache().checkpoint(parent).is_ok());
+        assert!(s.cache().checkpoint(child).is_ok());
+
+        // Also protect a reused (protected) descendant with higher epoch than its parent.
+        s.cache.touch_hit(child, 10).unwrap();
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "batch demotion must not evict parent's own reused hottest host descendant"
+        );
+        assert!(s.cache().checkpoint(child).is_ok());
+    }
+
+    // Case B: Equal-recency role inversion. An interior device Endpoint (`reused=true,
+    // accessed=10, child_count > 0`) must not displace an unrelated equally-hot host Anchor
+    // leaf (`reused=true, accessed=10`).
+    {
+        let mut s = scheduler(4, 6, 6);
+        s.set_device_pages(2);
+        let mut chain_hist = PrefixHistory::new([9; 32]);
+        let p_tokens: Vec<u32> = (0..64).collect();
+        chain_hist.append(&p_tokens, &[]).unwrap();
+        let dev_interior = publish_raw(
+            &mut s,
+            &chain_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+        s.cache.touch_hit(dev_interior, 10).unwrap();
+        let c_tokens: Vec<u32> = (64..128).collect();
+        chain_hist.append(&c_tokens, &[]).unwrap();
+        let _dev_child = publish_raw(
+            &mut s,
+            &chain_hist,
+            Some(dev_interior),
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            10,
+        );
+        // Pin `_dev_child` so `dev_interior` (with `child_count == 1`) is the sole demotable
+        // device candidate.
+        s.cache.pin(_dev_child).unwrap();
+        let mut host_hist = PrefixHistory::new([9; 32]);
+        let h_tokens: Vec<u32> = (1000..1256).collect();
+        host_hist.append(&h_tokens, &[]).unwrap();
+        let host_anchor = publish_raw(
+            &mut s,
+            &host_hist,
+            None,
+            vec![PageId(2), PageId(3), PageId(4), PageId(5)],
+            SnapshotId(2),
+            RetentionRole::Anchor,
+            10,
+        );
+        s.cache.touch_hit(host_anchor, 10).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "interior device Endpoint must not displace an equally-hot host Anchor leaf"
+        );
+        assert!(s.cache().checkpoint(host_anchor).is_ok());
+
+        // Unknown `exclude_leaf` fails closed on both scheduler and cache APIs.
+        let missing = CheckpointId::new(999_999);
+        assert!(s.begin_device_demotion_excluding(1, Some(missing)).is_err());
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, Some(missing))
+                .is_err()
+        );
+        assert!(
+            s.cache()
+                .demotable_device_checkpoint_excluding(2, Some(missing))
+                .is_none()
+        );
+        assert!(
+            s.cache()
+                .demotable_device_checkpoints_excluding(2, Some(missing))
+                .is_empty()
+        );
+        s.cache.unpin(_dev_child).unwrap();
+    }
+}
+
+#[test]
+fn host_full_demotion_batch_refreshes_stale_subtree_heat_and_bounds_evictions() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case A: Stale batch key refresh.
+    // Device `d0` has heat `(true, 50)`. Device `p` has self `(false, 10)` and two host
+    // children: unpinned `h1` `(true, 40)` and pinned `h2` `(false, 100)`, giving `p` initial
+    // subtree heat `(true, 100) > d0 (true, 50)` so `d0` runs first. Unrelated host leaf
+    // `h_warm` has `(true, 80)` — warmer than `d0` and warmer than `p`'s true post-eviction
+    // heat `(false, 100)`, but colder than `p`'s stale heat `(true, 100)`. When `d0` evicts
+    // `h1`, `p`'s subtree heat must refresh so `p` does not evict `h_warm`.
+    {
+        let mut s = scheduler(4, 5, 6);
+        s.set_device_pages(2);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+        s.cache.touch_hit(d0, 50).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let p = publish_raw(&mut s, &p_hist, None, vec![PageId(1)], SnapshotId(1), 10);
+
+        let mut h1_hist = p_hist.clone();
+        h1_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let h1 = publish_raw(&mut s, &h1_hist, Some(p), vec![PageId(2)], SnapshotId(2), 40);
+        s.cache.touch_hit(h1, 40).unwrap();
+
+        let mut h2_hist = p_hist.clone();
+        h2_hist.append(&vec![22u32; 64], &[]).unwrap();
+        let h2 = publish_raw(&mut s, &h2_hist, Some(p), vec![PageId(3)], SnapshotId(3), 100);
+        s.cache.pin(h2).unwrap();
+
+        let mut warm_hist = PrefixHistory::new([9; 32]);
+        warm_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let h_warm = publish_raw(
+            &mut s,
+            &warm_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(4),
+            80,
+        );
+        s.cache.touch_hit(h_warm, 80).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 should demote by evicting strictly colder h1");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert!(s.cache().checkpoint(h1).is_err());
+        assert!(
+            s.cache().checkpoint(h_warm).is_ok(),
+            "refreshed subtree heat for p must prevent evicting warmer h_warm"
+        );
+        assert!(s.cache().checkpoint(h2).is_ok());
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+        s.cache.unpin(h2).unwrap();
+    }
+
+    // Case B: Per-call host eviction cap bounds synchronous admission/demotion work.
+    {
+        let host_count = MAX_DEMOTION_HOST_EVICTIONS + 10;
+        let dev_pages = (host_count + 6) as u32;
+        let total_pages = dev_pages + host_count as u32;
+        let mut s = scheduler(4, total_pages, (host_count + 4) as u32);
+        s.set_device_pages(dev_pages);
+
+        for i in 0..host_count {
+            let mut hist = PrefixHistory::new([9; 32]);
+            let prompt: Vec<u32> = (0..64).map(|k| (i as u32) * 100 + k).collect();
+            hist.append(&prompt, &[]).unwrap();
+            publish_raw(
+                &mut s,
+                &hist,
+                None,
+                vec![PageId(dev_pages + i as u32)],
+                SnapshotId(i as u32),
+                (i + 1) as u64,
+            );
+        }
+        let mut hot_hist = PrefixHistory::new([9; 32]);
+        let hot_prompt: Vec<u32> = (0..(dev_pages * 64)).map(|k| 1_000_000 + k).collect();
+        hot_hist.append(&hot_prompt, &[]).unwrap();
+        let dev_cp = publish_raw(
+            &mut s,
+            &hot_hist,
+            None,
+            (0..dev_pages).map(PageId).collect(),
+            SnapshotId(host_count as u32),
+            10_000,
+        );
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(dev_pages as usize, None)
+            .unwrap()
+            .expect("should demote up to the per-call host eviction bound");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, dev_cp);
+        assert_eq!(batch.pairs.len(), MAX_DEMOTION_HOST_EVICTIONS);
+        assert_eq!(s.stats().snapshot_evictions, MAX_DEMOTION_HOST_EVICTIONS as u64);
+        assert_eq!(
+            s.commit_device_demotion_batch_lenient(batch).unwrap(),
+            MAX_DEMOTION_HOST_EVICTIONS
+        );
+
+        // A second pass evicts the remaining 10 colder host checkpoints.
+        let batch2 = s
+            .begin_device_demotion_batch_excluding(dev_pages as usize, None)
+            .unwrap()
+            .expect("second pass should evict remaining colder host checkpoints");
+        assert_eq!(batch2.pairs.len(), 10);
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch2).unwrap(), 10);
+    }
+}
+
+#[test]
+fn host_full_demotion_batch_shared_heap_and_narrowed_rerank_invariants() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case 1: Narrowed re-rank on `max_evicted_accessed >= heat.subtree_accessed`.
+    // `p` has self `(false, 10)` with host children `h1 (false, 84)` (unpinned) and `h2 (true, 10)`
+    // (pinned), so `p` initially ranks with `(true, 84)` behind `d0 (false, 85)`. When `d0` evicts
+    // `h1`, `p`'s `subtree_accessed` drops from `84` to `10` (while `subtree_protected` stays
+    // `true` via `h2`), so refreshed heat `(true, 10)` must prevent `p` from evicting warmer
+    // `h_mid (true, 50)`.
+    {
+        let mut s = scheduler(4, 5, 6);
+        s.set_device_pages(2);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 85);
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let p = publish_raw(&mut s, &p_hist, None, vec![PageId(1)], SnapshotId(1), 10);
+
+        let mut h1_hist = p_hist.clone();
+        h1_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let h1 = publish_raw(&mut s, &h1_hist, Some(p), vec![PageId(2)], SnapshotId(2), 84);
+
+        let mut h2_hist = p_hist.clone();
+        h2_hist.append(&vec![22u32; 64], &[]).unwrap();
+        let h2 = publish_raw(&mut s, &h2_hist, Some(p), vec![PageId(3)], SnapshotId(3), 10);
+        s.cache.touch_hit(h2, 10).unwrap();
+        s.cache.pin(h2).unwrap();
+
+        let mut mid_hist = PrefixHistory::new([9; 32]);
+        mid_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let h_mid = publish_raw(
+            &mut s,
+            &mid_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(4),
+            50,
+        );
+        s.cache.touch_hit(h_mid, 50).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 should demote by evicting strictly colder h1");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert!(s.cache().checkpoint(h1).is_err());
+        assert!(
+            s.cache().checkpoint(h_mid).is_ok(),
+            "refreshed subtree_accessed for p must prevent evicting warmer h_mid"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+        s.cache.unpin(h2).unwrap();
+    }
+
+    // Case 2: Narrowed re-rank when `child_count` drops to 0.
+    // `p` (published first, lower CheckpointId) has `(false, 50)` and one unpinned host child
+    // `h1 (false, 20)`. `d1` (published after `p`, higher CheckpointId) is a leaf `(false, 50)`.
+    // `d0` is a leaf `(false, 30)`. Initially order is `d0`, `d1` (leaf), `p` (child_count == 1).
+    // When `d0` evicts `h1`, `p.child_count` drops to 0 and re-ranking must place `p` ahead of `d1`
+    // (tie-breaking on smaller CheckpointId) when budget only covers 2 pages (d0 + one more).
+    {
+        let mut s = scheduler(4, 5, 6);
+        s.set_device_pages(3);
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let p = publish_raw(&mut s, &p_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+
+        let mut h1_hist = p_hist.clone();
+        h1_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let h1 = publish_raw(&mut s, &h1_hist, Some(p), vec![PageId(3)], SnapshotId(1), 20);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(1)], SnapshotId(2), 30);
+
+        let mut d1_hist = PrefixHistory::new([9; 32]);
+        d1_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let _d1 = publish_raw(&mut s, &d1_hist, None, vec![PageId(2)], SnapshotId(3), 50);
+
+        let mut h2_hist = PrefixHistory::new([9; 32]);
+        h2_hist.append(&vec![40u32; 64], &[]).unwrap();
+        let h2 = publish_raw(&mut s, &h2_hist, None, vec![PageId(4)], SnapshotId(4), 25);
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("batch should demote d0 then re-ranked p");
+        assert_eq!(batch.plans.len(), 2);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(
+            batch.plans[1].checkpoint, p,
+            "dropping p.child_count to 0 must re-rank p ahead of higher-ID leaf d1"
+        );
+        assert!(s.cache().checkpoint(h1).is_err());
+        assert!(s.cache().checkpoint(h2).is_err());
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    }
+
+    // Case 3: Shared batch heap preserves a descendant-guarded victim for a later non-ancestor
+    // candidate AND exposes a newly-leaf host parent for a later warmer candidate.
+    // `d0` (1 page, `(true, 50)`) skips descendant `h_desc (false, 50)` and evicts `h_child
+    // (false, 10)`, exposing `h_parent (true, 60)`. Then `d1` (2 pages, `(true, 100)`) runs next
+    // in the same batch and evicts both `h_desc` (preserved from `deferred_descendants`) and
+    // `h_parent` (pushed into the shared heap when `h_child` retired).
+    {
+        let mut s = scheduler(4, 6, 6);
+        s.set_device_pages(3);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+        s.cache.touch_hit(d0, 50).unwrap();
+
+        let mut desc_hist = d0_hist.clone();
+        desc_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let h_desc = publish_raw(
+            &mut s,
+            &desc_hist,
+            Some(d0),
+            vec![PageId(3)],
+            SnapshotId(1),
+            50,
+        );
+
+        let mut hp_hist = PrefixHistory::new([9; 32]);
+        hp_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let h_parent = publish_raw(&mut s, &hp_hist, None, vec![PageId(4)], SnapshotId(2), 60);
+        s.cache.touch_hit(h_parent, 60).unwrap();
+
+        let mut hc_hist = hp_hist.clone();
+        hc_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let h_child = publish_raw(
+            &mut s,
+            &hc_hist,
+            Some(h_parent),
+            vec![PageId(5)],
+            SnapshotId(3),
+            10,
+        );
+
+        let mut d1_hist = PrefixHistory::new([9; 32]);
+        d1_hist.append(&vec![30u32; 128], &[]).unwrap();
+        let d1 = publish_raw(
+            &mut s,
+            &d1_hist,
+            None,
+            vec![PageId(1), PageId(2)],
+            SnapshotId(4),
+            100,
+        );
+        s.cache.touch_hit(d1, 100).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(3, None)
+            .unwrap()
+            .expect("batch should demote d0 and d1 using shared heap");
+        assert_eq!(batch.plans.len(), 2);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(batch.plans[1].checkpoint, d1);
+        assert_eq!(batch.pairs.len(), 3);
+        assert!(s.cache().checkpoint(h_child).is_err());
+        assert!(
+            s.cache().checkpoint(h_desc).is_err(),
+            "descendant-guarded victim skipped for d0 must stay in shared heap for d1"
+        );
+        assert!(
+            s.cache().checkpoint(h_parent).is_err(),
+            "newly-exposed host parent from d0's eviction must be available in shared heap for d1"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 3);
+    }
+
+    // Case 4: Shared-prefix root in VRAM with 64 small device checkpoints and 64 cold host leaves
+    // under the root demotes all 64 device checkpoints cleanly without displacing the root.
+    {
+        let n = MAX_DEMOTION_HOST_EVICTIONS;
+        let dev_pages = (n + 1) as u32;
+        let total_pages = dev_pages + (n as u32);
+        let mut s = scheduler(4, total_pages, (2 * n + 4) as u32);
+        s.set_device_pages(dev_pages);
+
+        let mut root_hist = PrefixHistory::new([9; 32]);
+        root_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let root = publish_raw(&mut s, &root_hist, None, vec![PageId(0)], SnapshotId(0), 10_000);
+        s.cache.touch_hit(root, 10_000).unwrap();
+
+        for i in 0..n {
+            let mut h_hist = root_hist.clone();
+            let tail: Vec<u32> = (0..64).map(|k| 1000 + (i as u32) * 100 + k).collect();
+            h_hist.append(&tail, &[]).unwrap();
+            publish_raw(
+                &mut s,
+                &h_hist,
+                Some(root),
+                vec![PageId(dev_pages + i as u32)],
+                SnapshotId((i + 1) as u32),
+                (i + 1) as u64,
+            );
+        }
+        let mut dev_ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut d_hist = PrefixHistory::new([9; 32]);
+            let prompt: Vec<u32> = (0..64).map(|k| 100_000 + (i as u32) * 100 + k).collect();
+            d_hist.append(&prompt, &[]).unwrap();
+            let id = publish_raw(
+                &mut s,
+                &d_hist,
+                None,
+                vec![PageId((i + 1) as u32)],
+                SnapshotId((n + 1 + i) as u32),
+                (1000 + i) as u64,
+            );
+            s.cache.touch_hit(id, (1000 + i) as u64).unwrap();
+            dev_ids.push(id);
+        }
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(n, None)
+            .unwrap()
+            .expect("shared-prefix host-full batch should demote all 64 device checkpoints");
+        assert_eq!(batch.plans.len(), n);
+        assert_eq!(batch.pairs.len(), n);
+        assert_eq!(s.stats().snapshot_evictions, n as u64);
+        assert!(
+            batch.plans.iter().all(|plan| plan.checkpoint != root),
+            "hot shared root must not be demoted ahead of colder device checkpoints"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), n);
+        assert!(s.cache().checkpoint(root).is_ok());
+        for id in dev_ids {
+            assert!(
+                s.cache()
+                    .checkpoint(id)
+                    .unwrap()
+                    .tail_pages()
+                    .iter()
+                    .all(|p| p.0 >= dev_pages)
+            );
+        }
+    }
+
+    // Case 5: On snapshot-aliased two-tier pools, host-full demotion compacts lossless
+    // role-preserving single-child ancestors whose snapshot frees host VMM pages before
+    // destroying cold host leaves.
+    {
+        // Device pages 0..3, host tail pages 3..6, host snapshot-alias pages 6..10
+        // (4 snapshots: snap 0 -> 6..7, snap 1 -> 7..8, snap 2 -> 8..9, snap 3 -> 9..10).
+        let mut s = scheduler(4, 10, 4);
+        s.set_device_pages(3);
+        s.share_snapshot_pages(&[6..7, 7..8, 8..9, 9..10]).unwrap();
+
+        // Cold host leaf `h_cold` holds host page 3 + snap 0 (aliases host page 6).
+        let mut cold_hist = PrefixHistory::new([9; 32]);
+        cold_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let h_cold = publish_raw(&mut s, &cold_hist, None, vec![PageId(3)], SnapshotId(0), 10);
+
+        // Two-checkpoint host chain: `mid` (Endpoint, role-preserving, epoch 90, page 4, snap 1
+        // aliasing host page 7) -> `leaf` (Endpoint, epoch 95, page 5, snap 2 aliasing host page 8).
+        let mut mid_hist = PrefixHistory::new([9; 32]);
+        mid_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let mid = publish_raw(&mut s, &mid_hist, None, vec![PageId(4)], SnapshotId(1), 90);
+        let mut leaf_hist = mid_hist.clone();
+        leaf_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let leaf = publish_raw(
+            &mut s,
+            &leaf_hist,
+            Some(mid),
+            vec![PageId(5)],
+            SnapshotId(2),
+            95,
+        );
+
+        // Device checkpoint `dev` holds device page 0 + snap 3 (aliases host page 9), epoch 50.
+        // All 7 host pages (3,4,5 owned as tails; 6,7,8,9 snapshot-aliased) are unavailable.
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let dev = publish_raw(&mut s, &dev_hist, None, vec![PageId(0)], SnapshotId(3), 50);
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(1, None)
+            .unwrap()
+            .expect("compacting mid should free host alias page 7 for dev");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, dev);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(7))]);
+        assert!(
+            s.cache().checkpoint(mid).is_err(),
+            "role-preserving intermediate ancestor mid should compact first"
+        );
+        assert!(
+            s.cache().checkpoint(h_cold).is_ok(),
+            "lossless compaction must avoid destroying cold host leaf h_cold"
+        );
+        assert_eq!(
+            s.cache().checkpoint(leaf).unwrap().tail_pages(),
+            &[PageId(4), PageId(5)],
+            "compaction must preserve all of mid's KV pages in leaf"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+    }
+}
+
+#[test]
+fn host_full_demotion_and_only_child_handle_split_parent_with_higher_id() {
+    use crate::cache::{CheckpointCost, PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    // 4 total pages: [0..2) device VRAM, [2..4) host VMM.
+    let mut s = scheduler(4, 4, 4);
+    s.set_device_pages(2);
+
+    let mut full_history = PrefixHistory::new([9; 32]);
+    let tokens: Vec<u32> = (0..128).collect();
+    full_history.append(&tokens, &[]).unwrap();
+    let mut branch_history = PrefixHistory::new([9; 32]);
+    let mut branch_tokens: Vec<u32> = (0..64).collect();
+    branch_tokens.extend(500..564);
+    branch_history.append(&branch_tokens, &[]).unwrap();
+
+    for p in [0u32, 2, 3] {
+        assert!(s.remove_free_page(PageId(p)));
+    }
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let a = s
+        .cache
+        .publish_with_retention(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            10,
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish_with_retention(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            40,
+        )
+        .unwrap()
+        .id();
+
+    // Compact `a` into `b`, then split `a` back out so `split_a > b`.
+    let retired = s.cache.evict_checkpoint(a).unwrap();
+    assert_eq!(retired.heir, Some(b));
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    let snap_split = s.reserve_snapshot(0).unwrap();
+    let split_a = s
+        .cache
+        .split_compacted_ancestor(
+            b,
+            &full_history,
+            64,
+            StateSnapshot {
+                id: snap_split,
+                consumed_tokens: 64,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            60,
+            false,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert!(split_a > b, "split parent must receive a higher CheckpointId than child");
+    assert!(
+        s.checkpoint_has_ancestor(b, split_a),
+        "has_ancestor must walk split parent even when parent.id > child.id"
+    );
+
+    // Promote `b` at epoch 40 while `split_a` remains non-protected at epoch 60:
+    // `split_a` borrows `subtree_protected = true` from `b` with `subtree_accessed = 60`,
+    // so `(b.protected, b.accessed) = (true, 40) < (true, 60)` reaches the `has_ancestor`
+    // descendant guard. Also publish and retire a second child `c` to verify `only_child`
+    // recovery finds `b < split_a`.
+    s.cache.touch_hit(b, 40).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    let c = s
+        .cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(split_a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            55,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(s.cache.checkpoint(split_a).unwrap().child_count(), 2);
+    assert_eq!(s.cache.checkpoint(split_a).unwrap().only_child(), None);
+    let _ = s.cache.evict_checkpoint(c).unwrap();
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    assert_eq!(
+        s.cache.checkpoint(split_a).unwrap().only_child(),
+        Some(b),
+        "retiring a sibling must recover surviving only_child even when child.id < parent.id"
+    );
+
+    // Occupy host page 3 with a pinned host checkpoint so host VMM is full and `b` is the
+    // only unpinned host leaf. Non-protected `split_a` must not borrow `b`'s protection to
+    // cannibalize `b` even though `b < split_a`.
+    assert!(s.remove_free_page(PageId(3)));
+    let snap_pin = s.reserve_snapshot(0).unwrap();
+    let mut pin_hist = PrefixHistory::new([9; 32]);
+    pin_hist.append(&vec![777u32; 64], &[]).unwrap();
+    let pinned_host = s
+        .cache
+        .publish_with_retention(
+            &pin_hist,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_pin,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    s.cache.pin(pinned_host).unwrap();
+    assert_eq!(s.stats().free_host_pages, 0);
+
+    assert!(
+        s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+        "split parent in VRAM must not cannibalize its own protected host descendant when parent.id > child.id"
+    );
+    assert!(s.cache.checkpoint(b).is_ok());
+}
+
+#[test]
+fn host_full_demotion_compaction_refreshes_stale_subtree_heat_single_and_batch() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case 1 (same-call single & batch): device candidate `p` (2 device pages, self (false, 10))
+    // has host-only child `a` (Endpoint, (true, 100), snapshot aliasing host page 6) -> host leaf
+    // `b` ((false, 40), host page 3). Unrelated warmer host leaf `h_warm` ((true, 80), host page
+    // 4) also resides in host VMM. Compacting `a` into `b` frees 1 host page (6), leaving
+    // `reclaimed = 1 < 2`, and drops `p`'s true subtree heat from (true, 100) to (false, 40).
+    // Refreshed `candidate_heat` must prevent `p` from cannibalizing `b` or evicting `h_warm`.
+    for use_batch in [false, true] {
+        // Device pages 0..2, host tail pages 2..5 (a=2, b=3, h_warm=4), host alias pages 5..9:
+        // snap 0 (p) -> 5..6, snap 1 (a) -> 6..7, snap 2 (b) -> 7..8, snap 3 (h_warm) -> 8..9.
+        let mut s = scheduler(4, 9, 4);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[5..6, 6..7, 7..8, 8..9]).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![10u32; 128], &[]).unwrap();
+        let p = publish_raw(
+            &mut s,
+            &p_hist,
+            None,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            10,
+        );
+
+        let mut a_hist = p_hist.clone();
+        a_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let a = publish_raw(&mut s, &a_hist, Some(p), vec![PageId(2)], SnapshotId(1), 100);
+
+        let mut b_hist = a_hist.clone();
+        b_hist.append(&vec![12u32; 64], &[]).unwrap();
+        let b = publish_raw(&mut s, &b_hist, Some(a), vec![PageId(3)], SnapshotId(2), 40);
+        // Touch `a` after publishing `b` so `a` is `(true, 100)` while `b` remains `(false, 40)`.
+        s.cache.touch_hit(a, 100).unwrap();
+
+        let mut warm_hist = PrefixHistory::new([9; 32]);
+        warm_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let h_warm = publish_raw(
+            &mut s,
+            &warm_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(3),
+            80,
+        );
+        s.cache.touch_hit(h_warm, 80).unwrap();
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let pairs = if use_batch {
+            let batch = s
+                .begin_device_demotion_batch_excluding(2, None)
+                .unwrap()
+                .expect("compacting a should demote 1 of p's 2 pages");
+            assert_eq!(batch.plans.len(), 1);
+            assert_eq!(batch.plans[0].checkpoint, p);
+            let pairs = batch.pairs.clone();
+            assert!(
+                s.cache().checkpoint(b).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from cannibalizing b"
+            );
+            assert!(
+                s.cache().checkpoint(h_warm).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from evicting warmer h_warm"
+            );
+            assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+            pairs
+        } else {
+            let plan = s
+                .begin_device_demotion_excluding(2, None)
+                .unwrap()
+                .expect("compacting a should demote 1 of p's 2 pages");
+            assert_eq!(plan.checkpoint, p);
+            let pairs = plan.pairs.clone();
+            assert!(
+                s.cache().checkpoint(b).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from cannibalizing b"
+            );
+            assert!(
+                s.cache().checkpoint(h_warm).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from evicting warmer h_warm"
+            );
+            assert_eq!(s.commit_device_demotion(plan).unwrap(), 1);
+            pairs
+        };
+
+        assert_eq!(pairs, vec![(PageId(0), PageId(6))]);
+        assert!(s.cache().checkpoint(a).is_err(), "a should have compacted into b");
+        assert_eq!(
+            s.cache().checkpoint(b).unwrap().tail_pages(),
+            &[PageId(2), PageId(3)],
+            "b must preserve a's KV pages after compaction"
+        );
+    }
+
+    // Case 2 (cross-iteration batch): earlier candidate `d0` ((true, 50), 1 device page) runs
+    // ahead of `p` (1 device page, self (false, 10) -> host-only `a` (true, 100) -> host leaf `b`
+    // (false, 40)). `d0` compacts host-only `a` (`had_device_pages == false`) to demote `d0`.
+    // Recording `a` in `evicted_ancestors` must re-rank `p` with refreshed heat (false, 40) so
+    // `p` neither cannibalizes `b` nor evicts unrelated warmer host leaf `h_warm` (true, 80).
+    {
+        // Device pages 0..2 (d0=0, p=1), host tail pages 2..5 (a=2, b=3, h_warm=4),
+        // host alias pages 5..10 (5 snapshots: d0=5, p=6, a=7, b=8, h_warm=9).
+        let mut s = scheduler(4, 10, 5);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[5..6, 6..7, 7..8, 8..9, 9..10])
+            .unwrap();
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+        s.cache.touch_hit(d0, 50).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![10u32; 64], &[]).unwrap();
+        assert!(s.remove_free_page(PageId(1)));
+        s.reserve_snapshot_id(SnapshotId(1));
+        let p = s
+            .cache
+            .publish_with_retention(
+                &p_hist,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: p_hist.token_count(),
+                    tail_pages: vec![PageId(1)],
+                    snapshot: StateSnapshot {
+                        id: SnapshotId(1),
+                        consumed_tokens: p_hist.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Anchor,
+                10,
+            )
+            .unwrap()
+            .id();
+
+        let mut a_hist = p_hist.clone();
+        a_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let a = publish_raw(&mut s, &a_hist, Some(p), vec![PageId(2)], SnapshotId(2), 100);
+
+        let mut b_hist = a_hist.clone();
+        b_hist.append(&vec![12u32; 64], &[]).unwrap();
+        let b = publish_raw(&mut s, &b_hist, Some(a), vec![PageId(3)], SnapshotId(3), 40);
+        s.cache.touch_hit(a, 100).unwrap();
+
+        let mut warm_hist = PrefixHistory::new([9; 32]);
+        warm_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let h_warm = publish_raw(
+            &mut s,
+            &warm_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(4),
+            80,
+        );
+        s.cache.touch_hit(h_warm, 80).unwrap();
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 should demote by compacting a");
+        assert_eq!(
+            batch.plans.len(),
+            1,
+            "re-ranked p with refreshed heat (false, 40) must not demote by evicting b or h_warm"
+        );
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(7))]);
+        assert!(s.cache().checkpoint(a).is_err());
+        assert!(
+            s.cache().checkpoint(b).is_ok(),
+            "cross-iteration compaction must re-rank p and preserve b"
+        );
+        assert!(
+            s.cache().checkpoint(h_warm).is_ok(),
+            "cross-iteration compaction must re-rank p and preserve warmer h_warm"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+    }
+}
+
+#[test]
+fn host_full_demotion_compaction_guards_and_deferred_alias_recovery() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_role = |s: &mut RequestScheduler,
+                        history: &PrefixHistory,
+                        parent: Option<CheckpointId>,
+                        pages: Vec<PageId>,
+                        snapshot: SnapshotId,
+                        role: RetentionRole,
+                        epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                role,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Guard 1 & 2: `preserve_boundary` and non-role-preserving (`Anchor -> Endpoint`) refuse
+    // compaction.
+    for preserve_boundary_case in [true, false] {
+        // Device page 0 (dev), host tail pages 1..3 (anc=1, leaf=2), host alias pages 3..6
+        // (snap 0 dev -> 3..4, snap 1 anc -> 4..5, snap 2 leaf -> 5..6).
+        let mut s = scheduler(4, 6, 3);
+        s.set_device_pages(1);
+        s.share_snapshot_pages(&[3..4, 4..5, 5..6]).unwrap();
+
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let _dev = publish_role(
+            &mut s,
+            &dev_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let mut anc_hist = PrefixHistory::new([9; 32]);
+        anc_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let anc_role = if preserve_boundary_case {
+            RetentionRole::Endpoint
+        } else {
+            RetentionRole::Anchor
+        };
+        let anc = publish_role(
+            &mut s,
+            &anc_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(1),
+            anc_role,
+            50,
+        );
+        if preserve_boundary_case {
+            s.cache.preserve_boundary(anc).unwrap();
+        }
+        let mut leaf_hist = anc_hist.clone();
+        leaf_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let _leaf = publish_role(
+            &mut s,
+            &leaf_hist,
+            Some(anc),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            60,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "non-role-preserving or preserve_boundary ancestor must not compact"
+        );
+        assert!(
+            s.cache().checkpoint(anc).is_ok(),
+            "protected boundary or Anchor->Endpoint ancestor must remain intact"
+        );
+    }
+
+    // Guards 3, 4, and 5: non-quiescent `last_write_fence() > completed`, pinned ancestor/child
+    // (`pins > 0`), and `excluded` chain all block compaction; clearing each guard allows it.
+    {
+        let mut s = scheduler(4, 6, 3);
+        s.set_device_pages(1);
+        s.share_snapshot_pages(&[3..4, 4..5, 5..6]).unwrap();
+
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let _dev = publish_role(
+            &mut s,
+            &dev_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let mut anc_hist = PrefixHistory::new([9; 32]);
+        anc_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let anc = publish_role(
+            &mut s,
+            &anc_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            50,
+        );
+        let mut leaf_hist = anc_hist.clone();
+        leaf_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let leaf = publish_role(
+            &mut s,
+            &leaf_hist,
+            Some(anc),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            60,
+        );
+
+        // Guard 3: non-quiescent last_write_fence > completed.
+        s.cache.mark_used(anc, Fence(5)).unwrap();
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "non-quiescent host-snapshot ancestor must not compact"
+        );
+        assert!(s.cache().checkpoint(anc).is_ok());
+        let update = s.cache.advance_completed(Fence(5)).unwrap();
+        s.apply_completion(update);
+        s.completed = Fence(5);
+
+        // Guard 4a: direct pin on ancestor.
+        s.cache.pin(anc).unwrap();
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "directly pinned ancestor must not compact"
+        );
+        s.cache.unpin(anc).unwrap();
+
+        // Guard 4b: pin on child (`anc.pins == 1`, `anc.direct_pins == 0`).
+        s.cache.pin(leaf).unwrap();
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "ancestor with pinned child must not compact"
+        );
+        s.cache.unpin(leaf).unwrap();
+
+        // Guard 5: excluded via `exclude_leaf = Some(leaf)`.
+        assert!(
+            s.begin_device_demotion_excluding(1, Some(leaf))
+                .unwrap()
+                .is_none(),
+            "ancestor in excluded prefix chain must not compact"
+        );
+        assert!(s.cache().checkpoint(anc).is_ok());
+
+        // Once all guards clear, compaction succeeds.
+        let plan = s
+            .begin_device_demotion_excluding(1, None)
+            .unwrap()
+            .expect("quiescent unpinned non-excluded ancestor should compact");
+        assert_eq!(plan.pairs, vec![(PageId(0), PageId(4))]);
+        assert!(s.cache().checkpoint(anc).is_err());
+        assert_eq!(s.commit_device_demotion(plan).unwrap(), 1);
+    }
+
+    // Guard 6: `ancestor == candidate` and `only_child == Some(candidate)` are never compacted.
+    {
+        // Chain: host `parent` (page 1, snap 0 -> 3..4) -> device `cand` (page 0, snap 1 -> 4..5)
+        // -> host `child` (page 2, snap 2 -> 5..6). Demoting `cand` must skip compacting both
+        // `cand` (`ancestor == candidate`) and `parent` (`only_child == Some(candidate)`).
+        let mut s = scheduler(4, 6, 3);
+        s.set_device_pages(1);
+        s.share_snapshot_pages(&[3..4, 4..5, 5..6]).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let parent = publish_role(
+            &mut s,
+            &p_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let mut c_hist = p_hist.clone();
+        c_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let cand = publish_role(
+            &mut s,
+            &c_hist,
+            Some(parent),
+            vec![PageId(0)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            30,
+        );
+        let mut ch_hist = c_hist.clone();
+        ch_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let _child = publish_role(
+            &mut s,
+            &ch_hist,
+            Some(cand),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            40,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "compaction must skip both candidate itself and candidate's direct parent"
+        );
+        assert!(s.cache().checkpoint(parent).is_ok());
+        assert!(s.cache().checkpoint(cand).is_ok());
+    }
+
+    // Guard 7: `had_device_pages` compaction moves device pages into `heir` and triggers batch
+    // re-ranking so `heir` (now holding device pages) can demote in the same batch.
+    {
+        // Device pages 0..2 (d0=0, dev_anc=1), host tail page 2 (heir=2),
+        // host alias pages 3..7 (snap 0 d0 -> 3..4, snap 1 dev_anc -> 4..6 (2 host pages!),
+        // snap 2 heir -> 6..7).
+        let mut s = scheduler(4, 7, 3);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[3..4, 4..6, 6..7]).unwrap();
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let d0 = publish_role(
+            &mut s,
+            &d0_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let mut anc_hist = PrefixHistory::new([9; 32]);
+        anc_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let dev_anc = publish_role(
+            &mut s,
+            &anc_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let mut heir_hist = anc_hist.clone();
+        heir_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let heir = publish_role(
+            &mut s,
+            &heir_hist,
+            Some(dev_anc),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            30,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        // `d0` compacts `dev_anc` (freeing 2 host alias pages 4 and 5 and moving device page 1
+        // into `heir`). `had_device_pages` must force re-ranking so `heir` is discovered and
+        // demoted in the same batch using host page 5.
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 and newly device-holding heir should both demote in one batch");
+        assert_eq!(batch.plans.len(), 2);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(batch.plans[1].checkpoint, heir);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(4)), (PageId(1), PageId(5))]);
+        assert!(s.cache().checkpoint(dev_anc).is_err());
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    }
+
+    // Deferred alias recovery: an ancestor whose host snapshot alias is temporarily shared
+    // (`page_snapshot_refs == 2`) is stashed and reconsidered once a later compaction drops
+    // the shared reference to 1, freeing 2 host pages without destroying a cold host leaf.
+    {
+        // Device pages 0..2 (dev holds [0, 1]), host tail pages 2..7
+        // (h_cold=2, anc1=3, leaf1=4, anc2=5, leaf2=6), host alias pages 7..12:
+        // snap 0 (dev) -> 7..8, snap 1 (h_cold) -> 7..8, snap 2 (anc1, epoch 10) -> 8..9,
+        // snap 3 (leaf1) -> 10..11, snap 4 (anc2, epoch 20) -> 8..10, snap 5 (leaf2) -> 11..12.
+        // Initially refs[8]=2 (anc1+anc2) and refs[9]=1 (anc2). `anc1` pops first (epoch 10 < 20),
+        // sees refs[8]==2 (0 freeable), and is stashed in `deferred_compactions_aliased`. `anc2`
+        // compacts next, freeing page 9 and dropping refs[8] to 1, restoring `anc1` so `anc1`
+        // compacts immediately and frees page 8.
+        let mut s = scheduler(4, 12, 6);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[7..8, 7..8, 8..9, 10..11, 8..10, 11..12])
+            .unwrap();
+
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![1u32; 128], &[]).unwrap();
+        let dev = publish_role(
+            &mut s,
+            &dev_hist,
+            None,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            50,
+        );
+
+        let mut cold_hist = PrefixHistory::new([9; 32]);
+        cold_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let h_cold = publish_role(
+            &mut s,
+            &cold_hist,
+            None,
+            vec![PageId(2)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            5,
+        );
+
+        let mut a1_hist = PrefixHistory::new([9; 32]);
+        a1_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let anc1 = publish_role(
+            &mut s,
+            &a1_hist,
+            None,
+            vec![PageId(3)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            10,
+        );
+        let mut l1_hist = a1_hist.clone();
+        l1_hist.append(&vec![4u32; 64], &[]).unwrap();
+        let _leaf1 = publish_role(
+            &mut s,
+            &l1_hist,
+            Some(anc1),
+            vec![PageId(4)],
+            SnapshotId(3),
+            RetentionRole::Endpoint,
+            60,
+        );
+
+        let mut a2_hist = PrefixHistory::new([9; 32]);
+        a2_hist.append(&vec![5u32; 64], &[]).unwrap();
+        let anc2 = publish_role(
+            &mut s,
+            &a2_hist,
+            None,
+            vec![PageId(5)],
+            SnapshotId(4),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let mut l2_hist = a2_hist.clone();
+        l2_hist.append(&vec![6u32; 64], &[]).unwrap();
+        let _leaf2 = publish_role(
+            &mut s,
+            &l2_hist,
+            Some(anc2),
+            vec![PageId(6)],
+            SnapshotId(5),
+            RetentionRole::Endpoint,
+            70,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("deferred anc1 should compact once anc2 drops shared alias ref");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, dev);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(8)), (PageId(1), PageId(9))]);
+        assert!(s.cache().checkpoint(anc2).is_err());
+        assert!(
+            s.cache().checkpoint(anc1).is_err(),
+            "deferred aliased compaction anc1 should compact once anc2 drops refcount to 1"
+        );
+        assert!(
+            s.cache().checkpoint(h_cold).is_ok(),
+            "recovering deferred compaction must avoid destroying cold host leaf h_cold"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    }
+}
+
+#[test]
+fn zero_page_row_only_inbound_restores_into_resume() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    let tokens: Vec<u32> = (10..22).collect();
+    assert!(tokens.len() < 64);
+    let mut req = spec(tokens.len(), 2);
+    req.prompt = tokens.clone();
+    let plan = s.plan_admission(&req).unwrap();
+    assert_eq!(plan.lookup.consumed_tokens, 0);
+    let key = plan.history.key_at(tokens.len() as u64).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: tokens.len() as u64,
+        pages: 0,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(s.can_admit_planned(&req, &plan, Some(&inbound)));
+    let admitted = s.admit_planned(req, plan, Some(inbound)).unwrap();
+    assert!(admitted.ticket.as_ref().is_some_and(|t| t.pages.is_empty()));
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Inbound);
+
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Restore);
+    assert!(s.has_ready_full_prefix(&tokens, &[], &Default::default(), None));
+    assert!(!s.has_ready_full_prefix(&tokens, &[], &Default::default(), Some("other-salt")));
+
+    let restore = s.plan().unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    s.commit(&restore, Fence(1)).unwrap();
+    s.complete(
+        Fence(1),
+        &records(admitted.handle, 1, tokens.len() as i64, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Resume);
+
+    let resume = s.plan().unwrap();
+    assert_eq!(resume.kind, GraphKind::Resume);
+    s.commit(&resume, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(admitted.handle, 2, tokens.len() as i64, 1, 99, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Decode);
+    s.cancel(admitted.handle).unwrap();
+}
+
+#[test]
+fn ephemeral_inbound_permits_no_store_and_suppresses_publication() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    let tokens: Vec<u32> = (1..=64).collect();
+    let mut req = spec(tokens.len(), 2);
+    req.prompt = tokens.clone();
+    req.cache_write_policy = crate::cache::PrefixCacheWritePolicy::NoStore;
+
+    let plan = s.plan_admission(&req).unwrap();
+    let key = plan.history.key_at(64).unwrap();
+
+    // Non-ephemeral NoStore inbound remains rejected.
+    let non_ephemeral = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: false,
+    };
+    assert!(!s.can_admit_planned(&req, &plan, Some(&non_ephemeral)));
+    assert!(matches!(
+        s.admit_planned(req.clone(), plan.clone(), Some(non_ephemeral)),
+        Err(crate::Error::Admission(crate::AdmissionError::Invalid(_)))
+    ));
+
+    // Ephemeral NoStore inbound is permitted, publishes with offloadable = false,
+    // and emits zero background host-store publications.
+    let ephemeral = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: true,
+    };
+    assert!(s.can_admit_planned(&req, &plan, Some(&ephemeral)));
+    let admitted = s.admit_planned(req, plan, Some(ephemeral)).unwrap();
+    assert!(admitted.ticket.is_some());
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+
+    let cp_id = s.request(admitted.handle).unwrap().prefix().unwrap();
+    assert!(!s.cache.checkpoint(cp_id).unwrap().offloadable());
+    assert!(s.take_publications().is_empty());
+    assert_eq!(s.request(admitted.handle).unwrap().phase, RequestPhase::Restore);
+    s.cancel(admitted.handle).unwrap();
+}
+
+#[test]
+fn cancelled_ephemeral_inbound_does_not_publish_orphaned_checkpoint() {
+    let mut s = scheduler(2, 16, 4);
+    let tokens: Vec<u32> = (1..=64).collect();
+    let mut req = spec(tokens.len(), 2);
+    req.prompt = tokens;
+    req.cache_write_policy = crate::cache::PrefixCacheWritePolicy::NoStore;
+
+    let plan = s.plan_admission(&req).unwrap();
+    let key = plan.history.key_at(64).unwrap();
+    let ephemeral = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+        split_child: None,
+        ephemeral: true,
+    };
+    let admitted = s.admit_planned(req, plan, Some(ephemeral)).unwrap();
+    assert!(admitted.ticket.is_some());
+
+    // Cancel the sole waiter while the inbound transfer is still in flight, then
+    // deliver StoreEvent::Fetched(Ok). Must reclaim pages/snapshot without
+    // publishing an unowned checkpoint into the GPU prefix cache.
+    s.cancel(admitted.handle).unwrap();
+    assert!(s.finish_inbound(key, true).unwrap().is_empty());
+    assert_eq!(s.cache.stats().published_checkpoints, 0);
+    assert_eq!(s.cache.stats().pending_checkpoints, 0);
+    assert!(!s.has_ready_prefix_key(&key));
 }

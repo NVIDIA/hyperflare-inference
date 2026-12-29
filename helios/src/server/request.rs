@@ -83,6 +83,9 @@ pub(super) struct PreparedInference {
 impl PreparedInference {
     pub(super) fn clone_for_choice(&self, seed: u64, omit_prompt_logprobs: bool) -> Self {
         let mut prompt = self.prompt.clone();
+        crate::frontend::images::PreparedImageInput::fork_video_clip_windows(
+            &mut prompt.conditioned_inputs,
+        );
         prompt.sampling.seed = seed;
         if omit_prompt_logprobs {
             prompt.prompt_logprobs = false;
@@ -293,8 +296,32 @@ fn prepare_inference_inner(
         object.insert("max_tokens".into(), limit.into());
     }
     let object = &object;
-    let structured = opts.constraint.is_some();
+    // Compaction runs unconstrained by task output grammars, so output parsing
+    // must stay in ordinary (non-structured) mode to strip reasoning tags.
+    let structured = opts.constraint.is_some() && !opts.compaction;
+    if let super::inference::Input::Conversation(messages) = &request.input {
+        validate_media_parts(messages, processor)?;
+    }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let effective_continue = options
+        .get("continue_final_message")
+        .or_else(|| frontend.template_default("continue_final_message"));
+    let continuation = requests_continuation(effective_continue);
+    if opts.compaction {
+        let disallowed_continue = effective_continue.is_some_and(|v| {
+            !matches!(v, Value::Null | Value::Bool(false))
+                && !matches!(v, Value::String(s) if s.is_empty())
+        });
+        let effective_generation_prompt = options
+            .get("add_generation_prompt")
+            .or_else(|| frontend.template_default("add_generation_prompt"));
+        if continuation
+            || disallowed_continue
+            || effective_generation_prompt != Some(&Value::Bool(true))
+        {
+            return Err("compaction_trigger requires a new assistant generation turn".into());
+        }
+    }
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -341,10 +368,10 @@ fn prepare_inference_inner(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
-    let mut output = if raw.is_some() {
+    let output = if raw.is_some() {
         None
     } else {
-        Some(crate::model::prepare_output(
+        Some(crate::model::prepare_output_state(
             config,
             frontend,
             &rendered,
@@ -354,22 +381,129 @@ fn prepare_inference_inner(
             compiler.delimiters(),
         )?)
     };
+    let prompt_closed_reasoning = output.as_ref().is_some_and(|(_, closed)| *closed);
+    let mut output = output.map(|(output, _)| output);
     let tool_syntax = config
         .contract
         .frontend
         .tools
         .as_ref()
         .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
-    let selected_tool = |tool: &super::inference::Tool| match &request.tool_choice {
-        ToolChoice::Named(name) => tool.native_name() == *name,
-        _ => true,
+    let has_deferred_tools = request.tools.iter().any(|tool| tool.defer_loading);
+    let activated_deferred = if has_deferred_tools {
+        request.activated_deferred_tools()
+    } else {
+        std::collections::HashSet::new()
     };
-    let has_active_strict_tool = request.tool_choice != ToolChoice::None
+    let allows_any_tools = match &request.tool_choice {
+        ToolChoice::None => false,
+        ToolChoice::Allowed { tools, .. } => !tools.is_empty(),
+        ToolChoice::Auto | ToolChoice::Required | ToolChoice::Named(_) => true,
+    };
+    let selected_tool = |tool: &super::inference::Tool| {
+        if !has_deferred_tools {
+            return match &request.tool_choice {
+                ToolChoice::Named(name) => tool.native_name() == *name,
+                ToolChoice::Allowed { tools, .. } => {
+                    let native = tool.native_name();
+                    tools.iter().any(|allowed| allowed == &native)
+                }
+                ToolChoice::None => false,
+                ToolChoice::Auto | ToolChoice::Required => true,
+            };
+        }
+        let native = tool.native_name();
+        let active = !tool.defer_loading
+            || activated_deferred.contains(native.as_str())
+            || matches!(&request.tool_choice, ToolChoice::Named(name) if name == &native);
+        if !active {
+            return false;
+        }
+        match &request.tool_choice {
+            ToolChoice::Named(name) => native == *name,
+            ToolChoice::Allowed { tools, .. } => tools.iter().any(|allowed| allowed == &native),
+            ToolChoice::None => false,
+            ToolChoice::Auto | ToolChoice::Required => true,
+        }
+    };
+    let unique_bare_aliases: std::collections::HashMap<String, (&str, &str)> =
+        if request.tools.iter().any(|t| t.namespace.is_some()) {
+            let mut exact_native_names =
+                std::collections::HashSet::with_capacity(request.tools.len());
+            let mut bare_ns_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for tool in &request.tools {
+                exact_native_names.insert(tool.native_name());
+                if tool.namespace.is_some() {
+                    *bare_ns_counts.entry(tool.name.as_str()).or_insert(0) += 1;
+                }
+            }
+            request
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    let ns = tool.namespace.as_deref()?;
+                    let bare = tool.name.as_str();
+                    if !exact_native_names.contains(bare)
+                        && bare_ns_counts.get(bare).copied() == Some(1)
+                    {
+                        Some((tool.native_name(), (ns, bare)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    if let Some(out) = output.as_mut() {
+        if has_deferred_tools && request.tool_choice != ToolChoice::None {
+            out.content.tools = request
+                .tools
+                .iter()
+                .filter(|tool| selected_tool(tool))
+                .map(|tool| tool_definition_value(tool, frontend.prompt_encoder(), false))
+                .collect();
+        } else if let ToolChoice::Allowed { tools, .. } = &request.tool_choice {
+            out.content.tools.retain(|entry| {
+                entry
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
+            });
+        }
+        if !unique_bare_aliases.is_empty() {
+            for entry in &mut out.content.tools {
+                if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut)
+                    && let Some(native_name) = function.get("name").and_then(Value::as_str)
+                    && let Some(&(ns, _)) = unique_bare_aliases.get(native_name)
+                {
+                    function.insert("namespace".into(), Value::String(ns.to_owned()));
+                }
+            }
+        }
+        // JSON answers (and Lark answers without active tools or on other syntaxes) are terminal
+        // once answer text begins, so `structured` locks the parser into verbatim mode. On
+        // `DELIMITED_ARGS_JSON` with active tools, a Lark answer grammar may precede tool calls,
+        // so keep `structured` true (preserving reasoning tags verbatim once prose starts) while
+        // allowing registered `[TOOL_CALLS]` tokens to open tool parsing after prose.
+        if matches!(opts.constraint, Some(Constraint::Lark(_)))
+            && allows_any_tools
+            && !out.content.tools.is_empty()
+            && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+                *kind == crate::model::contract::ToolParserKind::DelimitedArgsJson
+            })
+        {
+            out.structured_allows_tools = true;
+        }
+    }
+    let has_active_strict_tool = allows_any_tools
         && request
             .tools
             .iter()
             .any(|tool| tool.strict && selected_tool(tool));
-    let has_compilable_custom_grammar = request.tool_choice != ToolChoice::None
+    let has_compilable_custom_grammar = allows_any_tools
         && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
             request.tools.iter().any(|tool| {
                 selected_tool(tool)
@@ -378,24 +512,69 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
+    let require_call = matches!(
+        request.tool_choice,
+        ToolChoice::Required
+            | ToolChoice::Named(_)
+            | ToolChoice::Allowed { required: true, .. }
+    );
+    let dsml_choice_ready = frontend.prompt_encoder().renders_tool_choice()
+        && dsml_token.is_some()
+        && request
+            .tools
+            .iter()
+            .filter(|tool| selected_tool(tool))
+            .all(|tool| crate::grammar::strict::valid_wire_ident(&tool.native_name()));
+    // A call requirement constrains the wire format, not the argument schema. Keep
+    // completion-time validation alone when the request cannot use a tool grammar.
+    let constrain_choice = require_call
+        && raw.is_none()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax.as_ref().is_some_and(|syntax| {
+            (syntax.0 != crate::model::contract::ToolParserKind::Dsml || dsml_choice_ready)
+                && crate::grammar::strict::compiles_forced_tool_choice(
+                    syntax.0,
+                    matches!(opts.constraint, Some(Constraint::Lark(_))),
+                    output.as_ref().map(|out| out.content.start),
+                )
+        });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar {
+        if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
             request
                 .tools
                 .iter()
                 .filter(|tool| selected_tool(tool))
-                .map(|tool| crate::grammar::strict::StrictToolSpec {
-                    name: tool.native_name(),
-                    constraint: if tool.strict {
-                        crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
-                    } else if let Some(grammar) = &tool.grammar {
-                        crate::grammar::strict::ToolConstraint::CustomGrammar {
-                            syntax: &grammar.syntax,
-                            source: &grammar.source,
-                        }
-                    } else {
-                        crate::grammar::strict::ToolConstraint::Free
-                    },
+                .map(|tool| {
+                    let name = tool.native_name();
+                    let bare_alias = unique_bare_aliases
+                        .get(&name)
+                        .map(|&(_, bare)| bare.to_owned());
+                    crate::grammar::strict::StrictToolSpec {
+                        name,
+                        bare_alias,
+                        constraint: if tool.strict {
+                            crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
+                        } else if let Some(grammar) = &tool.grammar {
+                            crate::grammar::strict::ToolConstraint::CustomGrammar {
+                                syntax: &grammar.syntax,
+                                source: &grammar.source,
+                            }
+                        } else {
+                            crate::grammar::strict::ToolConstraint::Free
+                        },
+                    }
                 })
                 .collect()
         } else {
@@ -404,9 +583,6 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
-    let envelope = output
-        .as_ref()
-        .and_then(crate::output::OutputPipeline::grammar_envelope);
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
@@ -414,25 +590,24 @@ fn prepare_inference_inner(
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
         });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
-        });
         let plan = ToolGrammarPlan {
             tools: active_tools,
             syntax: tool_syntax,
             dsml_token,
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
-            require_call: matches!(
-                request.tool_choice,
-                ToolChoice::Required | ToolChoice::Named(_)
-            ),
+            require_call,
             single_call: !request.parallel_tool_calls,
         };
-        Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
+        Some(compiler.compile_presented_strict_tools(
+            answer_constraint,
+            envelope.as_ref(),
+            &plan,
+            if opts.compaction {
+                None
+            } else {
+                output.as_mut().map(|o| &mut o.content)
+            },
+        )?)
     } else {
         match &opts.constraint {
             Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
@@ -449,6 +624,22 @@ fn prepare_inference_inner(
         }
     };
     let mut message_boundaries = rendered.message_boundaries.clone();
+    let media_conditioned_ends: Vec<usize> = {
+        let mut cursor = 0usize;
+        images
+            .iter()
+            .map(|input| {
+                let count = match &input.source {
+                    crate::frontend::images::ImageSource::VideoClip(_) => {
+                        usize::try_from(input.description.geometry.grid_thw[0]).unwrap_or(1)
+                    }
+                    _ => 1,
+                };
+                cursor += count;
+                cursor - 1
+            })
+            .collect()
+    };
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
@@ -469,8 +660,12 @@ fn prepare_inference_inner(
     }
     if !rendered.image_checkpoint_hints.is_empty() {
         for &index in &rendered.image_checkpoint_hints {
-            let image = conditioned_inputs
+            let conditioned_index = media_conditioned_ends
                 .get(index)
+                .copied()
+                .ok_or("image checkpoint hint has no prepared image")?;
+            let image = conditioned_inputs
+                .get(conditioned_index)
                 .ok_or("image checkpoint hint has no prepared image")?;
             if image.token_span.end < tokens.len() {
                 message_boundaries.push(image.token_span.end);
@@ -489,18 +684,20 @@ fn prepare_inference_inner(
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
     super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
+    let ignore_eos = opts.ignore_eos;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
-    if grammar.is_some()
-        && requests_continuation(
-            options
-                .get("continue_final_message")
-                .or_else(|| frontend.template_default("continue_final_message")),
-        )
-    {
+    if grammar.is_some() && continuation {
         return Err("structured output cannot continue an existing assistant message".into());
     }
+    if ignore_eos && grammar.is_some() {
+        return Err("structured output cannot ignore end-of-sequence tokens".into());
+    }
+    // Compaction requests keep request controls during prompt rendering and admission
+    // validation so the prefix cache hits, while generating the handoff summary
+    // unconstrained by task output schemas or forced tool grammars.
+    let grammar = if opts.compaction { None } else { grammar };
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
     let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
     let mut max_new_tokens = if no_output {
@@ -522,15 +719,23 @@ fn prepare_inference_inner(
     let reasoning_cut = if let Some(budget) = opts.thinking_budget {
         let unsupported = "thinking_token_budget is not supported by this model's reasoning format";
         let output = output.as_ref().ok_or(unsupported)?;
-        let close = if output.content.start == crate::output::tagged::OutputStart::Content {
+        // A prompt that ends outside reasoning lets the model open reasoning itself (Mistral 5
+        // emits `[THINK]` as its first generated token), so the cut applies unless the prompt
+        // already closed reasoning in the open assistant turn. The runtime forces the close only
+        // when reasoning is open at the cap; otherwise the request resumes unchanged.
+        let skip = output.content.start == crate::output::tagged::OutputStart::Content
+            && (config.contract.frontend.reasoning.is_none() || prompt_closed_reasoning);
+        let close = if skip {
             None
         } else {
-            let close = thinking_budget_close(frontend, config, output.content.start)?;
-            if close.is_none() && matches!(budget, super::inference::ThinkingBudget::Required(_)) {
-                return Err(unsupported.into());
-            }
-            close
+            thinking_budget_close(frontend, config, output.content.start)?
         };
+        if !skip
+            && close.is_none()
+            && matches!(budget, super::inference::ThinkingBudget::Required(_))
+        {
+            return Err(unsupported.into());
+        }
         if let Some(close) = close {
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;
@@ -555,10 +760,6 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let ignore_eos = opts.ignore_eos;
-    if ignore_eos && grammar.is_some() {
-        return Err("structured output cannot ignore end-of-sequence tokens".into());
-    }
     let tml_guard = if grammar.is_none() && raw.is_none() {
         output
             .as_ref()
@@ -569,8 +770,7 @@ fn prepare_inference_inner(
                     .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
             })
             .and_then(|out| {
-                let allow_tools =
-                    !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+                let allow_tools = !opts.compaction && !request.tools.is_empty() && allows_any_tools;
                 let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
                 let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
                 crate::output::tml::TmlFrameGuard::new(
@@ -585,9 +785,42 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let preserve_message_anchor = output
+    let first_is_system = normalized
+        .first()
+        .is_some_and(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")));
+    let min_prev_boundaries = if first_is_system { 3 } else { 2 };
+    let trailing_message_mutated = raw.is_none()
+        && previous_prefix
+            .zip(prefix.as_ref())
+            .is_some_and(|(prev, next)| prev.trailing_message_mutated(next, min_prev_boundaries));
+    let starts_reasoning = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let preserve_message_anchor = if trailing_message_mutated {
+        let last_message_end = prefix
+            .as_ref()
+            .and_then(crate::frontend::RenderedPrefix::last_message_token_end)
+            .map(|original| {
+                original
+                    + token_expansions
+                        .iter()
+                        .take_while(|&&(index, _)| index < original)
+                        .map(|&(_, count)| count)
+                        .sum::<usize>()
+            });
+        if message_boundaries.len() >= 2
+            && let Some(end) = last_message_end
+            && end < tokens.len()
+            && message_boundaries.last() == Some(&end)
+        {
+            message_boundaries.pop();
+        }
+        true
+    } else if !starts_reasoning || count_only {
+        false
+    } else {
+        !(raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options))
+    };
     let sampling_clamps = if no_output {
         SamplingClamps::default()
     } else {
@@ -610,13 +843,19 @@ fn prepare_inference_inner(
             tml_guard,
             ignore_eos,
             cache_salt: opts.cache_salt.clone(),
+            cache_write_policy: opts.cache_write_policy,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
                 .logprobs
                 .as_ref()
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
+            prefill_only: false,
             preserve_message_anchor,
+            defer_uneconomical_anchor: trailing_message_mutated,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         },
         output,
         rendered_prompt: rendered.text,
@@ -624,6 +863,176 @@ fn prepare_inference_inner(
         prefix,
         sampling_clamps,
     })
+}
+
+fn tool_definition_value(
+    tool: &super::inference::Tool,
+    encoder: crate::frontend::PromptEncoder,
+    include_defer_loading: bool,
+) -> Value {
+    let base = match tool
+        .namespace_description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(prefix) => format!("{prefix}\n{}", tool.description),
+        None => tool.description.clone(),
+    };
+    let description = if let Some(grammar) = &tool.grammar {
+        format!(
+            "{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+            grammar.syntax, grammar.source
+        )
+    } else {
+        base
+    };
+    let mut function = serde_json::json!({
+        "name": tool.native_name(),
+        "description": description,
+        "parameters": tool.parameters,
+    });
+    // TMLv0 distinguishes absent parameters from an empty object schema.
+    if !tool.declared_parameters && encoder == crate::frontend::PromptEncoder::TmlV0 {
+        function.as_object_mut().unwrap().remove("parameters");
+    }
+    if include_defer_loading {
+        function["defer_loading"] = Value::Bool(true);
+    }
+    serde_json::json!({"type": "function", "function": function})
+}
+
+fn format_updated_tool_schemas(tools: &[Value]) -> String {
+    let schemas = tools
+        .iter()
+        .map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            serde_json::to_string(function).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("### Updated Tool Schemas\n\n{schemas}")
+}
+
+fn append_message_text(message: &mut Value, section: &str) -> Result<()> {
+    match &mut message["content"] {
+        Value::String(text) => {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(section);
+        }
+        Value::Array(parts) => {
+            parts.push(serde_json::json!({"type": "text", "text": section}));
+        }
+        Value::Null => {
+            message["content"] = Value::String(section.to_owned());
+        }
+        _ => return Err("system message content must be text".into()),
+    }
+    Ok(())
+}
+
+fn message_text_content(content: &Value) -> Result<String> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => Ok(parts
+            .iter()
+            .map(|part| {
+                if part["type"] != "text" {
+                    return Err("system message content must be text".into());
+                }
+                part["text"]
+                    .as_str()
+                    .ok_or_else(|| "system message content must be text".into())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("\n\n")),
+        _ => Err("system message content must be text".into()),
+    }
+}
+
+fn lower_tool_additions(
+    normalized: &mut Vec<Value>,
+    request: &super::inference::Request,
+    encoder: crate::frontend::PromptEncoder,
+) -> Result<()> {
+    use crate::frontend::ToolAdditionFormat;
+    if !normalized
+        .iter()
+        .any(|message| message.get("_tool_additions").is_some())
+    {
+        return Ok(());
+    }
+    let emit_additions = !matches!(request.tool_choice, ToolChoice::None | ToolChoice::Named(_));
+    let tools_by_name: std::collections::HashMap<String, &super::inference::Tool> =
+        if emit_additions {
+            request
+                .tools
+                .iter()
+                .filter(|tool| tool.defer_loading)
+                .map(|tool| (tool.native_name(), tool))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    let mut seen = std::collections::HashSet::<&str>::new();
+    let mut index = 0usize;
+    while index < normalized.len() {
+        let Some(names) = normalized[index]
+            .as_object_mut()
+            .and_then(|object| object.remove("_tool_additions"))
+        else {
+            index += 1;
+            continue;
+        };
+        let names = names
+            .as_array()
+            .ok_or("internal _tool_additions must be an array")?;
+        let selected: Vec<Value> = if !emit_additions {
+            Vec::new()
+        } else {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|name| tools_by_name.get_key_value(name))
+                .filter(|(canonical, _)| seen.insert(canonical.as_str()))
+                .map(|(_, tool)| tool_definition_value(tool, encoder, false))
+                .collect()
+        };
+        if selected.is_empty() {
+            let empty_content = normalized[index]["content"] == ""
+                || normalized[index]["content"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty);
+            if empty_content {
+                normalized.remove(index);
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        match encoder.tool_addition_format() {
+            ToolAdditionFormat::SystemTools => {
+                normalized[index]["tools"] = Value::Array(selected);
+            }
+            ToolAdditionFormat::SystemReminder => {
+                let section = format_updated_tool_schemas(&selected);
+                append_message_text(&mut normalized[index], &section)?;
+                if index > 0 {
+                    let body = message_text_content(&normalized[index]["content"])?;
+                    normalized[index]["role"] = Value::String("user".into());
+                    normalized[index]["content"] =
+                        Value::String(format!("<system-reminder>\n{body}\n</system-reminder>"));
+                }
+            }
+            ToolAdditionFormat::InlineSystemText => {
+                let section = format_updated_tool_schemas(&selected);
+                append_message_text(&mut normalized[index], &section)?;
+            }
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 /// Lowers a request into the normalized messages and options its prompt encoder
@@ -635,6 +1044,7 @@ pub(super) fn template_inputs<'a>(
 ) -> Result<(Vec<Value>, Option<&'a super::inference::RawPrompt>, serde_json::Map<String, Value>)> {
     use super::inference::{Constraint, Input, ToolChoice};
     let opts = &request.options;
+    let preserve_prefix_choice = matches!(request.tool_choice, ToolChoice::Allowed { .. });
     // Encoders without their own tool-choice and response-format syntax receive
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
@@ -642,7 +1052,7 @@ pub(super) fn template_inputs<'a>(
         Input::Conversation(messages) => (
             super::inference::template_messages(
                 messages,
-                if shared_lowering {
+                if shared_lowering && !preserve_prefix_choice {
                     request.tool_choice.clone()
                 } else {
                     ToolChoice::Auto
@@ -654,30 +1064,52 @@ pub(super) fn template_inputs<'a>(
         ),
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
+    let encoder = frontend.prompt_encoder();
+    lower_tool_additions(&mut normalized, request, encoder)?;
     frontend.normalize_inline_system_messages(&mut normalized)?;
-    if raw.is_none() {
-        let schema = match &opts.constraint {
-            Some(Constraint::Json(schema)) => Some(schema.clone()),
-            Some(Constraint::JsonObject) if shared_lowering => {
-                Some(serde_json::json!({"type":"object"}))
+    let mut options = opts.template.clone();
+    let mut system_schema = None;
+    if !preserve_prefix_choice {
+        match &opts.constraint {
+            Some(Constraint::Json(schema)) => {
+                if frontend.renders_json_schema() {
+                    options.insert("json_schema".into(), schema.clone());
+                } else if schema.is_object() && frontend.renders_response_format_json_schema() {
+                    options.insert(
+                        "response_format".into(),
+                        serde_json::json!({
+                            "type": "json_schema",
+                            "json_schema": {
+                                "schema": schema,
+                            },
+                        }),
+                    );
+                } else {
+                    system_schema = Some(schema.clone());
+                }
             }
-            _ => None,
-        };
-        if let Some(schema) = schema {
-            super::inference::append_system_instruction(
-                &mut normalized,
-                &format!(
-                    "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
-                ),
-            )?;
+            Some(Constraint::JsonObject) => {
+                if frontend.renders_json_object_format() || !shared_lowering {
+                    options.insert("response_format".into(), "json_object".into());
+                } else {
+                    system_schema = Some(serde_json::json!({"type":"object"}));
+                }
+            }
+            _ => {}
         }
     }
-    let mut options = opts.template.clone();
-    if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
-        options.insert("response_format".into(), "json_object".into());
+    if raw.is_none()
+        && let Some(schema) = system_schema
+    {
+        super::inference::append_system_instruction(
+            &mut normalized,
+            &format!(
+                "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
+            ),
+        )?;
     }
     let tool_choice = match request.tool_choice {
-        ToolChoice::Auto => None,
+        ToolChoice::Auto | ToolChoice::Allowed { .. } => None,
         ToolChoice::None => Some("none"),
         ToolChoice::Required => Some("required"),
         ToolChoice::Named(_) => Some("auto"),
@@ -685,52 +1117,47 @@ pub(super) fn template_inputs<'a>(
     if let Some(choice) = tool_choice {
         options.insert("tool_choice".into(), choice.into());
     }
-    if !options.contains_key("reasoning_effort") {
+    if options.get("reasoning_effort").is_none_or(Value::is_null) {
         if let Some(effort) = opts.effort {
-            use super::inference::Effort;
-            let candidates: &[&str] = match effort {
-                Effort::Minimal => &["minimal", "low"],
-                Effort::Low => &["low"],
-                Effort::Medium => &["medium", "high"],
-                Effort::High => &["high", "medium"],
-                Effort::Max => &["max", "xhigh", "high", "medium"],
-            };
             options.insert(
                 "reasoning_effort".into(),
-                frontend.resolve_effort(candidates)?.into(),
+                frontend
+                    .resolve_effort(effort_candidates(effort))?
+                    .into(),
             );
+        } else if raw.is_none() {
+            // The declared default is what a request that names no effort is served, which is
+            // what `GetCapabilities` reports as `default_reasoning_effort`. Keep an explicit
+            // JSON null intact when no replacement is inserted so it overrides any frontend
+            // default during prompt encoding.
+            insert_default_reasoning_effort(frontend, &mut options);
         }
     }
+    frontend.check_reasoning_effort(&options)?;
 
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
-            match &request.tool_choice {
-                ToolChoice::Named(name) => tool.native_name() == *name,
-                _ => true,
-            }
-        }).map(|tool| {
-            let base = match tool
-                .namespace_description
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                Some(prefix) => format!("{prefix}\n{}", tool.description),
-                None => tool.description.clone(),
-            };
-            let description = if let Some(grammar) = &tool.grammar {
-                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
-            } else {
-                base
-            };
-            let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
-            // TMLv0 distinguishes absent parameters from an empty object schema.
-            if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
-                function.as_object_mut().unwrap().remove("parameters");
-            }
-            serde_json::json!({"type":"function", "function":function})
-        }).collect()));
+        let native_defer = encoder.renders_deferred_tool_flag();
+        options.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .filter(|tool| match &request.tool_choice {
+                        ToolChoice::Named(name) => tool.native_name() == *name,
+                        _ => native_defer || !tool.defer_loading,
+                    })
+                    .map(|tool| {
+                        let include_defer = native_defer
+                            && tool.defer_loading
+                            && !matches!(&request.tool_choice, ToolChoice::Named(_));
+                        tool_definition_value(tool, encoder, include_defer)
+                    })
+                    .collect(),
+            ),
+        );
     }
     if !options.contains_key("add_generation_prompt")
         && requests_continuation(options.get("continue_final_message"))
@@ -738,6 +1165,81 @@ pub(super) fn template_inputs<'a>(
         options.insert("add_generation_prompt".into(), Value::Bool(false));
     }
     Ok((normalized, raw, options))
+}
+
+/// Levels, best first, that satisfy an abstract [`super::inference::Effort`].
+pub(super) fn effort_candidates(effort: super::inference::Effort) -> &'static [&'static str] {
+    use super::inference::Effort;
+    match effort {
+        Effort::Minimal => &["minimal", "low", "medium", "high", "xhigh", "max"],
+        Effort::Low => &["low", "minimal", "medium", "high", "xhigh", "max"],
+        Effort::Medium => &["medium", "high", "low", "xhigh", "max", "minimal"],
+        Effort::High => &["high", "medium", "max", "xhigh", "low", "minimal"],
+        Effort::Max => &["max", "xhigh", "high", "medium", "low", "minimal"],
+    }
+}
+
+/// Applies a requested `reasoning_effort` name to a turn's template options.
+///
+/// Standard levels resolve to the first level the loaded core accepts, and `none` disables
+/// thinking through `enable_thinking`. Other names pass through for the encoder or the
+/// core-declared vocabulary to accept or reject.
+pub(super) fn apply_reasoning_effort(
+    frontend: &Frontend,
+    template: &mut Map<String, Value>,
+    requested: &str,
+) -> Result<()> {
+    use super::inference::Effort;
+    let candidates: &[&str] = match requested {
+        "none" => {
+            insert_effort_level(template, "none");
+            return Ok(());
+        }
+        "minimal" => effort_candidates(Effort::Minimal),
+        "low" => effort_candidates(Effort::Low),
+        "medium" => effort_candidates(Effort::Medium),
+        "high" => effort_candidates(Effort::High),
+        "xhigh" => &["xhigh", "max", "high", "medium", "low", "minimal"],
+        "max" => effort_candidates(Effort::Max),
+        other => {
+            insert_effort_level(template, other);
+            return Ok(());
+        }
+    };
+    let level = frontend.resolve_effort(candidates)?;
+    insert_effort_level(template, level);
+    Ok(())
+}
+
+/// Writes the resolved `reasoning_effort` a request is served: `none` disables thinking, and
+/// every other level names the option.
+fn insert_effort_level(template: &mut Map<String, Value>, level: &str) {
+    if level == "none" {
+        template.insert("enable_thinking".into(), false.into());
+    } else {
+        template.insert("reasoning_effort".into(), level.into());
+    }
+}
+
+/// Adds the core-declared default `reasoning_effort` to a turn's template options.
+///
+/// A request that names no effort is served the level `GetCapabilities` reports as
+/// `default_reasoning_effort`. A request that already disabled thinking names `none`, which no
+/// level expresses, so the default is left out rather than restoring the effort it turned off.
+pub(in crate::server) fn insert_default_reasoning_effort(
+    frontend: &Frontend,
+    template: &mut Map<String, Value>,
+) {
+    if template.get("enable_thinking") == Some(&Value::Bool(false)) {
+        return;
+    }
+    if let Some(default) = frontend
+        .declared_reasoning_effort()
+        .map(|declared| declared.default_value.as_str())
+        .filter(|default| !default.is_empty())
+    {
+        insert_effort_level(template, default);
+    }
 }
 
 pub(super) fn thinking_budget_close(
@@ -1005,6 +1507,7 @@ mod tests {
             parameters,
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: true,
             custom: false,
             grammar: None,
@@ -1116,7 +1619,7 @@ mod tests {
         let message = error.to_string();
         assert!(
             message.contains(&format!(
-                "request needs {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
+                "first 5 of 5 images need {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
                 5 * page.tokens,
                 5 * page.patches,
                 budget * 9
@@ -1128,7 +1631,8 @@ mod tests {
             "{message}"
         );
 
-        // The total is the request's, whatever the image order; only the named image moves.
+        // The loop short-circuits at the first crossing image, reporting the sum observed
+        // through that image without decoding any remaining images.
         let crossing = |costs: &[usize]| {
             let mut sum = 0;
             costs.iter().position(|cost| { sum += cost; sum > budget }).unwrap() + 1
@@ -1137,20 +1641,32 @@ mod tests {
         mixed.extend(five.iter().cloned());
         let mut costs = vec![small.tokens; 10];
         costs.extend([page.tokens; 5]);
-        let total = 10 * small.patches + 5 * page.patches;
+        let mut patch_costs = vec![small.patches; 10];
+        patch_costs.extend([page.patches; 5]);
         let forward = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
         let forward_crossing = crossing(&costs);
+        let forward_patches: usize = patch_costs[..forward_crossing].iter().sum();
         mixed.reverse();
         costs.reverse();
+        patch_costs.reverse();
         let reverse = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
         let reverse_crossing = crossing(&costs);
+        let reverse_patches: usize = patch_costs[..reverse_crossing].iter().sum();
         assert_ne!(forward_crossing, reverse_crossing);
-        for message in [&forward, &reverse] {
-            assert!(
-                message.contains(&format!("request needs {} image tokens ({total} patches)", processor.limits().tokens(total))),
-                "{message}"
-            );
-        }
+        assert!(
+            forward.contains(&format!(
+                "first {forward_crossing} of 15 images need {} image tokens ({forward_patches} patches)",
+                processor.limits().tokens(forward_patches)
+            )),
+            "{forward}"
+        );
+        assert!(
+            reverse.contains(&format!(
+                "first {reverse_crossing} of 15 images need {} image tokens ({reverse_patches} patches)",
+                processor.limits().tokens(reverse_patches)
+            )),
+            "{reverse}"
+        );
         assert!(forward.contains(&format!("image {forward_crossing} of 15 (1075x1521 px")), "{forward}");
         assert!(reverse.contains(&format!("image {reverse_crossing} of 15 (1075x1521 px")), "{reverse}");
 
@@ -1226,6 +1742,71 @@ mod tests {
         ).unwrap();
         let error = describe_images(&[source], Some(&restricted), Some(&store)).unwrap_err();
         assert!(error.to_string().contains("max_image_pixels is 1000"), "{error}");
+    }
+
+    #[test]
+    fn describe_images_short_circuits_on_overrun_without_caching_rejected_images() {
+        use crate::frontend::images::{ImageEncoding, ImageLimits, ImageSettings};
+        use flare_selene::input::{DiskBudget, InputStore};
+
+        let base = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let small = base.geometry(200, 200).unwrap();
+        let page = base.geometry(1075, 1521).unwrap();
+        let budget_patches = small.patches + page.patches - 1;
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_total_patches: budget_patches,
+                max_patches_per_image: page.patches,
+                patches_per_feature: 9,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+
+        let small_url = png_data_url(200, 200);
+        let page_url = png_data_url(1075, 1521);
+        let trailing_invalid = "data:image/png;base64,not-valid-base64!!!".to_owned();
+        let error = describe_images(
+            &[small_url.clone(), page_url.clone(), trailing_invalid],
+            Some(&processor),
+            Some(&store),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("image 2 of 3"), "{error}");
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
+
+        // The overrun image is never cached in input_store; trailing images are never decoded.
+        let overrun_encoded = base64::engine::general_purpose::STANDARD
+            .decode(page_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let overrun_key = processor.source_identity(ImageEncoding::Png, &overrun_encoded);
+        assert!(store.get_blocking(overrun_key, false).is_none());
+
+        // Concurrent multi-image requests coalesce decoding under InputStore::source_guard.
+        let coalesce_processor =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let coalesce_store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let img_a = png_data_url(160, 120);
+        let img_b = png_data_url(180, 140);
+        let batch = vec![img_a, img_b];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let batch = &batch;
+                let processor = &coalesce_processor;
+                let store = &coalesce_store;
+                handles.push(scope.spawn(move || {
+                    describe_images(batch, Some(processor), Some(store)).unwrap()
+                }));
+            }
+            for handle in handles {
+                assert_eq!(handle.join().unwrap().len(), 2);
+            }
+        });
+        assert_eq!(coalesce_processor.preparation_counts().decoded_images, 2);
     }
 
     #[test]
@@ -1382,6 +1963,1032 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rfc2397_image_data_url_parsing_and_limits() {
+        use crate::frontend::images::{ImageEncoding, ImageLimits, ImageSettings};
+
+        // Case-insensitive scheme, MIME types, optional MIME parameters, image/jpg alias,
+        // and whitespace-wrapped base64 payloads.
+        assert_eq!(
+            parse_image_data_url("DATA:IMAGE/PNG;BASE64,AA=="),
+            Some(("AA==", ImageEncoding::Png))
+        );
+        assert_eq!(
+            parse_image_data_url("DATA:IMAGE/JPEG;CHARSET=UTF-8;BASE64,AA=="),
+            Some(("AA==", ImageEncoding::Jpeg))
+        );
+        assert_eq!(
+            parse_image_data_url("data:image/jpg;charset=utf-8;name=scan.jpg;base64,AA=="),
+            Some(("AA==", ImageEncoding::Jpeg))
+        );
+        assert_eq!(
+            parse_image_data_url("Data:Image/WebP;Base64,AA=="),
+            Some(("AA==", ImageEncoding::Webp))
+        );
+        assert_eq!(
+            parse_image_data_url("data:image/gif;charset=binary;base64,AA=="),
+            Some(("AA==", ImageEncoding::Gif))
+        );
+
+        // Reject missing ;base64, trailing or post-base64 segments, malformed parameters,
+        // unsupported MIME types, non-data URLs, and non-ASCII headers without panicking.
+        for bad in [
+            "data: image/png;base64,AA==",
+            "data:image/png,AA==",
+            "data:image/png;base64;charset=utf-8,AA==",
+            "data:image/png;base64;base64,AA==",
+            "data:image/png;base64;,AA==",
+            "data:image/png;;base64,AA==",
+            "data:image/png;=utf-8;base64,AA==",
+            "data:image/png;charset=;base64,AA==",
+            "data:image/png;bogus;base64,AA==",
+            "data:image/png;bad key=val;base64,AA==",
+            "data:image/svg+xml;base64,AA==",
+            "https://example.com/image.png",
+            "data:image/png;base64",
+            "ééééé,AA==",
+        ] {
+            assert_eq!(parse_image_data_url(bad), None, "expected None for {bad:?}");
+        }
+
+        // End-to-end describe_images with uppercase header, MIME parameter, and line-wrapped base64.
+        let base_png = png_data_url(32, 32);
+        let raw_b64 = base_png.strip_prefix("data:image/png;base64,").unwrap();
+        let wrapped_b64 = raw_b64
+            .as_bytes()
+            .chunks(16)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n  ");
+        let wrapped_url = format!("DATA:IMAGE/PNG;CHARSET=UTF-8;BASE64,{wrapped_b64}\r\n");
+        let processor =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let images = describe_images(&[wrapped_url.clone()], Some(&processor), None).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].description.width, images[0].description.height), (32, 32));
+
+        // image/jpg alias routes to the JPEG decoder rather than failing data-URL admission.
+        let jpg_err = describe_images(
+            &["DATA:IMAGE/JPG;CHARSET=UTF-8;BASE64,AA==\n".into()],
+            Some(&processor),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !jpg_err.contains("requires a base64"),
+            "image/jpg should pass data-URL admission and reach JPEG decode, got: {jpg_err}"
+        );
+
+        // Heavily whitespace-padded small payload decodes without eagerly allocating max_b64_bytes.
+        let padded_url = format!(
+            "DATA:IMAGE/PNG;BASE64,{}{}{}",
+            " \r\n\t".repeat(16_384),
+            raw_b64,
+            "\r\n ".repeat(16_384)
+        );
+        let padded_images = describe_images(&[padded_url], Some(&processor), None).unwrap();
+        assert_eq!(padded_images.len(), 1);
+        assert_eq!(
+            (padded_images[0].description.width, padded_images[0].description.height),
+            (32, 32)
+        );
+
+        // Encoded-byte limit (`max_encoded_bytes = 16`, `max_b64_bytes = 24`) accepts exact-limit
+        // payloads with trailing (`ws_pos == max_b64_bytes`) or internal (`ws_pos < max_b64_bytes`)
+        // whitespace through base64/size validation, and rejects compact, wrapped, and exact
+        // `max_b64_bytes + 1` payloads.
+        let tiny_limit = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_encoded_bytes: 16,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let exact_limit_trailing_ws = format!("data:image/png;base64,{}==", "A".repeat(22)) + "\r\n";
+        let exact_limit_internal_ws =
+            format!("data:image/png;base64,{}\r\n{}==\n", "A".repeat(12), "A".repeat(10));
+        for at_limit in [exact_limit_trailing_ws, exact_limit_internal_ws] {
+            let err = describe_images(&[at_limit], Some(&tiny_limit), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("encoded image exceeds the configured byte limit")
+                    && !err.contains("invalid image base64"),
+                "exact-limit payload should pass byte-limit and base64 checks and reach PNG decode, got: {err}"
+            );
+        }
+        let huge_compact = format!("data:image/png;base64,{}", "A".repeat(65_536));
+        let compact_prefix_then_ws = format!("data:image/png;base64,{} \n", "A".repeat(25));
+        let over_limit_after_ws_at_cap = format!("data:image/png;base64,{}\nA", "A".repeat(24));
+        let over_limit_internal_ws =
+            format!("data:image/png;base64,{}\n{}", "A".repeat(12), "A".repeat(13));
+        for oversized in [
+            base_png,
+            wrapped_url,
+            huge_compact,
+            compact_prefix_then_ws,
+            over_limit_after_ws_at_cap,
+            over_limit_internal_ws,
+        ] {
+            let err = describe_images(&[oversized], Some(&tiny_limit), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("encoded image exceeds the configured byte limit"),
+                "expected byte-limit error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_data_url_parsing_admission_and_per_chunk_materialization() {
+        use crate::frontend::images::video::{
+            VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
+            VideoTrackProbe,
+        };
+        use crate::frontend::images::{
+            ImageLimits, ImageSettings, QwenImageSettings, RgbImage, packing,
+        };
+        use crate::frontend::{Asset, Frontend, FrontendAssets};
+        use crate::model::VisionCapabilities;
+        use crate::model::contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout};
+        use crate::scheduler::RequestHandle;
+        use crate::server::inference::{Message, Part, Role};
+        use sha2::{Digest, Sha256};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct StubVideoDecoder {
+            frames: usize,
+            width: usize,
+            height: usize,
+            decode_calls: AtomicUsize,
+            undrained: AtomicBool,
+        }
+
+        impl StubVideoDecoder {
+            fn new(frames: usize, width: usize, height: usize) -> Self {
+                Self {
+                    frames,
+                    width,
+                    height,
+                    decode_calls: AtomicUsize::new(0),
+                    undrained: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl VideoDecoder for StubVideoDecoder {
+            fn probe_mp4(
+                &self,
+                _bytes: &[u8],
+                video: &VideoConfig,
+                _limits: ImageLimits,
+                timestamp_mode: crate::frontend::images::video::ChunkTimestampMode,
+            ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, crate::frontend::images::video::ChunkTimestampMode::Midpoint);
+                let chunks = self.frames.div_ceil(video.chunk_frames);
+                Ok(VideoTrackProbe {
+                    width: self.width,
+                    height: self.height,
+                    chunk_timestamps_ms: (0..chunks).map(|c| (c as u64) * 1000 + 250).collect(),
+                    seek_plan: VideoSeekPlan {
+                        sample_count: self.frames,
+                        keep_indices: (0..self.frames).collect(),
+                        closed_gop_keyframes: vec![0],
+                    },
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _bytes: &[u8],
+                _video: &VideoConfig,
+                _limits: ImageLimits,
+                _seek_plan: &VideoSeekPlan,
+                _expected_src_width: usize,
+                _expected_src_height: usize,
+                _target_width: usize,
+                _target_height: usize,
+                start_frame: usize,
+                _min_needed: usize,
+                max_keep: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                let end = (start_frame + max_keep).min(self.frames);
+                let mut frames = Vec::with_capacity(end.saturating_sub(start_frame));
+                for idx in start_frame..end {
+                    let v = (idx as u8).saturating_mul(40).saturating_add(10);
+                    frames.push(Arc::new(
+                        RgbImage::new(
+                            self.width,
+                            self.height,
+                            vec![v; self.width * self.height * 3],
+                        )
+                        .unwrap(),
+                    ));
+                }
+                Ok(frames)
+            }
+
+            fn is_undrained(&self) -> bool {
+                self.undrained.load(Ordering::Acquire)
+            }
+        }
+
+        // Build a minimal Qwen-style frontend with image/video/vision special tokens.
+        let root = std::env::temp_dir().join(format!("flare-req-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(model);
+        tok.add_special_tokens(
+            [
+                "<|image_pad|>",
+                "<|video_pad|>",
+                "<|vision_start|>",
+                "<|vision_end|>",
+            ]
+            .map(|text| tokenizers::AddedToken::from(text, true)),
+        )
+        .unwrap();
+        let image_id = tok.token_to_id("<|image_pad|>").unwrap();
+        let video_id = tok.token_to_id("<|video_pad|>").unwrap();
+        let start_id = tok.token_to_id("<|vision_start|>").unwrap();
+        let end_id = tok.token_to_id("<|vision_end|>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let template = b"{% for m in messages %}{% mark %}{% if m.content is iterable and m.content is not string %}{% for p in m.content %}{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif p.type == 'video' %}<|vision_start|><|video_pad|><|vision_end|>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}";
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template)),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Video data URL parsing (case-insensitive, optional params, strict MP4 + base64).
+        assert_eq!(parse_video_data_url("data:video/mp4;base64,AA=="), Some("AA=="));
+        assert_eq!(
+            parse_video_data_url("DATA:VIDEO/MP4;CHARSET=BINARY;BASE64,AA=="),
+            Some("AA==")
+        );
+        for bad in [
+            "https://example.com/clip.mp4",
+            "data:video/webm;base64,AA==",
+            "data:image/png;base64,AA==",
+            "data:video/mp4,AA==",
+            "data:video/mp4;base64;extra=1,AA==",
+        ] {
+            assert_eq!(parse_video_data_url(bad), None, "expected None for {bad:?}");
+        }
+
+        let qwen_settings = QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 65536,
+            position_side: 48,
+            image_token_id: image_id,
+            video_token_id: video_id,
+        };
+        let video_settings = VideoInputSettings {
+            fps: 2.0,
+            min_frames: 4,
+            max_frames: 768,
+            min_pixels: 4096,
+            max_pixels: 65536,
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let limits = ImageLimits {
+            max_images: 4,
+            max_patches_per_image: 1024,
+            max_total_patches: 1024,
+            patches_per_feature: 4,
+            ..ImageLimits::default()
+        };
+        let video_url = "data:video/mp4;base64,AAAAIGZ0eXBpc29t".to_string();
+        let img_url = png_data_url(64, 64);
+
+        // 2. Reject video on model without video settings, missing NVDEC decoder, undrained decoder, and non-MP4 URLs.
+        let deepseek =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, limits.clone()).unwrap();
+        let video_msg = vec![Message {
+            role: Role::User,
+            parts: vec![Part::Video(video_url.clone())],
+            phase: None,
+        }];
+        let err = validate_media_parts(&video_msg, Some(&deepseek))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support video"), "{err}");
+
+        let qwen_no_nvdec =
+            ImageProcessor::load(ImageSettings::Qwen(qwen_settings.clone()), limits.clone())
+                .unwrap()
+                .with_video_settings(Some(video_settings))
+                .unwrap();
+        let err = validate_media_parts(&video_msg, Some(&qwen_no_nvdec))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NVDEC"), "{err}");
+
+        let undrained_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
+        undrained_stub.undrained.store(true, Ordering::Release);
+        let qwen_undrained = qwen_no_nvdec
+            .clone()
+            .with_video_decoder(undrained_stub);
+        assert!(matches!(
+            validate_media_parts(&video_msg, Some(&qwen_undrained)),
+            Err(Error::Admission(AdmissionError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            describe_images(&[video_url.clone()], Some(&qwen_undrained), None),
+            Err(Error::Admission(AdmissionError::Unavailable(_)))
+        ));
+
+        let main_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
+        let qwen_with_stub = Arc::new(qwen_no_nvdec.with_video_decoder(main_stub.clone()));
+        let remote_msg = vec![Message {
+            role: Role::User,
+            parts: vec![Part::Video("https://example.com/clip.mp4".into())],
+            phase: None,
+        }];
+        let err = validate_media_parts(&remote_msg, Some(qwen_with_stub.as_ref()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("data:video/mp4"), "{err}");
+
+        // 3. End-to-end mixed image + video: describe (zero NVDEC!) -> render -> prepare_image_inputs -> materialize -> pack.
+        let mixed_msg = vec![Message {
+            role: Role::User,
+            parts: vec![
+                Part::Image(img_url.clone()),
+                Part::Video(video_url.clone()),
+                Part::Text("describe".into()),
+            ],
+            phase: None,
+        }];
+        validate_media_parts(&mixed_msg, Some(qwen_with_stub.as_ref())).unwrap();
+        let described = describe_images(
+            &[img_url, video_url.clone()],
+            Some(qwen_with_stub.as_ref()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            main_stub.decode_calls.load(Ordering::Relaxed),
+            0,
+            "admission describe_images must not invoke NVDEC decode"
+        );
+        assert_eq!(described.len(), 2);
+        assert_eq!(described[0].description.geometry.grid_thw, [1, 4, 4]);
+        assert_eq!(described[1].description.geometry.grid_thw, [2, 4, 4]);
+        assert_eq!(described[1].description.video_chunk_timestamps_ms, vec![250, 1250]);
+
+        let rendered_msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "video"},
+                    {"type": "text", "text": "describe"},
+                ]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "ok",
+            }),
+        ];
+        let rendered = frontend
+            .render_chat(&rendered_msgs, &serde_json::Map::new())
+            .unwrap();
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: image_id,
+            video_feature_token: Some(video_id),
+            span: None,
+        });
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 0,
+        };
+
+        let prepared = crate::model::prepare_image_inputs(
+            &config,
+            &frontend,
+            Some(qwen_with_stub.as_ref()),
+            &rendered,
+            described,
+        )
+        .unwrap();
+        // Verify chat-templated video absorbs outer `<|vision_start|>`/`<|vision_end|>` delimiters:
+        // 1 image + 2 temporal pairs = exactly 3 vision_start and 3 vision_end tokens, with no
+        // duplicated adjacent delimiters.
+        assert_eq!(
+            prepared.tokens.iter().filter(|&&t| t == start_id).count(),
+            3
+        );
+        assert_eq!(
+            prepared.tokens.iter().filter(|&&t| t == end_id).count(),
+            3
+        );
+        assert!(
+            !prepared
+                .tokens
+                .windows(2)
+                .any(|w| (w[0] == start_id && w[1] == start_id) || (w[0] == end_id && w[1] == end_id)),
+            "spurious duplicate vision delimiters in {:?}",
+            prepared.tokens
+        );
+        // Verify message boundary shift lands exactly on the start of the assistant message `"ok"`.
+        let mut shifted_boundaries = rendered.message_boundaries.clone();
+        let mut expansions = prepared.token_expansions.iter().peekable();
+        let mut additional = 0usize;
+        for boundary in &mut shifted_boundaries {
+            let orig = *boundary;
+            while let Some(&&(idx, count)) = expansions.peek() {
+                if idx >= orig {
+                    break;
+                }
+                additional += count;
+                expansions.next();
+            }
+            *boundary += additional;
+        }
+        let assistant_boundary = *shifted_boundaries.last().unwrap();
+        assert_eq!(
+            &prepared.tokens[assistant_boundary..],
+            frontend.encode("ok", false).unwrap().as_slice()
+        );
+
+        // 1 image + 2 temporal pairs = 3 conditioned vision inputs, each grid_thw = [1, 4, 4].
+        assert_eq!(prepared.conditioned_inputs.len(), 3);
+        let mut feature_offset = 0;
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        for item in &prepared.conditioned_inputs {
+            assert_eq!(item.geometry.grid_thw, [1, 4, 4]);
+            assert_eq!(item.geometry.patches, 16);
+            assert_eq!(item.geometry.tokens, 4);
+            let processed = item.materialize().unwrap();
+            let batch = packing::prepare(&config, handle, &processed, 0, feature_offset).unwrap();
+            assert!(!batch.uploads().is_empty());
+            feature_offset += item.geometry.tokens;
+        }
+        assert_eq!(feature_offset, 12);
+        // Verify feature indices align with both image_id and video_id placeholders.
+        let visual_tokens: Vec<u32> = prepared
+            .tokens
+            .iter()
+            .zip(&prepared.data.vision_token_indices)
+            .filter_map(|(&tok, &idx)| (idx >= 0).then_some(tok))
+            .collect();
+        assert_eq!(visual_tokens.len(), 12);
+        assert_eq!(visual_tokens.iter().filter(|&&t| t == image_id).count(), 4);
+        assert_eq!(visual_tokens.iter().filter(|&&t| t == video_id).count(), 8);
+
+        // 4. Patch budget overrun rejects oversized clip from metadata probe with ZERO NVDEC decodes.
+        let tight_limits = ImageLimits {
+            max_images: 4,
+            max_patches_per_image: 16,
+            max_total_patches: 24,
+            patches_per_feature: 4,
+            ..ImageLimits::default()
+        };
+        let tight_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
+        let tight_processor =
+            ImageProcessor::load(ImageSettings::Qwen(qwen_settings), tight_limits)
+                .unwrap()
+                .with_video_settings(Some(video_settings))
+                .unwrap()
+                .with_video_decoder(tight_stub.clone());
+        let budget_err = describe_images(&[video_url.clone(), video_url], Some(&tight_processor), None)
+            .unwrap_err()
+            .to_string();
+        assert!(budget_err.contains("patch"), "{budget_err}");
+        assert_eq!(
+            tight_stub.decode_calls.load(Ordering::Relaxed),
+            0,
+            "over-budget videos must be rejected from metadata probe without invoking NVDEC decode"
+        );
+
+        // 5. `PreparedInference::clone_for_choice` decouples mutable `VideoClipSource` windows
+        // across choices while keeping chunks of the same clip linked within each choice.
+        let base_inference = PreparedInference {
+            prompt: Prompt {
+                tokens: prepared.tokens.clone(),
+                message_boundaries: Vec::new(),
+                data: prepared.data.clone(),
+                conditioned_inputs: prepared.conditioned_inputs.clone(),
+                conditioning: prepared.conditioning.clone(),
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 16,
+                reasoning_cut: None,
+                stop_sequences: Vec::new(),
+                stop_strings: Vec::new(),
+                grammar: None,
+                tml_guard: None,
+                ignore_eos: false,
+                cache_salt: None,
+                cache_write_policy: Default::default(),
+                logprobs: false,
+                logprob_token_ids: Vec::new(),
+                prompt_logprobs: true,
+                prefill_only: false,
+                preserve_message_anchor: false,
+                defer_uneconomical_anchor: false,
+                handoff_put: None,
+                prefix_handoff: None,
+                prederived_cache_salt: None,
+            },
+            output: None,
+            rendered_prompt: String::new(),
+            echo: String::new(),
+            prefix: None,
+            sampling_clamps: SamplingClamps::default(),
+        };
+        let cloned = base_inference.clone_for_choice(42, true);
+        let clip_ptrs = |inputs: &[crate::frontend::images::PreparedImageInput]| -> Vec<usize> {
+            inputs
+                .iter()
+                .filter_map(|item| match &item.source {
+                    crate::frontend::images::ImageSource::VideoChunk { clip, .. } => {
+                        Some(Arc::as_ptr(clip) as usize)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let base_clips = clip_ptrs(&base_inference.prompt.conditioned_inputs);
+        let cloned_clips = clip_ptrs(&cloned.prompt.conditioned_inputs);
+        assert_eq!(base_clips.len(), 2);
+        assert_eq!(cloned_clips.len(), 2);
+        assert_eq!(base_clips[0], base_clips[1]);
+        assert_eq!(cloned_clips[0], cloned_clips[1]);
+        assert_ne!(base_clips[0], cloned_clips[0]);
+    }
+
+    #[test]
+    fn glm_video_end_to_end_admission_expansion_chunk_splitting_and_packing() {
+        use crate::frontend::images::video::{
+            ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings,
+            VideoSeekPlan, VideoTrackProbe, chunk_timestamps_ms_for_mode,
+        };
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings, RgbImage};
+        use crate::frontend::{Asset, Frontend, FrontendAssets};
+        use crate::model::contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout};
+        use crate::server::inference::{Message, Part, Role};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        struct GlmEndToEndDecoder {
+            decode_calls: AtomicUsize,
+        }
+        impl VideoDecoder for GlmEndToEndDecoder {
+            fn probe_mp4(
+                &self,
+                _bytes: &[u8],
+                cfg: &VideoConfig,
+                _limits: ImageLimits,
+                timestamp_mode: ChunkTimestampMode,
+            ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, ChunkTimestampMode::ChunkStart);
+                Ok(VideoTrackProbe {
+                    width: 120,
+                    height: 120,
+                    seek_plan: VideoSeekPlan {
+                        sample_count: 4,
+                        keep_indices: vec![0, 1, 2, 3],
+                        closed_gop_keyframes: vec![0],
+                    },
+                    chunk_timestamps_ms: chunk_timestamps_ms_for_mode(
+                        &[0.0, 0.5, 1.0, 1.5],
+                        cfg.chunk_frames,
+                        timestamp_mode,
+                    ),
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _bytes: &[u8],
+                _cfg: &VideoConfig,
+                _limits: ImageLimits,
+                _seek_plan: &VideoSeekPlan,
+                _expected_src_width: usize,
+                _expected_src_height: usize,
+                target_width: usize,
+                target_height: usize,
+                start_frame: usize,
+                _min_needed: usize,
+                max_keep: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                let end = (start_frame + max_keep).min(4);
+                let mut frames = Vec::with_capacity(end - start_frame);
+                for idx in start_frame..end {
+                    frames.push(Arc::new(
+                        RgbImage::new(
+                            target_width,
+                            target_height,
+                            vec![(idx as u8 + 1) * 40; target_width * target_height * 3],
+                        )
+                        .unwrap(),
+                    ));
+                }
+                Ok(frames)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("flare-req-glm-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(model);
+        tok.add_special_tokens(
+            [
+                "<|begin_of_image|>",
+                "<|end_of_image|>",
+                "<|begin_of_video|>",
+                "<|end_of_video|>",
+                "<|image|>",
+                "<|video|>",
+            ]
+            .map(|text| tokenizers::AddedToken::from(text, true)),
+        )
+        .unwrap();
+        let img_id = tok.token_to_id("<|image|>").unwrap();
+        let vid_id = tok.token_to_id("<|video|>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let template = b"{% for m in messages %}{% mark %}{% if m.content is iterable and m.content is not string %}{% for p in m.content %}{% if p.type == 'image' %}<|begin_of_image|><|image|><|end_of_image|>{% elif p.type == 'video' %}<|begin_of_video|><|video|><|end_of_video|>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}";
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template)),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels: 16 * 2 * 28 * 28,
+            max_pixels: 240_000 * 2 * 28 * 28,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let stub = Arc::new(GlmEndToEndDecoder {
+            decode_calls: AtomicUsize::new(0),
+        });
+        let processor = ImageProcessor::load(
+            ImageSettings::Glm {},
+            ImageLimits {
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap()
+        .with_video_decoder(stub.clone());
+
+        let video_url = format!("data:video/mp4;base64,{}", STANDARD.encode(b"fake-glm-mp4"));
+        let messages = vec![
+            Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Video(video_url.clone()),
+                    Part::Text("describe".into()),
+                ],
+                phase: None,
+            },
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::Text("ok".into())],
+                phase: None,
+            },
+        ];
+        validate_media_parts(&messages, Some(&processor)).unwrap();
+        let described = describe_images(&[video_url], Some(&processor), None).unwrap();
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].description.geometry.grid_thw, [2, 10, 10]);
+        assert_eq!(described[0].description.video_chunk_timestamps_ms, vec![0, 1000]);
+
+        let raw_messages = vec![
+            json!({"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "v"}},
+                {"type": "text", "text": "describe"},
+            ]}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        let rendered = frontend.render_chat(&raw_messages, &serde_json::Map::new()).unwrap();
+        let mut config = crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.limits.max_sequence_tokens = 2048;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1000;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: img_id,
+            video_feature_token: Some(vid_id),
+            span: None,
+        });
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 0,
+        };
+
+        let prepared = crate::model::prepare_image_inputs(
+            &config,
+            &frontend,
+            Some(&processor),
+            &rendered,
+            described,
+        )
+        .unwrap();
+        // Split into 2 independent VideoChunk PreparedImageInputs with ChunkStart labels!
+        assert_eq!(prepared.conditioned_inputs.len(), 2);
+        let ts0 = frontend.encode("0.0 seconds", false).unwrap();
+        let ts1 = frontend.encode("1.0 seconds", false).unwrap();
+        assert!(prepared.tokens.windows(ts0.len()).any(|w| w == ts0.as_slice()));
+        assert!(prepared.tokens.windows(ts1.len()).any(|w| w == ts1.as_slice()));
+        assert_eq!(prepared.conditioning.len(), 2);
+        assert_eq!(prepared.data.positions.len(), prepared.tokens.len());
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
+
+        let handle = crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        for (idx, chunk) in prepared.conditioned_inputs.iter().enumerate() {
+            assert_eq!(chunk.geometry.grid_thw, [1, 10, 10]);
+            assert_eq!(chunk.geometry.patches, 100);
+            assert_eq!(chunk.geometry.tokens, 25);
+            assert_eq!(chunk.feature_range, (idx * 25)..((idx + 1) * 25));
+            let processed = chunk.materialize().unwrap();
+            assert_eq!(processed.pixel_values.len(), 100 * 1176);
+            let batch = crate::frontend::images::packing::prepare(
+                &config,
+                handle,
+                &processed,
+                0,
+                chunk.feature_range.start,
+            )
+            .unwrap();
+            assert!(!batch.uploads().is_empty());
+        }
+        // Sliding window decoded all 4 frames in 1 window call!
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// Parses an RFC 2397 base64 data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
+/// case-insensitively and returns `(mime, base64_payload)`.
+fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let (header, data) = url.split_once(',')?;
+    let scheme = header.get(..5)?;
+    if !scheme.eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let meta = &header[5..];
+    let mut parts = meta.split(';');
+    let mime = parts.next()?.trim_end();
+    let mut is_base64 = false;
+    for part in parts {
+        if is_base64 {
+            return None;
+        }
+        let token = part.trim();
+        if token.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+            continue;
+        }
+        let (name, value) = token.split_once('=')?;
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) || value.is_empty() {
+            return None;
+        }
+    }
+    is_base64.then_some((mime, data))
+}
+
+/// Parses an RFC 2397 base64 image data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
+/// case-insensitively and maps supported MIME types (including the `image/jpg` alias).
+fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::ImageEncoding)> {
+    use crate::frontend::images::ImageEncoding;
+    let (mime, data) = parse_data_url(url)?;
+    let encoding = if mime.eq_ignore_ascii_case("image/png") {
+        ImageEncoding::Png
+    } else if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg") {
+        ImageEncoding::Jpeg
+    } else if mime.eq_ignore_ascii_case("image/webp") {
+        ImageEncoding::Webp
+    } else if mime.eq_ignore_ascii_case("image/gif") {
+        ImageEncoding::Gif
+    } else {
+        return None;
+    };
+    Some((data, encoding))
+}
+
+/// Parses a base64 `data:video/mp4;base64,...` data URL (case-insensitive header, optional
+/// MIME parameters), matching the no-remote-fetch policy used for images.
+fn parse_video_data_url(url: &str) -> Option<&str> {
+    let (mime, data) = parse_data_url(url)?;
+    mime.eq_ignore_ascii_case("video/mp4").then_some(data)
+}
+
+fn require_video_processor(processor: Option<&ImageProcessor>) -> Result<&ImageProcessor> {
+    let processor = processor.filter(|p| p.video_config().is_some()).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support video inputs",
+        )
+    })?;
+    if !processor.has_video_decoder() {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "video input requires hardware NVDEC H.264 decoding, which is unavailable on this host",
+        ));
+    }
+    if processor.is_video_decoder_undrained() {
+        return Err(Error::admission(
+            AdmissionError::Unavailable,
+            "NVDEC video decoder is unavailable after an unconfirmed CUDA stream drain",
+        ));
+    }
+    Ok(processor)
+}
+
+fn map_video_admission_error(error: Error) -> Error {
+    match super::runtime::classify_image_preparation_error(error) {
+        error @ Error::Admission(_) => error,
+        other => other.admission_context(AdmissionError::Image),
+    }
+}
+
+fn validate_media_parts(
+    messages: &[super::inference::Message],
+    processor: Option<&ImageProcessor>,
+) -> Result<()> {
+    fn check_parts(
+        parts: &[super::inference::Part],
+        processor: Option<&ImageProcessor>,
+    ) -> Result<()> {
+        for part in parts {
+            match part {
+                super::inference::Part::Video(url) => {
+                    let _ = require_video_processor(processor)?;
+                    if parse_video_data_url(url).is_none() {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            "video input requires a base64 MP4 (data:video/mp4) data URL",
+                        ));
+                    }
+                }
+                super::inference::Part::Image(url) => {
+                    if parse_video_data_url(url).is_some() {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                        ));
+                    }
+                }
+                super::inference::Part::ToolResult { content, .. } => {
+                    check_parts(content, processor)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    for message in messages {
+        check_parts(&message.parts, processor)?;
+    }
+    Ok(())
+}
+
+fn decode_bounded_base64(
+    data: &str,
+    max_encoded_bytes: usize,
+    kind_label: &str,
+) -> Result<Vec<u8>> {
+    let max_b64_bytes = max_encoded_bytes.div_ceil(3).saturating_mul(4);
+    let data_bytes = data.as_bytes();
+    let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
+    let stripped;
+    let payload = match data_bytes[..prefix_len]
+        .iter()
+        .position(u8::is_ascii_whitespace)
+    {
+        None => {
+            if data_bytes.len() > max_b64_bytes {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    format!("encoded {kind_label} exceeds the configured byte limit"),
+                ));
+            }
+            data_bytes
+        }
+        Some(ws_pos) => {
+            let mut buf = Vec::with_capacity(ws_pos);
+            buf.extend_from_slice(&data_bytes[..ws_pos]);
+            for &byte in &data_bytes[ws_pos + 1..] {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                if buf.len() >= max_b64_bytes {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        format!("encoded {kind_label} exceeds the configured byte limit"),
+                    ));
+                }
+                buf.push(byte);
+            }
+            stripped = buf;
+            stripped.as_slice()
+        }
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|error| {
+            Error::Admission(AdmissionError::Image(Failure::caused_by(
+                format!("invalid {kind_label} base64: {error}"),
+                error,
+            )))
+        })?;
+    if bytes.len() > max_encoded_bytes {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!("encoded {kind_label} exceeds the configured byte limit"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn describe_images(
@@ -1389,87 +2996,96 @@ fn describe_images(
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<Vec<crate::frontend::images::ImageInput>> {
-    use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
+    use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
 
-    // Every image is described and costed before the budget verdict, so a rejection reports
-    // the request's complete image-token total and the image that crossed the budget.
-    // Images past the overrun are costed but not retained.
-    let mut images = Vec::new();
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let processor = processor.ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support image inputs",
+        )
+    })?;
+    processor
+        .check_batch(sources.len(), 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+
+    // Short-circuit immediately on the first visual item that crosses max_total_patches so
+    // the crossing item is never cached and trailing items are never base64-decoded,
+    // decompressed, hashed, or cached. Valid pre-overrun metadata records are published
+    // while holding `source_guard` so concurrent multi-image requests coalesce decodes.
+    let mut images = Vec::with_capacity(sources.len());
     let mut image_patches = 0usize;
-    let mut overrun = None;
     for (index, url) in sources.iter().enumerate() {
-        let processor = processor.ok_or_else(|| {
+        if let Some(video_b64) = parse_video_data_url(url) {
+            let processor = require_video_processor(Some(processor))?;
+            let bytes = decode_bounded_base64(video_b64, processor.max_encoded_bytes(), "video")?;
+            let input = processor
+                .describe_video_mp4(bytes.into())
+                .map_err(map_video_admission_error)?;
+            let geometry = input.description.geometry;
+            image_patches = image_patches
+                .checked_add(geometry.patches)
+                .ok_or_else(|| {
+                    Error::admission(AdmissionError::Image, "image patch count overflow")
+                })?;
+            if image_patches > processor.limits().max_total_patches {
+                let overrun = crate::frontend::images::ImageOverrun {
+                    ordinal: index + 1,
+                    width: input.description.width,
+                    height: input.description.height,
+                    tokens: geometry.tokens,
+                };
+                return Err(processor
+                    .check_budget(sources.len(), image_patches, Some(overrun))
+                    .unwrap_err()
+                    .admission_context(AdmissionError::Image));
+            }
+            images.push(input);
+            continue;
+        }
+
+        let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
             Error::admission(
-                AdmissionError::Feature,
-                "prepared model does not support image inputs",
+                AdmissionError::Image,
+                "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
             )
         })?;
-        processor
-            .check_batch(index + 1, 0)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
-        let (data, encoding) =
-            if let Some(data) = url.strip_prefix("data:image/png;base64,") {
-                (data, ImageEncoding::Png)
-            } else if let Some(data) = url.strip_prefix("data:image/jpeg;base64,") {
-                (data, ImageEncoding::Jpeg)
-            } else if let Some(data) = url.strip_prefix("data:image/webp;base64,") {
-                (data, ImageEncoding::Webp)
-            } else if let Some(data) = url.strip_prefix("data:image/gif;base64,") {
-                (data, ImageEncoding::Gif)
-            } else {
-                return Err(Error::admission(
-                    AdmissionError::Image,
-                    "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
-                ));
-            };
-        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
-            return Err(Error::admission(
-                AdmissionError::Image,
-                "encoded image exceeds the configured byte limit",
-            ));
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| {
-                Error::Admission(AdmissionError::Image(Failure::caused_by(
-                    format!("invalid image base64: {error}"),
-                    error,
-                )))
-            })?;
-        if bytes.len() > processor.max_encoded_bytes() {
-            return Err(Error::admission(
-                AdmissionError::Image,
-                "encoded image exceeds the configured byte limit",
-            ));
-        }
+        let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
         let source_key = processor.source_identity(encoding, &bytes);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
-        let description = input_store.and_then(|store| {
+        let cached_description = input_store.and_then(|store| {
             let record = store.get_blocking(source_key, false)?;
-            let description = ImageDescription::decode(&record.metadata).ok().filter(|description| {
-                processor.geometry(description.width, description.height).ok()
-                    == Some(description.geometry)
-            });
+            let description = ImageDescription::decode(&record.metadata)
+                .ok()
+                .filter(|description| {
+                    processor.geometry(description.width, description.height).ok()
+                        == Some(description.geometry)
+                });
             if description.is_none() {
                 store.invalidate(source_key);
             }
             description
         });
-        let (description, decoded) = match description {
-            Some(description) => (description, None),
+        let (description, decoded, fresh_record) = match cached_description {
+            Some(description) => (description, None, None),
             None => {
-                let image = processor.decode_encoded(encoding, &bytes)
+                let image = processor
+                    .decode_encoded(encoding, &bytes)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                let description = processor.describe_image(&image)
+                let description = processor
+                    .describe_image(&image)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                if let Some(store) = input_store {
-                    store.insert(source_key, Arc::new(flare_selene::input::PreparedInputRecord {
+                let record = match input_store {
+                    Some(_) => Some(Arc::new(flare_selene::input::PreparedInputRecord {
                         metadata: description.encode()?.into(),
                         payload: None,
-                    }));
-                }
-                (description, Some(image))
+                    })),
+                    None => None,
+                };
+                (description, Some(image), record)
             }
         };
         let geometry = processor
@@ -1478,26 +3094,29 @@ fn describe_images(
         image_patches = image_patches
             .checked_add(geometry.patches)
             .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
-        if overrun.is_none() && image_patches > processor.limits().max_total_patches {
-            overrun = Some(crate::frontend::images::ImageOverrun {
+        if image_patches > processor.limits().max_total_patches {
+            let overrun = crate::frontend::images::ImageOverrun {
                 ordinal: index + 1,
                 width: description.width,
                 height: description.height,
                 tokens: geometry.tokens,
-            });
+            };
+            return Err(processor
+                .check_budget(sources.len(), image_patches, Some(overrun))
+                .unwrap_err()
+                .admission_context(AdmissionError::Image));
         }
-        if overrun.is_none() {
-            images.push(ImageInput {
-                description,
-                source: processor.encoded_source(encoding, bytes.into(), decoded),
-            });
+        if let (Some(store), Some(record)) = (input_store, fresh_record) {
+            store.insert(source_key, record);
         }
+        images.push(ImageInput {
+            description,
+            source: processor.encoded_source(encoding, bytes.into(), decoded),
+        });
     }
-    if let Some(processor) = processor.filter(|_| !sources.is_empty()) {
-        processor
-            .check_budget(sources.len(), image_patches, overrun)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
-    }
+    processor
+        .check_budget(sources.len(), image_patches, None)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
     Ok(images)
 }
 

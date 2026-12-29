@@ -111,8 +111,12 @@ fn load_frontend_inner(
         Frontend::load_with_settings_unmarked(assets, defaults, frontend_settings)?
     };
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
-    let frontend = frontend.with_controls(declared);
+    let frontend = frontend
+        .with_controls(declared)
+        .with_reasoning_effort(contract_frontend.reasoning_effort.clone());
+    frontend.validate_declared_reasoning_effort()?;
     frontend.prepare_token_bytes()?;
+    let _ = frontend.reasoning_effort_vocabulary();
     Ok(frontend)
 }
 
@@ -149,7 +153,7 @@ pub(crate) fn preload_frontend(server_config: &Value) -> Result<PreloadedFronten
         object,
         &frontend_settings,
         &contract.frontend,
-        !contract.is_diffusion_only(),
+        contract.has_text_output(),
     )?;
     Ok(PreloadedFrontend {
         key: frontend_cache_key(object),
@@ -173,13 +177,15 @@ impl Bootstrap {
         manifest: &ExecutionManifest,
         preloaded: Option<PreloadedFrontend>,
     ) -> Result<Self> {
-        Self::load_inner(json, manifest, preloaded).map_err(|error| match error {
+        let bootstrap = Self::load_inner(json, manifest, preloaded).map_err(|error| match error {
             crate::Error::Execution(crate::ExecutionError::State(_)) => {
                 crate::ExecutionError::Manifest(crate::Failure::caused_by(error.to_string(), error))
                     .into()
             }
             _ => error,
-        })
+        })?;
+        flare_eos::trim_host_heap();
+        Ok(bootstrap)
     }
 
     fn load_inner(
@@ -243,7 +249,7 @@ impl Bootstrap {
             ))
         })?;
         let (sampling_defaults, sampling_ranges) =
-            if contract.is_diffusion_only() && object.get("sampling_defaults").is_none_or(Value::is_null)
+            if contract.is_zero_kv() && object.get("sampling_defaults").is_none_or(Value::is_null)
             {
                 (
                     crate::model::SamplingParameters::default(),
@@ -290,7 +296,7 @@ impl Bootstrap {
                     ))
                 })?;
         }
-        let diffusion_only = contract.is_diffusion_only();
+        let zero_kv = contract.is_zero_kv();
         let prepared_sequence_tokens = usize::try_from(integer("max_sequence_tokens", None)?)
             .map_err(|_| "prepared context extent overflow")?;
         let mut model = ModelConfig {
@@ -311,7 +317,7 @@ impl Bootstrap {
                 max_sequence_tokens: prepared_sequence_tokens,
                 prefill_chunk_size: usize::try_from(integer(
                     "prefill_chunk_size",
-                    Some(if diffusion_only { 0 } else { 4096 }),
+                    Some(if zero_kv { 0 } else { 4096 }),
                 )?)
                     .map_err(|error| {
                         crate::ExecutionError::Manifest(crate::Failure::caused_by(
@@ -319,13 +325,13 @@ impl Bootstrap {
                             error,
                         ))
                     })?,
-                pages: u32::try_from(integer("pages", diffusion_only.then_some(0))?).map_err(|error| {
+                pages: u32::try_from(integer("pages", zero_kv.then_some(0))?).map_err(|error| {
                     crate::ExecutionError::Manifest(crate::Failure::caused_by(
                         "page capacity overflow",
                         error,
                     ))
                 })?,
-                snapshots: u32::try_from(integer("snapshots", diffusion_only.then_some(0))?).map_err(|error| {
+                snapshots: u32::try_from(integer("snapshots", zero_kv.then_some(0))?).map_err(|error| {
                     crate::ExecutionError::Manifest(crate::Failure::caused_by(
                         "state row capacity overflow",
                         error,
@@ -363,7 +369,7 @@ impl Bootstrap {
                 .unwrap_or_default(),
             max_new_tokens: u32::try_from(integer(
                 "max_new_tokens",
-                Some(if diffusion_only {
+                Some(if zero_kv {
                     0
                 } else {
                     integer("max_sequence_tokens", None)?
@@ -391,13 +397,23 @@ impl Bootstrap {
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
+        if let Some(value) = object
+            .get("core_parameter_defaults")
+            .filter(|value| !value.is_null())
+        {
+            let overrides = parse_core_parameter_defaults(value)?;
+            crate::model::contract::apply_core_parameter_defaults(
+                &mut model.contract.core_parameters,
+                &overrides,
+            )?;
+        }
         let frontend = match preloaded {
             Some(preloaded) if preloaded.key == frontend_cache_key(object) => preloaded.frontend,
             _ => load_frontend_inner(
                 object,
                 &frontend_settings,
                 &model.contract.frontend,
-                !model.contract.is_diffusion_only(),
+                model.contract.has_text_output(),
             )?,
         };
         if frontend_settings
@@ -409,17 +425,22 @@ impl Bootstrap {
             return Err("image preparation identifier differs from its settings".into());
         }
         let images = if model.contract.vision.enabled() {
+            let image_settings = frontend_settings
+                .image
+                .ok_or("vision requires prepared image settings")?;
             let mut processor = ImageProcessor::load(
-                frontend_settings
-                    .image
-                    .ok_or("vision requires prepared image settings")?,
+                image_settings,
                 image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?,
-            )?;
+            )?
+            .with_video_settings(frontend_settings.video)?;
             validate_loaded_image_processor(&model, &mut processor, Some(&frontend))?;
             Some(processor)
         } else {
             if frontend_settings.image.is_some() {
                 return Err("text-only model must not declare image settings".into());
+            }
+            if frontend_settings.video.is_some() {
+                return Err("text-only model must not declare video settings".into());
             }
             None
         };
@@ -437,6 +458,18 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
+        let allowed_origins = match object.get("allowed_origins") {
+            None => Vec::new(),
+            Some(Value::Array(origins)) => {
+                let raw = origins
+                    .iter()
+                    .map(|origin| origin.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("allowed_origins must contain strings")?;
+                super::normalize_allowed_origins(&raw)?
+            }
+            Some(_) => return Err("allowed_origins must be an array".into()),
+        };
         let (mut scheduling_policy, diffusion_scheduling_policy) = match object.get("scheduler_policy") {
             None => (
                 crate::scheduler::PolicyConfig::default(),
@@ -451,7 +484,7 @@ impl Bootstrap {
                 crate::scheduler::DiffusionPolicyConfig::throughput(),
             ),
             Some(Value::String(value)) if value == "interactive" => {
-                reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_policy=interactive")?;
+                reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_policy=interactive")?;
                 (
                     crate::scheduler::PolicyConfig::interactive(),
                     crate::scheduler::DiffusionPolicyConfig::default(),
@@ -470,7 +503,7 @@ impl Bootstrap {
             ("scheduler_ttft_target_ms", &mut scheduling_policy.ttft_target_ms, false),
         ] {
             if let Some(value) = object.get(name) {
-                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
+                reject_for_zero_kv(model.contract.is_zero_kv(), name)?;
                 *coefficient = value.as_f64()
                     .filter(|value| value.is_finite() && *value >= 0.0 && (!positive || *value > 0.0))
                     .ok_or_else(|| if positive { format!("{name} must be finite and positive") }
@@ -478,8 +511,8 @@ impl Bootstrap {
             }
         }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
-            reject_for_diffusion(
-                model.contract.is_diffusion_only(),
+            reject_for_zero_kv(
+                model.contract.is_zero_kv(),
                 "scheduler_checkpoint_extra_work_fraction",
             )?;
             scheduling_policy.checkpoint_extra_work_fraction = value.as_f64()
@@ -487,17 +520,17 @@ impl Bootstrap {
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
         if let Some(value) = object.get("scheduler_ttft_max_chunk") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_max_chunk")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_max_chunk")?;
             scheduling_policy.ttft_max_chunk = value.as_u64().and_then(|v| usize::try_from(v).ok())
                 .ok_or("scheduler_ttft_max_chunk must be a nonnegative integer")?;
         }
         if let Some(value) = object.get("scheduler_ttft_decode_interleave") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_decode_interleave")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_decode_interleave")?;
             scheduling_policy.ttft_decode_interleave = value.as_u64().and_then(|v| u32::try_from(v).ok())
                 .ok_or("scheduler_ttft_decode_interleave must be a nonnegative 32-bit integer")?;
         }
         if let Some(value) = object.get("scheduler_ttft_order") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_order")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_ttft_order")?;
             use crate::scheduler::TtftOrder;
             scheduling_policy.ttft_order = match value.as_str() {
                 Some("oldest") => TtftOrder::Oldest,
@@ -506,25 +539,25 @@ impl Bootstrap {
             };
         }
         if let Some(value) = object.get("scheduler_prefill_tail_merge") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_tail_merge")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_prefill_tail_merge")?;
             scheduling_policy.prefill_tail_merge = value
                 .as_bool()
                 .ok_or("scheduler_prefill_tail_merge must be a boolean")?;
         }
         if let Some(value) = object.get("scheduler_prefill_tail_balance") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_tail_balance")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_prefill_tail_balance")?;
             scheduling_policy.prefill_tail_balance = value
                 .as_bool()
                 .ok_or("scheduler_prefill_tail_balance must be a boolean")?;
         }
         if let Some(value) = object.get("scheduler_prefill_merge_min_rows") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_merge_min_rows")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "scheduler_prefill_merge_min_rows")?;
             scheduling_policy.prefill_merge_min_rows = value.as_u64().and_then(|v| usize::try_from(v).ok())
                 .ok_or("scheduler_prefill_merge_min_rows must be a nonnegative integer")?;
         }
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
-            reject_for_diffusion(
-                model.contract.is_diffusion_only(),
+            reject_for_zero_kv(
+                model.contract.is_zero_kv(),
                 "mtp_adaptive_verification_alpha",
             )?;
             match value {
@@ -549,11 +582,14 @@ impl Bootstrap {
                 }
             }
         }
-        let sleep_on_idle = object
+        let sleep_from_config = object
+            .get("sleep_on_idle_from_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_sleep_on_idle = object
             .get("sleep_on_idle_seconds")
             .filter(|value| !value.is_null())
             .map(|value| {
-                reject_for_diffusion(model.contract.is_diffusion_only(), "sleep_on_idle_seconds")?;
                 value
                     .as_u64()
                     .filter(|&secs| secs > 0)
@@ -580,16 +616,75 @@ impl Bootstrap {
                 );
             }
         };
-        let wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
-            None => false,
-            Some(Value::Bool(b)) => {
-                if *b {
-                    reject_for_diffusion(model.contract.is_diffusion_only(), "wake_on_request")?;
-                }
-                *b
-            }
+        let wake_from_config = object
+            .get("wake_on_request_from_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
         };
+        let (sleep_on_idle, wake_on_request) = resolve_server_sleep_wake(
+            raw_sleep_on_idle,
+            sleep_from_config,
+            raw_wake_on_request,
+            wake_from_config,
+            model.contract.is_zero_kv(),
+        )?;
+        let prefill_servers = match object.get("prefill_servers").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            crate::Error::from(
+                                "server configuration prefill_servers entries must be nonempty strings",
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => {
+                return Err("server configuration prefill_servers must be an array of URLs".into());
+            }
+        };
+        if !prefill_servers.is_empty() {
+            reject_for_zero_kv(model.contract.is_zero_kv(), "prefill_servers")?;
+        }
+        let prefill_handoff_policy = match object
+            .get("prefill_handoff_policy")
+            .filter(|v| !v.is_null())
+        {
+            None => super::HandoffPolicy::Fallback,
+            Some(Value::String(text)) => text
+                .parse::<super::HandoffPolicy>()
+                .map_err(crate::Error::from)?,
+            Some(_) => {
+                return Err(
+                    "server configuration prefill_handoff_policy must be \"fallback\" or \"strict\""
+                        .into(),
+                );
+            }
+        };
+        let prefill_handoff_lease_ms = match object
+            .get("prefill_handoff_lease_ms")
+            .filter(|v| !v.is_null())
+        {
+            None => flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            Some(value) => value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v <= flare_selene::shared::MAX_HANDOFF_LEASE_MS)
+                .ok_or(
+                    "server configuration prefill_handoff_lease_ms must be a 32-bit millisecond duration up to 60000",
+                )?,
+        };
+        let prefill_api_key = Some(optional_text("prefill_api_key")?).filter(|key| !key.is_empty());
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -597,6 +692,10 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            prefill_servers,
+            prefill_handoff_policy,
+            prefill_handoff_lease_ms,
+            prefill_api_key,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -605,10 +704,14 @@ impl Bootstrap {
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
+            allowed_origins,
             served_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             video_dir: Some(optional_text("video_dir")?)
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from),
+            audio_voices_dir: Some(optional_text("audio_voices_dir")?)
                 .filter(|dir| !dir.is_empty())
                 .map(std::path::PathBuf::from),
             bind: object
@@ -664,13 +767,85 @@ impl Bootstrap {
     }
 }
 
-fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
-    if is_diffusion_only {
+fn parse_core_parameter_defaults(value: &Value) -> Result<crate::model::CoreParameters> {
+    let object = value
+        .as_object()
+        .ok_or("server configuration core_parameter_defaults must be a JSON object")?;
+    let mut result = crate::model::CoreParameters::new();
+    for (name, value) in object {
+        if name.is_empty() {
+            return Err(
+                "server configuration core_parameter_defaults names must be nonempty".into(),
+            );
+        }
+        let wide = value.as_f64().ok_or_else(|| {
+            format!(
+                "server configuration core_parameter_defaults.{name} must be a finite FP32 number"
+            )
+        })?;
+        let narrowed = crate::model::contract::narrow_core_parameter(wide).ok_or_else(|| {
+            format!(
+                "server configuration core_parameter_defaults.{name} must be a finite FP32 number"
+            )
+        })?;
+        result.insert(name.clone(), narrowed);
+    }
+    Ok(result)
+}
+
+fn reject_for_zero_kv(is_zero_kv: bool, name: &str) -> Result<()> {
+    if is_zero_kv {
         return Err(
-            format!("server configuration {name} is not supported for diffusion models").into(),
+            format!("server configuration {name} is not supported for diffusion or encode models")
+                .into(),
         );
     }
     Ok(())
+}
+
+fn resolve_server_sleep_wake(
+    raw_sleep_on_idle: Option<std::time::Duration>,
+    sleep_from_config: bool,
+    raw_wake_on_request: Option<bool>,
+    wake_from_config: bool,
+    is_diffusion_only: bool,
+) -> Result<(Option<std::time::Duration>, bool)> {
+    #[cfg(feature = "runtime-core")]
+    {
+        use crate::runtime_core::policy::{SettingSource, resolve_sleep_wake};
+        let sleep_src = if raw_sleep_on_idle.is_none() {
+            SettingSource::Default
+        } else if sleep_from_config {
+            SettingSource::Config
+        } else {
+            SettingSource::Cli
+        };
+        let wake_src = if raw_wake_on_request.is_none() {
+            SettingSource::Default
+        } else if wake_from_config {
+            SettingSource::Config
+        } else {
+            SettingSource::Cli
+        };
+        let plan = resolve_sleep_wake(
+            raw_sleep_on_idle,
+            sleep_src,
+            raw_wake_on_request,
+            wake_src,
+            is_diffusion_only,
+        )
+        .map_err(crate::Error::from)?;
+        if let Some(warning) = plan.warning {
+            eprintln!("warning: {warning}");
+        }
+        Ok((plan.sleep_on_idle, plan.wake_on_request))
+    }
+    #[cfg(not(feature = "runtime-core"))]
+    {
+        let _ = (sleep_from_config, wake_from_config, is_diffusion_only);
+        let wake = raw_wake_on_request.unwrap_or(raw_sleep_on_idle.is_some());
+        Ok((raw_sleep_on_idle, wake))
+    }
 }
 
 impl ServerConfig {
@@ -680,7 +855,7 @@ impl ServerConfig {
         model: &ModelConfig,
     ) -> Result<()> {
         if self.thinking_token_budget.is_some() {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "thinking_token_budget")?;
+            reject_for_zero_kv(model.contract.is_zero_kv(), "thinking_token_budget")?;
             let unsupported = "server configuration thinking_token_budget is not supported by this model's reasoning format";
             let messages = [serde_json::json!({"role":"user", "content":""})];
             let options = serde_json::Map::new();
@@ -717,6 +892,8 @@ pub(crate) fn validate_loaded_image_processor(
     }
     let bracketed = model.contract.frontend.image_layout
         == Some(crate::model::contract::ImageLayoutKind::Bracketed);
+    let row_broken = model.contract.frontend.image_layout
+        == Some(crate::model::contract::ImageLayoutKind::RowBroken);
     let image_tokens = model.contract.frontend.image_tokens.as_ref();
     let span = image_tokens.and_then(|layout| layout.span.as_ref());
     if bracketed {
@@ -736,6 +913,11 @@ pub(crate) fn validate_loaded_image_processor(
             );
         }
     }
+    if row_broken && processor.row_broken_spatial_merge_size().is_none() {
+        return Err(
+            "row-broken image layout requires a max-side patch-merge image processor".into(),
+        );
+    }
     let vision = &model.contract.vision;
     let width = processor.patch_features();
     if bracketed {
@@ -743,6 +925,14 @@ pub(crate) fn validate_loaded_image_processor(
         if width != expected {
             return Err(format!(
                 "bracketed image layout patch width ({expected}) differs from image processor ({width}); re-export the core with vision.patch_features"
+            )
+            .into());
+        }
+    } else if row_broken {
+        let expected = vision.row_broken_patch_features();
+        if width != expected {
+            return Err(format!(
+                "row-broken image layout patch width ({expected}) differs from image processor ({width})"
             )
             .into());
         }
@@ -776,10 +966,21 @@ pub(crate) fn validate_loaded_image_processor(
             "graphs binding image context require declared frontend.image_tokens.span".into(),
         );
     }
-    if bracketed && let (Some(span), Some(max_tokens)) = (span, processor.max_image_tokens()) {
-        let max_envelope = max_tokens
-            .checked_add(2)
-            .ok_or("maximum image envelope overflows")?;
+    let max_envelope = if bracketed {
+        processor
+            .max_image_tokens()
+            .map(|max_tokens| {
+                max_tokens
+                    .checked_add(2)
+                    .ok_or("maximum image envelope overflows")
+            })
+            .transpose()?
+    } else if row_broken {
+        processor.max_row_broken_tokens()?
+    } else {
+        None
+    };
+    if let (Some(span), Some(max_envelope)) = (span, max_envelope) {
         if model.limits.prefill_chunk_size > 0 && max_envelope > model.limits.prefill_chunk_size {
             return Err(format!(
                 "maximum image envelope ({max_envelope} tokens) exceeds prefill_chunk_size ({})",
@@ -816,6 +1017,116 @@ pub(crate) fn validate_loaded_image_processor(
             )
             .into());
         }
+    }
+    if let Some(frontend) = frontend
+        && let Some(resolved) = processor.bind_row_broken_frontend(frontend)?
+        && let Some(tokens) = image_tokens
+    {
+        if resolved.image_id != tokens.feature_token {
+            return Err(format!(
+                "row-broken image token ID ({}) differs from declared frontend.image_tokens.feature_token ({})",
+                resolved.image_id, tokens.feature_token
+            )
+            .into());
+        }
+        if let Some(span) = tokens.span.as_ref()
+            && (resolved.image_id != span.start_token
+                || resolved.end_id != span.end_token
+                || !span.interior_tokens.contains(&resolved.break_id))
+        {
+            return Err(format!(
+                "row-broken delimiter token IDs ({}, {}, {}) differ from declared frontend.image_tokens.span",
+                resolved.image_id, resolved.break_id, resolved.end_id
+            )
+            .into());
+        }
+    }
+    let glm_markers = if let Some(frontend) = frontend {
+        processor.resolve_glm_markers_uncached(frontend)?
+    } else {
+        None
+    };
+    if let Some(resolved) = glm_markers {
+        let tokens = image_tokens
+            .ok_or("GLM image processor requires declared frontend.image_tokens")?;
+        if resolved.image_id != tokens.feature_token {
+            return Err(format!(
+                "GLM image placeholder token ID ({}) differs from declared frontend.image_tokens.feature_token ({})",
+                resolved.image_id, tokens.feature_token
+            )
+            .into());
+        }
+        if let Some(video_token) = tokens.video_feature_token {
+            if resolved.video_id != Some(video_token) {
+                return Err(format!(
+                    "GLM video placeholder token ID ({:?}) differs from declared frontend.image_tokens.video_feature_token ({video_token})",
+                    resolved.video_id
+                )
+                .into());
+            }
+            if processor.video_config().is_some_and(|cfg| {
+                cfg.framing
+                    == crate::frontend::images::video::VideoFramingKind::TimestampedBracketed
+            }) {
+                resolved.timestamp_delimiters()?;
+            }
+        }
+    }
+    if let Some(video_token) = image_tokens.and_then(|layout| layout.video_feature_token) {
+        if processor.video_config().is_none() {
+            return Err(
+                "declared frontend.image_tokens.video_feature_token requires prepared frontend video settings"
+                    .into(),
+            );
+        }
+        if !matches!(
+            (
+                processor.preparation_kind(),
+                model.contract.frontend.image_layout,
+            ),
+            (
+                crate::model::contract::ImagePreparationKind::Qwen,
+                Some(crate::model::contract::ImageLayoutKind::Qwen),
+            ) | (
+                crate::model::contract::ImagePreparationKind::Glm,
+                Some(crate::model::contract::ImageLayoutKind::Glm),
+            )
+        ) {
+            return Err(format!(
+                "image preparation {:?} with layout {:?} does not support prepared frontend video inputs",
+                processor.preparation_kind(),
+                model.contract.frontend.image_layout
+            )
+            .into());
+        }
+        if let Some(processor_video_token) = processor.video_token_id()
+            && processor_video_token != video_token
+        {
+            return Err(format!(
+                "declared frontend.image_tokens.video_feature_token ({video_token}) differs from image processor video_token_id ({processor_video_token})"
+            )
+            .into());
+        }
+        if model.contract.frontend.image_layout
+            == Some(crate::model::contract::ImageLayoutKind::Glm)
+        {
+            let tokens = image_tokens.expect("video_token comes from image_tokens");
+            if video_token == tokens.feature_token {
+                return Err(format!(
+                    "GLM frontend.image_tokens.video_feature_token ({video_token}) must differ from feature_token ({})",
+                    tokens.feature_token
+                )
+                .into());
+            }
+        }
+    } else if processor.video_config().is_some() {
+        return Err(
+            "prepared frontend video settings require declared frontend.image_tokens.video_feature_token"
+                .into(),
+        );
+    }
+    if let Some(resolved) = glm_markers {
+        processor.set_glm_markers(resolved);
     }
     Ok(())
 }
@@ -970,6 +1281,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             syntax["reasoning"] = json!(crate::model::contract::ReasoningParser {
                 kind: crate::model::contract::ReasoningParserKind::RecipientHeaders,
@@ -1077,6 +1390,8 @@ mod tests {
                     tag_separator: String::new(),
                     open: String::new(),
                     close: String::new(),
+                    args_marker: String::new(),
+                    call_id_marker: String::new(),
                 });
             let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
             assert_eq!(loaded.server.thinking_token_budget, Some(16));
@@ -1264,6 +1579,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         declared["model_contract"]["frontend"]["reasoning"] =
             json!(crate::model::contract::ReasoningParser {
@@ -1412,7 +1729,8 @@ mod tests {
                     interior_tokens: vec![],
                     unscoped_tokens: vec![],
                 }),
-            });
+            video_feature_token: None,
+        });
             model
         };
         let load_area_budget = |max_soft_tokens: usize| {
@@ -1686,7 +2004,8 @@ mod tests {
                     interior_tokens: vec![],
                     unscoped_tokens: vec![],
                 }),
-            });
+            video_feature_token: None,
+        });
             model
         };
         let load_area_proc = |patch_size: usize| {
@@ -1826,6 +2145,7 @@ mod tests {
                 interior_tokens: vec![],
                 unscoped_tokens: vec![],
             }),
+            video_feature_token: None,
         });
         let mut mismatched_span = load_pm_proc("<image|>");
         let err = validate_loaded_image_processor(&span_pm_model, &mut mismatched_span, Some(&frontend))
@@ -1864,5 +2184,797 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn diffusion_sleep_and_wake_resolve_identically_across_sources() {
+        let idle = Some(std::time::Duration::from_secs(300));
+        // Diffusion-only cores accept both config and CLI sleep/wake settings with implied wake
+        // unless explicitly disabled, matching non-diffusion cores.
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, None, false, true).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(false), true, true).unwrap(),
+            (idle, false)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(None, false, Some(true), true, true).unwrap(),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, None, false, true).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(None, false, Some(true), false, true).unwrap(),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(true), false, true).unwrap(),
+            (idle, true)
+        );
+        // Non-diffusion cores keep implied wake unless explicitly disabled.
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, None, false, false).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, Some(false), false, false).unwrap(),
+            (idle, false)
+        );
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_binds_and_checks_row_broken() {
+        use crate::{
+            frontend::{
+                Asset, FrontendAssets,
+                images::{ImageSettings, MaxSidePatchMergeImageSettings},
+            },
+            model::contract::{ImageLayoutKind, ImagePreparationKind, ImageSpan, ImageTokenLayout},
+        };
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-row-broken-config-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.add_special_tokens(
+            ["[IMG]", "[IMG_BREAK]", "[IMG_END]"].map(|t| tokenizers::AddedToken::from(t, true)),
+        )
+        .unwrap();
+        let tok_bytes = tok.to_string(false).unwrap().into_bytes();
+        let tok_path = root.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = root.join("chat_template.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: Asset {
+                    range: None,
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens: Default::default(),
+                chat_template: Some(Asset {
+                    range: None,
+                    path: tpl_path,
+                    sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                }),
+            },
+            serde_json::Map::new(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let img_id = frontend.tokenizer().token_to_id("[IMG]").unwrap();
+        let brk_id = frontend.tokenizer().token_to_id("[IMG_BREAK]").unwrap();
+        let end_id = frontend.tokenizer().token_to_id("[IMG_END]").unwrap();
+
+        let make_model = |patch_features: usize,
+                          patches_per_feature: usize,
+                          end_tok: u32,
+                          prefill_chunk_size: usize,
+                          span_max: usize| {
+            let mut model = crate::frontend::test_support::model_config(
+                crate::model::testing::metadata(),
+            );
+            model.limits.prefill_chunk_size = prefill_chunk_size;
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 3025,
+                max_images: 4,
+                patches_per_feature,
+                patch_capacities: vec![12100],
+                patch_features,
+            };
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::MaxSidePatchMerge);
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::RowBroken);
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: img_id,
+                span: Some(ImageSpan {
+                    start_token: img_id,
+                    end_token: end_tok,
+                    max_tokens: span_max,
+                    interior_tokens: vec![brk_id],
+                    unscoped_tokens: vec![],
+                }),
+            video_feature_token: None,
+        });
+            model
+        };
+
+        let load_proc = || {
+            ImageProcessor::load(
+                ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                    patch_size: 14,
+                    spatial_merge_size: 2,
+                    max_image_size: 1540,
+                    image_mean: [0.48145466, 0.4578275, 0.40821073],
+                    image_std: [0.26862954, 0.26130258, 0.27577711],
+                    image_token: "[IMG]".into(),
+                    image_break_token: "[IMG_BREAK]".into(),
+                    image_end_token: "[IMG_END]".into(),
+                }),
+                ImageLimits {
+                    max_patches_per_image: 12100,
+                    max_total_patches: 24200,
+                    patches_per_feature: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let mut proc = load_proc();
+        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id, 4096, 3080), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(0, 4, end_id, 3080, 3080), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id, 0, 3080), &mut proc, Some(&frontend)).is_ok());
+
+        let width_err = validate_loaded_image_processor(&make_model(768, 4, end_id, 4096, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(width_err.contains("patch width"), "{width_err}");
+
+        let merge_err = validate_loaded_image_processor(&make_model(588, 9, end_id, 4096, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(merge_err.contains("patches_per_feature"), "{merge_err}");
+
+        let span_err = validate_loaded_image_processor(&make_model(588, 4, end_id + 1, 4096, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(span_err.contains("image_tokens.span"), "{span_err}");
+
+        let chunk_err = validate_loaded_image_processor(&make_model(588, 4, end_id, 3079, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(chunk_err.contains("prefill_chunk_size"), "{chunk_err}");
+
+        let max_tokens_err = validate_loaded_image_processor(&make_model(588, 4, end_id, 4096, 3079), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(max_tokens_err.contains("span max_tokens"), "{max_tokens_err}");
+
+        let mut wrong_proc = ImageProcessor::load(
+            ImageSettings::Moonvit {},
+            ImageLimits {
+                max_patches_per_image: 12100,
+                max_total_patches: 24200,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut wrong_model = make_model(588, 4, end_id, 4096, 3080);
+        wrong_model.contract.frontend.image_preparation = None;
+        let wrong_proc_err = validate_loaded_image_processor(&wrong_model, &mut wrong_proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(wrong_proc_err.contains("max-side patch-merge"), "{wrong_proc_err}");
+    }
+
+    #[test]
+    fn bootstrap_applies_and_validates_core_parameter_defaults() {
+        use crate::execution::ExecutionManifest;
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ValueSource,
+        };
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        struct FixtureDirectory(PathBuf);
+        impl Drop for FixtureDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+            "flare-bootstrap-core-params-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tokenizer_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tokenizer_path = directory.0.join("tokenizer.json");
+        std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
+        let tokenizer_asset = json!({
+            "path": tokenizer_path,
+            "sha256": format!("{:x}", Sha256::digest(&tokenizer_bytes))
+        });
+        let template_bytes = b"{% mark %}{{ messages[0].content }}";
+        let template_path = directory.0.join("chat_template.jinja");
+        std::fs::write(&template_path, template_bytes).unwrap();
+        let template_asset = json!({
+            "path": template_path,
+            "sha256": format!("{:x}", Sha256::digest(template_bytes))
+        });
+
+        let make_fixture = |with_params: bool| {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: 1,
+                max_active: 1,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: 64,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![0];
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            if with_params {
+                model.contract.core_parameters = vec![
+                    CoreParameter {
+                        name: "gain".into(),
+                        default_value: 0.25,
+                        range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+                    },
+                    CoreParameter {
+                        name: "bias".into(),
+                        default_value: -1.0,
+                        range: None,
+                    },
+                ];
+                for graph in &mut model.contract.graphs {
+                    if !graph.kind.is_text_forward() {
+                        continue;
+                    }
+                    for (buffer, parameter) in [("req_gain", "gain"), ("req_bias", "bias")] {
+                        let mut binding = crate::model::testing::binding(
+                            buffer,
+                            ValueSource::CoreParameter,
+                            InputIndexing::RequestRow,
+                            0,
+                            0,
+                        );
+                        binding.parameter = parameter.into();
+                        graph.inputs.push(binding);
+                    }
+                }
+            }
+            let mut manifest: ExecutionManifest = crate::model::testing::manifest(&model);
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let config = json!({
+                "identity": "11".repeat(32),
+                "model_id": "bootstrap-core-params",
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset}
+            });
+            (config, manifest)
+        };
+
+        let (config, manifest) = make_fixture(true);
+        for unchanged in [None, Some(json!(null)), Some(json!({}))] {
+            let mut configured = config.clone();
+            if let Some(value) = unchanged {
+                configured["core_parameter_defaults"] = value;
+            }
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(
+                loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
+                BTreeMap::from([("gain".into(), 0.25), ("bias".into(), -1.0)])
+            );
+        }
+
+        let mut overridden = config.clone();
+        overridden["core_parameter_defaults"] = json!({"gain": -0.0, "bias": 4.5});
+        let loaded = Bootstrap::load(&overridden.to_string(), &manifest).unwrap();
+        assert_eq!(loaded.model.contract.core_parameters[0].default_value.to_bits(), 0.0f32.to_bits());
+        assert_eq!(
+            loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
+            BTreeMap::from([("gain".into(), 0.0), ("bias".into(), 4.5)])
+        );
+        // Per-request values still override the server default and clamp to the declared range.
+        assert_eq!(
+            loaded
+                .model
+                .contract
+                .resolve_core_parameters(&BTreeMap::from([("gain".into(), 5.0)]))
+                .unwrap(),
+            BTreeMap::from([("gain".into(), 2.0), ("bias".into(), 4.5)])
+        );
+
+        let mut partial = config.clone();
+        partial["core_parameter_defaults"] = json!({"gain": 2.0});
+        let loaded = Bootstrap::load(&partial.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
+            BTreeMap::from([("gain".into(), 2.0), ("bias".into(), -1.0)])
+        );
+
+        for (bad, needle) in [
+            (json!(1), "JSON object"),
+            (json!([]), "JSON object"),
+            (json!({"": 0.5}), "nonempty"),
+            (json!({"gain": null}), "finite FP32"),
+            (json!({"gain": true}), "finite FP32"),
+            (json!({"gain": "0.5"}), "finite FP32"),
+            (json!({"gain": 1e100}), "finite FP32"),
+            (json!({"gain": 1e-100}), "finite FP32"),
+            (json!({"unknown": 0.5}), "unknown"),
+            (json!({"gain": -0.1}), "outside declared range"),
+            (json!({"gain": 2.5}), "outside declared range"),
+        ] {
+            let mut configured = config.clone();
+            configured["core_parameter_defaults"] = bad;
+            let error = Bootstrap::load(&configured.to_string(), &manifest)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(needle), "expected '{needle}' in '{error}'");
+        }
+
+        let (plain_config, plain_manifest) = make_fixture(false);
+        let mut with_override = plain_config;
+        with_override["core_parameter_defaults"] = json!({"gain": 0.5});
+        let error = Bootstrap::load(&with_override.to_string(), &plain_manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("no core parameters"), "{error}");
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_enforces_video_feature_token_and_explicit_settings() {
+        use crate::{
+            frontend::images::{ImageLimits, ImageSettings, QwenImageSettings},
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+
+        let make_model = |video_feature_token: Option<u32>| {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+            model.contract.frontend.position_dimensions = 3;
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: 248_056,
+                video_feature_token,
+                span: None,
+            });
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 256,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024],
+                patch_features: 0,
+            };
+            model
+        };
+        let legacy_qwen = QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 65_536,
+            position_side: 48,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+        };
+        let video_settings = crate::frontend::images::video::VideoInputSettings {
+            fps: 2.0,
+            min_frames: 4,
+            max_frames: 768,
+            min_pixels: 4096,
+            max_pixels: 65_536,
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            framing: crate::frontend::images::video::VideoFramingKind::TimestampedBracketed,
+        };
+        let limits = ImageLimits {
+            max_images: 4,
+            max_patches_per_image: 1024,
+            max_total_patches: 1024,
+            patches_per_feature: 4,
+            ..Default::default()
+        };
+
+        // Legacy Qwen core (no video_feature_token, no video settings) loads cleanly as image-only.
+        let legacy_model = make_model(None);
+        let mut legacy_proc =
+            ImageProcessor::load(ImageSettings::Qwen(legacy_qwen.clone()), limits).unwrap();
+        assert!(legacy_proc.video_config().is_none());
+        validate_loaded_image_processor(&legacy_model, &mut legacy_proc, None).unwrap();
+        let legacy_caps = CoreCapabilities::from_contract(
+            &legacy_model.contract,
+            &crate::model::testing::manifest(&legacy_model),
+        )
+        .unwrap();
+        assert!(legacy_caps.accepts(Modality::Image));
+        assert!(!legacy_caps.accepts(Modality::Video));
+
+        // Declaring video_feature_token without frontend video settings fails load validation.
+        let video_model = make_model(Some(248_057));
+        let err = validate_loaded_image_processor(&video_model, &mut legacy_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("prepared frontend video settings"), "{err}");
+
+        // Declaring frontend video settings without video_feature_token also fails load validation.
+        let mut video_proc = ImageProcessor::load(ImageSettings::Qwen(legacy_qwen), limits)
+            .unwrap()
+            .with_video_settings(Some(video_settings))
+            .unwrap();
+        let err = validate_loaded_image_processor(&legacy_model, &mut video_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("video_feature_token"), "{err}");
+
+        // Declaring a mismatched video_feature_token fails parity validation.
+        let mismatched_model = make_model(Some(248_058));
+        let err = validate_loaded_image_processor(&mismatched_model, &mut video_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differs from image processor video_token_id"), "{err}");
+
+        // Matching video_feature_token + complete video settings succeeds and derives Modality::Video.
+        validate_loaded_image_processor(&video_model, &mut video_proc, None).unwrap();
+        let video_caps = CoreCapabilities::from_contract(
+            &video_model.contract,
+            &crate::model::testing::manifest(&video_model),
+        )
+        .unwrap();
+        assert!(video_caps.accepts(Modality::Image));
+        assert!(video_caps.accepts(Modality::Video));
+
+        // Unimplemented non-Qwen image layouts fail closed when video is declared.
+        let mut wrong_layout_model = make_model(Some(248_057));
+        wrong_layout_model.contract.frontend.image_layout = Some(ImageLayoutKind::Mimo);
+        let err = validate_loaded_image_processor(&wrong_layout_model, &mut video_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support prepared frontend video inputs"), "{err}");
+
+        // Unimplemented non-Qwen preparation profiles fail closed in `with_video_settings`.
+        let unit_video_settings = crate::frontend::images::video::VideoInputSettings {
+            temporal_patch_size: 1,
+            chunk_frames: 1,
+            ..video_settings
+        };
+        for (settings, v_settings) in [
+            (
+                ImageSettings::Mimo(crate::frontend::images::MimoImageSettings {
+                    min_pixels: 4096,
+                    max_pixels: 65_536,
+                    image_mean: [0.5; 3],
+                    image_std: [0.5; 3],
+                }),
+                video_settings,
+            ),
+            (
+                ImageSettings::PatchMerge(crate::frontend::images::PatchMergeImageSettings {
+                    min_pixels: 4096,
+                    max_pixels: 65_536,
+                    patch_size: 14,
+                    image_mean: [0.5; 3],
+                    image_std: [0.5; 3],
+                    image_token: "<|image|>".into(),
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                video_settings,
+            ),
+            (ImageSettings::PaddedGrid {}, unit_video_settings),
+            (ImageSettings::Moonvit {}, unit_video_settings),
+            (ImageSettings::Radio {}, unit_video_settings),
+            (ImageSettings::Deepseek4 {}, unit_video_settings),
+        ] {
+            let err = ImageProcessor::load(settings, limits)
+                .unwrap()
+                .with_video_settings(Some(v_settings))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("does not support video"), "{err}");
+        }
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_accepts_glm_video_and_enforces_tokens() {
+        use crate::{
+            frontend::{
+                Asset, Frontend, FrontendAssets,
+                images::{
+                    ImageLimits, ImageSettings,
+                    video::{VideoFramingKind, VideoInputSettings},
+                },
+            },
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+        use serde_json::Map;
+        use sha2::{Digest, Sha256};
+
+        let make_frontend = |specials: &[&str]| {
+            static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "flare-glm-cfg-video-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let vocab: tokenizers::models::bpe::Vocab = (0..128)
+                .map(|id| ((id as u8 as char).to_string(), id))
+                .collect();
+            let model = tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap();
+            let mut tok = tokenizers::Tokenizer::new(model);
+            tok.add_special_tokens(
+                specials
+                    .iter()
+                    .map(|text| tokenizers::AddedToken::from(*text, true))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let asset = |name: &str, bytes: &[u8]| {
+                let path = root.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                }
+            };
+            let frontend = Frontend::load(
+                FrontendAssets {
+                    tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                    tokens: Default::default(),
+                    chat_template: Some(asset(
+                        "chat_template.jinja",
+                        b"{% mark %}{{ messages[0].content }}",
+                    )),
+                },
+                Map::new(),
+            )
+            .unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            frontend
+        };
+
+        let frontend = make_frontend(&[
+            "<|begin_of_image|>",
+            "<|end_of_image|>",
+            "<|begin_of_video|>",
+            "<|end_of_video|>",
+            "<|image|>",
+            "<|video|>",
+        ]);
+        let image_id = frontend.encode("<|image|>", false).unwrap()[0];
+        let video_id = frontend.encode("<|video|>", false).unwrap()[0];
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        model.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        model.contract.frontend.position_dimensions = 3;
+        model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: image_id,
+            video_feature_token: Some(video_id),
+            span: None,
+        });
+        model.contract.vision = VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 8192,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![64, 256, 1024, 4096, 16384, 32768],
+            patch_features: 0,
+        };
+
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels: 16 * 2 * 28 * 28,
+            max_pixels: 240_000 * 2 * 28 * 28,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let limits = ImageLimits {
+            max_images: 16,
+            max_patches_per_image: 32_768,
+            max_total_patches: 128_000,
+            patches_per_feature: 4,
+            ..Default::default()
+        };
+        let mut proc = ImageProcessor::load(ImageSettings::Glm {}, limits)
+            .unwrap()
+            .with_video_settings(Some(video_settings))
+            .unwrap();
+
+        // Rejecting before any successful bind leaves `proc` completely unmutated.
+        let mut missing_tokens_model = model.clone();
+        missing_tokens_model.contract.frontend.image_tokens = None;
+        let err = validate_loaded_image_processor(&missing_tokens_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("frontend.image_tokens"), "{err}");
+        assert!(proc.cached_glm_markers().is_none());
+
+        // Cross-paired Qwen layout with Glm video processor fails closed without mutating `proc`.
+        let mut cross_layout_model = model.clone();
+        cross_layout_model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        let err = validate_loaded_image_processor(&cross_layout_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support prepared frontend video inputs"), "{err}");
+        assert!(proc.cached_glm_markers().is_none());
+
+        validate_loaded_image_processor(&model, &mut proc, Some(&frontend)).unwrap();
+        let caps = CoreCapabilities::from_contract(
+            &model.contract,
+            &crate::model::testing::manifest(&model),
+        )
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(caps.accepts(Modality::Video));
+
+        // Startup validation caches resolved GLM markers on `proc` so request preparation reuses them.
+        let cached = proc.cached_glm_markers().expect("markers bound on success");
+        assert_eq!(cached.image_id, image_id);
+        assert_eq!(cached.video_id, Some(video_id));
+        assert!(cached.timestamp_delimiters().is_ok());
+
+        // Mismatched video_feature_token fails closed against tokenizer without altering cached markers.
+        let mut bad_token_model = model.clone();
+        bad_token_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = Some(video_id + 1);
+        let err = validate_loaded_image_processor(&bad_token_model, &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("GLM video placeholder token ID"), "{err}");
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
+
+        // Missing <|begin_of_image|> / <|end_of_image|> fails closed for TimestampedBracketed
+        // and preserves the previously cached markers without partial mutation.
+        let no_delims = make_frontend(&["<|image|>", "<|video|>"]);
+        let mut model2 = model.clone();
+        model2.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: no_delims.encode("<|image|>", false).unwrap()[0],
+            video_feature_token: Some(no_delims.encode("<|video|>", false).unwrap()[0]),
+            span: None,
+        });
+        let err = validate_loaded_image_processor(&model2, &mut proc, Some(&no_delims))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("<|begin_of_image|>"), "{err}");
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
+
+        // Equal image and video tokens fail closed even when frontend is None.
+        let mut equal_token_model = model.clone();
+        equal_token_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = Some(image_id);
+        let err = validate_loaded_image_processor(&equal_token_model, &mut proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must differ from feature_token"), "{err}");
+
+        // Cross-paired (Qwen, Glm) and (Glm, Qwen) video preparation/layout combinations fail closed.
+        let mut qwen_proc = ImageProcessor::load(
+            ImageSettings::Qwen(crate::frontend::images::QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: image_id,
+                video_token_id: video_id,
+            }),
+            limits,
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap();
+        let mut qwen_prep_glm_layout = model.clone();
+        qwen_prep_glm_layout.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        qwen_prep_glm_layout.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        for fe in [Some(&frontend), None] {
+            let err = validate_loaded_image_processor(&qwen_prep_glm_layout, &mut qwen_proc, fe)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("does not support prepared frontend video inputs"),
+                "{err}"
+            );
+        }
+
+        let mut glm_prep_qwen_layout = model.clone();
+        glm_prep_qwen_layout.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        glm_prep_qwen_layout.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        for fe in [Some(&frontend), None] {
+            let err = validate_loaded_image_processor(&glm_prep_qwen_layout, &mut proc, fe)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("does not support prepared frontend video inputs"),
+                "{err}"
+            );
+            assert_eq!(proc.cached_glm_markers(), Some(cached));
+        }
+
+        // Missing video_feature_token rejects GLM video settings without mutating cached markers.
+        let mut image_only_model = model.clone();
+        image_only_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = None;
+        assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
+        assert_eq!(proc.cached_glm_markers(), Some(cached));
     }
 }

@@ -172,6 +172,15 @@ impl DiffusionResolution {
     }
 }
 
+/// Validated `IMAGE_PREVIEW_RGB_U8` output port attached to a `DiffusionDenoise` graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewOutputSpec {
+    pub buffer: String,
+    pub width: u32,
+    pub height: u32,
+    pub batch_capacity: usize,
+}
+
 /// Validated diffusion graph catalog enumerated from an `ExecutionManifest`
 /// and its `PreparedContract` via `CoreCapabilities`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +191,7 @@ pub struct DiffusionCatalog {
     pub resolutions: Vec<DiffusionResolution>,
     pub output_buffers: Vec<String>,
     pub audio_outputs: Vec<Option<crate::model::AudioOutputSpec>>,
+    pub preview_outputs: std::collections::HashMap<usize, PreviewOutputSpec>,
     pub image_variant_count: usize,
     pub min_steps: u32,
     pub max_steps: u32,
@@ -309,6 +319,7 @@ impl DiffusionCatalog {
         let mut denoise_graphs = Vec::new();
         let mut decode_graphs = Vec::new();
         let mut vision_graphs = Vec::new();
+        let mut preview_outputs = std::collections::HashMap::new();
         let supports_vision = capabilities.image_editing;
         let mut seen_keys = HashSet::with_capacity(manifest.graphs.len());
 
@@ -364,6 +375,25 @@ impl DiffusionCatalog {
                             graph.name, graph.token_capacity
                         )
                         .into());
+                    }
+                    let semantics = contract.graph(&graph.name)?;
+                    for output in &semantics.outputs {
+                        if output.kind == crate::model::contract::OutputKind::ImagePreviewRgbU8 {
+                            let buffer = manifest.buffer(&output.buffer)?;
+                            let (width, height) = output
+                                .kind
+                                .image_dimensions(&buffer.shape)
+                                .ok_or("invalid IMAGE_PREVIEW_RGB_U8 output buffer shape")?;
+                            preview_outputs.insert(
+                                graph_index,
+                                PreviewOutputSpec {
+                                    buffer: output.buffer.clone(),
+                                    width,
+                                    height,
+                                    batch_capacity: graph.batch_capacity,
+                                },
+                            );
+                        }
                     }
                     let profile = u32::try_from(graph.token_capacity)
                         .map_err(|_| "diffusion_denoise token_capacity exceeds u32")?;
@@ -450,6 +480,26 @@ impl DiffusionCatalog {
             }
         }
 
+        // Enforce consistent preview declarations across all denoise batch sizes for a given profile.
+        let mut profile_preview_dims: std::collections::HashMap<u32, Option<(u32, u32)>> =
+            std::collections::HashMap::new();
+        for g in &denoise_graphs {
+            let dims = preview_outputs
+                .get(&g.graph_index)
+                .map(|spec| (spec.width, spec.height));
+            if let Some(&existing) = profile_preview_dims.get(&g.profile) {
+                if existing != dims {
+                    return Err(format!(
+                        "inconsistent IMAGE_PREVIEW_RGB_U8 declarations across diffusion_denoise batch sizes for {} patch tokens",
+                        g.profile
+                    )
+                    .into());
+                }
+            } else {
+                profile_preview_dims.insert(g.profile, dims);
+            }
+        }
+
         encode_graphs.sort_by_key(|g| (g.token_capacity, g.graph_index));
         denoise_graphs.sort_by_key(|g| (g.profile, g.batch_capacity, g.graph_index));
         decode_graphs.sort_by_key(|g| (g.profile, g.graph_index));
@@ -470,6 +520,7 @@ impl DiffusionCatalog {
             resolutions,
             output_buffers,
             audio_outputs,
+            preview_outputs,
             image_variant_count,
             min_steps: bounds.min_steps,
             max_steps: bounds.max_steps,
@@ -520,6 +571,25 @@ impl DiffusionCatalog {
         resolution_index: usize,
     ) -> Option<&crate::model::AudioOutputSpec> {
         self.audio_outputs.get(resolution_index).and_then(Option::as_ref)
+    }
+
+    pub fn preview_output(&self, graph_index: usize) -> Option<&PreviewOutputSpec> {
+        self.preview_outputs.get(&graph_index)
+    }
+
+    pub fn supports_preview_for_resolution(&self, resolution_index: usize) -> bool {
+        let Some(res) = self.resolutions.get(resolution_index) else {
+            return false;
+        };
+        if res.is_video() {
+            return false;
+        }
+        let Ok(profile) = u32::try_from(res.patch_tokens) else {
+            return false;
+        };
+        let mut graphs = self.denoise_graphs_for_profile(profile).peekable();
+        graphs.peek().is_some()
+            && graphs.all(|g| self.preview_outputs.contains_key(&g.graph_index))
     }
 
     pub fn has_video_variants(&self) -> bool {
@@ -705,6 +775,7 @@ impl DiffusionPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffusionCompletionEvent {
     pub handle: RequestHandle,
+    pub row: usize,
     pub kind: GraphKind,
     pub completed_steps: u32,
     pub total_steps: u32,
@@ -886,6 +957,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots,
+            free_audio_slots: BTreeSet::new(),
             capabilities,
             identity: [0u8; 32],
             cache,
@@ -895,9 +967,11 @@ impl RequestScheduler {
             free_pages: BTreeSet::new(),
             device_pages: 0,
             free_device_pages: 0,
+            shared_host_kv: false,
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),
+            shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),
             rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
@@ -922,6 +996,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
+            mixed_prefill_catalog: Vec::new(),
             forecasts: rounds::Forecasts::new(1),
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -1850,7 +1925,7 @@ impl RequestScheduler {
         let now_ns = self.now_ns;
         let mut events = Vec::with_capacity(submission.step.lanes.len());
         let mut freed_image_slots = Vec::new();
-        for lane in &submission.step.lanes {
+        for (row, lane) in submission.step.lanes.iter().enumerate() {
             let record = &records[lane.slot];
             let failed = record.status == 3;
             let slot = &mut self.slots[lane.slot];
@@ -1884,6 +1959,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1899,6 +1975,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1930,6 +2007,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1950,6 +2028,7 @@ impl RequestScheduler {
                                 .get_or_insert_with(|| ServicePrice::initial(1.0));
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1981,6 +2060,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps,
                                 total_steps: lane.total_steps,
@@ -1997,6 +2077,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: req.completed_steps,
                                 total_steps: req.spec.total_steps,
@@ -2014,6 +2095,7 @@ impl RequestScheduler {
                         }
                         events.push(DiffusionCompletionEvent {
                             handle: lane.handle,
+                            row,
                             kind: submission.step.kind,
                             completed_steps: req.completed_steps,
                             total_steps: req.spec.total_steps,
@@ -2034,6 +2116,7 @@ impl RequestScheduler {
                 }
                 events.push(DiffusionCompletionEvent {
                     handle: lane.handle,
+                    row,
                     kind: submission.step.kind,
                     completed_steps: ret.completed_steps,
                     total_steps: ret.total_steps,
@@ -3180,6 +3263,9 @@ mod tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
+                encode: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -3187,6 +3273,7 @@ mod tests {
                 min_steps,
                 max_steps,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -3194,7 +3281,7 @@ mod tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 0,
@@ -3205,7 +3292,7 @@ mod tests {
             queued_upload_module: None,
             buffers,
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4468,6 +4555,9 @@ mod lifecycle_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
+                encode: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -4475,6 +4565,7 @@ mod lifecycle_tests {
                 min_steps: 1,
                 max_steps: MAX_STEPS,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -4482,7 +4573,7 @@ mod lifecycle_tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 0,
@@ -4500,7 +4591,7 @@ mod lifecycle_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -5175,8 +5266,10 @@ mod omni_tests {
             max_new_tokens,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -5835,6 +5928,9 @@ mod omni_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
+                encode: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -5842,6 +5938,7 @@ mod omni_tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -5862,12 +5959,12 @@ mod omni_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs: manifest_graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -6315,12 +6412,12 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -6416,6 +6513,9 @@ mod omni_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
+                encode: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -6423,6 +6523,7 @@ mod omni_tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();

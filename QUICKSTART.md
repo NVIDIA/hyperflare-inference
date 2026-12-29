@@ -11,14 +11,34 @@ These examples use Linux. Single-machine serving is also available through the
 [binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
 require a Linux build at the moment.
 
+For a single DGX Spark, follow the shorter
+[DGX Spark quickstart](docs/dgx-spark.md).
+
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
 ## Before you start
 
-1. Download Flare for your CPU architecture from a
-   [binary release](docs/packaging-and-release.md#binary-releases), extract the
-   archive, and put its `flare` executable on your `PATH`. Alternatively, install a
-   [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
+1. Install Flare with the standalone GitHub Releases installer:
+
+   ```sh
+   # Linux (amd64 / arm64)
+   curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
+   ```
+
+   ```powershell
+   # Windows 11 (amd64 / arm64)
+   irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
+   ```
+
+   The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+   first tagged release published after these scripts are merged.
+
+   Standalone installations record `install.json` and update automatically in the
+   background (disable with `[updates] auto = false` in `~/.config/flare/config.toml`
+   or run `flare update` manually). Alternatively, extract a
+   [binary release](docs/packaging-and-release.md#binary-releases) manually or
+   install a [Debian package](docs/packaging-and-release.md#debian-package).
+   Check the installation:
 
    ```sh
    flare --version
@@ -44,14 +64,23 @@ them with your core and hosts. If you need to create a core, follow
 
 ## Single machine
 
+Run `flare models search` to browse published cores or `flare models search qwen`
+to match part of a Hugging Face repository ID. When Flare detects a GPU
+platform, it shows repositories listing a single-GPU build for that platform.
+Use `flare models search --gpus 0,1` for local TP2 on two matching RTX cards
+or `flare models search --platform gb10 --tp 2` for two DGX Sparks.
+Use `--all` to include builds for other targets or with incomplete metadata.
+See [searching for published cores](docs/cli-design.md#searching-for-published-cores).
+
 Run a core published on Hugging Face, such as Qwen3.8 Flash Next:
 
 ```sh
-flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0 \
-  --host 127.0.0.1 --port 8000 --served-model-name model
+flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE
 ```
 
-Flare downloads the core if needed and detects the GPU's hardware revision.
+Flare downloads the core if needed, detects compatible GPUs and their hardware
+revision, selects the best fitting deployment, sizes KV and embedding storage
+automatically, and starts the HTTP server on `http://127.0.0.1:8000`.
 The [Qwen package](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-FLARE)
 provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwell
 (`gb202`). If a revision contains several primary core files, add
@@ -59,18 +88,36 @@ provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwe
 
 See [published cores](docs/cli-design.md#downloading-published-cores).
 
-Alternatively, run a manually prepared or downloaded core in a terminal:
+To preview placement and memory on this host before serving, use a local or
+cached core. The second command shows how a memory cap affects the plan.
 
 ```sh
-flare run /data/models/model.safetensors --gpus 0 \
-  --publisher-keys /data/models/publisher.json \
-  --host 127.0.0.1 --port 8000 --served-model-name model
+flare plan /data/models/model.safetensors
+flare plan /data/models/model.safetensors --memory-limit 30G --json
 ```
 
-For a deployment prepared for two GPUs in the same machine, use `--gpus 0,1`.
-A core can contain multiple prepared deployments. `--tensor-parallel N` selects
-the prepared rank count; the selected GPU count must match the deployment's
-local rank count. These flags do not repartition weights or create a deployment.
+Flare probes visible GPUs and verifies signed metadata without loading the
+model or starting a server. The report explains why Flare chose a deployment,
+which settings came from flags or configuration, and how memory is divided
+among weights, caches and transfer pools. Graph upload can change automatic
+concurrency and cache sizes. See [serving plans](docs/cli-design.md#serving-plans).
+
+To serve a manually prepared or downloaded core, run this command in a terminal.
+
+```sh
+flare run /data/models/model.safetensors
+```
+
+If the local core's signing key is not embedded or already imported into
+`trust.toml`, pass `--publisher-keys /data/models/publisher.json` once to
+verify and import the publisher profile.
+
+On multi-GPU hosts, Flare automatically skips incompatible display GPUs and
+selects the widest feasible resident deployment across compatible GPUs
+(preferring NVLink peer-to-peer subsets), failing explicitly if a compatible
+lower-ordinal GPU is occupied. Pass `--gpus 0,1` or `--tensor-parallel N` to
+override GPU placement or rank count explicitly. These flags do not repartition
+weights or create a deployment.
 
 When several deployments share a TP size, Flare selects a compatible one using
 GPU capabilities, available device and host memory, and serving settings. To
@@ -78,7 +125,7 @@ select one explicitly, inspect the core with `flare inspect CORE --plain` and
 pass its signed ID with `--deployment ID`. See
 [deployment selection](docs/cli-design.md#32-native-serving-flags).
 
-Wait for the HTTP listener, then run these commands in another terminal:
+Once `flare run` starts the HTTP listener, run these commands in another terminal.
 
 ```sh
 curl --fail http://127.0.0.1:8000/health
@@ -94,7 +141,8 @@ native GPU work drains before resources are released.
 
 To accept requests from other machines, use `--host 0.0.0.0` and connect clients
 to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
-authentication; clients then send `Authorization: Bearer KEY`. The file contains
+authentication; clients then send `Authorization: Bearer KEY` or
+`x-api-key: KEY`. The file contains
 the key itself. Serving has no authentication by default unless configured.
 
 ## Cluster through Orbit
@@ -217,9 +265,10 @@ curl --fail http://spark1:8000/v1/chat/completions \
   -d '{"model":"model","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
-Point clients at `http://spark1:8000/v1`. To require a bearer key, add
+Point clients at `http://spark1:8000/v1`. To require an API key, add
 `--api-key-file /path/on/spark1/api-key` to the Orbit launch. The key file must
-exist on rank zero's host; supply the key in client requests.
+exist on rank zero's host; supply the key via `Authorization: Bearer KEY` or
+`x-api-key: KEY` in client requests.
 
 ### Monitor and stop
 

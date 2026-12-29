@@ -3454,8 +3454,11 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
         return;
     };
     const OUTBOUND_RECORDS: usize = 7; // 7 * 2 = 14 outbound jobs occupy 14 of QUEUE_DEPTH (16)
-    const OUTBOUND_PAGES: usize = 2 * WINDOW_PAGES;
-    const INBOUND_PAGES: usize = 2 * WINDOW_PAGES; // all 2*8=16 inbound windows finish disk reads during hold
+    const OUTBOUND_PAGES: usize = WINDOW_PAGES + 1;
+    // Two single-page segments per inbound record exercise two upload windows per record
+    // while keeping direct-I/O read volume small enough for slow direct-I/O storage.
+    const INBOUND_WINDOWS_PER_RECORD: usize = 2;
+    const INBOUND_PAGES: usize = 2;
     let geom = geometry();
     let layout = Layout::new(&geom).unwrap();
     let mut records = Vec::new();
@@ -3466,10 +3469,18 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
             .map(|t| t + (idx as u32 + 1) * 1_000_000)
             .collect();
         h.append(&tokens, &[]).unwrap();
-        let mut hdr = header(&geom, &h, INBOUND_PAGES as u64 * PAGE_TOKENS, None);
-        write_record(&directory, &mut hdr, (idx as u8) + 1);
-        scanned_records.push(scanned(&directory, hdr.clone(), 0, true));
-        records.push((h, hdr));
+        let mut root = header(&geom, &h, PAGE_TOKENS, None);
+        write_record(&directory, &mut root, (idx as u8) + 1);
+        scanned_records.push(scanned(&directory, root, 0, true));
+        let mut child = header(
+            &geom,
+            &h,
+            INBOUND_PAGES as u64 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+        );
+        write_record(&directory, &mut child, (idx as u8) + 0x21);
+        scanned_records.push(scanned(&directory, child.clone(), 1, true));
+        records.push((h, child));
     }
 
     let intake = crate::offload::intake_slots(&layout, RECORDS_IN_FLIGHT + OUTBOUND_RECORDS)
@@ -3552,6 +3563,15 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    // Wait until every outbound `Create` and any initial parent-row thinning finishes so
+    // the inbound disk-read phase starts against an idle disk thread.
+    while !store.transport_mut().staged().unwrap().resources.disk.is_idle() {
+        assert!(Instant::now() < deadline, "disk thread never settled before inbound burst");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let fetch_started = Instant::now();
     for (idx, (h, hdr)) in records.iter().enumerate() {
         let hit = store.lookup(h, 0, u64::MAX).unwrap();
         let base = (idx as u32 + 1) * 1000;
@@ -3596,9 +3616,54 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
             distinct_in_records.len()
         );
     }
-    // Hold for 180 ms while polling so every backpressured record finishes disk reads and
-    // accumulates excluded wait behind `!resources.transfer_space()`.
-    let hold_end = Instant::now() + Duration::from_millis(180);
+    // Wait until every inbound window finishes reading into `SharedWindowPhase::Read`
+    // and its segment file settles before starting the backpressure hold so slow disks
+    // cannot leave trailing records reading past the hold window or queue their `Close`
+    // behind outbound writes after the copier unblocks.
+    let expected_inbound_windows = RECORDS_IN_FLIGHT * INBOUND_WINDOWS_PER_RECORD;
+    while {
+        let staged = store.transport_mut().staged().unwrap();
+        let ready_windows = staged
+            .device
+            .shared_windows
+            .values()
+            .filter(|win| win.phase == SharedWindowPhase::Read)
+            .count();
+        let segments_settled = staged
+            .device
+            .shared_segments
+            .values()
+            .all(SharedSegment::disk_settled);
+        ready_windows < expected_inbound_windows || !segments_settled
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "inbound windows never finished disk reads before backpressure hold"
+        );
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_elapsed = fetch_started.elapsed();
+    assert!(
+        store
+            .transport_mut()
+            .staged()
+            .unwrap()
+            .device
+            .device_inbound
+            .values()
+            .all(|record| {
+                record.active.len() == INBOUND_WINDOWS_PER_RECORD
+                    && record.active.iter().all(|active| active.copier_wait_started)
+            }),
+        "every ready inbound window must start copier_wait while the copier queue is saturated"
+    );
+
+    // Hold for at least 180 ms and 5x the observed disk-read time so excluded copier-queue
+    // backpressure dominates real disk latency on slow storage volumes.
+    let hold = Duration::from_millis(180).max(read_elapsed * 5);
+    let prefill_saved = hold.as_secs_f64() * 1.1;
+    let hold_end = Instant::now() + hold;
     while Instant::now() < hold_end {
         store.poll(&mut events).unwrap();
         std::thread::sleep(Duration::from_millis(2));
@@ -3630,14 +3695,20 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
     let stats = store.stats();
     let sample_hit = store.lookup(&records[0].0, 0, u64::MAX).unwrap();
     let wall_seconds = sample_hit.bytes as f64 / stats.inbound_rate.max(1.0);
+    let min_wall_seconds = hold.as_secs_f64() * 0.75;
     assert!(
-        wall_seconds >= 0.140,
-        "expected wall-clock inbound_rate to reflect >=140 ms backpressure, got {wall_seconds:.4}s (inbound_rate={})",
+        wall_seconds >= min_wall_seconds,
+        "expected wall-clock inbound_rate to reflect >={:.0} ms backpressure, got {wall_seconds:.4}s (inbound_rate={})",
+        min_wall_seconds * 1_000.0,
         stats.inbound_rate
     );
     assert!(
-        crate::worth_restore(sample_hit.estimated_seconds, 0.200),
-        "backpressured concurrent burst must keep active restore estimate affordable: estimated={:.4}s (active_rate={}, wall_rate={})",
+        !crate::worth_restore(wall_seconds, prefill_saved),
+        "wall-clock inbound estimate must exceed worth_restore threshold during backpressure: wall={wall_seconds:.4}s, prefill_saved={prefill_saved:.4}s"
+    );
+    assert!(
+        crate::worth_restore(sample_hit.estimated_seconds, prefill_saved),
+        "backpressured concurrent burst must keep active restore estimate affordable: estimated={:.4}s (prefill_saved={prefill_saved:.4}s, active_rate={}, wall_rate={})",
         sample_hit.estimated_seconds,
         stats.active_inbound_rate,
         stats.inbound_rate
@@ -3652,4 +3723,1471 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
     store.close().unwrap();
     drop(store);
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn split_disk_pool_restores_complete_while_outbound_write_is_blocked() {
+    let Some(directory) = test_directory("disk-store", "split-pool-isolation") else {
+        return;
+    };
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    const BRANCHES: usize = 4;
+    const PARENT_PAGES: usize = WINDOW_PAGES + 6;
+    const CHILD_PAGES: usize = 6;
+    let fixture =
+        write_shared_ancestor_tree(&directory, &geometry, PARENT_PAGES, CHILD_PAGES, BRANCHES);
+    let mut records = vec![scanned(&directory, fixture.parent_header.clone(), 0, true)];
+    for (i, (_, child_header, _, _)) in fixture.children.iter().enumerate() {
+        records.push(scanned(&directory, child_header.clone(), i as u64 + 1, true));
+    }
+    let pool = SlabPool::new(layout.page_record_bytes, 512, 512).unwrap();
+    let (copier, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let guard = record::DirectoryLock::acquire(&directory).unwrap();
+    let (write_gate, write_entered, write_release) = crate::disk::IoGate::new();
+    let disk_pool = crate::disk::DiskPool::start_with_faults(
+        "split-pool-iso",
+        4,
+        crate::disk::Faults {
+            io_gate: Some(write_gate),
+            ..Default::default()
+        },
+        crate::disk::Faults::default(),
+    )
+    .unwrap();
+    let mut store = DiskStore::new(
+        guard,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry.clone(),
+        records,
+        Box::new(Staged::with_pool(Some(pool.clone()), copier, disk_pool)),
+    )
+    .unwrap();
+
+    // Start an outbound spill and block it on the write lane's IoGate.
+    let mut out_hist = PrefixHistory::new(IDENTITY);
+    out_hist
+        .append(&vec![777u32; 4 * PAGE_TOKENS as usize], &[])
+        .unwrap();
+    for page in 0..4u32 {
+        gpu.pages
+            .lock()
+            .unwrap()
+            .insert(9000 + page, vec![0x33; PAGE_RECORD as usize]);
+    }
+    gpu.rows
+        .lock()
+        .unwrap()
+        .insert(900, vec![0x44; ROW_RECORD as usize]);
+    let mut ids = crate::testing::Ids::new();
+    let out_ckpt = crate::testing::checkpoint(
+        &mut ids,
+        &out_hist,
+        4 * PAGE_TOKENS,
+        None,
+        pages(9000..9004),
+        4,
+        StateSlotId(900),
+    );
+    assert_eq!(store.store(&out_ckpt).unwrap(), crate::StoreOutcome::Queued);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut events = Vec::new();
+    while write_entered.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "write lane never reached IoGate");
+        store.poll(&mut events).unwrap();
+        assert!(events.is_empty(), "{events:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // While the write lane is blocked, restore all 4 branches (both multi-window
+    // shared parent and single-shot child leaves) across the dedicated read lanes.
+    let mut tickets = Vec::with_capacity(BRANCHES);
+    for (branch, (h, _, _, _)) in fixture.children.iter().enumerate() {
+        let hit = store.lookup(h, 0, u64::MAX).unwrap();
+        let base = (branch * (PARENT_PAGES + CHILD_PAGES)) as u32;
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: pages(base..base + (PARENT_PAGES + CHILD_PAGES) as u32),
+            slot: StateSlotId(branch as u32 + 1),
+        };
+        store.fetch(hit, ticket.clone()).unwrap();
+        tickets.push(ticket);
+    }
+
+    let fetched = poll_all_fetches(&mut store, BRANCHES, deadline);
+    let expected_bytes = (PARENT_PAGES + CHILD_PAGES) as u64 * PAGE_RECORD + ROW_RECORD;
+    for event in &fetched {
+        match event {
+            StoreEvent::Fetched {
+                result: Ok(bytes), ..
+            } => assert_eq!(*bytes, expected_bytes),
+            other => panic!("unexpected event while write lane blocked: {other:?}"),
+        }
+    }
+    let gpu_pages = gpu.pages.lock().unwrap();
+    let gpu_rows = gpu.rows.lock().unwrap();
+    for (branch, (_, _, child_pages, child_row)) in fixture.children.iter().enumerate() {
+        let ticket = &tickets[branch];
+        for (i, expected) in fixture.parent_pages.iter().enumerate() {
+            assert_eq!(&gpu_pages[&ticket.pages[i].0], expected);
+        }
+        for (i, expected) in child_pages.iter().enumerate() {
+            assert_eq!(&gpu_pages[&ticket.pages[PARENT_PAGES + i].0], expected);
+        }
+        assert_eq!(&gpu_rows[&ticket.slot.0], child_row);
+    }
+    drop((gpu_pages, gpu_rows));
+
+    // Release the write lane and verify the outbound store finishes cleanly.
+    write_release.send(()).unwrap();
+    let mut stored = false;
+    while !stored {
+        assert!(Instant::now() < deadline, "blocked outbound store did not finish");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for event in &events {
+            if matches!(event, StoreEvent::Stored { result: Ok(_), .. }) {
+                stored = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(settled(store.transport_mut().staged().unwrap()));
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn single_shot_late_follower_coalesces_and_propagates_corruption() {
+    let Some(directory) = test_directory("disk-store", "single-shot-late-follower") else {
+        return;
+    };
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    // Single-window parent (<= WINDOW_PAGES) exercises SharedFileState::SingleShot.
+    const PARENT_PAGES: usize = 8;
+    const CHILD_PAGES: usize = 4;
+    let fixture = write_shared_ancestor_tree(&directory, &geometry, PARENT_PAGES, CHILD_PAGES, 2);
+    let mut records = vec![scanned(&directory, fixture.parent_header.clone(), 0, true)];
+    for (i, (_, child_header, _, _)) in fixture.children.iter().enumerate() {
+        records.push(scanned(&directory, child_header.clone(), i as u64 + 1, true));
+    }
+    let pool = SlabPool::new(layout.page_record_bytes, 256, 256).unwrap();
+    let (copier, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let guard = record::DirectoryLock::acquire(&directory).unwrap();
+    let (read_gate, read_entered, read_release) = crate::disk::IoGate::new();
+    let disk_pool = crate::disk::DiskPool::start_with_faults(
+        "single-shot-gate",
+        1,
+        crate::disk::Faults::default(),
+        crate::disk::Faults {
+            read_gate: Some(read_gate),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut store = DiskStore::new(
+        guard,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry.clone(),
+        records,
+        Box::new(Staged::with_pool(Some(pool.clone()), copier, disk_pool)),
+    )
+    .unwrap();
+
+    let hit_a = store.lookup(&fixture.children[0].0, 0, u64::MAX).unwrap();
+    let ticket_a = InboundTicket {
+        key: hit_a.key,
+        pages: pages(0..(PARENT_PAGES + CHILD_PAGES) as u32),
+        slot: StateSlotId(1),
+    };
+    store.fetch(hit_a, ticket_a.clone()).unwrap();
+    read_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Branch B arrives while Branch A's SingleShot parent read is in flight.
+    let hit_b = store.lookup(&fixture.children[1].0, 0, u64::MAX).unwrap();
+    let ticket_b = InboundTicket {
+        key: hit_b.key,
+        pages: pages(100..100 + (PARENT_PAGES + CHILD_PAGES) as u32),
+        slot: StateSlotId(2),
+    };
+    store.fetch(hit_b, ticket_b.clone()).unwrap();
+    assert_eq!(
+        store.transport_mut().staged().unwrap().coalesced_windows(),
+        1
+    );
+
+    read_release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let done = poll_all_fetches(&mut store, 2, deadline);
+    assert!(done.iter().all(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. })));
+    let staged = store.transport_mut().staged().unwrap();
+    assert!(settled(staged));
+    assert_eq!(staged.disk_opens(), 3);
+    assert_eq!(staged.disk_window_reads(), 3);
+    assert_eq!(staged.coalesced_windows(), 1);
+    assert_eq!(pool.free_slots(), pool.slot_count());
+
+    // Corrupt the single-window parent payload and issue two concurrent fetches;
+    // both must fail cleanly with record_read and leave zero leaked slots/segments.
+    let parent_path = directory.join(record::file_name(&fixture.parent_header.key));
+    corrupt(&parent_path, fixture.parent_header.page_segment + 19);
+    let hit_a = store.lookup(&fixture.children[0].0, 0, u64::MAX).unwrap();
+    let hit_b = store.lookup(&fixture.children[1].0, 0, u64::MAX).unwrap();
+    store.fetch(hit_a, ticket_a).unwrap();
+    store.fetch(hit_b, ticket_b).unwrap();
+    let failed_events = poll_all_fetches(&mut store, 2, deadline);
+    for event in &failed_events {
+        match event {
+            StoreEvent::Fetched {
+                result: Err(error), ..
+            } => assert!(error.is_record_read(), "expected record_read, got {error}"),
+            other => panic!("expected Fetched Err, got {other:?}"),
+        }
+    }
+    assert!(settled(store.transport_mut().staged().unwrap()));
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    assert!(store.index().nodes().all(|node| !node.pinned()));
+    drop(gpu);
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn split_disk_pool_concurrent_mixed_stress_preserves_integrity() {
+    let Some(directory) = test_directory("disk-store", "split-pool-mixed-stress") else {
+        return;
+    };
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    let pool = SlabPool::new(layout.page_record_bytes, 512, 512).unwrap();
+    let (copier, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let guard = record::DirectoryLock::acquire(&directory).unwrap();
+    let mut store = DiskStore::new(
+        guard,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry.clone(),
+        Vec::new(),
+        Box::new(Staged::start(Some(pool.clone()), copier, "mixed-stress").unwrap()),
+    )
+    .unwrap();
+
+    // Seed 8 single-window records, then concurrently restore them while writing 8 more records.
+    const SEED_COUNT: usize = 8;
+    const PAGES: usize = 6;
+    let mut ids = crate::testing::Ids::new();
+    let mut seeded = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for idx in 0..SEED_COUNT {
+        let mut h = PrefixHistory::new(IDENTITY);
+        h.append(&vec![(idx + 1) as u32; PAGES * PAGE_TOKENS as usize], &[])
+            .unwrap();
+        let base = (idx * PAGES) as u32;
+        let mut expected_pages = Vec::new();
+        for p in 0..PAGES as u32 {
+            let bytes = vec![((idx * 19 + p as usize * 7 + 3) % 251) as u8; PAGE_RECORD as usize];
+            gpu.pages.lock().unwrap().insert(base + p, bytes.clone());
+            expected_pages.push(bytes);
+        }
+        let expected_row = vec![((idx * 29 + 11) % 251) as u8; ROW_RECORD as usize];
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(idx as u32, expected_row.clone());
+        let ckpt = crate::testing::checkpoint(
+            &mut ids,
+            &h,
+            PAGES as u64 * PAGE_TOKENS,
+            None,
+            pages(base..base + PAGES as u32),
+            PAGES,
+            StateSlotId(idx as u32),
+        );
+        assert_eq!(store.store(&ckpt).unwrap(), crate::StoreOutcome::Queued);
+        seeded.push((h, expected_pages, expected_row));
+    }
+    let mut stored = 0usize;
+    let mut events = Vec::new();
+    while stored < SEED_COUNT {
+        assert!(Instant::now() < deadline);
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for e in &events {
+            if let StoreEvent::Stored { result, .. } = e {
+                result.as_ref().unwrap();
+                stored += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Interleave 8 concurrent restores with 8 concurrent background writes.
+    let mut tickets = Vec::new();
+    for (idx, (h, _, _)) in seeded.iter().enumerate() {
+        let hit = store.lookup(h, 0, u64::MAX).unwrap();
+        let dst_base = 1000 + (idx * PAGES) as u32;
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: pages(dst_base..dst_base + PAGES as u32),
+            slot: StateSlotId(100 + idx as u32),
+        };
+        store.fetch(hit, ticket.clone()).unwrap();
+        tickets.push(ticket);
+
+        let mut wh = PrefixHistory::new(IDENTITY);
+        wh.append(
+            &vec![(idx + 500) as u32; PAGES * PAGE_TOKENS as usize],
+            &[],
+        )
+        .unwrap();
+        let src_base = 5000 + (idx * PAGES) as u32;
+        for p in 0..PAGES as u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(src_base + p, vec![(idx as u8).wrapping_add(p as u8); PAGE_RECORD as usize]);
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(500 + idx as u32, vec![idx as u8; ROW_RECORD as usize]);
+        let ckpt = crate::testing::checkpoint(
+            &mut ids,
+            &wh,
+            PAGES as u64 * PAGE_TOKENS,
+            None,
+            pages(src_base..src_base + PAGES as u32),
+            PAGES,
+            StateSlotId(500 + idx as u32),
+        );
+        assert_eq!(store.store(&ckpt).unwrap(), crate::StoreOutcome::Queued);
+    }
+
+    let mut fetched = 0usize;
+    let mut bg_stored = 0usize;
+    while fetched < SEED_COUNT || bg_stored < SEED_COUNT {
+        assert!(Instant::now() < deadline);
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for e in &events {
+            match e {
+                StoreEvent::Fetched { result, .. } => {
+                    result.as_ref().unwrap();
+                    fetched += 1;
+                }
+                StoreEvent::Stored { result, .. } => {
+                    result.as_ref().unwrap();
+                    bg_stored += 1;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let gpu_pages = gpu.pages.lock().unwrap();
+    let gpu_rows = gpu.rows.lock().unwrap();
+    for ((_, exp_pages, exp_row), ticket) in seeded.iter().zip(&tickets) {
+        for (i, exp) in exp_pages.iter().enumerate() {
+            assert_eq!(&gpu_pages[&ticket.pages[i].0], exp);
+        }
+        assert_eq!(&gpu_rows[&ticket.slot.0], exp_row);
+    }
+    drop((gpu_pages, gpu_rows));
+    assert!(settled(store.transport_mut().staged().unwrap()));
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn single_shot_delayed_sibling_after_window_sweep_reopens_cleanly() {
+    let Some(directory) = test_directory("disk-store", "single-shot-delayed-sibling") else {
+        return;
+    };
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    let pool = SlabPool::new(layout.page_record_bytes, 512, 512).unwrap();
+    let (raw_copier, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let gated = GatedCopier::wrap(raw_copier, layout.clone(), true);
+    let mut staged = Staged::start(Some(pool.clone()), gated.copier.clone(), "delayed-sib").unwrap();
+
+    // Segment A spans two windows (`WINDOWS_IN_FLIGHT`); segment B is a single window.
+    let seg_a_pages = 2 * WINDOW_PAGES;
+    let seg_b_pages = 4usize;
+    let mut h_a = PrefixHistory::new(IDENTITY);
+    h_a.append(&vec![11u32; seg_a_pages * PAGE_TOKENS as usize], &[])
+        .unwrap();
+    let mut h_b = PrefixHistory::new(IDENTITY);
+    h_b.append(&vec![22u32; seg_b_pages * PAGE_TOKENS as usize], &[])
+        .unwrap();
+    let mut hdr_a = header(&geometry, &h_a, seg_a_pages as u64 * PAGE_TOKENS, None);
+    let mut hdr_b = header(&geometry, &h_b, seg_b_pages as u64 * PAGE_TOKENS, None);
+    let path_a = directory.join(record::file_name(&hdr_a.key));
+    let path_b = directory.join(record::file_name(&hdr_b.key));
+    let (data_a, _) = write_record(&directory, &mut hdr_a, 13);
+    let (data_b, row_b) = write_record(&directory, &mut hdr_b, 29);
+
+    // Fetch 1 requests [A, B]; both of A's windows occupy `WINDOWS_IN_FLIGHT` while held in the copier,
+    // leaving segment B `Unopened` with Fetch 1 registered as a user.
+    let ticket_1 = InboundTicket {
+        key: hdr_b.key,
+        pages: pages(0..(seg_a_pages + seg_b_pages) as u32),
+        slot: StateSlotId(1),
+    };
+    staged
+        .fetch(
+            JobId(1),
+            vec![
+                FetchSegment {
+                    path: path_a,
+                    header: hdr_a,
+                    first_page: 0,
+                    pages: seg_a_pages as u32,
+                    row: false,
+                },
+                FetchSegment {
+                    path: path_b.clone(),
+                    header: hdr_b.clone(),
+                    first_page: 0,
+                    pages: seg_b_pages as u32,
+                    row: true,
+                },
+            ],
+            &ticket_1,
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut events = Vec::new();
+    while gated.held_in.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "timed out waiting for Fetch 1's two A uploads");
+        events.clear();
+        staged.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Fetch 2 joins the same `SharedSegment` for B, runs it single-shot (`ReadWindow`),
+    // finishes uploading, and lets `sweep_shared_windows` drop B's shared window before
+    // Fetch 1 regains window credit.
+    gated.released_jobs.lock().unwrap().insert(JobId(2));
+    let ticket_2 = InboundTicket {
+        key: hdr_b.key,
+        pages: pages(1000..1000 + seg_b_pages as u32),
+        slot: StateSlotId(2),
+    };
+    staged
+        .fetch(
+            JobId(2),
+            vec![FetchSegment {
+                path: path_b,
+                header: hdr_b,
+                first_page: 0,
+                pages: seg_b_pages as u32,
+                row: true,
+            }],
+            &ticket_2,
+        )
+        .unwrap();
+
+    let mut fetch_2_done = false;
+    while !fetch_2_done {
+        assert!(Instant::now() < deadline, "timed out waiting for Fetch 2 single-shot completion");
+        events.clear();
+        staged.poll(&mut events).unwrap();
+        for ev in &events {
+            if let TransportEvent::Fetched { id: JobId(2), result, .. } = ev {
+                result.as_ref().unwrap();
+                fetch_2_done = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Release Fetch 1's held A uploads; Fetch 1 must reopen B cleanly and complete without hanging.
+    *gated.hold_in.lock().unwrap() = false;
+    let mut fetch_1_done = false;
+    while !fetch_1_done {
+        assert!(Instant::now() < deadline, "timed out waiting for delayed sibling Fetch 1");
+        events.clear();
+        staged.poll(&mut events).unwrap();
+        for ev in &events {
+            if let TransportEvent::Fetched { id: JobId(1), result, .. } = ev {
+                result.as_ref().unwrap();
+                fetch_1_done = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let gpu_pages = gpu.pages.lock().unwrap();
+    let gpu_rows = gpu.rows.lock().unwrap();
+    for (i, exp) in data_a.iter().enumerate() {
+        assert_eq!(&gpu_pages[&(i as u32)], exp);
+    }
+    for (i, exp) in data_b.iter().enumerate() {
+        assert_eq!(&gpu_pages[&((seg_a_pages + i) as u32)], exp);
+        assert_eq!(&gpu_pages[&(1000 + i as u32)], exp);
+    }
+    assert_eq!(&gpu_rows[&1], &row_b);
+    assert_eq!(&gpu_rows[&2], &row_b);
+    drop((gpu_pages, gpu_rows));
+    assert!(settled(&staged));
+    assert_eq!(staged.disk_opens(), 3);
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    staged.close().unwrap();
+    drop(staged);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn reused_single_shot_segment_row_failure_preserves_completed_child_fetch_and_row() {
+    let Some(directory) = test_directory("disk-store", "reuse-single-shot-row-fail") else {
+        return;
+    };
+    const PARENT_PAGES: usize = 4;
+    const CHILD_PAGES: usize = 4;
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    let fixture = write_shared_ancestor_tree(&directory, &geometry, PARENT_PAGES, CHILD_PAGES, 1);
+    let parent_history = history(PARENT_PAGES as u64 * PAGE_TOKENS);
+    let (child_history, child_header, child_pages, child_row) = &fixture.children[0];
+
+    // Corrupt only the parent's row bytes while keeping parent pages and child intact.
+    let parent_path = directory.join(record::file_name(&fixture.parent_header.key));
+    corrupt(&parent_path, fixture.parent_header.row_segment + 17);
+
+    let records = vec![
+        scanned(&directory, fixture.parent_header.clone(), 0, true),
+        scanned(&directory, child_header.clone(), 1, true),
+    ];
+    let pool = SlabPool::new(layout.page_record_bytes, 256, 256).unwrap();
+    let (raw_copier, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let gated = GatedCopier::wrap(raw_copier, layout.clone(), true);
+    let mut store = DiskStore::new(
+        record::DirectoryLock::acquire(&directory).unwrap(),
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry,
+        records,
+        Box::new(Staged::start(Some(pool.clone()), gated.copier.clone(), "reuse-row-fail").unwrap()),
+    )
+    .unwrap();
+
+    // Fetch 1 requests [P (row=false), C (row=true)]. Hold its GPU uploads after both
+    // single-shot disk reads complete so P's SharedSegment has returned to `Unopened`
+    // while Fetch 1 still stays in `seg_P.users` waiting on C's upload.
+    let hit_child = store.lookup(child_history, 0, u64::MAX).unwrap();
+    let ticket_child = InboundTicket {
+        key: hit_child.key,
+        pages: pages(0..(PARENT_PAGES + CHILD_PAGES) as u32),
+        slot: StateSlotId(1),
+    };
+    store.fetch(hit_child, ticket_child.clone()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut events = Vec::new();
+    while gated.held_in.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "timed out waiting for child fetch disk reads");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        assert!(events.is_empty(), "child fetch should still be held in copier");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Fetch 2 requests [P (row=true)], joins the reopened `seg_P`, and fails on P's
+    // corrupt row checksum. Only Fetch 2 may fail; Fetch 1 and C's index row must survive.
+    let hit_parent = store.lookup(&parent_history, 0, u64::MAX).unwrap();
+    let ticket_parent = InboundTicket {
+        key: hit_parent.key,
+        pages: pages(100..100 + PARENT_PAGES as u32),
+        slot: StateSlotId(2),
+    };
+    store.fetch(hit_parent, ticket_parent).unwrap();
+
+    let mut parent_failed = false;
+    while !parent_failed {
+        assert!(Instant::now() < deadline, "timed out waiting for corrupt parent fetch failure");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for ev in &events {
+            match ev {
+                StoreEvent::Fetched { key, result } if *key == fixture.parent_header.key => {
+                    let err = result.as_ref().unwrap_err();
+                    assert!(err.is_record_read(), "expected record_read error, got {err}");
+                    parent_failed = true;
+                }
+                other => panic!("unexpected event before releasing child uploads: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Release Fetch 1's held uploads; Fetch 1 must succeed and C must remain lookupable.
+    *gated.hold_in.lock().unwrap() = false;
+    let mut child_succeeded = false;
+    while !child_succeeded {
+        assert!(Instant::now() < deadline, "timed out waiting for child fetch completion");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for ev in &events {
+            match ev {
+                StoreEvent::Fetched { key, result } if *key == child_header.key => {
+                    result.as_ref().unwrap();
+                    child_succeeded = true;
+                }
+                other => panic!("unexpected event after releasing child uploads: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let gpu_pages = gpu.pages.lock().unwrap();
+    let gpu_rows = gpu.rows.lock().unwrap();
+    for (i, exp) in fixture.parent_pages.iter().enumerate() {
+        assert_eq!(&gpu_pages[&(i as u32)], exp);
+    }
+    for (i, exp) in child_pages.iter().enumerate() {
+        assert_eq!(&gpu_pages[&((PARENT_PAGES + i) as u32)], exp);
+    }
+    assert_eq!(&gpu_rows[&1], child_row);
+    drop((gpu_pages, gpu_rows));
+
+    // Parent's corrupt lookup row was dropped, while healthy child C stays lookupable.
+    assert!(store.lookup(&parent_history, 0, u64::MAX).is_none());
+    assert!(store.lookup(child_history, 0, u64::MAX).is_some());
+    assert!(settled(store.transport_mut().staged().unwrap()));
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn start_fetch_rejects_duplicate_live_job_id_without_clobbering_state() {
+    let geometry = geometry();
+    let hist = history(2 * PAGE_TOKENS);
+    let hdr = header(&geometry, &hist, 2 * PAGE_TOKENS, None);
+    let seg = FetchSegment {
+        path: std::path::PathBuf::from("dup-job.ckpt"),
+        header: hdr.clone(),
+        first_page: 0,
+        pages: 2,
+        row: true,
+    };
+    let ticket = InboundTicket {
+        key: hdr.key,
+        pages: pages(0..2),
+        slot: StateSlotId(1),
+    };
+    let mut coalescer = DeviceCoalescer::new();
+    coalescer
+        .start_fetch(JobId(7), vec![seg.clone()], &ticket)
+        .unwrap();
+    assert_eq!(coalescer.in_flight(), 1);
+    assert_eq!(coalescer.shared_segments.len(), 1);
+
+    let err = coalescer
+        .start_fetch(JobId(7), vec![seg], &ticket)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("already in flight"),
+        "expected duplicate-id rejection, got {err}"
+    );
+    assert_eq!(coalescer.in_flight(), 1);
+    assert_eq!(coalescer.shared_segments.len(), 1);
+    assert_eq!(
+        coalescer
+            .shared_segments
+            .values()
+            .next()
+            .unwrap()
+            .users
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn raw_window_exceeding_pool_capacity_fails_without_livelock() {
+    let Some(directory) = test_directory("disk-store", "coalesce-pool-cap-fail") else {
+        return;
+    };
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    let hist = history(4 * PAGE_TOKENS);
+    let mut hdr = header(&geometry, &hist, 4 * PAGE_TOKENS, None);
+    let _ = write_record(&directory, &mut hdr, 1);
+    let path = directory.join(record::file_name(&hdr.key));
+
+    // Pool capacity (2 slots) is strictly smaller than the 4-page + 1-row window (5 slots).
+    let pool = SlabPool::new(layout.page_record_bytes, 2, 2).unwrap();
+    let copier = NoopInCopier::shared(layout.clone());
+    let mut staged = Staged::new(
+        Some(pool.clone()),
+        copier,
+        DiskThread::start("pool-cap-fail").unwrap(),
+    );
+    let seg = FetchSegment {
+        path,
+        header: hdr.clone(),
+        first_page: 0,
+        pages: 4,
+        row: true,
+    };
+    let ticket = InboundTicket {
+        key: hdr.key,
+        pages: pages(0..4),
+        slot: StateSlotId(1),
+    };
+    staged.fetch(JobId(1), vec![seg], &ticket).unwrap();
+
+    let mut events = Vec::new();
+    staged.poll(&mut events).unwrap();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        TransportEvent::Fetched {
+            id: JobId(1),
+            result: Err(err),
+            ..
+        } => {
+            assert!(
+                err.to_string().contains("pool capacity"),
+                "expected pool-capacity error, got {err}"
+            );
+        }
+        other => panic!("expected immediate Fetched error, got {other:?}"),
+    }
+    // Also verify an oversized raw window fails immediately even while every pool slot is held
+    // (`free_slots() == 0`), rather than stalling until external slots drain.
+    let held = pool.allocate(2).unwrap();
+    assert_eq!(pool.free_slots(), 0);
+    let seg_busy = FetchSegment {
+        path: directory.join(record::file_name(&hdr.key)),
+        header: hdr.clone(),
+        first_page: 0,
+        pages: 4,
+        row: true,
+    };
+    staged.fetch(JobId(2), vec![seg_busy], &ticket).unwrap();
+    events.clear();
+    staged.poll(&mut events).unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        TransportEvent::Fetched {
+            id: JobId(2),
+            result: Err(err),
+            ..
+        } if err.to_string().contains("pool capacity")
+    ));
+    pool.release(held);
+    assert!(settled(&staged));
+    assert_eq!(staged.disk_opens(), 0);
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    staged.close().unwrap();
+    drop(staged);
+
+    // Exact capacity boundary (`needed == pool_capacity` = 5 slots) must succeed,
+    // distinguishing `needed > cap` from `needed >= cap` and `needed == cap`.
+    let exact_pool = SlabPool::new(layout.page_record_bytes, 5, 5).unwrap();
+    let exact_copier = NoopInCopier::shared(layout);
+    let mut exact_staged = Staged::new(
+        Some(exact_pool.clone()),
+        exact_copier,
+        DiskThread::start("pool-cap-exact").unwrap(),
+    );
+    let seg_exact = FetchSegment {
+        path: directory.join(record::file_name(&hdr.key)),
+        header: hdr.clone(),
+        first_page: 0,
+        pages: 4,
+        row: true,
+    };
+    exact_staged
+        .fetch(JobId(3), vec![seg_exact], &ticket)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut exact_done = false;
+    while !exact_done {
+        assert!(
+            Instant::now() < deadline,
+            "timed out on exact-capacity fetch"
+        );
+        events.clear();
+        exact_staged.poll(&mut events).unwrap();
+        for ev in &events {
+            if let TransportEvent::Fetched {
+                id: JobId(3),
+                result,
+                ..
+            } = ev
+            {
+                assert!(result.as_ref().unwrap() > &0);
+                exact_done = true;
+            }
+        }
+        if !exact_done {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(settled(&exact_staged));
+    assert_eq!(exact_pool.free_slots(), exact_pool.slot_count());
+    exact_staged.close().unwrap();
+    drop(exact_staged);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn pool_none_completes_packed_fetch_end_to_end_and_fails_raw_window_closed() {
+    let Some(directory) = test_directory("disk-store", "coalesce-pool-none-packed") else {
+        return;
+    };
+    let (packed_geom, packed_hdr) = make_synthetic_packed_header(1, 2, 64);
+    let packed_layout = packed_hdr.packed.as_ref().unwrap();
+    let packed_path = directory.join("packed-only.ckpt");
+    let mut bytes = packed_hdr.packed_metadata().unwrap();
+    bytes.resize(
+        (packed_hdr.page_segment + packed_layout.physical_bytes()) as usize,
+        0x5a,
+    );
+    fs::write(&packed_path, &bytes).unwrap();
+
+    let layout = Layout::new(&packed_geom).unwrap();
+    let copier = NoopInCopier::shared(layout);
+    let mut resources = Resources {
+        disk: crate::disk::DiskPool::start("pool-none-test").unwrap(),
+        transfers: copier,
+        pool: None,
+        next_disk: 1,
+        disk_opens: 0,
+        disk_window_reads: 0,
+        coalesced_windows: 0,
+    };
+    let mut coalescer = DeviceCoalescer::new();
+    let packed_seg = FetchSegment {
+        path: packed_path,
+        header: packed_hdr.clone(),
+        first_page: 0,
+        pages: 2,
+        row: true,
+    };
+    let packed_ticket = InboundTicket {
+        key: packed_hdr.key,
+        pages: pages(0..2),
+        slot: StateSlotId(1),
+    };
+    coalescer
+        .start_fetch(JobId(1), vec![packed_seg], &packed_ticket)
+        .unwrap();
+    let demand = coalescer.build_pending_demand();
+    assert_eq!(
+        coalescer.pick_next_pending_plan(JobId(1), &demand, &resources, 0),
+        Some(0)
+    );
+
+    // Pump the packed fetch to completion with `pool: None`.
+    let mut owners = HashMap::new();
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut done = false;
+    while !done {
+        assert!(
+            Instant::now() < deadline,
+            "timed out completing packed fetch with pool == None"
+        );
+        coalescer.pump(&mut resources, &mut owners, &mut events, 0);
+        let mut disk_replies = Vec::new();
+        resources.disk.poll(&mut disk_replies);
+        for reply in disk_replies {
+            if let Some(Owner::SharedSegment(seg_id)) = owners.get(&reply.id).copied() {
+                if matches!(
+                    reply.operation,
+                    Operation::ReadWindow | Operation::ReadPackedWindow
+                ) {
+                    owners.remove(&reply.id);
+                }
+                coalescer.apply_disk(seg_id, reply);
+            }
+        }
+        let mut transfer_replies = Vec::new();
+        lock(&resources.transfers).poll(&mut transfer_replies);
+        for reply in transfer_replies {
+            coalescer.apply_transfer(reply);
+        }
+        for ev in events.drain(..) {
+            if let TransportEvent::Fetched {
+                id: JobId(1),
+                result,
+                ..
+            } = ev
+            {
+                assert!(result.unwrap() > 0);
+                done = true;
+            }
+        }
+        if !done {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(coalescer.settled());
+    assert!(owners.is_empty());
+
+    // A raw fetch under `pool == None` must fail immediately instead of stalling at `free_slots == 0`.
+    let raw_hist = history(2 * PAGE_TOKENS);
+    let raw_hdr = header(&packed_geom, &raw_hist, 2 * PAGE_TOKENS, None);
+    let raw_seg = FetchSegment {
+        path: directory.join("raw-no-pool.ckpt"),
+        header: raw_hdr.clone(),
+        first_page: 0,
+        pages: 2,
+        row: true,
+    };
+    let raw_ticket = InboundTicket {
+        key: raw_hdr.key,
+        pages: pages(10..12),
+        slot: StateSlotId(2),
+    };
+    coalescer
+        .start_fetch(JobId(2), vec![raw_seg], &raw_ticket)
+        .unwrap();
+    events.clear();
+    coalescer.pump(&mut resources, &mut owners, &mut events, 0);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        TransportEvent::Fetched {
+            id: JobId(2),
+            result: Err(err),
+            ..
+        } if err.to_string().contains("pool capacity")
+    ));
+    assert!(coalescer.settled());
+    assert!(owners.is_empty());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn build_pending_demand_deduplicates_identical_window_keys_across_segments_in_one_fetch() {
+    let geometry = geometry();
+    let hist_a = history(2 * PAGE_TOKENS);
+    let hdr_a = header(&geometry, &hist_a, 2 * PAGE_TOKENS, None);
+    let hist_b = history(4 * PAGE_TOKENS);
+    let hdr_b = header(&geometry, &hist_b, 4 * PAGE_TOKENS, Some(2 * PAGE_TOKENS));
+    let hist_c = history(6 * PAGE_TOKENS);
+    let hdr_c = header(&geometry, &hist_c, 2 * PAGE_TOKENS, None);
+
+    let mut coalescer = DeviceCoalescer::new();
+    // Fetch 1 repeats the same segment/window twice at segment indices 0 and 1.
+    let plan_1 = vec![
+        FetchSegment {
+            path: std::path::PathBuf::from("seg-a.ckpt"),
+            header: hdr_a.clone(),
+            first_page: 0,
+            pages: 2,
+            row: false,
+        },
+        FetchSegment {
+            path: std::path::PathBuf::from("seg-a.ckpt"),
+            header: hdr_a.clone(),
+            first_page: 0,
+            pages: 2,
+            row: false,
+        },
+        FetchSegment {
+            path: std::path::PathBuf::from("seg-b.ckpt"),
+            header: hdr_b.clone(),
+            first_page: 0,
+            pages: 2,
+            row: true,
+        },
+    ];
+    let ticket_1 = InboundTicket {
+        key: hdr_b.key,
+        pages: pages(0..6),
+        slot: StateSlotId(1),
+    };
+    coalescer.start_fetch(JobId(1), plan_1, &ticket_1).unwrap();
+
+    // Fetch 2 references a completely disjoint segment so `device_inbound.len() > 1`.
+    let plan_2 = vec![FetchSegment {
+        path: std::path::PathBuf::from("seg-c.ckpt"),
+        header: hdr_c.clone(),
+        first_page: 0,
+        pages: 2,
+        row: true,
+    }];
+    let ticket_2 = InboundTicket {
+        key: hdr_c.key,
+        pages: pages(10..12),
+        slot: StateSlotId(2),
+    };
+    coalescer.start_fetch(JobId(2), plan_2, &ticket_2).unwrap();
+
+    let demand = coalescer.build_pending_demand();
+    let dup_key = coalescer.device_inbound[&JobId(1)].window_key(0);
+    assert_eq!(dup_key, coalescer.device_inbound[&JobId(1)].window_key(1));
+    assert_eq!(
+        demand.get(&dup_key).copied(),
+        Some(1),
+        "duplicate WindowKeys in one fetch must not inflate peer demand"
+    );
+}
+
+#[test]
+fn packed_payload_errors_poison_shared_window_while_local_slice_error_stays_isolated() {
+    let (packed_geom, packed_hdr) = make_synthetic_packed_header(1, 2, 64);
+    let layout = Layout::new(&packed_geom).unwrap();
+    let copier = NoopInCopier::shared(layout);
+    let mut resources = Resources {
+        disk: crate::disk::DiskPool::start("packed-poison").unwrap(),
+        transfers: copier,
+        pool: None,
+        next_disk: 1,
+        disk_opens: 0,
+        disk_window_reads: 0,
+        coalesced_windows: 0,
+    };
+
+    // Case 1: `apply_disk` receiving `Ok(())` with `payload: None` fails the shared window immediately.
+    let mut coalescer = DeviceCoalescer::new();
+    let seg = FetchSegment {
+        path: std::path::PathBuf::from("packed-missing.ckpt"),
+        header: packed_hdr.clone(),
+        first_page: 0,
+        pages: 2,
+        row: true,
+    };
+    let ticket_1 = InboundTicket {
+        key: packed_hdr.key,
+        pages: pages(0..2),
+        slot: StateSlotId(1),
+    };
+    let ticket_2 = InboundTicket {
+        key: packed_hdr.key,
+        pages: pages(10..12),
+        slot: StateSlotId(2),
+    };
+    coalescer
+        .start_fetch(JobId(1), vec![seg.clone()], &ticket_1)
+        .unwrap();
+    coalescer
+        .start_fetch(JobId(2), vec![seg.clone()], &ticket_2)
+        .unwrap();
+
+    let seg_id = coalescer.device_inbound[&JobId(1)].segments[0]
+        .shared
+        .unwrap();
+    let win_key = coalescer.device_inbound[&JobId(1)].window_key(0);
+    let win_id = coalescer.next_shared_window_id();
+    coalescer.window_index.insert(win_key.clone(), win_id);
+    coalescer.shared_windows.insert(
+        win_id,
+        SharedWindow {
+            segment: seg_id,
+            key: win_key.clone(),
+            buffers: Buffers {
+                pages: Vec::new(),
+                row: None,
+                slots: None,
+            },
+            packed_buf: None,
+            phase: SharedWindowPhase::Reading,
+            error: None,
+            pages_submitted: true,
+            row_submitted: true,
+            disk_read_counted: true,
+            disk_referenced: 1,
+            upload_referenced: 0,
+            read_bytes: u64::MAX - 4,
+            followers: vec![
+                WindowFollower {
+                    record: JobId(1),
+                    plan_index: 0,
+                },
+                WindowFollower {
+                    record: JobId(2),
+                    plan_index: 0,
+                },
+            ],
+        },
+    );
+    let seg_mut = coalescer.shared_segments.get_mut(&seg_id).unwrap();
+    seg_mut.state = SharedFileState::Opened;
+    seg_mut.disk_outstanding = 1;
+    seg_mut.pending_packed_reads.insert(0, win_id);
+
+    coalescer.apply_disk(
+        seg_id,
+        disk::Reply {
+            id: JobId(99),
+            window: 0,
+            operation: Operation::ReadPacked,
+            result: Ok(()),
+            bytes: 16,
+            elapsed: Duration::ZERO,
+            header: None,
+            invalidated: false,
+            payload: None,
+        },
+    );
+    let win = &coalescer.shared_windows[&win_id];
+    assert_eq!(win.phase, SharedWindowPhase::Failed);
+    assert!(win.error.as_ref().unwrap().is_record_read());
+    assert!(!coalescer.window_index.contains_key(&win_key));
+    assert!(coalescer.device_inbound[&JobId(1)].error.is_some());
+    assert!(coalescer.device_inbound[&JobId(2)].error.is_some());
+
+    // Case 2: Truncated packed payload in `submit_pending_uploads` poisons the shared window
+    // and fails attached sibling followers instead of leaving it indexed as `Read`.
+    let mut c2 = DeviceCoalescer::new();
+    c2.start_fetch(JobId(1), vec![seg.clone()], &ticket_1)
+        .unwrap();
+    c2.start_fetch(JobId(2), vec![seg], &ticket_2).unwrap();
+    let seg_id_2 = c2.device_inbound[&JobId(1)].segments[0].shared.unwrap();
+    let win_key_2 = c2.device_inbound[&JobId(1)].window_key(0);
+    let win_id_2 = c2.next_shared_window_id();
+    c2.window_index.insert(win_key_2.clone(), win_id_2);
+    c2.shared_windows.insert(
+        win_id_2,
+        SharedWindow {
+            segment: seg_id_2,
+            key: win_key_2.clone(),
+            buffers: Buffers {
+                pages: Vec::new(),
+                row: None,
+                slots: None,
+            },
+            packed_buf: Some(Arc::new(vec![0u8; 1])),
+            phase: SharedWindowPhase::Read,
+            error: None,
+            pages_submitted: true,
+            row_submitted: true,
+            disk_read_counted: true,
+            disk_referenced: 0,
+            upload_referenced: 0,
+            read_bytes: 1,
+            followers: vec![
+                WindowFollower {
+                    record: JobId(1),
+                    plan_index: 0,
+                },
+                WindowFollower {
+                    record: JobId(2),
+                    plan_index: 0,
+                },
+            ],
+        },
+    );
+    for id in [JobId(1), JobId(2)] {
+        let rec = c2.device_inbound.get_mut(&id).unwrap();
+        rec.started[0] = true;
+        rec.active.push(DeviceActiveWindow {
+            plan_index: 0,
+            shared: win_id_2,
+            copier_wait_started: false,
+            upload_submitted: false,
+            upload_done: false,
+        });
+    }
+    c2.submit_pending_uploads(&[JobId(1), JobId(2)], &mut resources);
+    assert_eq!(
+        c2.shared_windows[&win_id_2].phase,
+        SharedWindowPhase::Failed
+    );
+    assert!(!c2.window_index.contains_key(&win_key_2));
+    assert!(
+        c2.device_inbound[&JobId(1)]
+            .error
+            .as_ref()
+            .unwrap()
+            .is_record_read()
+    );
+    assert!(
+        c2.device_inbound[&JobId(2)]
+            .error
+            .as_ref()
+            .unwrap()
+            .is_record_read()
+    );
+
+    // Case 3: Follower-local page slice out of bounds fails only that follower and
+    // does NOT poison the shared window or sibling follower.
+    let mut c3 = DeviceCoalescer::new();
+    let raw_hist = history(2 * PAGE_TOKENS);
+    let raw_hdr = header(&packed_geom, &raw_hist, 2 * PAGE_TOKENS, None);
+    let raw_seg = FetchSegment {
+        path: std::path::PathBuf::from("raw-local-oob.ckpt"),
+        header: raw_hdr.clone(),
+        first_page: 0,
+        pages: 2,
+        row: true,
+    };
+    let raw_ticket = InboundTicket {
+        key: raw_hdr.key,
+        pages: pages(0..2),
+        slot: StateSlotId(1),
+    };
+    c3.start_fetch(JobId(1), vec![raw_seg.clone()], &raw_ticket)
+        .unwrap();
+    c3.start_fetch(JobId(2), vec![raw_seg], &raw_ticket)
+        .unwrap();
+    let seg_id_3 = c3.device_inbound[&JobId(1)].segments[0].shared.unwrap();
+    let win_key_3 = c3.device_inbound[&JobId(1)].window_key(0);
+    let win_id_3 = c3.next_shared_window_id();
+    c3.window_index.insert(win_key_3.clone(), win_id_3);
+    c3.shared_windows.insert(
+        win_id_3,
+        SharedWindow {
+            segment: seg_id_3,
+            key: win_key_3.clone(),
+            buffers: Buffers {
+                pages: vec![0x1000, 0x2000],
+                row: Some(vec![0x3000]),
+                slots: None,
+            },
+            packed_buf: None,
+            phase: SharedWindowPhase::Read,
+            error: None,
+            pages_submitted: true,
+            row_submitted: true,
+            disk_read_counted: true,
+            disk_referenced: 0,
+            upload_referenced: 0,
+            read_bytes: u64::MAX,
+            followers: vec![
+                WindowFollower {
+                    record: JobId(1),
+                    plan_index: 0,
+                },
+                WindowFollower {
+                    record: JobId(2),
+                    plan_index: 0,
+                },
+            ],
+        },
+    );
+    // Corrupt Job 1's page slice offset so only Job 1 is out of bounds.
+    let rec1 = c3.device_inbound.get_mut(&JobId(1)).unwrap();
+    rec1.plans[0].offset = 1;
+    rec1.started[0] = true;
+    rec1.active.push(DeviceActiveWindow {
+        plan_index: 0,
+        shared: win_id_3,
+        copier_wait_started: false,
+        upload_submitted: false,
+        upload_done: false,
+    });
+    let rec2 = c3.device_inbound.get_mut(&JobId(2)).unwrap();
+    rec2.bytes = 10;
+    rec2.started[0] = true;
+    rec2.active.push(DeviceActiveWindow {
+        plan_index: 0,
+        shared: win_id_3,
+        copier_wait_started: false,
+        upload_submitted: true,
+        upload_done: true,
+    });
+
+    c3.submit_pending_uploads(&[JobId(1)], &mut resources);
+    assert!(
+        !c3.device_inbound[&JobId(1)]
+            .error
+            .as_ref()
+            .unwrap()
+            .is_record_read()
+    );
+    assert_eq!(c3.shared_windows[&win_id_3].phase, SharedWindowPhase::Read);
+    assert!(c3.window_index.contains_key(&win_key_3));
+    assert!(c3.device_inbound[&JobId(2)].error.is_none());
+
+    // Also verify `plan.offset + plan.count` arithmetic overflow fails cleanly without panicking.
+    c3.device_inbound.get_mut(&JobId(1)).unwrap().plans[0].offset = usize::MAX;
+    let ovf_err = c3
+        .build_upload_job(JobId(1), c3.device_inbound[&JobId(1)].active[0])
+        .unwrap_err();
+    assert!(!ovf_err.is_record_read());
+    assert!(
+        ovf_err.to_string().contains("page slice overflow"),
+        "expected page slice overflow error, got {ovf_err}"
+    );
+
+    // Verify `reap_completed_uploads` saturates `record.bytes` without overflow panic.
+    c3.reap_completed_uploads(&[JobId(2)]);
+    assert_eq!(c3.device_inbound[&JobId(2)].bytes, u64::MAX);
+
+    // Case 4: `apply_disk` `ReadPages` reply saturates `win.read_bytes` cleanly without overflow,
+    // and `build_upload_job` marks out-of-range packed windows with `is_record_read()`.
+    let mut c4 = DeviceCoalescer::new();
+    c4.start_fetch(
+        JobId(1),
+        vec![FetchSegment {
+            path: std::path::PathBuf::from("packed-oor.ckpt"),
+            header: packed_hdr.clone(),
+            first_page: 0,
+            pages: 2,
+            row: true,
+        }],
+        &ticket_1,
+    )
+    .unwrap();
+    let seg_id_4 = c4.device_inbound[&JobId(1)].segments[0].shared.unwrap();
+    let win_key_4 = c4.device_inbound[&JobId(1)].window_key(0);
+    let win_id_4 = c4.next_shared_window_id();
+    c4.shared_windows.insert(
+        win_id_4,
+        SharedWindow {
+            segment: seg_id_4,
+            key: win_key_4,
+            buffers: Buffers {
+                pages: Vec::new(),
+                row: None,
+                slots: None,
+            },
+            packed_buf: None,
+            phase: SharedWindowPhase::Reading,
+            error: None,
+            pages_submitted: true,
+            row_submitted: true,
+            disk_read_counted: true,
+            disk_referenced: 1,
+            upload_referenced: 0,
+            read_bytes: u64::MAX - 4,
+            followers: vec![WindowFollower {
+                record: JobId(1),
+                plan_index: 0,
+            }],
+        },
+    );
+    let seg_mut_4 = c4.shared_segments.get_mut(&seg_id_4).unwrap();
+    seg_mut_4.state = SharedFileState::Opened;
+    seg_mut_4.disk_outstanding = 1;
+    seg_mut_4.pending_packed_reads.insert(0, win_id_4);
+    c4.apply_disk(
+        seg_id_4,
+        disk::Reply {
+            id: JobId(101),
+            window: 0,
+            operation: Operation::ReadPacked,
+            result: Ok(()),
+            bytes: 16,
+            elapsed: Duration::ZERO,
+            header: None,
+            invalidated: false,
+            payload: Some(Arc::new(vec![0u8; 256])),
+        },
+    );
+    assert_eq!(c4.shared_windows[&win_id_4].read_bytes, u64::MAX);
+    assert_eq!(c4.shared_windows[&win_id_4].phase, SharedWindowPhase::Read);
+
+    // Force `plan.first` past the packed layout range so `build_upload_job` fails with `is_record_read()`.
+    c4.device_inbound.get_mut(&JobId(1)).unwrap().plans[0].first = 999;
+    let active_4 = DeviceActiveWindow {
+        plan_index: 0,
+        shared: win_id_4,
+        copier_wait_started: false,
+        upload_submitted: false,
+        upload_done: false,
+    };
+    let err = c4.build_upload_job(JobId(1), active_4).unwrap_err();
+    assert!(err.is_record_read());
+    assert!(
+        err.to_string().contains("out of layout range"),
+        "expected packed layout range error, got {err}"
+    );
+}
+
+#[test]
+fn open_and_allocate_window_skips_open_when_raw_pool_is_full_and_raw_window_checks_overflow() {
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    // RawWindow overflow check: usize::MAX pages + row overflows slot sum.
+    let hist = history(2 * PAGE_TOKENS);
+    let hdr = header(&geometry, &hist, 2 * PAGE_TOKENS, None);
+    let huge_plan = WindowPlan {
+        segment: 0,
+        index: 0,
+        first: 0,
+        count: usize::MAX,
+        offset: 0,
+        row: true,
+    };
+    assert!(
+        RawWindow::new(&layout, &hdr, huge_plan)
+            .and_then(|raw| raw.slots())
+            .is_none()
+    );
+
+    // Exhaust the slab pool completely and verify multi-window `open_and_allocate_window`
+    // does not submit `disk::Job::Open` when `allocate_raw` returns `None`.
+    let pool = SlabPool::new(layout.page_record_bytes, WINDOW_PAGES, WINDOW_PAGES).unwrap();
+    let held = pool.allocate(WINDOW_PAGES).unwrap();
+    let copier = NoopInCopier::shared(layout);
+    let mut resources = Resources {
+        disk: crate::disk::DiskPool::start("no-open-on-full").unwrap(),
+        transfers: copier,
+        pool: Some(pool.clone()),
+        next_disk: 1,
+        disk_opens: 0,
+        disk_window_reads: 0,
+        coalesced_windows: 0,
+    };
+    let hist_multi = history((WINDOW_PAGES as u64 + 2) * PAGE_TOKENS);
+    let hdr_multi = header(
+        &geometry,
+        &hist_multi,
+        (WINDOW_PAGES as u64 + 2) * PAGE_TOKENS,
+        None,
+    );
+    let seg = FetchSegment {
+        path: std::path::PathBuf::from("multi-window.ckpt"),
+        header: hdr_multi.clone(),
+        first_page: 0,
+        pages: WINDOW_PAGES as u32 + 2,
+        row: true,
+    };
+    let ticket = InboundTicket {
+        key: hdr_multi.key,
+        pages: pages(0..WINDOW_PAGES as u32 + 2),
+        slot: StateSlotId(1),
+    };
+    let mut coalescer = DeviceCoalescer::new();
+    coalescer.start_fetch(JobId(1), vec![seg], &ticket).unwrap();
+    let seg_id = coalescer.device_inbound[&JobId(1)].segments[0]
+        .shared
+        .unwrap();
+    let mut owners = HashMap::new();
+    assert!(!coalescer.open_and_allocate_window(JobId(1), 0, None, &mut resources, &mut owners));
+    assert_eq!(resources.disk_opens, 0);
+    assert!(owners.is_empty());
+    assert_eq!(
+        coalescer.shared_segments[&seg_id].state,
+        SharedFileState::Unopened
+    );
+
+    // Release the held slots, close the disk pool so `resources.read_space()` returns false,
+    // and verify `open_and_allocate_window` releases the newly allocated raw buffers cleanly
+    // without opening the file or leaking any slab slots.
+    pool.release(held);
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    resources.disk.close().unwrap();
+    assert!(!resources.read_space());
+    assert!(!coalescer.open_and_allocate_window(JobId(1), 0, None, &mut resources, &mut owners));
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    assert_eq!(resources.disk_opens, 0);
+    assert_eq!(
+        coalescer.shared_segments[&seg_id].state,
+        SharedFileState::Unopened
+    );
 }

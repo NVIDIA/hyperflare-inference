@@ -41,6 +41,7 @@ from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocatio
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
                              bind_device, relocate_inductor, restore_device, restore_prepared_device)
+from .forward_metadata import _apply_view_flags, _stage_spec_args, _stage_tensor
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
@@ -225,7 +226,10 @@ class _GuardPickler(GuardsStatePickler):
     """Exclude unguarded kernel resources from prepared Python objects."""
 
     @classmethod
-    def _unpickle_tensor(cls, meta_tensor, device, pytype, dispatch_keys_raw, grad, deferred=False):
+    def _unpickle_tensor(cls, meta_tensor, device, pytype, dispatch_keys_raw, grad, deferred=False,
+                         is_conj=False, is_neg=False):
+        # PyTorch's meta tensor reducer saves layout but not lazy view flags.
+        _apply_view_flags(meta_tensor, is_conj, is_neg)
         if deferred and _DEFERRED_BINDINGS.get():
             pytype = torch._subclasses.FakeTensor
         mode = _GUARD_TENSOR_MODE.get()
@@ -254,6 +258,7 @@ class _GuardPickler(GuardsStatePickler):
             with torch._C._DisableTorchDispatch():
                 meta = torch.empty_strided(obj.shape, obj.stride(), dtype=obj.dtype,
                                           device="meta", requires_grad=obj.requires_grad)
+                _apply_view_flags(meta, obj.is_conj(), obj.is_neg())
             from .forward_metadata import _TENSOR_KINDS, _set_state, _tensor_user_attributes
             if isinstance(obj, torch._subclasses.FakeTensor):
                 kinds = _TENSOR_KINDS.get()
@@ -264,7 +269,7 @@ class _GuardPickler(GuardsStatePickler):
                 deferred = False
                 pytype = type(obj)
             args = (meta, obj.device, pytype,
-                    torch._C._dispatch_keys(obj).raw_repr(), obj.grad, deferred)
+                    torch._C._dispatch_keys(obj).raw_repr(), obj.grad, deferred, meta.is_conj(), meta.is_neg())
             user_attrs = _tensor_user_attributes(obj)
             if user_attrs:
                 state = {key: value if id(value) in self.guard_tree_values
@@ -362,7 +367,8 @@ def _signature(inputs):
                 storage = value.untyped_storage()
                 alias = aliases.setdefault(storage._cdata, len(aliases))
             result.append((tuple(map(int, value.shape)), tuple(map(int, value.stride())),
-                           int(value.storage_offset()), value.dtype, value.device, alias))
+                           int(value.storage_offset()), value.dtype, value.device,
+                           value.is_conj(), value.is_neg(), alias))
         elif isinstance(value, (int, torch.SymInt)):
             result.append(int)
         else:
@@ -562,7 +568,8 @@ class StorageBackend(SerializableCallable):
         self._bound = None
 
     def __call__(self, *args):
-        identity = tuple((id(value), value.untyped_storage()._cdata, value.storage_offset())
+        identity = tuple((id(value), value.untyped_storage()._cdata, value.storage_offset(),
+                          value.is_conj(), value.is_neg())
                          if isinstance(value, torch.Tensor) else value for value in args)
         if self._bound is None or identity != self._bound[0]:
             signature = _signature(args)
@@ -593,6 +600,8 @@ class StorageBackend(SerializableCallable):
             self._cuda_allocation_sizes = tuple(
                 int(size) for device, size in getattr(graph, "_flare_pool_sizes", ()) if device == "cuda"
             )
+        if not hasattr(self, "_cuda_carry_prefix_bytes") and graph is not None:
+            self._cuda_carry_prefix_bytes = getattr(graph, "_flare_carry_prefix_bytes", None)
         self._bound = None
         self.inputs = ()
         self.signature = ()
@@ -654,7 +663,7 @@ class StorageBackend(SerializableCallable):
         if len(devices) != 1:
             raise ValueError("compiled forwards require exactly one CUDA device")
         original_device = devices.pop()
-        fn.signature = tuple((*item[:4], restore_device(item[4].type, item[4].index), item[5])
+        fn.signature = tuple((*item[:4], restore_device(item[4].type, item[4].index), *item[5:])
                              if isinstance(item, tuple) else item for item in fn.signature)
         fn.signature = _share_storage_descriptors(fn.inputs, fn.signature, calls)
         if _CHECK_ONLY.get() and fn._cuda_allocation_sizes is not None:
@@ -696,7 +705,7 @@ def _tensor_storage_span(tensor):
     return offset_bytes, (max_index + 1) * element_size
 
 
-def rebase_view(tensor):
+def rebase_view(tensor, *, _memo=None):
     """Return a zero-offset view over ``tensor``'s exact storage span without copying data."""
     if not isinstance(tensor, torch.Tensor):
         return tensor
@@ -704,33 +713,34 @@ def rebase_view(tensor):
     storage = tensor.untyped_storage()
     if offset_bytes == 0 and int(storage.nbytes()) == span_bytes:
         return tensor
-    if isinstance(tensor, torch._subclasses.FakeTensor):
+    fake = isinstance(tensor, torch._subclasses.FakeTensor)
+    sub = None
+    if _memo is not None:
+        key = (storage._cdata, offset_bytes, span_bytes)
+        sub = _memo.get(key)
+    if sub is None:
+        sub = (torch.UntypedStorage(span_bytes, device="meta") if fake
+               else storage[offset_bytes : offset_bytes + span_bytes])
+        if _memo is not None:
+            _memo[key] = sub
+    if fake:
         with torch._C._DisableTorchDispatch():
-            sub = torch.UntypedStorage(span_bytes, device="meta")
             meta = torch.empty(0, dtype=tensor.dtype, device="meta").set_(sub, 0, tensor.shape, tensor.stride())
             meta.requires_grad_(tensor.requires_grad)
+            _apply_view_flags(meta, tensor.is_conj(), tensor.is_neg())
         out = torch._subclasses.FakeTensor(tensor.fake_mode, meta, tensor.device)
         if getattr(tensor, "_is_param", False):
             out._is_param = True
         return out
-    sub = storage[offset_bytes : offset_bytes + span_bytes]
-    return tensor.new_empty(0, dtype=tensor.dtype).set_(sub, 0, tensor.shape, tensor.stride())
+    out = tensor.new_empty(0, dtype=tensor.dtype).set_(sub, 0, tensor.shape, tensor.stride())
+    _apply_view_flags(out, tensor.is_conj(), tensor.is_neg())
+    return out
 
 
 def _rebase_carry(value, _memo=None):
     """Rebase inter-stage carry tensors to storage_offset=0 while preserving exact aliases."""
     if isinstance(value, torch.Tensor):
-        offset_bytes, span_bytes = _tensor_storage_span(value)
-        storage = value.untyped_storage()
-        if offset_bytes == 0 and int(storage.nbytes()) == span_bytes:
-            return value
-        if _memo is not None and not isinstance(value, torch._subclasses.FakeTensor):
-            key = (storage._cdata, offset_bytes, span_bytes)
-            sub = _memo.get(key)
-            if sub is None:
-                sub = _memo[key] = storage[offset_bytes : offset_bytes + span_bytes]
-            return value.new_empty(0, dtype=value.dtype).set_(sub, 0, value.shape, value.stride())
-        return rebase_view(value)
+        return rebase_view(value, _memo=_memo)
     if isinstance(value, tuple):
         memo = {} if _memo is None else _memo
         return tuple(_rebase_carry(item, memo) for item in value)
@@ -746,6 +756,8 @@ class StageTensorSpec:
     device: torch.device
     stride: tuple[int, ...] | None = None
     requires_grad: bool = False
+    is_conj: bool = False
+    is_neg: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "shape", tuple(int(dim) for dim in self.shape))
@@ -754,13 +766,7 @@ class StageTensorSpec:
             object.__setattr__(self, "stride", tuple(int(step) for step in self.stride))
 
     def to_fake(self, mode):
-        with torch._C._DisableTorchDispatch():
-            if self.stride is None:
-                meta = torch.empty(self.shape, dtype=self.dtype, device="meta")
-            else:
-                meta = torch.empty_strided(self.shape, self.stride, dtype=self.dtype, device="meta")
-            meta.requires_grad_(self.requires_grad)
-        return torch._subclasses.FakeTensor(mode, meta, self.device)
+        return _stage_tensor(mode, *_stage_spec_args(self))
 
 
 @dataclass(frozen=True)
@@ -850,7 +856,7 @@ def _execute_stage(forward, args):
 def aot_forward(forward, *, options=None, example_args=None):
     runtime_patches.apply()
     options = _compile_options(options)
-    sources = r'.*\.(?:[A-Za-z0-9_]*handle|launch_order|(?:plans|quantizers)\[\d+\])$'
+    sources = r'.*\.(?:[A-Za-z0-9_]*handle|launch_order|(?:[A-Za-z0-9_]*handles|plans|quantizers)\[\d+\])$'
     with _guard_serialization(), torch.compiler.config.patch(unbacked_sources=sources):
         if example_args is None:
             return torch.compile(_execute, backend=partial(StorageBackend, options=options), fullgraph=True,
@@ -945,6 +951,16 @@ class BoundForward:
         return tuple(int(size) for device, size in self.backend.artifact._flare_graph._flare_pool_sizes
                      if device == "cuda")
 
+    @property
+    def capture_carry_prefix_bytes(self) -> int | None:
+        """Aligned large-pool carry output bytes when isolated outputs allocate ahead of work pools."""
+        backend = self.backend
+        if hasattr(backend, "_cuda_carry_prefix_bytes"):
+            return backend._cuda_carry_prefix_bytes
+        artifact = getattr(backend, "artifact", None)
+        graph = getattr(artifact, "_flare_graph", None)
+        return getattr(graph, "_flare_carry_prefix_bytes", None)
+
     def prepare_capture(self):
         """Retain execution guards and kernel owners after portable cache writes finish."""
         if isinstance(self.artifact, _CapturedForwardResources):
@@ -993,23 +1009,37 @@ class BoundForward:
         self.artifact = wrapper(self.artifact.fn, guards, backend)
         return released
 
+    def _retire_artifact(self) -> bool:
+        if not isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
+            return False
+        backend = self.artifact.backend
+        retire = getattr(backend, "retire_after_capture", None)
+        if retire is not None:
+            retire()
+        self.artifact = _CapturedForwardResources(backend)
+        return True
+
     def retire_after_capture(self):
         """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
-        if isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
-            backend = self.artifact.backend
-            retire = getattr(backend, "retire_after_capture", None)
-            if retire is not None:
-                retire()
-            self.artifact = _CapturedForwardResources(backend)
+        if self._retire_artifact():
             # Guard retirement runs per captured or trial forward while the full model
-            # catalog stays live. Collect young temporaries here (escalating to
-            # generation 2 only under low host RAM) and scan the full heap once at the
-            # phase boundary.
-            release_unused(generation=0)
+            # catalog stays live. Collect young and retired gen-1 cycles here (escalating
+            # to generation 2 under low host RAM unless guarded against heavy VmSwap on
+            # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
+            release_unused(generation=1)
 
 
-def _composite_carry_bytes(stages, templates) -> int:
-    """Estimate peak persistent carry bytes live across stage boundaries."""
+_CACHING_ALLOCATOR_SMALL_SIZE = 1 << 20
+_CACHING_ALLOCATOR_BLOCK_ALIGN = 512
+
+
+def _composite_carry_bytes(stages, templates, *, large_only: bool = False) -> int:
+    """Estimate peak persistent carry bytes live across stage boundaries.
+
+    When ``large_only`` is True, exclude allocations ``<= 1 MiB`` (routed to PyTorch's
+    disjoint small-block pool) after dropping one largest allocation per multi-pool stage
+    so small-pool carries neither trigger nor inflate large-pool carry priming.
+    """
     begin_out = 0
     stem_out = 0
     max_body_out = 0
@@ -1022,9 +1052,17 @@ def _composite_carry_bytes(stages, templates) -> int:
         if not allocs:
             continue
         if len(allocs) > 1:
-            out_bytes = sum(allocs) - max(allocs)
+            max_alloc = max(allocs)
+            if large_only:
+                out_bytes = (
+                    sum(size for size in allocs if size > _CACHING_ALLOCATOR_SMALL_SIZE)
+                    - (max_alloc if max_alloc > _CACHING_ALLOCATOR_SMALL_SIZE else 0)
+                )
+            else:
+                out_bytes = sum(allocs) - max_alloc
         else:
-            out_bytes = allocs[0] if allocs[0] <= (32 << 20) else 0
+            low = _CACHING_ALLOCATOR_SMALL_SIZE if large_only else 0
+            out_bytes = allocs[0] if low < allocs[0] <= (32 << 20) else 0
         if index == 0:
             begin_out = out_bytes
         elif index == 1:
@@ -1035,8 +1073,44 @@ def _composite_carry_bytes(stages, templates) -> int:
     total = begin_out + stem_out + max_body_out
     if total < (16 << 20):
         return total
-    # Add 2 MiB alignment slack; stream-local 32 MiB workspace is primed separately in capture.py.
+    # Add 2 MiB alignment slack; capture.py handles cuBLAS workspace isolation separately.
     return total + (2 << 20)
+
+
+def _composite_single_segment_bytes(stages, templates) -> int:
+    """Upper bound on one large-pool segment fitting a staged forward without a separate carry segment.
+
+    PyTorch's CUDACachingAllocator routes requests ``<= 1 MiB`` to a disjoint small-block pool
+    and splits large blocks from the front with 512-byte alignment. When a carry-producing
+    stage proves via ``capture_carry_prefix_bytes`` that its isolated large output pools
+    allocate ahead of overlapping transient work pools (or strictly after all transient work
+    pools are freed), every freed transient pool coalesces back into the free tail and
+    ``prefix`` advances by only that stage's large output pools. Otherwise ``prefix``
+    conservatively adds all large-pool allocations of the stage so ``[prefix, W)`` stays
+    contiguously free even under worst-case allocation ordering without coalescing. Covers
+    Inductor-planned ``AllocationPool``s recorded in ``_flare_pool_sizes`` under default
+    single-stream ``CUDACachingAllocator`` settings (``roundup_power2_divisions`` and
+    ``max_split_size_mb`` unset), excluding unplanned custom-op or side-stream allocations.
+    """
+    prefix = 0
+    peak = 0
+    last = len(stages) - 1
+    for index, stage in enumerate(stages):
+        bound = templates[stage.template_key]
+        allocs = bound.capture_allocation_sizes
+        large_bytes = sum(
+            ((size + _CACHING_ALLOCATOR_BLOCK_ALIGN - 1) // _CACHING_ALLOCATOR_BLOCK_ALIGN)
+            * _CACHING_ALLOCATOR_BLOCK_ALIGN
+            for size in allocs
+            if size > _CACHING_ALLOCATOR_SMALL_SIZE
+        )
+        if not large_bytes:
+            continue
+        peak = max(peak, prefix + large_bytes)
+        if index < last and stage.writes != ():
+            carry_prefix = getattr(bound, "capture_carry_prefix_bytes", None)
+            prefix += large_bytes if carry_prefix is None else min(carry_prefix, large_bytes)
+    return peak
 
 
 @dataclass
@@ -1050,6 +1124,8 @@ class CompiledCompositeForward:
     capture_allocation_sizes: tuple[int, ...]
     execution_identity: str | None = None
     carry_allocation_bytes: int = 0
+    large_carry_allocation_bytes: int | None = None
+    single_segment_allocation_bytes: int | None = None
 
     def __call__(self):
         slots = {}
@@ -1115,9 +1191,13 @@ class CompiledCompositeForward:
         return released
 
     def retire_after_capture(self):
+        retired = False
         for bound in self.templates.values():
-            bound.retire_after_capture()
+            if bound._retire_artifact():
+                retired = True
         self.stages = ()
+        if retired:
+            release_unused(generation=1)
 
 
 @dataclass
@@ -1160,6 +1240,8 @@ class DeferredCompositeForward:
     before_run: object = None
     execution_identity: str | None = None
     carry_allocation_bytes: int = 0
+    large_carry_allocation_bytes: int | None = None
+    single_segment_allocation_bytes: int | None = None
 
     def prepare_capture(self):
         return 0
@@ -1197,6 +1279,8 @@ class DeferredCompositeForward:
             capture_allocation_sizes=self.capture_allocation_sizes,
             execution_identity=self.execution_identity,
             carry_allocation_bytes=self.carry_allocation_bytes,
+            large_carry_allocation_bytes=self.large_carry_allocation_bytes,
+            single_segment_allocation_bytes=self.single_segment_allocation_bytes,
         )
 
 
@@ -1544,7 +1628,7 @@ class ForwardCache:
     """Load complete compiled forwards before tracing the serving catalog."""
 
     def __init__(self, *, namespace, device, root=None, headroom_bytes=0, options=None, compile_workers=None,
-                 lock_gpu_clocks=False):
+                 compile_gpus=None, lock_gpu_clocks=False):
         runtime_patches.apply()
         import flashinfer
         from torch._inductor.codecache import torch_key
@@ -1552,12 +1636,19 @@ class ForwardCache:
         self.device = torch.device(device)
         self.headroom_bytes = headroom_bytes
         self.compile_workers = compile_workers
+        self.compile_gpus = compile_gpus
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
-        properties = torch.cuda.get_device_properties(device)
+        from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
+
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
-        key_tail = (options, _b12x_forward_env(), torch_key(), runtime_patches.identity(),
-                    properties.name, properties.major, properties.minor, properties.multi_processor_count)
+        key_tail = (
+            options,
+            _b12x_forward_env(),
+            torch_key(),
+            runtime_patches.identity(),
+            *cuda_hardware_geometry_key(self.device),
+        )
         key = hashlib.sha256(pickle.dumps((namespace, *key_tail)))
         from .source_identity import current_source_roots, forward_source_identity
 
@@ -1760,7 +1851,7 @@ class ForwardCache:
                                 cached_hits.add(name)
                                 sizes_cache[name] = bound.capture_allocation_sizes
                                 bound = None
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 loaded[name] = bound
                         paths[name] = path
@@ -1793,7 +1884,7 @@ class ForwardCache:
                         stage_sizes_cache[tkey] = bound.capture_allocation_sizes
                         stage_paths[tkey] = path
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                         stage.update(advance=1)
                     else:
                         missing_items.append(_CompileUnit(
@@ -1809,8 +1900,11 @@ class ForwardCache:
                 _CHECK_ONLY.reset(stage_check_token)
             if missing_items:
                 missing_items.sort(key=lambda unit: unit.priority)
+                compile_gpus = getattr(self, "compile_gpus", None)
+                pool_kwargs = {} if compile_gpus is None else {"compile_gpus": compile_gpus}
                 with CompilePool(self.device, headroom_bytes=self.headroom_bytes, options=self.options,
-                                 compile_workers=self.compile_workers) as compiler:
+                                 compile_workers=self.compile_workers, jobs=len(missing_items),
+                                 **pool_kwargs) as compiler:
                     def finish():
                         unit, bound, path = _completed(pending)
                         try:
@@ -1910,7 +2004,7 @@ class ForwardCache:
                                 )
                                 selections.release(warmed)
                                 del bound, warmed
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 warmed.prepare_capture()
                                 selections.release(warmed)
@@ -1970,6 +2064,8 @@ class ForwardCache:
                     size for tkey in grouped for size in templates[tkey].capture_allocation_sizes
                 )
             carry_bytes = _composite_carry_bytes(stages, templates)
+            large_carry_bytes = _composite_carry_bytes(stages, templates, large_only=True)
+            single_segment_bytes = _composite_single_segment_bytes(stages, templates)
             composite = CompiledCompositeForward(
                 owner=forward,
                 stages=stages,
@@ -1977,6 +2073,8 @@ class ForwardCache:
                 cache_hit=all_cached,
                 capture_allocation_sizes=composite_sizes,
                 carry_allocation_bytes=carry_bytes,
+                large_carry_allocation_bytes=large_carry_bytes,
+                single_segment_allocation_bytes=single_segment_bytes,
             )
             unique_bounds = tuple(templates.values())
             try:
@@ -2015,11 +2113,16 @@ class ForwardCache:
                 before_run=before_run,
                 execution_identity=composite.execution_identity,
                 carry_allocation_bytes=carry_bytes,
+                large_carry_allocation_bytes=large_carry_bytes,
+                single_segment_allocation_bytes=single_segment_bytes,
             )
             for bound in unique_bounds:
                 selections.release(bound)
             templates.clear()
-            release_unused(generation=0)
+            unique_bounds = None
+            bound = None
+            composite = None
+            release_unused(generation=1)
             return result
         composite.prepare_capture()
         for bound in unique_bounds:
@@ -2043,7 +2146,14 @@ class ForwardCache:
         """
         import torch.distributed as dist
         from ignition.progress import phase
-        from .compile_pool import CompilePool, allocate_workers, compiler_resources
+        from .compile_pool import (
+            CompilePool,
+            _resolve_effective_compile_gpus,
+            allocate_compile_threads,
+            allocate_workers,
+            compiler_resources,
+            max_inner_compile_threads,
+        )
         from .inductor_tuning import InductorSelections
 
         group, ranks = coordinator.group, coordinator.ranks
@@ -2109,7 +2219,7 @@ class ForwardCache:
                             sizes_cache[unit.item_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             restored[index] = bound, path
                     else:
@@ -2130,7 +2240,7 @@ class ForwardCache:
                             sizes_cache[unit.target_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             finally:
@@ -2151,9 +2261,25 @@ class ForwardCache:
                 error = error or f"{type(failure).__name__}: {failure}"
             # Include every rank's retained cache-restoration owners and flushed CUDA caches in host memory admission.
             dist.barrier(group=group)
+            explicit_compile_gpus = getattr(self, "compile_gpus", None)
+            use_compile_gpus, effective_compile_gpus = _resolve_effective_compile_gpus(explicit_compile_gpus)
+            my_host = coordinator.hosts[share]
+            local_members = [index for index, host in enumerate(coordinator.hosts) if host == my_host]
+            local_rank = local_members.index(share)
+            local_world_size = len(local_members)
+            if use_compile_gpus:
+                helper_kwargs = {
+                    "compile_gpus": effective_compile_gpus,
+                    "rank": local_rank,
+                    "world_size": local_world_size,
+                }
+            elif effective_compile_gpus == ():
+                helper_kwargs = {"compile_gpus": ()}
+            else:
+                helper_kwargs = {}
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
-                    options=self.options, compile_workers=self.compile_workers)
+                    options=self.options, compile_workers=self.compile_workers, **helper_kwargs)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
@@ -2163,8 +2289,18 @@ class ForwardCache:
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                 counts = [count for count, _, _ in demand]
-                workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
-                stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                all_resources = [res for _, res, _ in demand]
+                workers = allocate_workers(all_resources, counts, coordinator.hosts)
+                compile_threads = allocate_compile_threads(
+                    all_resources,
+                    workers,
+                    coordinator.hosts,
+                    max_threads=max_inner_compile_threads(_compile_options(self.options)),
+                )
+                status = f"{sum(workers)} compiler workers; per rank {workers}"
+                if any(count > 1 for count in compile_threads):
+                    status += f"; inner compile_threads {compile_threads}"
+                stage.update(status)
                 assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):
                     members = [index for index, name in enumerate(coordinator.hosts) if name == host]
@@ -2175,8 +2311,16 @@ class ForwardCache:
                     for borrower, forwards in zip(members, local):
                         assigned[borrower] = [(members[owner], index) for owner, index in forwards]
                 if workers[share]:
+                    if use_compile_gpus:
+                        pool_helper_kwargs = {
+                            **helper_kwargs,
+                            "per_gpu_capacities": getattr(resources, "per_gpu_capacities", None),
+                        }
+                    else:
+                        pool_helper_kwargs = helper_kwargs
                     compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share]))
+                        self.device, options=self.options, workers=workers[share],
+                        compile_threads=compile_threads[share], **pool_helper_kwargs))
                 loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
                          for owner, index in forwards if owner == share and borrower != share]
                 lent = {(work[index].item_key, work[index].variant) for _, index in loans}
@@ -2378,6 +2522,8 @@ class ForwardCache:
                     selections._check(failure)
                     coordinator.barrier(f"compiled warmup {name}", ranks)
                     carry_bytes = _composite_carry_bytes(stages, templates)
+                    large_carry_bytes = _composite_carry_bytes(stages, templates, large_only=True)
+                    single_segment_bytes = _composite_single_segment_bytes(stages, templates)
                     composite = CompiledCompositeForward(
                         owner=forward,
                         stages=stages,
@@ -2385,6 +2531,8 @@ class ForwardCache:
                         cache_hit=all_cached,
                         capture_allocation_sizes=sizes[name],
                         carry_allocation_bytes=carry_bytes,
+                        large_carry_allocation_bytes=large_carry_bytes,
+                        single_segment_allocation_bytes=single_segment_bytes,
                     )
                     unique_bounds = tuple(templates.values())
                     try:
@@ -2422,12 +2570,16 @@ class ForwardCache:
                                 before_run=call_before_run,
                                 execution_identity=composite.execution_identity,
                                 carry_allocation_bytes=carry_bytes,
+                                large_carry_allocation_bytes=large_carry_bytes,
+                                single_segment_allocation_bytes=single_segment_bytes,
                             )
                             for bound in unique_bounds:
                                 selections.release(bound)
                             templates.clear()
+                            unique_bounds = None
+                            bound = None
                             composite = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             released += composite.prepare_capture()
                             for bound in unique_bounds:
@@ -2494,7 +2646,7 @@ class ForwardCache:
                         )
                         selections.release(bound)
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                     else:
                         released += bound.prepare_capture()
                         selections.release(bound)
@@ -2720,7 +2872,7 @@ class ForwardCache:
                  before_run=None):
         def report(operation):
             if progress is not None:
-                progress.update(f"{name} · {operation}")
+                progress.update(f"{name} \xb7 {operation}")
         bound, path = self._restore(forward, name=name, signature=signature, deferred=deferred,
                                     report=report, before_run=before_run)
         if bound is not None:
@@ -2734,7 +2886,7 @@ class ForwardCache:
               before_run=None):
         def report(operation):
             if progress is not None:
-                progress.update(f"{name} · {operation}")
+                progress.update(f"{name} \xb7 {operation}")
 
         from .inductor_tuning import InductorSelections
 

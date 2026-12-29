@@ -21,17 +21,25 @@ pub struct Settings {
     pub runtime: RuntimeSettings,
     pub model_directory: PathBuf,
     pub video_directory: PathBuf,
+    pub audio_voices_directory: PathBuf,
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    pub allowed_origins: Vec<String>,
     /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
     pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,
+    pub memory_limit: Option<MemoryLimit>,
+    pub kv_cache_limit: Option<flare_helios::runtime_core::KvCacheLimit>,
+    pub default_embedding_table_storage: Option<Option<flare_helios::engram::Storage>>,
+    /// `[paths] embedding_table_share`: host directory for sharing RAM-resident embedding tables.
+    pub embedding_table_share_directory: Option<PathBuf>,
     pub hub: HubOptions,
     pub trust_store: Option<PathBuf>,
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
+    pub scheduler_policy: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
@@ -39,17 +47,36 @@ pub struct Settings {
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
+    pub model_served_names: std::collections::HashMap<String, String>,
+    pub model_embedding_table_storage:
+        std::collections::HashMap<String, Option<flare_helios::engram::Storage>>,
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn settings_keep_shared_paths_and_model_override_precedence() {
-        let config=Configuration::parse("[paths]\ncore_cache='~/models'\nprefix_cache='~/prefix'\nvideo_dir='~/videos'\n[defaults]\nmax_concurrency=2\n[models.example]\nmax_concurrency=3\n[memory]\nreserve='8G'\n[prefix_cache]\nmemory='1GiB'\n").unwrap();
-        let settings =
+        let config=Configuration::parse("[paths]\ncore_cache='~/models'\nprefix_cache='~/prefix'\nvideo_dir='~/videos'\nembedding_table_share='~/tables'\n[defaults]\nmax_concurrency=2\n[models.example]\nmax_concurrency=3\n[memory]\nreserve='8G'\n[prefix_cache]\nmemory='1GiB'\n").unwrap();
+        let mut settings =
             Settings::resolve(config, Path::new("user"), Path::new("custom/config.toml")).unwrap();
         assert_eq!(settings.model_directory, Path::new("user/models"));
         assert_eq!(settings.video_directory, Path::new("user/videos"));
+        // A host share key is advisory: with the desktop storage dropdown on `auto` the share
+        // stays inert instead of failing the load, and only attaches when the dropdown is `ram`.
+        assert_eq!(
+            settings
+                .load_options(&[])
+                .unwrap()
+                .embedding_table_share_directory,
+            None
+        );
+        settings.runtime.embedding_table_storage = "ram".into();
+        let shared = settings.load_options(&[]).unwrap();
+        assert_eq!(
+            shared.embedding_table_share_directory.as_deref(),
+            Some(Path::new("user/tables"))
+        );
+        assert!(shared.embedding_table_share_from_config);
         assert_eq!(settings.state_file, Path::new("custom/desktop-state.json"));
         assert_eq!(
             settings.load_options(&["example"]).unwrap().max_concurrency,
@@ -182,7 +209,11 @@ impl Settings {
         let configuration = Configuration::load(selected, path.is_some())?;
         Self::resolve(configuration, &home, selected)
     }
-    fn resolve(configuration: Configuration, home: &Path, selected: &Path) -> Result<Self> {
+    pub(crate) fn resolve(
+        configuration: Configuration,
+        home: &Path,
+        selected: &Path,
+    ) -> Result<Self> {
         let port = configuration.server.port.map(|v| v.get()).unwrap_or(8000);
         let model_directory = configuration
             .core_cache(home)
@@ -190,6 +221,9 @@ impl Settings {
         let video_directory = configuration
             .video_dir(home)
             .unwrap_or_else(|| crate::cache_support::default_video_root(home));
+        let audio_voices_directory = configuration
+            .audio_voices_dir(home)
+            .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home));
         let hub = HubOptions {
             core_cache: Some(model_directory.clone()),
             hub_cache: Some(
@@ -200,6 +234,11 @@ impl Settings {
             ..HubOptions::default()
         };
         let memory_reserve = size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
+        let memory_limit = configuration.memory_limit()?;
+        let kv_cache_limit = configuration.kv_cache_limit()?;
+        let default_embedding_table_storage = configuration.default_embedding_table_storage()?;
+        let embedding_table_share_directory = configuration.embedding_table_share(home);
+        let prefix_cache_pool = configuration.prefix_cache_pool(home)?;
         let prefix_cache_background_batch_bytes = size(
             nonempty(configuration.prefix_cache.background_batch_bytes.as_deref()),
             "prefix_cache.background_batch_bytes",
@@ -236,19 +275,33 @@ impl Settings {
                 .map(parse_max_age)
                 .transpose()?
                 .unwrap_or_default(),
-            pool: None,
+            pool: prefix_cache_pool,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
+        let scheduler_policy = configuration.scheduler_policy()?.map(str::to_owned);
         let sleep_on_idle = configuration
             .sleep_on_idle()?
             .filter(|d| !d.is_zero());
         let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
-        let wake_on_request = configuration.wake_on_request();
-        let model_concurrency = configuration
-            .models
-            .into_iter()
-            .filter_map(|(name, model)| model.max_concurrency.map(|value| (name, value.get())))
-            .collect();
+        let wake_on_request = configuration
+            .wake_on_request_override()
+            .unwrap_or(sleep_on_idle.is_some());
+        let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
+        let allowed_origins = configuration.allowed_origins()?;
+        let mut model_concurrency = std::collections::HashMap::new();
+        let mut model_served_names = std::collections::HashMap::new();
+        let mut model_embedding_table_storage = std::collections::HashMap::new();
+        for (name, model) in &configuration.models {
+            if let Some(value) = model.max_concurrency {
+                model_concurrency.insert(name.clone(), value.get());
+            }
+            if let Some(served) = configuration.served_model_name(name) {
+                model_served_names.insert(name.clone(), served.to_owned());
+            }
+            if let Some(storage) = configuration.model_embedding_table_storage(name)? {
+                model_embedding_table_storage.insert(name.clone(), storage);
+            }
+        }
         let bind = SocketAddr::new(
             configuration
                 .server
@@ -259,6 +312,17 @@ impl Settings {
         let runtime = RuntimeSettings {
             host: bind.ip().to_string(),
             port: bind.port(),
+            kv_cache_limit: kv_cache_limit
+                .map(|limit| limit.to_string())
+                .unwrap_or_else(|| "auto".into()),
+            kv_cache_extend: nonempty(configuration.memory.kv_cache_extend.as_deref())
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_else(|| "auto".into()),
+            embedding_table_storage: match default_embedding_table_storage {
+                Some(Some(flare_helios::engram::Storage::Disk)) => "disk".into(),
+                Some(Some(flare_helios::engram::Storage::Ram)) => "ram".into(),
+                Some(None) | None => "auto".into(),
+            },
             prefix_cache_disk_enabled: prefix_cache.disk.is_some(),
             prefix_cache_memory: prefix_cache
                 .memory_bytes
@@ -281,6 +345,7 @@ impl Settings {
             runtime,
             model_directory,
             video_directory,
+            audio_voices_directory,
             state_file: selected.with_file_name("desktop-state.json"),
             bind: SocketAddr::new(
                 configuration
@@ -289,15 +354,21 @@ impl Settings {
                     .unwrap_or(IpAddr::from([127, 0, 0, 1])),
                 port,
             ),
-            api_key: configuration.server.api_key.filter(|key| !key.is_empty()),
+            api_key: Some(resolved_api_key).filter(|key| !key.is_empty()),
+            allowed_origins,
             // Settings has no control for the advertisement, so only the file enables it.
             advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),
             memory_reserve,
+            memory_limit,
+            kv_cache_limit,
+            default_embedding_table_storage,
+            embedding_table_share_directory,
             hub,
             trust_store: None,
             publisher_keys: Vec::new(),
             thinking_token_budget,
+            scheduler_policy,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
             sleep_on_idle,
             sleep_on_idle_level,
@@ -305,7 +376,24 @@ impl Settings {
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,
+            model_served_names,
+            model_embedding_table_storage,
         })
+    }
+    pub fn served_model_name(&self, names: &[&str]) -> Result<Option<&str>> {
+        let mut selected: Option<&str> = None;
+        for name in names {
+            if let Some(value) = self.model_served_names.get(*name) {
+                if selected.is_some_and(|previous| previous != value.as_str()) {
+                    return Err(
+                        "Conflicting served_model_name settings for this model and its aliases"
+                            .into(),
+                    );
+                }
+                selected = Some(value.as_str());
+            }
+        }
+        Ok(selected)
     }
     pub fn load_options(&self, names: &[&str]) -> Result<LoadOptions> {
         let mut selected = None;
@@ -322,16 +410,41 @@ impl Settings {
                 selected = Some(*value);
             }
         }
+        let runtime_storage = self.runtime.parse_embedding_table_storage()?;
+        let storage_overridden = runtime_storage != self.default_embedding_table_storage.flatten();
+        let mut selected_storage: Option<Option<flare_helios::engram::Storage>> = None;
+        if !storage_overridden {
+            for name in names {
+                if let Some(&value) = self.model_embedding_table_storage.get(*name) {
+                    if selected_storage.is_some_and(|previous| previous != value) {
+                        return Err(
+                            "Conflicting embedding_table_storage settings for this model and its aliases"
+                                .into(),
+                        );
+                    }
+                    selected_storage = Some(value);
+                }
+            }
+        }
         let base = LoadOptions {
             max_concurrency: selected.or(self.max_concurrency),
-            memory_limit: self.memory_reserve.map(MemoryLimit::Reserve),
+            memory_limit: self
+                .memory_limit
+                .or_else(|| self.memory_reserve.map(MemoryLimit::Reserve)),
+            kv_cache_limit: self.kv_cache_limit.unwrap_or_default(),
+            embedding_table_share_directory: self.embedding_table_share_directory.clone(),
+            // Desktop sharing is always host-configured (`[paths] embedding_table_share`), so
+            // the load treats it as advisory: unusable loads fall back to private tables.
+            embedding_table_share_from_config: self.embedding_table_share_directory.is_some(),
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             ..LoadOptions::default()
         };
-        Ok(self
-            .runtime
-            .apply(base, default_prefix_disk(&self.model_directory))?)
+        Ok(self.runtime.apply_with_embedding_storage(
+            base,
+            default_prefix_disk(&self.model_directory),
+            selected_storage,
+        )?)
     }
     pub(crate) fn runtime_identity(&self, names: &[&str]) -> Result<RuntimeIdentity> {
         Ok(RuntimeIdentity::new(&self.runtime, &self.load_options(names)?)?)
@@ -365,8 +478,11 @@ mod runtime_tests {
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
         desired.runtime.memory_limit="-8GiB".into();
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
-        desired.runtime.embedding_table_storage="disk".into();
+        desired.runtime.embedding_table_storage="auto".into();
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
+        desired.runtime.embedding_table_storage="disk".into();
+        assert_ne!(identity,desired.runtime_identity(&["example"]).unwrap());
+        desired.runtime.embedding_table_storage="auto".into();
         desired.runtime.max_concurrency=Some(1);
         assert_ne!(identity,desired.runtime_identity(&["example"]).unwrap());
         assert_eq!(active.load_options(&["example"]).unwrap().max_concurrency,Some(3));
@@ -374,11 +490,147 @@ mod runtime_tests {
         assert_eq!(desired.api_key.as_deref(),Some("unchanged-secret"));
         assert!(!serde_json::to_string(&desired.runtime).unwrap().contains("secret"));
     }
+
+    #[test]
+    fn configured_kv_limit_extend_and_embedding_storage_survive_load_options() {
+        let config = Configuration::parse(
+            "[memory]\nkv_cache_limit = 'concurrency'\nkv_cache_extend = 'off'\n[defaults]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(settings.runtime.kv_cache_limit, "concurrency");
+        assert_eq!(settings.runtime.kv_cache_extend, "off");
+        assert_eq!(settings.runtime.embedding_table_storage, "ram");
+        let options = settings.load_options(&[]).unwrap();
+        assert_eq!(
+            options.kv_cache_limit,
+            flare_helios::runtime_core::KvCacheLimit::Concurrency
+        );
+        assert_eq!(
+            options.kv_cache_extend,
+            flare_helios::runtime_core::KvCacheExtend::Off
+        );
+        assert_eq!(
+            options.embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
+    }
     #[test]
     fn explicit_desktop_concurrency_wins_over_conflicting_model_aliases() {
         let config=Configuration::parse("[models.first]\nmax_concurrency=2\n[models.second]\nmax_concurrency=3\n").unwrap();
         let mut settings=Settings::resolve(config,Path::new("user"),Path::new("config.toml")).unwrap();
         settings.runtime.max_concurrency=Some(1);
         assert_eq!(settings.load_options(&["first","second"]).unwrap().max_concurrency,Some(1));
+    }
+
+    #[test]
+    fn scheduler_policy_and_served_model_name_resolve_with_alias_conflict_checks() {
+        for (text, expected) in [
+            ("", None),
+            ("[server]\nscheduler_policy = 'balanced'\n", Some("balanced")),
+            ("[server]\nscheduler_policy = 'throughput'\n", Some("throughput")),
+            ("[server]\nscheduler_policy = 'interactive'\n", Some("interactive")),
+        ] {
+            let config = Configuration::parse(text).unwrap();
+            let settings =
+                Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.scheduler_policy.as_deref(), expected);
+        }
+
+        let config = Configuration::parse(
+            "[models.first]\nserved_model_name = ' primary-name '\n[models.same]\nserved_model_name = 'primary-name'\n[models.other]\nserved_model_name = 'other-name'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(settings.served_model_name(&["unlisted"]).unwrap(), None);
+        assert_eq!(
+            settings.served_model_name(&["first"]).unwrap(),
+            Some("primary-name")
+        );
+        assert_eq!(
+            settings.served_model_name(&["first", "same"]).unwrap(),
+            Some("primary-name")
+        );
+        assert!(settings.served_model_name(&["first", "other"]).is_err());
+    }
+
+    #[test]
+    fn model_embedding_table_storage_precedence_and_runtime_overrides() {
+        use flare_helios::engram::Storage;
+
+        // Per-model storage overrides [defaults] (including explicit "auto") when desktop runtime
+        // storage matches the configured default.
+        let config = Configuration::parse(
+            "[defaults]\nembedding_table_storage = 'ram'\n[models.disk_model]\nembedding_table_storage = 'disk'\n[models.auto_model]\nembedding_table_storage = 'auto'\n[models.ram_model]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let mut settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            settings.load_options(&["unlisted"]).unwrap().embedding_table_storage,
+            Some(Storage::Ram)
+        );
+        assert_eq!(
+            settings.load_options(&["disk_model"]).unwrap().embedding_table_storage,
+            Some(Storage::Disk)
+        );
+        assert_eq!(
+            settings.load_options(&["auto_model"]).unwrap().embedding_table_storage,
+            None
+        );
+        assert_eq!(
+            settings.load_options(&["ram_model"]).unwrap().embedding_table_storage,
+            Some(Storage::Ram)
+        );
+        // Conflicting model aliases are rejected unless desktop runtime storage overrides them.
+        assert!(settings.load_options(&["disk_model", "auto_model"]).is_err());
+
+        // Explicit desktop runtime override away from [defaults] wins over model entries and
+        // conflicting aliases, including explicit override back to "auto".
+        let initial_disk_id = settings.runtime_identity(&["disk_model"]).unwrap();
+        settings.runtime.embedding_table_storage = "disk".into();
+        assert_eq!(
+            settings
+                .load_options(&["disk_model", "auto_model"])
+                .unwrap()
+                .embedding_table_storage,
+            Some(Storage::Disk)
+        );
+        assert_eq!(
+            initial_disk_id,
+            settings.runtime_identity(&["disk_model"]).unwrap()
+        );
+        settings.runtime.embedding_table_storage = "auto".into();
+        assert_eq!(
+            settings.load_options(&["disk_model"]).unwrap().embedding_table_storage,
+            None
+        );
+        assert_ne!(
+            initial_disk_id,
+            settings.runtime_identity(&["disk_model"]).unwrap()
+        );
+
+        // Malformed runtime storage is still rejected even when a model entry exists.
+        settings.runtime.embedding_table_storage = "bogus".into();
+        assert!(settings.load_options(&["disk_model"]).is_err());
+
+        // Per-model RAM storage still enforces the row-cache incompatibility check.
+        let ram_model_cfg = Configuration::parse(
+            "[models.ram_model]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let mut ram_settings =
+            Settings::resolve(ram_model_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            ram_settings
+                .load_options(&["ram_model"])
+                .unwrap()
+                .embedding_table_storage,
+            Some(Storage::Ram)
+        );
+        ram_settings.runtime.embedding_table_cache_size = "1G".into();
+        assert!(ram_settings.load_options(&["ram_model"]).is_err());
     }
 }

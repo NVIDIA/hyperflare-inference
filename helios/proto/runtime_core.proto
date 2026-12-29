@@ -275,6 +275,16 @@ message ModelContract {
   repeated CoreParameter core_parameters = 8;
   // Step bounds for iterative graph families such as diffusion; absent otherwise.
   IterationBounds iteration_bounds = 9;
+  // Reference audio input capacity for zero-shot voice cloning; absent otherwise.
+  AudioInputCapacity audio_input = 10;
+}
+message AudioInputCapacity {
+  // Zero inherits prepared execution concurrency when max_samples is nonzero.
+  uint64 feature_slots = 1;
+  uint32 sample_rate = 2;
+  uint32 channels = 3;
+  uint64 max_samples = 4;
+  bool supports_ref_text = 5;
 }
 message IterationBounds {
   uint32 default_steps = 1;
@@ -337,6 +347,11 @@ message HistoryRegion {
   StateView storage = 2;
   uint64 tokens_per_record = 3;
   uint64 window_tokens = 4;
+  // True when this paged KV or latent region holds byte-identical contents on every local
+  // tensor-parallel rank (replicated, not sharded). Helios may then back the region's host-VMM
+  // tier with one shared physical allocation written by local rank 0 and mapped read-only on
+  // peer ranks. False keeps per-rank host backing.
+  bool replicated = 5;
 }
 message PageTableView {
   string buffer = 1;
@@ -402,6 +417,16 @@ enum ValueSource {
   IMAGE_HEIGHT = 47;
   // Target output video frame count.
   VIDEO_FRAMES = 48;
+  // Selected language index into SpeechFrontend.languages.
+  LANGUAGE_INDEX = 49;
+  // Reference audio PCM tensor [1, C, S_max] for AUDIO_ENCODE.
+  AUDIO_TENSOR = 50;
+  // Reference audio feature slot index written by AUDIO_ENCODE and consumed by PREFILL.
+  AUDIO_FEATURE_SLOT = 51;
+  // Valid sample count per channel in AUDIO_TENSOR.
+  AUDIO_LENGTH = 52;
+  // Shared leading prefix token count across all active items in an ENCODE batch.
+  SHARED_PREFIX_LENGTH = 53;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -459,6 +484,8 @@ enum GraphOperation {
   DIFFUSION_ENCODE = 15;
   DIFFUSION_DENOISE = 16;
   DIFFUSION_DECODE = 17;
+  AUDIO_ENCODE = 18;
+  ENCODE = 19;
 }
 enum OutputKind {
   OUTPUT_KIND_UNSPECIFIED = 0;
@@ -471,6 +498,8 @@ enum OutputKind {
   LOGPROBS = 7;              // canonical Buffer.shape: [2, slots, T, fields], dtype int32 (completion_logprobs)
   PROMPT_LOGPROBS = 8;       // canonical Buffer.shape: [2, capacity, 43], dtype int32 (prompt_logprobs)
   VIDEO_NV12_U8 = 9;         // canonical Buffer.shape: [B, T, H * 3 / 2, W], dtype uint8 (BT.709 limited NV12)
+  EMBEDDING_F32 = 10;        // canonical Buffer.shape: [B, D], dtype float32
+  SCORE_F32 = 11;            // canonical Buffer.shape: [B, S], dtype float32
 }
 message OutputBinding {
   string buffer = 1;
@@ -504,6 +533,7 @@ enum ToolParserKind {
   ATEM = 7;
   TML_JSON = 8;
   TAGGED_JSON = 9;
+  DELIMITED_ARGS_JSON = 10;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -527,6 +557,7 @@ enum ImagePreparationKind {
   PATCH_MERGE_IMAGE_PREPARATION = 9;
   PADDED_GRID_IMAGE_PREPARATION = 10;
   AREA_BUDGET_IMAGE_PREPARATION = 11;
+  MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -540,6 +571,7 @@ enum ImageLayoutKind {
   GLM_IMAGE_LAYOUT = 8;
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
+  ROW_BROKEN_IMAGE_LAYOUT = 11;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -547,6 +579,8 @@ message ToolParser {
   string tag_separator = 3;
   string open = 4;
   string close = 5;
+  string args_marker = 6;
+  string call_id_marker = 7;
 }
 message ReasoningParser {
   ReasoningParserKind kind = 1;
@@ -574,6 +608,7 @@ message ImageSpan {
 message ImageTokenLayout {
   uint32 feature_token = 1;
   ImageSpan span = 2;
+  optional uint32 video_feature_token = 3;
 }
 message FrontendContract {
   ToolParser tools = 1;
@@ -586,6 +621,34 @@ message FrontendContract {
   repeated string message_end_markers = 8;
   PrefixBoundary prefix_boundary = 9;
   ImageTokenLayout image_tokens = 10;
+  SpeechFrontend speech = 11;
+  EnumValues reasoning_effort = 12;
+  EncodeFrontendContract encode = 13;
+}
+// Recipe-owned framing tokens and options for stateless ENCODE cores (/v1/embeddings, /v1/rerank).
+message EncodeFrontendContract {
+  repeated uint32 single_prefix_tokens = 1;
+  repeated uint32 single_suffix_tokens = 2;
+  repeated uint32 pair_prefix_tokens = 3;
+  repeated uint32 pair_query_prefix_tokens = 4;
+  repeated uint32 pair_doc_prefix_tokens = 5;
+  repeated uint32 pair_suffix_tokens = 6;
+  string default_instruction = 7;
+  bool allow_pretokenized = 8;
+}
+// Accepted string values and the served default for an enumerated request option.
+message EnumValues {
+  repeated string values = 1;
+  string default_value = 2;
+}
+message SpeechFrontend {
+  repeated string languages = 1;
+  string default_language = 2;
+  bool supports_instructions = 3;
+  // Bound omitted max_tokens by spoken input tokens times the rate plus the offset.
+  // Two zeroes leave only the context and 4096-token caps.
+  uint32 default_max_tokens_per_input_token = 4;
+  uint32 default_max_tokens_offset = 5;
 }
 message Cluster {
   uint32 world = 1;
@@ -629,6 +692,26 @@ message FrontendSettings {
   TemplateEncoding template_encoding = 4;
   PromptEncoder prompt_encoder = 5;
   optional uint32 image_placeholder_token_id = 6;
+  VideoInputSettings video = 7;
+}
+enum VideoFramingKind {
+  VIDEO_FRAMING_UNSPECIFIED = 0;
+  // Contiguous video placeholder tokens with no per-chunk timestamp prefix.
+  CONTIGUOUS_VIDEO_FRAMING = 1;
+  // Per-chunk `<X.X seconds><start><video...><end>` framing.
+  TIMESTAMPED_BRACKETED_VIDEO_FRAMING = 2;
+}
+message VideoInputSettings {
+  // Consecutive sampled frames folded into one patch vector (1 = 2D ViT, 2 = 2-frame tubelet).
+  uint32 temporal_patch_size = 1;
+  // Sampled frames encoded per VISION graph invocation (positive multiple of temporal_patch_size).
+  uint32 chunk_frames = 2;
+  float fps = 3;
+  uint32 min_frames = 4;
+  uint32 max_frames = 5;
+  uint64 min_pixels = 6;
+  uint64 max_pixels = 7;
+  VideoFramingKind framing = 8;
 }
 enum PromptEncoder {
   PROMPT_JINJA = 0;
@@ -667,7 +750,18 @@ message ImageSettings {
     PatchMergeImageSettings patch_merge = 9;
     Empty padded_grid = 10;
     AreaBudgetImageSettings area_budget = 11;
+    MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
   }
+}
+message MaxSidePatchMergeImageSettings {
+  uint32 patch_size = 1;
+  uint32 spatial_merge_size = 2;
+  uint32 max_image_size = 3;
+  repeated float image_mean = 4;
+  repeated float image_std = 5;
+  string image_token = 6;
+  string image_break_token = 7;
+  string image_end_token = 8;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;
@@ -881,6 +975,13 @@ message Kernel {
   repeated Blob arguments = 5;
   repeated Attribute attributes = 6;
   CooperativeGridPolicy cooperative_grid_policy = 7;
+  // Minimum SMs this cooperative kernel must leave unscheduled for concurrent
+  // side-stream work when Helios clamps its grid on smaller-SM devices or
+  // Green Context partitions; 0 means no reserved headroom.
+  uint32 reserve_sms = 8;
+  // Minimum compute-partition SMs required by this specific kernel launch;
+  // 0 means unspecified (legacy cores rely on GraphIndex/Graph.min_compute_sms).
+  uint32 min_compute_sms = 9;
 }
 message Memset {
   Reference destination = 1;

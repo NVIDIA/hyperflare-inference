@@ -21,7 +21,9 @@ Python. See [core format](core-format-design.md),
 `pyproject.toml` exact-pins (`==`) the listed PyPI and CUDA preparation
 dependencies (`torch`, `torchvision`, `transformers`, `nvidia-cutlass-dsl`,
 `cuda-python`, `cuda-tile`, `safetensors`, `tokenizers`, `huggingface-hub`,
-`accelerate`, `Pillow`, and the Linux `nvidia-cublas` override), tracks
+`accelerate`, `Pillow`, the Linux `nvidia-cublas` override, and the Linux and
+Windows `nvidia-nvjitlink` override that fixes the `libnvJitLink` version used
+for [fat-cubin linking](core-format-design.md)), tracks
 `branch = "main"` of `local-inference-lab/flashinfer` in `[tool.uv.sources]`,
 and provides the recipe-free `ignition-core` CLI. Official model recipes and
 the `ignition` CLI live in
@@ -107,13 +109,25 @@ rejections retry on restart; fatal CUDA errors require fresh processes.
 `--compile-workers N` (overriding `[preparation] compile_workers`) budgets
 per-host CPU compiler processes shared across local ranks; automatic sizing
 lives in `ignition/preparation/host_memory.py` (32 GiB/forward worker, 2 GiB
-single-worker floor; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
+single-worker floor; Linux `> 16 GiB` integrated hosts additionally size inner
+Inductor `compile_threads` per outer worker at 1 GiB/inner worker from
+remaining CPU and unified-memory headroom when Inductor uses subprocess pools,
+while discrete GPUs, Windows hosts, and Linux `<= 16 GiB` integrated SoCs keep
+`compile_threads=1`; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
 2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
 growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
-tuning into memory-bounded jobs. See
+tuning into memory-bounded jobs. `--compile-gpus LIST` (local preparation only;
+indices relative to `CUDA_VISIBLE_DEVICES` when set, otherwise NVML indices)
+shards `CompilePool` forward compilation across homogeneous local GPUs without
+changing serving tensor parallelism: every helper GPU is validated fail-closed
+against the serving GPU hardware properties (compute capability, device model,
+SM count, opt-in shared memory, and memory topology), partitioned disjointly
+across local ranks, and bounded by per-GPU free VRAM, shared host RAM, and
+`--compile-workers`. Helper GPUs may include the serving GPUs but must stay
+disjoint from non-serving `--tuning-gpus` replicas. See
 [CLI flags](cli-design.md#31-ignition-command-line-flags) for
-`--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--gpus`, and
-runtime memory or capacity flags.
+`--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--compile-gpus`,
+`--gpus`, and runtime memory or capacity flags.
 
 ### Re-exporting with cached weights
 
@@ -157,10 +171,10 @@ SM121 core on Spark (SM120 cores fail architecture validation). Weights, KV,
 registered host buffers, resident embedding tables, compiler workers, and the OS
 share DRAM, so reserve host headroom via `[memory] reserve` (for example,
 `reserve = "4G"` leaves 4 GiB outside the cache budget). RAM embedding tables
-load before cache sizing; disk tables default to a 1 GiB host-RAM row cache
+load before cache sizing; disk tables default to a 1 GiB host-RAM budget
 (`--embedding-table-cache-size`, `0` disables) and optionally pin scales with
-`--embedding-table-resident-scales`. `--embedding-table-storage hybrid` promotes
-complete tables in ascending layer order within `--embedding-table-cache-size`
+`--embedding-table-resident-scales`. Within `--embedding-table-cache-size`,
+`disk` storage promotes complete tables in ascending layer order into host RAM
 before KV sizing and defers only the remaining disk row-cache allocation past
 KV, prefix-cache offload, and async-transfer allocations so unified-memory
 `cuMemAlloc` does not push an already pre-faulted row cache into Linux swap.

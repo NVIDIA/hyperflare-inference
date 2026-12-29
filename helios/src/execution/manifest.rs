@@ -82,6 +82,8 @@ pub enum GraphKind {
     DiffusionEncode,
     DiffusionDenoise,
     DiffusionDecode,
+    AudioEncode,
+    Encode,
 }
 
 impl GraphKind {
@@ -96,11 +98,22 @@ impl GraphKind {
         )
     }
 
+    pub fn is_encode(self) -> bool {
+        self == Self::Encode
+    }
+
     pub fn pipelines(self) -> bool {
         matches!(
             self,
             Self::Decode | Self::Speculative | Self::Prefill | Self::DiffusionDenoise
         )
+    }
+
+    /// True for state-lifecycle micro-graphs (`Init`, `Restore`, `Resume`, `Snapshot`)
+    /// that require completion feedback (`blocks_following = true`) but may chain behind
+    /// a single non-blocking text pipelining frame when operating on disjoint request slots.
+    pub fn chains_on_disjoint_slots(self) -> bool {
+        matches!(self, Self::Init | Self::Restore | Self::Resume | Self::Snapshot)
     }
 
     pub fn samples(self) -> bool {
@@ -158,6 +171,8 @@ impl TryFrom<&str> for GraphKind {
             "diffusion_encode" => Ok(Self::DiffusionEncode),
             "diffusion_denoise" => Ok(Self::DiffusionDenoise),
             "diffusion_decode" => Ok(Self::DiffusionDecode),
+            "audio_encode" => Ok(Self::AudioEncode),
+            "encode" => Ok(Self::Encode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -232,6 +247,10 @@ pub struct TuningGraphDescriptor {
     pub handle: usize,
     pub outputs: Vec<String>,
     pub status_buffer: String,
+    /// True when this tuning graph already executed and tore down during early pre-cache startup
+    /// (`handle == 0`); its outputs and status buffer remain protected by contract validation
+    /// while post-transport startup skips launching it again.
+    pub completed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -579,6 +598,76 @@ impl PersistentWorkerDescriptor {
     }
 }
 
+/// Cross-rank shared physical host-VMM backing metadata for replicated KV planes.
+///
+/// Rank 0 maps shared host ranges read-write and executes device-to-host demotion copies.
+/// Peer local ranks map the same physical host handles read-only (`PROT_READ`) and elide
+/// redundant device-to-host copies whose destination lies inside a shared host byte range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedHostKvBacking {
+    pub is_writer_rank: bool,
+    /// Parallel to `ExecutionManifest::cache.planes`: sorted, non-overlapping byte offset
+    /// ranges within each KV plane backed by a single physical host handle shared across ranks.
+    pub shared_byte_ranges: Vec<Vec<std::ops::Range<u64>>>,
+}
+
+impl SharedHostKvBacking {
+    /// Return the non-overlapping writable sub-ranges `(sub_offset, sub_len)` of
+    /// `[offset, offset + len)` on `plane_index` after subtracting every read-only shared
+    /// host byte interval. Guarantees peer ranks never issue a partial or straddling write
+    /// into a `PROT_READ` shared host-VMM mapping.
+    pub fn writable_subranges(
+        &self,
+        plane_index: usize,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<(u64, u64)>> {
+        let Some(ro_ranges) = self.shared_byte_ranges.get(plane_index) else {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "shared host KV plane index out of range",
+            ));
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            Error::execution(ExecutionError::Manifest, "KV destination range overflow")
+        })?;
+        if self.is_writer_rank {
+            return Ok(vec![(offset, len)]);
+        }
+        let mut intervals = vec![offset..end];
+        for ro in ro_ranges {
+            if ro.is_empty() {
+                continue;
+            }
+            let mut next = Vec::with_capacity(intervals.len());
+            for iv in intervals {
+                if ro.end <= iv.start || ro.start >= iv.end {
+                    next.push(iv);
+                } else {
+                    if ro.start > iv.start {
+                        next.push(iv.start..ro.start);
+                    }
+                    if ro.end < iv.end {
+                        next.push(ro.end..iv.end);
+                    }
+                }
+            }
+            intervals = next;
+            if intervals.is_empty() {
+                break;
+            }
+        }
+        Ok(intervals
+            .into_iter()
+            .filter(|iv| iv.end > iv.start)
+            .map(|iv| (iv.start, iv.end - iv.start))
+            .collect())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
@@ -591,6 +680,11 @@ pub struct ExecutionManifest {
     pub async_transfers: Option<AsyncTransferHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
     pub cache: Option<flare_selene::CacheGeometry>,
+    /// Cross-rank shared physical host-VMM backing metadata for replicated KV planes.
+    pub shared_host_kv: Option<SharedHostKvBacking>,
+    /// Shared Copy Engine gate coordinating single-host PCIe multi-rank peer-copy graphs
+    /// against concurrent host offload and asynchronous KV page migration copies.
+    pub copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     /// Host prefix store resources shared by every rank, present when configured.
     pub offload: Option<crate::offload::Binding>,
     pub abi_version: u32,
@@ -614,6 +708,9 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
     /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
     pub video_outputs: Vec<VideoOutputBinding>,
+    /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
+    /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
+    pub audio_output_graphs: Vec<usize>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -637,6 +734,28 @@ pub(crate) fn valid_packed_prefill_geometry(
         && max_chunk.is_none_or(|chunk| packed <= chunk)
 }
 
+/// Shared geometry check for stateless `Encode` graphs. Enforces `1 <= batch <= max_batch`,
+/// `1 <= tokens <= i32::MAX`, and effective packed token capacity `eff_packed` (where `packed == 0`
+/// resolves to `batch * tokens`) within `[max(batch, tokens), min(batch * tokens, i32::MAX)]`.
+pub(crate) fn valid_encode_geometry(
+    batch: usize,
+    tokens: usize,
+    packed: usize,
+    max_batch: usize,
+) -> bool {
+    if !(1..=max_batch).contains(&batch) || tokens == 0 || tokens > i32::MAX as usize {
+        return false;
+    }
+    let Some(rect) = batch.checked_mul(tokens) else {
+        return false;
+    };
+    let eff_packed = if packed == 0 { rect } else { packed };
+    eff_packed >= batch
+        && eff_packed >= tokens
+        && eff_packed <= rect
+        && eff_packed <= i32::MAX as usize
+}
+
 impl ExecutionManifest {
     /// Whether `(graph_index, buffer_name)` is a device-resident NVENC video output
     /// that bypasses pinned-host `output_readback` staging.
@@ -644,6 +763,36 @@ impl ExecutionManifest {
         self.video_outputs
             .iter()
             .any(|v| v.graph_index == graph_index && v.buffer_name == buffer_name)
+    }
+
+    /// Whether `graph_index` is a non-diffusion graph declaring a standalone `AUDIO_PCM_F32`
+    /// output (not co-emitted with `VIDEO_NV12_U8`) whose `CompletionRecord` word 7 carries
+    /// `output_samples`.
+    pub fn allows_audio_output_samples(&self, graph_index: usize) -> bool {
+        self.audio_output_graphs.contains(&graph_index)
+    }
+
+    /// Populate `audio_output_graphs` from non-diffusion graphs declaring a standalone
+    /// `AUDIO_PCM_F32` output in `contract` (excluding co-emitted `VIDEO_NV12_U8` graphs)
+    /// that is present in execution `output_bindings`.
+    pub fn bind_audio_outputs(&mut self, contract: &crate::model::PreparedContract) {
+        self.audio_output_graphs = self
+            .graphs
+            .iter()
+            .enumerate()
+            .filter_map(|(graph_index, descriptor)| {
+                if descriptor.kind.is_diffusion() || descriptor.output_bindings.is_empty() {
+                    return None;
+                }
+                let semantics = contract.graph(&descriptor.name).ok()?;
+                let audio = semantics.standalone_ar_audio_output()?;
+                descriptor
+                    .output_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == audio.buffer)
+                    .then_some(graph_index)
+            })
+            .collect();
     }
 
     /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.
@@ -924,6 +1073,9 @@ impl ExecutionManifest {
             if graph.name.is_empty() || !names.insert(&graph.name) || graph.outputs.is_empty() {
                 return Err("tuning graphs require unique names and persistent outputs".into());
             }
+            if graph.completed && graph.handle != 0 {
+                return Err("completed tuning graphs must not retain an executable handle".into());
+            }
             let status = self.buffer(&graph.status_buffer)?;
             if status.dtype != Dtype::Int32 || status.shape != [1] || status.strides != [1]
                 || !statuses.insert(graph.status_buffer.as_str()) {
@@ -963,7 +1115,7 @@ impl ExecutionManifest {
         let referenced: HashSet<_> = self.graphs.iter().flat_map(|graph|
             graph.tuned_bindings.iter().map(|binding| binding.tuning_graph.as_str())).collect();
         self.tuning_graphs.iter().enumerate().filter_map(|(index, graph)|
-            referenced.contains(graph.name.as_str()).then_some(index)).collect()
+            (!graph.completed && referenced.contains(graph.name.as_str())).then_some(index)).collect()
     }
 
     pub fn completion_fields(&self) -> usize {
@@ -1203,6 +1355,34 @@ impl ExecutionManifest {
         Ok(())
     }
 
+    fn validate_audio_output_graphs(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for &graph_index in &self.audio_output_graphs {
+            let graph = self.graphs.get(graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("audio output references unknown graph index {graph_index}"),
+                )
+            })?;
+            if !seen.insert(graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("duplicate audio output graph {}", graph.name),
+                ));
+            }
+            if graph.kind.is_diffusion() || graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "audio output graph {} must be non-diffusion with at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -1231,7 +1411,12 @@ impl ExecutionManifest {
                 .graphs
                 .iter()
                 .map(|graph| graph.handle)
-                .chain(self.tuning_graphs.iter().map(|graph| graph.handle))
+                .chain(
+                    self.tuning_graphs
+                        .iter()
+                        .filter(|graph| !graph.completed)
+                        .map(|graph| graph.handle),
+                )
                 .chain(self.persistent_workers.iter().map(|worker| worker.handle))
                 .collect(),
             buffers: self
@@ -1359,12 +1544,14 @@ impl ExecutionManifest {
             })
             .collect();
         for graph in &self.graphs {
-            if graph.kind == GraphKind::DiffusionDecode && graph.output_bindings.is_empty() {
+            if matches!(graph.kind, GraphKind::DiffusionDecode | GraphKind::Encode)
+                && graph.output_bindings.is_empty()
+            {
                 return Err(Error::execution(
                     ExecutionError::Manifest,
                     format!(
-                        "diffusion decode graph {} requires at least one output binding",
-                        graph.name
+                        "{:?} graph {} requires at least one output binding",
+                        graph.kind, graph.name
                     ),
                 ));
             }
@@ -1435,9 +1622,20 @@ impl ExecutionManifest {
                 {
                     return Err("packed prefill B/W/P geometry is invalid".into());
                 }
+            } else if graph.kind == GraphKind::Encode {
+                if graph.draft_tokens != 0
+                    || !valid_encode_geometry(
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.packed_token_capacity,
+                        self.request_capacity(),
+                    )
+                {
+                    return Err("encode B/T/P geometry is invalid".into());
+                }
             } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0 {
                 return Err(
-                    "draft depth and target rows require a speculative or packed prefill operation"
+                    "draft depth and target rows require a speculative, packed prefill, or encode operation"
                         .into(),
                 );
             }
@@ -1493,6 +1691,7 @@ impl ExecutionManifest {
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::AudioEncode => graph.batch_capacity == 1 && graph.token_capacity == 1,
                 GraphKind::DiffusionEncode
                 | GraphKind::DiffusionDenoise
                 | GraphKind::DiffusionDecode => {
@@ -1500,6 +1699,8 @@ impl ExecutionManifest {
                         && graph.token_capacity > 0
                         && graph.batch_capacity.checked_mul(graph.token_capacity).is_some()
                 }
+                // `GraphKind::Encode` B/T/P geometry was validated above.
+                GraphKind::Encode => true,
                 _ => {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && graph.token_capacity == 1
@@ -1594,6 +1795,7 @@ impl ExecutionManifest {
             ));
         }
         self.validate_video_outputs()?;
+        self.validate_audio_output_graphs()?;
         if self.max_output_readback_bytes(true)? > isize::MAX as usize {
             return Err(Error::execution(
                 ExecutionError::Manifest,

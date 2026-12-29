@@ -51,7 +51,9 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
-pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+pub(super) fn parse_core_parameter_declarations(
+    contract: &wire::ModelContract,
+) -> Result<Vec<crate::model::contract::CoreParameter>> {
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -69,7 +71,12 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
         });
     }
     crate::model::contract::validate_core_parameter_declarations(&parsed)
-        .map_err(|error| invalid(error.to_string()))
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(parsed)
+}
+
+pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+    parse_core_parameter_declarations(contract).map(|_| ())
 }
 
 pub(super) fn serving_contract(
@@ -174,17 +181,17 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
 
 pub(super) fn frontend_settings_for(
     value: wire::FrontendSettings,
-    diffusion: bool,
+    zero_kv: bool,
 ) -> Result<serde_json::Value> {
     let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
-    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+    if !zero_kv && encoder == wire::PromptEncoder::PromptRawText {
         return Err(invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or encode models",
         ));
     }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
-    if (!diffusion && value.eos_token_ids.is_empty())
+    if (!zero_kv && value.eos_token_ids.is_empty())
         || value.eos_token_ids.len() > 8
         || value
             .eos_token_ids
@@ -193,7 +200,7 @@ pub(super) fn frontend_settings_for(
             .len()
             != value.eos_token_ids.len()
     {
-        return Err(invalid(if diffusion {
+        return Err(invalid(if zero_kv {
             "EOS token IDs must be at most eight distinct values"
         } else {
             "EOS token IDs must be one through eight distinct values"
@@ -228,6 +235,16 @@ pub(super) fn frontend_settings_for(
                     "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
                     "max_soft_tokens": config.max_soft_tokens,
                 }}),
+                Profile::MaxSidePatchMerge(config) => serde_json::json!({"max_side_patch_merge": {
+                    "patch_size": config.patch_size,
+                    "spatial_merge_size": config.spatial_merge_size,
+                    "max_image_size": config.max_image_size,
+                    "image_mean": config.image_mean,
+                    "image_std": config.image_std,
+                    "image_token": config.image_token,
+                    "image_break_token": config.image_break_token,
+                    "image_end_token": config.image_end_token,
+                }}),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
                     "max_width_height_ratio": config.max_width_height_ratio,
@@ -241,12 +258,30 @@ pub(super) fn frontend_settings_for(
             })
         })
         .transpose()?;
-    Ok(
-        serde_json::json!({"tokenizer": tokenizer, "image": image, "eos_token_ids": value.eos_token_ids,
-                          "template_encoding": value.template_encoding,
-                          "prompt_encoder": value.prompt_encoder,
-                          "image_placeholder_token_id": value.image_placeholder_token_id}),
-    )
+    let video = value.video.map(|video| {
+        serde_json::json!({
+            "temporal_patch_size": video.temporal_patch_size,
+            "chunk_frames": video.chunk_frames,
+            "fps": video.fps,
+            "min_frames": video.min_frames,
+            "max_frames": video.max_frames,
+            "min_pixels": video.min_pixels,
+            "max_pixels": video.max_pixels,
+            "framing": video.framing,
+        })
+    });
+    let mut frontend = serde_json::json!({
+        "tokenizer": tokenizer,
+        "image": image,
+        "eos_token_ids": value.eos_token_ids,
+        "template_encoding": value.template_encoding,
+        "prompt_encoder": value.prompt_encoder,
+        "image_placeholder_token_id": value.image_placeholder_token_id,
+    });
+    if let Some(video) = video {
+        frontend["video"] = video;
+    }
+    Ok(frontend)
 }
 fn required<T>(value: Option<T>, name: &str) -> Result<T> {
     value.ok_or_else(|| invalid(format!("missing protobuf {name}")))
@@ -309,6 +344,8 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
                     })
                 })?,
                 cooperative_grid_policy,
+                reserve_sms: value.reserve_sms,
+                min_compute_sms: value.min_compute_sms,
             }
         }
         Operation::Memset(value) => Node::Memset {
@@ -797,6 +834,138 @@ mod tests {
     }
 
     #[test]
+    fn speech_limits_survive_core_loading_and_default_to_zero_when_absent() {
+        use crate::model::contract::SpeechFrontendContract;
+
+        let legacy = serde_json::json!({
+            "languages": ["en"], "default_language": "en", "supports_instructions": true
+        });
+        let wire: wire::SpeechFrontend = serde_json::from_value(legacy.clone()).unwrap();
+        let prepared: SpeechFrontendContract = serde_json::from_value(legacy).unwrap();
+        assert_eq!(wire.default_max_tokens_per_input_token, 0);
+        assert_eq!(wire.default_max_tokens_offset, 0);
+        assert_eq!(prepared.default_max_tokens_per_input_token, 0);
+        assert_eq!(prepared.default_max_tokens_offset, 0);
+
+        let legacy_bytes = b"\x0a\x02en\x12\x02en\x18\x01";
+        assert_eq!(wire::SpeechFrontend::decode(&legacy_bytes[..]).unwrap(), wire);
+        for (rate, offset) in [(0, 0), (10, 128), (0, u32::MAX), (u32::MAX, 0)] {
+            let contract = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    frontend: Some(wire::FrontendContract {
+                        speech: Some(wire::SpeechFrontend {
+                            default_max_tokens_per_input_token: rate,
+                            default_max_tokens_offset: offset,
+                            ..wire.clone()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 1).unwrap();
+            let speech: SpeechFrontendContract = serde_json::from_value(
+                config["model_contract"]["frontend"]["speech"].clone(),
+            ).unwrap();
+            speech.validate().unwrap();
+            assert_eq!(speech, SpeechFrontendContract {
+                default_max_tokens_per_input_token: rate,
+                default_max_tokens_offset: offset,
+                ..prepared.clone()
+            });
+        }
+    }
+
+    #[test]
+    fn declared_reasoning_effort_survives_core_loading_and_absent_declarations_stay_legacy() {
+        use crate::model::contract::{EnumValues, FrontendContract};
+
+        let legacy = serde_json::json!({
+            "tools": null, "reasoning": null, "image_preparation": null, "image_layout": null,
+            "rejected_tokens": [], "position_dimensions": 0, "assistant_marker": "assistant",
+            "message_end_markers": [], "prefix_boundary": null, "image_tokens": null,
+        });
+        let prepared: FrontendContract = serde_json::from_value(legacy).unwrap();
+        assert_eq!(prepared.reasoning_effort, None);
+
+        let contract = wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                frontend: Some(wire::FrontendContract {
+                    assistant_marker: "assistant".into(),
+                    reasoning_effort: Some(wire::EnumValues {
+                        values: vec!["low".into(), "high".into()],
+                        default_value: "high".into(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        let config = serving_contract(decoded, 1).unwrap();
+        let declared: EnumValues = serde_json::from_value(
+            config["model_contract"]["frontend"]["reasoning_effort"].clone(),
+        )
+        .unwrap();
+        declared.validate("reasoning_effort").unwrap();
+        assert_eq!(
+            declared,
+            EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn history_region_replicated_reaches_prepared_contract_and_defaults_false() {
+        let region = |replicated| wire::HistoryRegion {
+            kind: wire::HistoryKind::PagedLatent as i32,
+            storage: Some(wire::StateView {
+                buffer: "latent".into(), offset: 0, stride: 64, nbytes: 64,
+            }),
+            tokens_per_record: 1,
+            window_tokens: 0,
+            replicated,
+        };
+        for replicated in [false, true] {
+            let contract = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    cache: Some(wire::CacheContract {
+                        page_tokens: 16,
+                        regions: vec![region(replicated)],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let decoded =
+                wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 8).unwrap();
+            let prepared: crate::model::contract::HistoryRegion =
+                serde_json::from_value(config["model_contract"]["cache"]["regions"][0].clone())
+                    .unwrap();
+            assert_eq!(prepared.replicated, replicated);
+        }
+
+        // Cores written before the field existed carry no `replicated` key.
+        let mut legacy = serde_json::to_value(region(true)).unwrap();
+        legacy.as_object_mut().unwrap().remove("replicated");
+        let wire_region: wire::HistoryRegion = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!wire_region.replicated);
+        let prepared: crate::model::contract::HistoryRegion =
+            serde_json::from_value(legacy).unwrap();
+        assert!(!prepared.replicated);
+    }
+
+    #[test]
     fn supported_contract_versions_preserve_their_declared_version() {
         for version in [1, 2, 3] {
             let contract = wire::ServingContract {
@@ -996,6 +1165,7 @@ mod tests {
             }),
             eos_token_ids: vec![17, 23],
             image: None,
+            video: None,
         };
         let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
         let json = frontend_settings(decoded).unwrap();
@@ -1195,6 +1365,7 @@ mod tests {
             image: Some(wire::ImageSettings {
                 profile: Some(wire::image_settings::Profile::Deepseek4(wire::Empty {})),
             }),
+            video: None,
         };
         let json = frontend_settings(value).unwrap();
         assert_eq!(json["image"], serde_json::json!({"deepseek4": {}}));
@@ -1621,6 +1792,7 @@ mod tests {
                     start: crate::output::tagged::OutputStart::Reasoning,
                     tools: vec![serde_json::json!({"function":{"name":"lookup"}})],
                 },
+                structured_allows_tools: false,
             });
             let mut output = Accumulator::new("core".into());
             let text = format!("plan</think>{payload}");
@@ -1674,6 +1846,37 @@ mod tests {
         .unwrap();
         assert_eq!(tagged.open, "<ctrl3>");
         assert_eq!(tagged.close, "<ctrl4>");
+        assert!(tagged.args_marker.is_empty());
+        assert!(tagged.call_id_marker.is_empty());
+
+        // Existing JSON contracts without args_marker/call_id_marker still deserialize into wire::ToolParser.
+        let legacy_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 1,
+            "wrapping_newlines": 0,
+            "tag_separator": ""
+        }))
+        .unwrap();
+        assert_eq!(legacy_json.kind, 1);
+        assert!(legacy_json.open.is_empty() && legacy_json.args_marker.is_empty() && legacy_json.call_id_marker.is_empty());
+
+        // DelimitedArgsJson JSON round-trips through wire::ToolParser and protobuf wire encoding.
+        let delimited_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 10,
+            "wrapping_newlines": 0,
+            "tag_separator": "",
+            "open": "[TOOL_CALLS]",
+            "args_marker": "[ARGS]",
+            "call_id_marker": "[CALL_ID]"
+        }))
+        .unwrap();
+        let encoded = delimited_json.encode_to_vec();
+        let decoded = wire::ToolParser::decode(encoded.as_slice()).unwrap();
+        assert_eq!(ToolParserKind::try_from(decoded.kind).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(decoded.open, "[TOOL_CALLS]");
+        assert!(decoded.close.is_empty());
+        assert_eq!(decoded.args_marker, "[ARGS]");
+        assert_eq!(decoded.call_id_marker, "[CALL_ID]");
+
         assert!(ToolParserKind::try_from(wire::ToolParser::decode(&[][..]).unwrap().kind).is_err());
         let syntax: FrontendContract = serde_json::from_value(
             serde_json::to_value(wire::FrontendContract {
@@ -1741,6 +1944,10 @@ pub(super) fn payload_rank(
             .as_ref()
             .ok_or_else(|| invalid("initializer source has no slice"))?;
         let key = span_for(format!("initializer/{index}"), use_)?;
+        let is_weight_payload = matches!(
+            payload::PayloadRole::try_from(use_.role),
+            Ok(payload::PayloadRole::Weights | payload::PayloadRole::TunedWeights)
+        );
         by_allocation
             .entry(initializer.allocation.as_str())
             .or_default()
@@ -1751,6 +1958,7 @@ pub(super) fn payload_rank(
                     resource: key,
                     offset: 0,
                     nbytes: slice.nbytes,
+                    is_weight_payload,
                 },
             ));
     }
@@ -1915,12 +2123,17 @@ pub(super) fn payload_rank(
                 inner_destination_stride,
             });
         }
+        let is_weight_payload = matches!(
+            payload::PayloadRole::try_from(source_use.role),
+            Ok(payload::PayloadRole::Weights | payload::PayloadRole::TunedWeights)
+        );
         strided_initializers.push(StridedInitializer {
             resource,
             offset: 0,
             record_stride: size(strided.record_stride)?,
             record_count: size(strided.record_count)?,
             fields,
+            is_weight_payload,
         });
     }
 
@@ -2090,11 +2303,13 @@ mod payload_tests {
                     resource: "initializer/1".into(),
                     offset: 0,
                     nbytes: 4096,
+                    is_weight_payload: true,
                 },
                 Source {
                     resource: "initializer/0".into(),
                     offset: 0,
                     nbytes: 4096,
+                    is_weight_payload: true,
                 },
             ]
         );
@@ -2563,25 +2778,54 @@ mod payload_tests {
             }),
         };
 
-        let make_wire_node = |policy: i32, with_coop: bool| wire::Node {
-            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
-                function: 0,
-                grid: vec![64, 2, 1],
-                block: vec![128, 1, 1],
-                shared: 0,
-                arguments: vec![],
-                attributes: if with_coop { vec![coop_attr.clone()] } else { vec![] },
-                cooperative_grid_policy: policy,
-            })),
-        };
+        let make_wire_node_sm =
+            |policy: i32, with_coop: bool, reserve_sms: u32, min_compute_sms: u32| wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![64, 2, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: if with_coop {
+                        vec![coop_attr.clone()]
+                    } else {
+                        vec![]
+                    },
+                    cooperative_grid_policy: policy,
+                    reserve_sms,
+                    min_compute_sms,
+                })),
+            };
+        let make_wire_node = |policy: i32, with_coop: bool| make_wire_node_sm(policy, with_coop, 0, 0);
 
-        // Legacy wire bytes omitting tag 7 decode to Unspecified.
+        // Legacy wire bytes omitting tags 7, 8, 9 decode to Unspecified, 0, 0.
         let legacy_bytes = make_wire_node(0, true).encode_to_vec();
         let decoded_legacy = node(wire::Node::decode(legacy_bytes.as_slice()).unwrap()).unwrap();
         assert!(matches!(
             decoded_legacy,
             Node::Kernel {
                 cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+                ..
+            }
+        ));
+
+        // Per-node reserve_sms and min_compute_sms round-trip cleanly.
+        let sm_bytes = make_wire_node_sm(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            true,
+            4,
+            16,
+        )
+        .encode_to_vec();
+        let decoded_sm = node(wire::Node::decode(sm_bytes.as_slice()).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_sm,
+            Node::Kernel {
+                cooperative_grid_policy: CooperativeGridPolicy::ClampLargestAxis,
+                reserve_sms: 4,
+                min_compute_sms: 16,
                 ..
             }
         ));
@@ -2654,6 +2898,33 @@ mod payload_tests {
         ))
         .unwrap();
         assert!(core.validate_node(&invalid_clamp).is_err());
+
+        // Non-cooperative kernel with reserve_sms > 0 fails Core::validate_node;
+        // non-cooperative kernel with min_compute_sms > 0 and reserve_sms == 0 is valid.
+        let valid_noncoop_min = node(make_wire_node_sm(0, false, 0, 8)).unwrap();
+        core.validate_node(&valid_noncoop_min).unwrap();
+        let valid_coop_reserve = node(make_wire_node_sm(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            true,
+            4,
+            1,
+        ))
+        .unwrap();
+        core.validate_node(&valid_coop_reserve).unwrap();
+        let invalid_noncoop_reserve = node(make_wire_node_sm(0, false, 4, 1)).unwrap();
+        let reserve_err = core
+            .validate_node(&invalid_noncoop_reserve)
+            .unwrap_err()
+            .to_string();
+        assert!(reserve_err.contains("reserve_sms requires a cooperative kernel launch attribute"));
+        let overflow_reserve = node(make_wire_node_sm(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            true,
+            u32::MAX,
+            1,
+        ))
+        .unwrap();
+        assert!(core.validate_node(&overflow_reserve).is_err());
     }
 
     #[test]
@@ -2814,11 +3085,21 @@ mod payload_tests {
         assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
         assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
         assert_eq!(wire::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(wire::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(wire::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(wire::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(wire::ValueSource::AudioLength as i32, 52);
+        assert_eq!(wire::GraphOperation::AudioEncode as i32, 18);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
         assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
         assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
         assert_eq!(crate::model::contract::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(crate::model::contract::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(crate::model::contract::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(crate::model::contract::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(crate::model::contract::ValueSource::AudioLength as i32, 52);
+        assert_eq!(crate::model::contract::GraphOperation::AudioEncode as i32, 18);
         assert_eq!(wire::OutputKind::VideoNv12U8 as i32, 9);
         assert_eq!(crate::model::contract::OutputKind::VideoNv12U8 as i32, 9);
         let contract: crate::model::contract::GraphContract =
@@ -2835,5 +3116,179 @@ mod payload_tests {
             contract.inputs[2].source,
             crate::model::contract::ValueSource::ImageFeatureSlot
         );
+    }
+
+    #[test]
+    fn video_input_settings_and_image_token_layout_preserve_legacy_compatibility() {
+        use prost::Message as _;
+        // Legacy FrontendSettings without video field 7 decodes cleanly with None.
+        let legacy = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::Qwen(
+                    wire::QwenImageSettings {
+                        min_pixels: 65_536,
+                        max_pixels: 16_777_216,
+                        position_side: 48,
+                        image_token_id: 248_056,
+                        video_token_id: 248_057,
+                    },
+                )),
+            }),
+            eos_token_ids: vec![1],
+            video: None,
+            ..Default::default()
+        };
+        let legacy_decoded =
+            wire::FrontendSettings::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert!(legacy_decoded.video.is_none());
+        let legacy_json = frontend_settings(legacy_decoded).unwrap();
+        assert!(legacy_json.get("video").is_none());
+
+        // Populated generic VideoInputSettings round-trips through wire and frontend JSON.
+        let populated = wire::FrontendSettings {
+            video: Some(wire::VideoInputSettings {
+                temporal_patch_size: 2,
+                chunk_frames: 2,
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+                min_pixels: 65_536,
+                max_pixels: 786_432,
+                framing: wire::VideoFramingKind::TimestampedBracketedVideoFraming as i32,
+            }),
+            ..legacy
+        };
+        let populated_decoded =
+            wire::FrontendSettings::decode(populated.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(populated_decoded, populated);
+        let populated_json = frontend_settings(populated_decoded).unwrap();
+        assert_eq!(populated_json["video"]["temporal_patch_size"], 2);
+        assert_eq!(populated_json["video"]["chunk_frames"], 2);
+        assert_eq!(populated_json["video"]["framing"], 2);
+
+        // Legacy ImageTokenLayout without video_feature_token and populated layout both round-trip.
+        let legacy_tokens = wire::ImageTokenLayout {
+            feature_token: 248_056,
+            span: None,
+            video_feature_token: None,
+        };
+        let legacy_tokens_rt =
+            wire::ImageTokenLayout::decode(legacy_tokens.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(legacy_tokens_rt, legacy_tokens);
+        let legacy_contract_tokens: crate::model::contract::ImageTokenLayout =
+            serde_json::from_value(serde_json::to_value(&legacy_tokens_rt).unwrap()).unwrap();
+        assert_eq!(legacy_contract_tokens.feature_token, 248_056);
+        assert_eq!(legacy_contract_tokens.video_feature_token, None);
+
+        let video_tokens = wire::ImageTokenLayout {
+            feature_token: 248_056,
+            span: None,
+            video_feature_token: Some(248_057),
+        };
+        let video_tokens_rt =
+            wire::ImageTokenLayout::decode(video_tokens.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(video_tokens_rt, video_tokens);
+        let video_contract_tokens: crate::model::contract::ImageTokenLayout =
+            serde_json::from_value(serde_json::to_value(&video_tokens_rt).unwrap()).unwrap();
+        assert_eq!(video_contract_tokens.video_feature_token, Some(248_057));
+    }
+
+    #[test]
+    fn encode_contract_wire_tags_and_mode_round_trip_with_legacy_compatibility() {
+        use prost::Message as _;
+
+        assert_eq!(wire::GraphOperation::Encode as i32, 19);
+        assert_eq!(wire::OutputKind::EmbeddingF32 as i32, 10);
+        assert_eq!(wire::OutputKind::ScoreF32 as i32, 11);
+        assert_eq!(wire::ValueSource::SharedPrefixLength as i32, 53);
+        assert_eq!(crate::model::contract::GraphOperation::Encode as i32, 19);
+        assert_eq!(crate::model::contract::OutputKind::EmbeddingF32 as i32, 10);
+        assert_eq!(crate::model::contract::OutputKind::ScoreF32 as i32, 11);
+        assert_eq!(crate::model::contract::ValueSource::SharedPrefixLength as i32, 53);
+
+        let encode_fe = wire::EncodeFrontendContract {
+            single_prefix_tokens: vec![0],
+            single_suffix_tokens: vec![2],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: "Retrieve relevant passages.".into(),
+            allow_pretokenized: true,
+        };
+        let model = wire::ModelContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 250_002,
+            graphs: vec![wire::GraphContract {
+                graph: "encode_b1_t64_p64".into(),
+                kind: wire::GraphOperation::Encode as i32,
+                inputs: vec![wire::ValueBinding {
+                    buffer: "shared_prefix_length".into(),
+                    source: wire::ValueSource::SharedPrefixLength as i32,
+                    indexing: wire::InputIndexing::Scalar as i32,
+                    ..Default::default()
+                }],
+                outputs: vec![wire::OutputBinding {
+                    buffer: "emb_out".into(),
+                    kind: wire::OutputKind::EmbeddingF32 as i32,
+                    rate_hz: 0,
+                    default_variant: true,
+                }],
+                ..Default::default()
+            }],
+            frontend: Some(wire::FrontendContract {
+                encode: Some(encode_fe),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::core::schema::contract_mode(&model),
+            crate::core::schema::ContractMode::Encode
+        );
+        assert!(crate::core::schema::is_encode_contract(&model));
+        assert!(crate::core::schema::is_zero_kv_contract(&model));
+
+        let restored = wire::ModelContract::decode(model.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, model);
+        let decoded_fe: crate::model::contract::FrontendContract = serde_json::from_value(
+            serde_json::to_value(restored.frontend.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let enc = decoded_fe.encode.unwrap();
+        assert_eq!(enc.single_prefix_tokens, vec![0]);
+        assert_eq!(enc.pair_doc_prefix_tokens, vec![2, 2]);
+        assert_eq!(enc.default_instruction, "Retrieve relevant passages.");
+        assert!(enc.allow_pretokenized);
+
+        // Encode deployments allow omitted sampling_defaults and raw text frontend.
+        let core_body = payload::CoreBody {
+            frontend: Some(wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                prompt_encoder: wire::PromptEncoder::PromptRawText as i32,
+                ..Default::default()
+            }),
+            sampling_defaults: None,
+            ..Default::default()
+        };
+        let encode_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120-encode".into(),
+            architecture: vec![12, 0],
+            ranks: vec![payload::RankCommitment {
+                rank: 0,
+                body_digest: vec![0x22; 32],
+            }],
+            contract: Some(wire::ServingContract {
+                model_contract: Some(model),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &encode_dep, &mut catalog).unwrap();
+        let raw_fe = frontend_settings_for(core_body.frontend.unwrap(), true).unwrap();
+        assert_eq!(raw_fe["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
     }
 }

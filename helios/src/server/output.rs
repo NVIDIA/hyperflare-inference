@@ -626,6 +626,8 @@ pub(crate) mod tests {
             wrapping_newlines: 0, tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser { kind: ReasoningParserKind::ContentHeaders,
             open: pieces[0].into(), close: pieces[2].into(), wrapping_newlines: 0, terminal_markers: vec![] });
@@ -633,6 +635,7 @@ pub(crate) mod tests {
             control_tokens: [0,2,3,5,8].map(|id| (id, pieces[id as usize].into())).to_vec(),
             content: OutputConfig { start: OutputStart::RecipientHeader, structured: false,
                 tools: vec![json!({"function":{"name":"lookup"}})] },
+                structured_allows_tools: false,
         };
         let mut streamed = Presentation::<OutputPipeline>::new(&frontend, &[99], config.clone(), "tml".into());
         let mut collected = Presentation::<OutputPipeline>::new(&frontend, &[99], config, "tml".into());
@@ -1893,6 +1896,7 @@ mod logprob_retention_tests {
                 start: OutputStart::Reasoning,
                 tools: vec![],
             },
+            structured_allows_tools: false,
         };
         let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
         decoder.track_logprobs(&frontend, true);
@@ -1949,11 +1953,14 @@ mod logprob_retention_tests {
             wrapping_newlines: 0, tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let config = OutputConfig { syntax, control_tokens: vec![], content: Tags {
             structured: false, start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
-        } };
+        },
+        structured_allows_tools: false, };
         let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
         decoder.track_logprobs(&frontend, true);
         for (index, token) in [vec![0,1,2],vec![3;1024]].concat().into_iter().enumerate() {

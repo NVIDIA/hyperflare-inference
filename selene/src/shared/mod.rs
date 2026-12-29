@@ -33,7 +33,8 @@ pub mod wire {
 
 pub use identity::{Geometry, RankPlanes, Scope, instance_id, process_nonce, scope_id};
 pub use limits::{
-    Limits, MAX_CHAIN_NODES, MAX_OPEN_PUTS, MAX_WINDOW_BYTES, PROGRESS_TIMEOUT, WINDOW_CREDITS,
+    DEFAULT_HANDOFF_LEASE_MS, Limits, MAX_CHAIN_NODES, MAX_CLAIMS_IN_FLIGHT,
+    MAX_HANDOFF_LEASE_MS, MAX_OPEN_PUTS, MAX_WINDOW_BYTES, PROGRESS_TIMEOUT, WINDOW_CREDITS,
     transfer_timeout,
 };
 pub use slice::{RankSlice, SliceLayout, SliceSums};

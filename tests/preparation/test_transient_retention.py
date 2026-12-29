@@ -590,3 +590,188 @@ def test_record_export_graph_retains_retained_pool():
 
     runtime_core.record_export_graph(FakeGraph(), storage, owners=("owner-a",), instantiation_flags=None)
     assert retained == [(((pool, graph_pool, ws_pool, retained_pool), ("owner-a",)), True)]
+
+
+@pytest.fixture
+def compiled_warmup(monkeypatch):
+    events = []
+
+    class FakeStorage:
+        _retention_scope = False
+        aborted = False
+        pinned = None
+
+        @contextmanager
+        def retain_transient_backing(self):
+            if self._retention_scope or self.aborted:
+                raise RuntimeError("physical retention scope is already active or abandoned")
+            self._retention_scope = True
+            events.append("retain_begin")
+            try:
+                yield
+                assert self.pinned is None or self.pinned() is None
+            except BaseException:
+                self.aborted = True
+                events.append("retain_abort")
+                raise
+            else:
+                events.append("retain_finish")
+            finally:
+                self._retention_scope = False
+
+        @contextmanager
+        def transient(self):
+            events.append(("transient_begin", self._retention_scope))
+            try:
+                yield
+            finally:
+                events.append("transient_finish")
+
+    def make_forward(label):
+        def _fn():
+            events.append(f"capture:{label}")
+
+        _fn.prepare_capture = lambda: 0
+        _fn.capture_allocation_sizes = ()
+        _fn.retire_after_capture = lambda: None
+        return _fn
+
+    class Cache:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_many(self, functions, signatures, *, warmup=nullcontext, **kwargs):
+            for name in functions:
+                with warmup():
+                    events.append(f"warm:{name}")
+            return functions
+
+    stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: events.append("sync"))
+    monkeypatch.setattr(capture, "ForwardCache", Cache)
+    monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *a, **k: None)
+    monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *a, **k: None)
+    monkeypatch.setattr(capture, "_track_capture_min_compute_sms", lambda: nullcontext({}))
+    monkeypatch.setattr(capture.torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: "graph")
+    monkeypatch.setattr(capture.torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
+
+    functions = {"prefill512": make_forward("prefill512"), "decode4": make_forward("decode4")}
+    sigs = {
+        "prefill512": SimpleNamespace(kind="prefill"),
+        "decode4": SimpleNamespace(kind="decode"),
+    }
+    session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext)
+
+    def run(storage, cycle):
+        return capture.capture_forwards(
+            functions, sigs, session=session, device="cuda:0", stream=stream, pool=None,
+            warmup_storage=storage, cycle_compiled_warmup=cycle,
+        )
+
+    return run, FakeStorage, Cache, events
+
+
+def test_capture_cycle_compiled_warmup_bounds_retention_per_pass(compiled_warmup):
+    run, FakeStorage, _, events = compiled_warmup
+    run(FakeStorage(), False)
+    assert events[:9] == [
+        "retain_begin",
+        ("transient_begin", True),
+        "warm:prefill512",
+        "transient_finish",
+        ("transient_begin", True),
+        "warm:decode4",
+        "transient_finish",
+        "sync",
+        "retain_finish",
+    ]
+
+    events.clear()
+    run(FakeStorage(), True)
+    assert events[:11] == [
+        "retain_begin",
+        ("transient_begin", True),
+        "warm:prefill512",
+        "transient_finish",
+        "retain_finish",
+        "retain_begin",
+        ("transient_begin", True),
+        "warm:decode4",
+        "transient_finish",
+        "retain_finish",
+        "sync",
+    ]
+
+    # Caller-owned active retention (_retention_scope=True) must never nest in either mode.
+    for cycle_flag in (False, True):
+        events.clear()
+        held = FakeStorage()
+        with held.retain_transient_backing():
+            run(held, cycle_flag)
+        assert events.count("retain_begin") == 1
+        assert events.count("retain_finish") == 1
+        assert held._retention_scope is False
+
+
+def test_cycled_warmup_aborts_on_unrecoverable_error(compiled_warmup, monkeypatch):
+    run, FakeStorage, Cache, events = compiled_warmup
+
+    class FailingCache(Cache):
+        def prepare_many(self, functions, signatures, *, warmup=nullcontext, **kwargs):
+            with warmup():
+                events.append("warm:boom")
+                raise RuntimeError("warmup boom")
+
+    failing_storage = FakeStorage()
+    monkeypatch.setattr(capture, "ForwardCache", FailingCache)
+    with pytest.raises(RuntimeError, match="warmup boom"):
+        run(failing_storage, True)
+    assert not failing_storage._retention_scope
+    assert failing_storage.aborted
+    assert events[-2:] == ["transient_finish", "retain_abort"]
+
+
+def test_cycled_warmup_releases_stage_locals_before_binding_retry(compiled_warmup, monkeypatch):
+    import weakref
+    from ignition.preparation.aot import BindingMismatch
+
+    run, FakeStorage, Cache, events = compiled_warmup
+    storage = FakeStorage()
+
+    def mismatched_stage():
+        scratch = capture.torch.empty(1)
+        storage.pinned = weakref.ref(scratch)
+        error = BindingMismatch("changed binding")
+        error.template_key = "decode"
+        raise error
+
+    class RetryingCache(Cache):
+        def prepare_many(self, functions, signatures, *, warmup, **kwargs):
+            try:
+                with warmup():
+                    mismatched_stage()
+            except BindingMismatch as exc:
+                assert exc.template_key == "decode"
+                assert events[-1] == "retain_finish"
+                events.append("recompile")
+            return super().prepare_many(functions, signatures, warmup=warmup, **kwargs)
+
+    monkeypatch.setattr(capture, "ForwardCache", RetryingCache)
+    graphs, _ = run(storage, True)
+    assert set(graphs) == {"prefill512", "decode4"}
+    assert events.index("recompile") < events.index("warm:prefill512")
+    assert not storage.aborted
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_compiled_warmup_without_retention(compiled_warmup, cycle):
+    run, FakeStorage, _, events = compiled_warmup
+    storage = FakeStorage()
+    storage.retain_transient_backing = None
+    graphs, _ = run(storage, cycle)
+    assert set(graphs) == {"prefill512", "decode4"}
+    assert ("transient_begin", False) in events
+    assert "retain_begin" not in events

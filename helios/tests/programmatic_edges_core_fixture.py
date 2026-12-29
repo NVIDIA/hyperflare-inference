@@ -11,12 +11,26 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.runtime_core import (
     Allocation, Argument, Kernel, Reference, Relocation, RuntimeCore, _Cuda,
 )
 from cuda_graph_fixture import KernelParams
 from fixture_frontend import server_config
 from signing import publisher
+
+
+class _Location(C.Structure):
+    _fields_ = [("type", C.c_int), ("id", C.c_int)]
+
+
+class _AllocationProperties(C.Structure):
+    _fields_ = [("type", C.c_int), ("handles", C.c_int), ("location", _Location),
+                ("win32_handle_metadata", C.c_void_p), ("flags", C.c_ubyte * 8)]
+
+
+class _AccessDescriptor(C.Structure):
+    _fields_ = [("location", _Location), ("flags", C.c_int)]
 
 
 def prepare(root: Path) -> None:
@@ -75,8 +89,20 @@ extern "C" __global__ void consumer(unsigned long long *times, int *value, int *
         cuda.call("cuModuleGetFunction", C.byref(function), module, name.encode())
         functions[name] = function
 
-    state = C.c_uint64()
-    cuda.call("cuMemAlloc_v2", C.byref(state), C.c_size_t(64))
+    properties = _AllocationProperties(type=1, location=_Location(type=1, id=device.value))
+    granule = C.c_size_t()
+    cuda.call("cuMemGetAllocationGranularity", C.byref(granule), C.byref(properties), C.c_int(0))
+    state, handle = C.c_uint64(), C.c_uint64()
+    # Reserve the same 1 GiB window that replay restores. For a single granule
+    # the driver can ignore the hint and return an address above the 44-bit limit.
+    # Only the first granule needs physical storage.
+    window = C.c_size_t(1 << 30)
+    cuda.call("cuMemAddressReserve", C.byref(state), window, granule,
+              C.c_uint64(CoreStorage.DEVICE_BASE), C.c_uint64(0))
+    cuda.call("cuMemCreate", C.byref(handle), granule, C.byref(properties), C.c_uint64(0))
+    cuda.call("cuMemMap", state, granule, C.c_uint64(0), handle, C.c_uint64(0))
+    access = _AccessDescriptor(location=properties.location, flags=3)
+    cuda.call("cuMemSetAccess", state, granule, C.byref(access), C.c_size_t(1))
     times, value, result = (C.c_uint64(state.value + offset) for offset in (0, 56, 60))
     graph, executable = C.c_void_p(), C.c_void_p()
     cuda.call("cuGraphCreate", C.byref(graph), C.c_uint(0))
@@ -124,7 +150,9 @@ extern "C" __global__ void consumer(unsigned long long *times, int *value, int *
         return Argument(8, (Relocation(0, Reference("state", offset)),))
 
     core = RuntimeCore(
-        allocations=[Allocation("state", state.value, 64, initialize="zero")],
+        allocations=[Allocation("state", state.value, granule.value, initialize="zero",
+                                preserve_address=True)],
+        reservations=[{"address": state.value, "nbytes": window.value}],
         modules={"programmatic_edges": cubin},
         kernels=[
             Kernel(functions["before"].value, "programmatic_edges",
@@ -141,6 +169,9 @@ extern "C" __global__ void consumer(unsigned long long *times, int *value, int *
     )}
     core.write(root / "core", graphs, publisher=publisher(),
                   server=server_config(root))
+    cuda.call("cuMemUnmap", state, granule)
+    cuda.call("cuMemRelease", handle)
+    cuda.call("cuMemAddressFree", state, window)
     cuda.call("cuCtxDestroy_v2", context)
 
 

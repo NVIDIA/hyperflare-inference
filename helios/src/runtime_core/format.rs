@@ -44,6 +44,9 @@ pub(super) struct StridedInitializer {
     pub record_stride: usize,
     pub record_count: usize,
     pub fields: Vec<StridedField>,
+    /// True when authenticated as a `Weights` or `TunedWeights` payload (pure numeric weight
+    /// bytes by core-format contract, never pointer tables).
+    pub is_weight_payload: bool,
 }
 
 #[derive(Debug)]
@@ -167,6 +170,9 @@ pub(super) struct Source {
     pub resource: String,
     pub offset: u64,
     pub nbytes: u64,
+    /// True when authenticated as a `Weights` or `TunedWeights` payload (pure numeric weight
+    /// bytes by core-format contract, never pointer tables).
+    pub is_weight_payload: bool,
 }
 
 /// Where one authenticated payload lives in an opened container, as resolved by the core
@@ -491,6 +497,8 @@ pub(super) enum Node {
         arguments: Vec<Blob>,
         attributes: Vec<Attribute>,
         cooperative_grid_policy: CooperativeGridPolicy,
+        reserve_sms: u32,
+        min_compute_sms: u32,
     },
     Memset {
         destination: Reference,
@@ -515,7 +523,7 @@ pub(super) enum Node {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Edge {
     pub source: usize,
     pub destination: usize,
@@ -540,6 +548,40 @@ pub(super) const CU_LAUNCH_ATTRIBUTE_COOPERATIVE: i32 = 2;
 /// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`: 3D CTA cluster dimensions `(x, y, z)` in `u32` words.
 pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: i32 = 4;
 
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH`: compile-time `__cluster_dims__` X extent.
+pub const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: i32 = 11;
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT`: compile-time `__cluster_dims__` Y extent.
+pub const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: i32 = 12;
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH`: compile-time `__cluster_dims__` Z extent.
+pub const CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: i32 = 13;
+
+/// Decode compile-time required cluster dimensions queried from
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` into `(dims, cluster_size)`.
+///
+/// Returns `Ok(None)` when all three dimensions are zero (no compile-time cluster dimension),
+/// and fails closed on negative values, partially zero tuples, or `u32` product overflow.
+pub fn required_cluster_dims_from_attributes(raw: [i32; 3]) -> Result<Option<([u32; 3], u32)>> {
+    if raw.iter().any(|&v| v < 0) {
+        return Err(invalid(format!(
+            "cuFuncGetAttribute returned negative required cluster dimensions {raw:?}"
+        )));
+    }
+    if raw == [0, 0, 0] {
+        return Ok(None);
+    }
+    if raw.contains(&0) {
+        return Err(invalid(format!(
+            "cuFuncGetAttribute returned partially zero required cluster dimensions {raw:?}"
+        )));
+    }
+    let dims = [raw[0] as u32, raw[1] as u32, raw[2] as u32];
+    let size = dims[0]
+        .checked_mul(dims[1])
+        .and_then(|xy| xy.checked_mul(dims[2]))
+        .ok_or_else(|| invalid("function required cluster dimension overflows u32"))?;
+    Ok(Some((dims, size)))
+}
+
 /// Decode raw `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bytes into total CTAs per cluster.
 ///
 /// Returns `Ok(0)` when all three dimensions are zero (unspecified cluster dimension), and an
@@ -560,6 +602,16 @@ pub fn kernel_cluster_size_from_bytes(bytes: &[u8]) -> Result<u32> {
         .ok_or_else(|| invalid("kernel cluster dimension overflows u32"))
 }
 
+/// Validate the eight annotation bytes of a dependency edge.
+///
+/// Shared by export (`check_edge_annotation`) and load (`Dependencies::add`) so
+/// both accept the same six byte patterns already accepted by `Dependencies::add`:
+/// source port `0..=2`, destination port `0`, dependency type `0..=1`, and five
+/// reserved zero bytes (`[0; 5]`). All other byte combinations are rejected.
+pub fn is_valid_edge_annotation(data: &[u8; 8]) -> bool {
+    data[0] <= 2 && data[1] == 0 && data[2] <= 1 && data[3..].iter().all(|byte| *byte == 0)
+}
+
 pub(super) struct Dependencies {
     seen: HashSet<(usize, usize)>,
     indegree: Vec<usize>,
@@ -576,10 +628,7 @@ impl Dependencies {
     pub fn add(&mut self, edge: &Edge) -> Result<()> {
         if edge.source >= self.indegree.len()
             || edge.destination >= self.indegree.len()
-            || edge.data[0] > 2
-            || edge.data[1] != 0
-            || edge.data[2] > 1
-            || edge.data[3..].iter().any(|v| *v != 0)
+            || !is_valid_edge_annotation(&edge.data)
             || !self.seen.insert((edge.source, edge.destination))
         {
             return Err(invalid("invalid graph dependency"));
@@ -994,6 +1043,8 @@ impl Core {
                 arguments,
                 attributes,
                 cooperative_grid_policy,
+                reserve_sms,
+                min_compute_sms,
                 ..
             } => {
                 let f = self
@@ -1036,6 +1087,18 @@ impl Core {
                 {
                     return Err(invalid(
                         "cooperative_grid_policy requires a cooperative kernel launch attribute",
+                    ));
+                }
+                if *reserve_sms > 0 && !is_cooperative {
+                    return Err(invalid(
+                        "reserve_sms requires a cooperative kernel launch attribute",
+                    ));
+                }
+                if *reserve_sms > 0
+                    && reserve_sms.checked_add((*min_compute_sms).max(1)).is_none()
+                {
+                    return Err(invalid(
+                        "kernel reserve_sms + min_compute_sms overflows u32",
                     ));
                 }
             }
@@ -1180,6 +1243,22 @@ mod tests {
     }
 
     #[test]
+    fn edge_annotation_predicate_accepts_only_captured_patterns() {
+        for annotation in [[0; 8], [1, 0, 1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0]] {
+            assert!(is_valid_edge_annotation(&annotation), "{annotation:?}");
+        }
+        for annotation in [
+            [3, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 2, 0, 0, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0],
+            [1, 0, 1, 0, 0, 0, 0, 1],
+        ] {
+            assert!(!is_valid_edge_annotation(&annotation), "{annotation:?}");
+        }
+    }
+
+    #[test]
     fn recorded_device_spans_require_a_containing_reservation() {
         let mut value = core();
         value.allocations[0].address = Some(0x200000000000);
@@ -1266,11 +1345,13 @@ mod tests {
                 resource: "a".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
             Source {
                 resource: "b".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
         ];
         value.allocations[0].relocations = vec![relocation(0)];
@@ -1284,11 +1365,13 @@ mod tests {
                 resource: "a".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
             Source {
                 resource: "b".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
         ];
         value.allocations[0].relocations = vec![relocation(128)];
@@ -1423,6 +1506,7 @@ mod tests {
             offset: 0,
             record_stride: 64,
             record_count: 4,
+            is_weight_payload: false,
             fields: vec![
                 StridedField {
                     allocation: "w1".into(),
@@ -1488,6 +1572,7 @@ mod tests {
             offset: 0,
             record_stride: 256,
             record_count: 4,
+            is_weight_payload: false,
             fields: vec![StridedField {
                 allocation: "experts".into(),
                 destination_offset,
@@ -1965,5 +2050,35 @@ mod tests {
         let mut with_dev107 = core();
         with_dev107.allocations[0].name = "device-107".into();
         assert!(with_dev107.validate_node(&decoded).is_ok());
+    }
+
+    #[test]
+    fn required_cluster_dims_from_attributes_validates_and_computes_size() {
+        assert_eq!(
+            required_cluster_dims_from_attributes([0, 0, 0]).unwrap(),
+            None
+        );
+        assert_eq!(
+            required_cluster_dims_from_attributes([4, 2, 1]).unwrap(),
+            Some(([4, 2, 1], 8))
+        );
+        let neg_err = required_cluster_dims_from_attributes([-1, 1, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            neg_err.contains("negative required cluster dimensions"),
+            "{neg_err}"
+        );
+        let partial_err = required_cluster_dims_from_attributes([4, 0, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            partial_err.contains("partially zero required cluster dimensions"),
+            "{partial_err}"
+        );
+        let overflow_err = required_cluster_dims_from_attributes([65536, 65536, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(overflow_err.contains("overflows u32"), "{overflow_err}");
     }
 }

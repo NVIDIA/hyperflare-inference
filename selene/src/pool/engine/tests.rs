@@ -383,6 +383,8 @@ pub(super) fn part(
         slot: row.then_some(StateSlotId(9)),
         pages: dest.iter().map(|p| PageId(*p)).collect(),
         candidate,
+        consume_ephemeral: false,
+        direct_history: None,
     }
 }
 
@@ -1860,6 +1862,8 @@ pub(super) fn host_put(parent: Option<PrefixKey>) -> crate::pool::PutRequest {
             page_bytes: PAGE as usize,
             row_bytes: ROW as usize,
         })),
+        handoff_lease_ms: 0,
+        ephemeral: false,
     }
 }
 
@@ -2159,7 +2163,9 @@ fn put_accept_below_homogeneous_suffix_boundary_cancels_as_permanent_refusal() {
     let mut rig = Rig::new();
     rig.open();
     let mut req = host_put(None);
-    let crate::pool::PutSource::Host(inner) = req.source;
+    let crate::pool::PutSource::Host(inner) = req.source else {
+        panic!("expected PutSource::Host");
+    };
     req.source = crate::pool::PutSource::Host(Box::new(SuffixOnlyBytes {
         inner,
         min_first: 2,
@@ -2773,6 +2779,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_put],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -2791,6 +2798,8 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(put_pin))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     // Engine must hold PutBegin until rank 1 replies to Msg::PackedQuery.
@@ -2972,6 +2981,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_put],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -2990,6 +3000,8 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(rowless_pin))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     assert!(engine.take_out().is_empty());
@@ -3081,6 +3093,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_exp],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.on_host_pinned(ExportId(77), Box::new(exp_pin));
     assert!(engine.take_out().is_empty());
@@ -3477,6 +3490,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
 
     // 1. Cancel Put while waiting for rank 1's PackedReply.
@@ -3498,6 +3512,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     assert!(matches!(wait_msg(&mut link1), Msg::PackedQuery { .. }));
@@ -3585,6 +3601,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     let Msg::PackedQuery {
@@ -3665,6 +3683,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k_raw],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     let _ = engine.handle(
         now,
@@ -3784,6 +3803,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k_child],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     let put_suffix = 406;
     engine.start_put(
@@ -3803,6 +3823,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(child_pin, 2))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     let Msg::PackedQuery {
@@ -4187,6 +4209,7 @@ fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
             row_bytes: 4096,
             keys: vec![k],
             releases: crate::pool::Releases::default(),
+            packed_reader: Default::default(),
         };
         PutRequest {
             key: k,
@@ -4202,6 +4225,8 @@ fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }
     };
 
@@ -4386,6 +4411,7 @@ fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_rep
         row_bytes: 4096,
         keys: vec![k],
         releases: releases.clone(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -4404,6 +4430,8 @@ fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_rep
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
 
@@ -4627,6 +4655,7 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
         row_bytes: 4096,
         keys: vec![kp, kc],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -4645,6 +4674,8 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
 
@@ -4721,4 +4752,285 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn direct_gpu_put_copies_only_unheld_tail_pages_with_exact_checksums() {
+    use super::super::{PutRequest, PutSource, codec};
+    let mut rig = Rig::new();
+    rig.open();
+    let p2_bytes = vec![0x22u8; PAGE as usize];
+    let p3_bytes = vec![0x33u8; PAGE as usize];
+    let row_bytes = vec![0x77u8; ROW as usize];
+    {
+        let mut c = rig.copier.lock().unwrap();
+        c.gpu_pages.insert(0, vec![0xAA; PAGE as usize]);
+        c.gpu_pages.insert(1, vec![0xBB; PAGE as usize]);
+        c.gpu_pages.insert(2, p2_bytes.clone());
+        c.gpu_pages.insert(3, p3_bytes.clone());
+        c.gpu_rows.insert(7, row_bytes.clone());
+    }
+    let parent = key(2 * 64, 1);
+    let child = key(4 * 64, 2);
+    rig.engine.start_put(
+        rig.now,
+        11,
+        PutRequest {
+            key: child,
+            parent: Some(parent),
+            ancestor_keys: vec![parent],
+            bucket: [4; 16],
+            chain_pages: 4,
+            tail_pages: 2,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Gpu {
+                pages: vec![PageId(0), PageId(1), PageId(2), PageId(3)],
+                slot: StateSlotId(7),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        },
+    );
+    // PutBegin goes out with ancestor_keys BEFORE any GPU D2H job is submitted.
+    assert!(rig.copier.lock().unwrap().submitted.is_empty());
+    let begins = pick!(rig.engine.take_out(), PutBegin);
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].ancestor_keys.len(), 1);
+
+    // Manager already holds `parent` (pages 0..2), so it accepts at first_page = 2.
+    let header = crate::record::Header::new(
+        &rig.engine.st.scope.record_geometry(),
+        [1; 32],
+        [2; 16],
+        child,
+        Some(parent),
+        [4; 16],
+        2,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 11,
+        first_page: 2,
+        has_parent: true,
+        parent: Some(codec::key_to(parent)),
+        record_bytes: header.length_with_row(),
+        capture_role: crate::CaptureRole::Endpoint as i32,
+        ..Default::default()
+    }));
+    rig.send(In::PutGrant(wire::PutGrant {
+        put_id: 11,
+        window: Some(wire::WindowSpec {
+            index: 0,
+            region: wire::Region::Arena as i32,
+            offset: 4096,
+            length: 2 * PAGE + ROW,
+            record: 0,
+            first_page: 0,
+            page_count: 2,
+            row: true,
+            packed: None,
+        }),
+    }));
+    rig.engine.pump(rig.now);
+
+    // Copier MUST copy ONLY pages 2 and 3 + row slot 7 (never pages 0 or 1).
+    {
+        let mut c = rig.copier.lock().unwrap();
+        assert_eq!(c.submitted.len(), 1);
+        let copied_pages: Vec<PageId> = c.submitted[0].pages.iter().map(|(p, _)| *p).collect();
+        assert_eq!(copied_pages, vec![PageId(2), PageId(3)]);
+        assert_eq!(c.submitted[0].row.as_ref().unwrap().0, StateSlotId(7));
+        c.complete_all();
+    }
+    rig.engine.pump(rig.now);
+
+    let out = rig.engine.take_out();
+    let filled = pick!(out.clone(), PutFilled);
+    assert_eq!(filled.len(), 1);
+    assert_eq!(
+        filled[0].page_xxh3,
+        vec![
+            crate::record::checksum(&p2_bytes),
+            crate::record::checksum(&p3_bytes),
+        ]
+    );
+    assert!(filled[0].has_row);
+    assert_eq!(filled[0].row_xxh3, crate::record::checksum(&row_bytes));
+    let commits = pick!(out, PutCommit);
+    assert_eq!(commits.len(), 1);
+
+    rig.send(In::Stored(wire::Stored {
+        put_id: 11,
+        bytes: header.length_with_row(),
+    }));
+    rig.engine.pump(rig.now);
+    let mut events = Vec::new();
+    rig.shared.drain_events(&mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [PoolEvent::Put {
+            id: 11,
+            outcome: super::super::PutOutcome::Stored {
+                pages: 2,
+                linked: Some(p),
+                ..
+            },
+        }] if *p == parent
+    ));
+}
+
+#[test]
+fn engine_drop_joins_in_flight_host_fill_before_unmapping_regions() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+    assert!(weak.upgrade().is_some());
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (alive_tx, alive_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Put(1),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `regions` is still alive because Engine drops `filler` before `draining`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x5A, 4096);
+                }
+            }
+            alive_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fill worker must start");
+
+    let engine = rig.engine;
+    let (drop_done_tx, drop_done_rx) = mpsc::sync_channel::<()>(1);
+    let dropper = std::thread::spawn(move || {
+        drop(engine);
+        drop_done_tx.send(()).unwrap();
+    });
+
+    // While the fill is gated, Engine::drop must remain blocked in filler.join() and
+    // the regions mapping must still be alive.
+    assert!(matches!(
+        drop_done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        weak.upgrade().is_some(),
+        "regions mapping dropped before host fill worker joined"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        alive_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fill job must report mapping liveness"),
+        "regions mapping must remain mapped until the fill job finishes"
+    );
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Engine::drop must complete once fill finishes");
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "regions mapping must be released once Engine finishes dropping"
+    );
+}
+
+#[test]
+fn quarantined_engine_drop_exits_while_host_fill_is_still_gated() {
+    use std::sync::{Weak, mpsc};
+
+    let mut rig = Rig::new();
+    let regions = Arc::new(Regions {
+        arena: Region::heap(4096),
+        staging: Region::heap(4096),
+    });
+    let weak: Weak<Regions> = Arc::downgrade(&regions);
+    let base = regions.staging.address(0, 4096).unwrap();
+    rig.engine.draining.push(regions);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<bool>(1);
+    let weak_in_job = Weak::clone(&weak);
+
+    assert!(rig.engine.submit_fill(super::hostfill::FillJob {
+        owner: super::hostfill::FillOwner::Put(2),
+        window: 0,
+        work: Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = gate_rx.recv();
+            let still_mapped = weak_in_job.upgrade().is_some();
+            if still_mapped {
+                // SAFETY: `quarantine()` retained `regions` via `std::mem::forget`.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0x3C, 4096);
+                }
+            }
+            done_tx.send(still_mapped).unwrap();
+            Ok(super::super::exporter::Checksums {
+                pages: Vec::new(),
+                row: None,
+            })
+        }),
+    }));
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fill worker must start");
+
+    // Quarantining and dropping the engine must return promptly without waiting on the gated fill.
+    let mut engine = rig.engine;
+    let (drop_tx, drop_rx) = mpsc::sync_channel::<bool>(1);
+    let dropper = std::thread::spawn(move || {
+        engine.quarantine();
+        let quarantined = engine.quarantined();
+        drop(engine);
+        drop_tx.send(quarantined).unwrap();
+    });
+    let quarantined = drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("quarantine + Engine::drop must not hang on a gated host fill");
+    assert!(quarantined);
+    dropper.join().unwrap();
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined mapping must stay retained for the abandoned fill thread"
+    );
+
+    gate_tx.send(()).unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("abandoned fill should finish once gate releases"),
+        "abandoned fill must still observe retained mapping"
+    );
 }

@@ -44,20 +44,28 @@ Pairing authorizes a controller on an unpaired node and records the node in `orb
 
 - **Join code (default):** `agent install` generates 20 random bytes (eight 4-char base32
   groups) and keeps its SHA-256 digest for 24 hours or one pairing (`--join-code CODE` shares
-  one code across hosts). `flare orbit pair HOST... --code CODE` sends
+  one code across hosts). `flare orbit pair HOST... [--code CODE] [--accept-mdns]` sends
   `HMAC-SHA256(key, "controller" || handshake_hash)` in `PAIR`; the node replies with
   `HMAC-SHA256(key, "node" || handshake_hash)` in `OK`, binding proofs to session static keys
   so on-path relays cannot impersonate either side.
 - **Accept first:** `agent install --accept-first` authorizes the first connecting controller
   without a code on trusted networks; it is never default and never clears existing pairings.
+  `--join-code` and `--accept-first` are mutually exclusive, and re-running `agent install`
+  removes any marker from the alternate pairing mode.
 - **Delegation:** An authorized controller adds another via `flare orbit controllers add NAME PUBLIC_KEY`.
 
-`flare agent pair HOST... [--code CODE]` shares the node registry and controller key with
-Orbit for `flare run --hosts` (`--agents-file` and `--controller-key` override defaults).
+`flare agent pair HOST... [--code CODE] [--accept-mdns]` shares the node registry and controller
+key with Orbit for `flare run --hosts` (`--agents-file` and `--controller-key` override defaults).
+Uncoded bare-name pairings resolved over mDNS prompt on stderr for confirmation before connecting
+or writing `orbit.toml`, unless `--accept-mdns` is passed, and fail closed when stdin or stderr is
+not a terminal. Explicit `IP:PORT`, DNS, and `--code` pairings proceed without an mDNS prompt.
 Compare printed fingerprints with host output before trusting a node. APT upgrades replace
-`/usr/bin/flare` only; to upgrade a resident agent and its default serving binary, stop
-running groups and re-run `flare agent install` (re-passing custom `--listen` or
-`--core-cache`), preserving node keys, authorized controllers, and caches.
+`/usr/bin/flare` only. Paired Unix agents that advertise `HELLO.self_update` can be upgraded
+remotely from a controller with `flare orbit update` (see
+[remote agent updates](#phase-2-workflows-discovery-fabric-check-prepare-apply-and-update)); to
+upgrade an agent locally or bootstrap one predating `HELLO.self_update`, stop running groups
+and re-run `flare agent install` (re-passing custom `--listen` or `--core-cache`), preserving
+node keys, authorized controllers, and caches.
 
 ## Controller set
 
@@ -80,7 +88,8 @@ Candidate-list precedence differs by command: `orbit run` uses `--nodes`, then e
 `--cluster`, then a saved group's `nodes`, then all paired nodes answering `STATUS` (never
 implicitly choosing a sole named cluster); `status`, `ls`, `cores`, `dashboard`, `attach`,
 and `stop` default to the sole configured cluster when `--cluster` is omitted; `push`
-requires `--to`; `rm` queries every paired node.
+requires `--to`; `rm` queries every paired node; `update` uses `--nodes`, then `--cluster`,
+then all paired nodes.
 
 The planner ([`flare-cli/src/orbit/plan.rs`](../flare-cli/src/orbit/plan.rs)) matches the
 core's signed index against live `STATUS` replies (verifying remembered third-party
@@ -258,7 +267,16 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, and `sparse_transfer` flags within version 7.
+`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, `rendezvous_auth`,
+`self_update`, and `roce_transport` flags, plus optional `cli_version`, `os`, `arch`, and
+per-process `instance_id` metadata fields within version 7.
+`rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
+mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
+`flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
+`flare run --hosts` mint a per-launch 256-bit token so serving bootstrap, rendezvous, and
+tensor-parallel control traffic are mutually authenticated (`FLAREAU1`) and ChaCha20-Poly1305
+encrypted (falling back to unauthenticated plaintext with a stderr warning when any agent
+omits `rendezvous_auth`).
 `sparse_transfer` advertises support for sparse byte ranges on digest-named primaries and shared
 companions (older protocol-7 agents omitting it fall back to whole-file transfer during multi-host
 staging and return an upgrade error on explicit `--rank` pushes that require sparse digest files). `roce_hairpin`
@@ -285,17 +303,25 @@ reused native serving source channels allow 30 minutes idle while receivers flus
 
 `--transfer-streams N` accepts `1..64` parallel TCP streams per destination file across
 available rails ([`flare-cli/src/orbit/controller.rs`](../flare-cli/src/orbit/controller.rs)),
-defaulting to `8` for `orbit push` (`stage_only`) or when `orbit run` stages a multi-host
-core from a non-rank-0 node. On `orbit run`, when the core is single-rank, controller-local,
-or already on rank zero, the controller appends `--transfer-streams 1` to `grant.serving`
-regardless of CLI or saved `transfer_streams` (see [TODO.txt](TODO.txt)).
+defaulting to `8` for `orbit push` (`stage_only`), multi-host `orbit run` serving ranks
+(`grant.serving`), and multi-host `orbit run` staging from a non-rank-0 node. Pre-launch
+agent staging from the controller or from rank zero stays on `1` stream over the single
+agent session while still passing the resolved serving stream count to `grant.serving` when
+`world > 1`. Single-rank `orbit run` appends `--transfer-streams 1` to `grant.serving`.
 
 ### Grants and security boundaries
 
 Grants ([`flare-cli/src/orbit/grant.rs`](../flare-cli/src/orbit/grant.rs)) serialize their
 core descriptor under `"package"` for wire compatibility (`export`, `length`, `files`,
 `source`, `envelope_digest`, `tensor_parallel`, `deployment_id`) alongside `single_host`,
-`roce_chain`, and `roce_hairpin`, signed over exact JSON bytes. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
+`roce_chain`, `roce_hairpin`, and optional `rendezvous_token`, signed over exact JSON bytes.
+`rendezvous_token` is populated only on `RUN` grants sent to serving group members—never on
+`TRANSFER`, `FETCH`, or `stage_only` grants—so external non-member source nodes never receive
+the serving secret. On multi-host `RUN`, agents validate that `Grant.rendezvous` names a
+concrete host/IP (including bracketed IPv6 with an optional numeric `%scope_id`) and nonzero
+port, rejecting wildcard binds (`0.0.0.0`, `[::]`, `[::ffff:0.0.0.0]`, and zoned wildcards) and
+leading-`-` hosts, pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
+every rank when the grant carries an envelope digest. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
 groups). Controllers re-sign before each transfer phase and before `RUN`; on peer `TRANSFER`
 `GRANT_EXPIRED`, the controller reconnects, re-pins binaries and staged files, and resumes
 with a fresh grant only while held-file count strictly increases. `FETCH` and `FETCH_FABRIC`
@@ -310,22 +336,30 @@ clears authorized controllers and pairing codes while keeping the node key, cach
 running ranks. RDMA collectives and preparation TCP are unencrypted and require a trusted
 fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
 
-## Phase 2 workflows: discovery, fabric check, prepare, and apply
+## Phase 2 workflows: discovery, fabric check, prepare, apply, and update
 
 - **Agent discovery (`flare orbit discover`, `flare agent [--no-mdns]`):** When `flare agent`
   binds a non-loopback address (including its default `0.0.0.0:29900`), it multicasts
   `_flare-agent._tcp.local.` on the local link with live TXT fields (`v`, `fp`, `paired`,
   `gpu`, `rails`) unless `--no-mdns` is passed. `flare orbit discover [--timeout N]` browses
-  LAN agents, and `flare orbit pair` verifies advertised fingerprints when resolving mDNS
-  targets.
+  LAN agents and filters discovered addresses to attached local interface subnets (rejecting
+  off-subnet, loopback, unspecified, multicast, broadcast, unscoped `fe80::/10`, and IPv4
+  network/directed-broadcast addresses while preserving `/31` and `/32`). `flare orbit pair`
+  and `flare agent pair` verify advertised fingerprints when resolving mDNS targets and require
+  interactive confirmation or `--accept-mdns` for uncoded bare-name mDNS pairings, failing
+  closed in non-interactive mode.
 - **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans RoCE routes via
   the same shape and rail count as serving. Ring and chain default to hardware hairpinning
   (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the
   proposed ring or listed chain order, then exercises direct IPv4 rails with authenticated
-  TCP probes. NIC transit routes are planned but not TCP-probed. `--roce-ring --write`
-  saves only the order, not the relay mode, after whole-shape planning and direct-rail checks
-  succeed. Use the same topology and relay options when serving. TCP
-  reachability does not qualify RDMA queue pairs or hardware forwarding (see [TODO.txt](TODO.txt)).
+  TCP probes. When both endpoints run RoCE-capable Linux builds, each direct rail also executes
+  an authenticated one-shot RC queue-pair `IBV_WR_RDMA_WRITE` (4 KiB payload at the negotiated
+  path MTU, verified in the target memory region and torn down before returning) so link-layer,
+  GID, and wire path-MTU forwarding mismatches surface before launch; non-RoCE peers complete the TCP-only check. NIC transit
+  routes are planned but not probed. `--roce-ring --write` saves only the order, not the relay
+  mode, after whole-shape planning and direct-rail checks succeed. Use the same topology and
+  relay options when serving. Direct-rail checks do not qualify hardware transit forwarding
+  across intermediate nodes (see [TODO.txt](TODO.txt)).
 - **Agent-managed preparation (`flare orbit prepare`, `PREPARE` frame 27):** Verifies uniform
   `[preparation] checkout` source identity across ranks, distributes an ephemeral `0600`
   32-byte token passed via `--checkpoint-token-file`, streams bounded logs, and tears down
@@ -336,3 +370,31 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   `STATUS` `spec_digest` / `supports_spec_digest`), refuses mixed legacy fleets before
   stopping any group, keeps `--dry-run` strictly read-only (zero `DOWNLOAD` RPCs, trust-store
   writes, or `CONTROLLERS` sync), and collects start errors across all planned starts.
+- **Remote agent updates (`flare orbit update`, `UPDATE` frame 28):** Resolves the latest
+  (or `--version`) GitHub Release from `NVIDIA/hyperflare-inference`, inspects all paired
+  nodes (or `--cluster` / `--nodes`), and sends only the target release tag in `UPDATE` to
+  each agent needing an update. Each remote agent fetches the release metadata and its own
+  platform archive (`flare-linux-amd64.tgz` or `flare-linux-arm64.tgz`) directly over HTTPS
+  from `NVIDIA/hyperflare-inference` (never accepting a controller-supplied executable),
+  verifies the release asset's GitHub `sha256:` digest when present (failing closed on
+  unsupported or malformed digest strings), extracts `flare/flare`, validates its ELF
+  architecture, writes it to a private temp file beside its installed executable, probes
+  `<temp> --version` against the release version, atomically replaces its installed
+  executable, and re-execs in place with its existing arguments (preserving node keys,
+  authorized controllers, caches, and systemd unit configuration). After `UPDATE`, the
+  controller waits for each updated agent to reconnect with both the target `HELLO.cli_version`
+  and a fresh per-process `HELLO.instance_id`. Live updates lock `orbit.toml` (`.apply.lock`
+  and `OrbitFileLock`) and re-verify saved definitions before stopping groups and before
+  relaunching each saved group. When serving groups are running on nodes scheduled for update,
+  `orbit update` warns on stderr before making changes: saved `[[group]]` workloads matching
+  controller ownership and `GroupSpec::digest()` across all ranks are stopped cleanly (rank
+  zero first) and relaunched awake and detached once agents reconnect; if a sleeping saved group shares a GPU on any node
+  with another affected saved group, `orbit update` refuses before stopping any group so the
+  conflicting group can be woken or stopped first. Ephemeral, unmanaged, drifted, or
+  foreign-owned groups cannot be relaunched automatically and are refused unless `--stop` is
+  passed. Agents reporting `roce_transport` on Linux `x86_64` are also refused before stopping
+  any group because the published `flare-linux-amd64.tgz` archive does not include
+  `--features roce`; update those nodes manually with a RoCE-enabled binary and
+  `flare agent install`. `--dry-run` prints the update plan and running-group warnings without
+  modifying any node, and `--force` reinstalls nodes already reporting the target version.
+  Agents predating `HELLO.self_update` must be updated once locally with `flare agent install`.

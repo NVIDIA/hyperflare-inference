@@ -43,6 +43,13 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
+    /// Preview single-host placement and memory for a local or cached core without serving.
+    #[command(
+        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan MODEL --memory-limit 30G --json\n\nUses local and cached cores only. Publisher checks may contact the Hub unless --offline is set.\nGraph upload and host memory limits can change the final concurrency and cache sizes.\nFor multi-host placement use flare orbit run CORE --dry-run.",
+        mut_arg("tensor_parallel", |a| a.value_name("N").help("Select a prepared tensor-parallel size.")),
+        mut_arg("publisher_keys", |a| a.help("Additional publisher verification profiles (JSON). Planning never grants execution trust.")),
+    )]
+    Plan(Box<PlanArgs>),
     /// Download a prepared core from the hardware's Hugging Face revision.
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
@@ -53,6 +60,11 @@ pub enum Command {
     HardwareRevision {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]
         gpu_count: i32,
+    },
+    #[command(hide = true)]
+    HardwarePlan {
+        #[arg(long)]
+        revision: Option<String>,
     },
     #[command(hide = true)]
     DeviceCapabilities {
@@ -74,11 +86,132 @@ pub enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
-    /// List, inspect, and manage locally prepared models.
+    /// Search Hugging Face for prepared cores and manage local models.
     Models(CacheArgs),
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+    /// Update a standalone Flare installation created by install.sh or install.ps1.
+    Update(UpdateArgs),
+    /// Run the interactive coding agent against a Flare server.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Code {
+        /// Arguments passed directly to the built-in `flare-code` CLI.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Run the Selene prefix-cache pool server for cross-instance KV sharing (Linux).
+    #[command(
+        visible_alias = "cache-server",
+        after_help = "Sizes accept binary K, M, G, and T suffixes (with optional B or iB).\nGlobal --config is not used; configure the cache server with CLI flags."
+    )]
+    Selene(SeleneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SeleneArgs {
+    /// Pool name (1-64 ASCII letters, digits, '.', '_', or '-').
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    pub name: String,
+
+    /// Local Unix socket path [default: /run/selene/NAME.sock].
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    /// Exclusive local NVMe directory for durable checkpoint storage.
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+
+    /// Shared DRAM arena size in bytes (multiple of 4096).
+    #[arg(long, value_name = "BYTES", default_value = "1G", value_parser = parse_selene_size)]
+    pub memory: u64,
+
+    /// Durable NVMe budget in bytes; required when --root is set.
+    #[arg(long, value_name = "BYTES", default_value = "0", value_parser = parse_selene_size)]
+    pub nvme: u64,
+
+    /// Shared staging region size in bytes (>= 8 MiB, multiple of 4096).
+    #[arg(long, value_name = "BYTES", default_value = "4G", value_parser = parse_selene_size)]
+    pub staging: u64,
+
+    /// Serve pool sessions to Flare instances on other hosts at ADDR:PORT.
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub listen: Option<SocketAddr>,
+
+    /// Bulk data channel listener address [default: --listen IP on port + 1].
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub listen_data: Option<SocketAddr>,
+
+    /// Server TLS certificate chain PEM for --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Server TLS private key PEM for --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Client CA certificate PEM requiring mutual TLS on --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_client_ca: Option<PathBuf>,
+
+    /// Shared bearer token file required from network (--listen) clients.
+    #[arg(long, value_name = "PATH")]
+    pub auth_token_file: Option<PathBuf>,
+
+    /// Offer RDMA data transfers (experimental; requires the `rdma` feature and cannot combine with TLS).
+    #[arg(long)]
+    pub rdma: bool,
+
+    /// Last-use checkpoint expiry duration or `off` (accepts ms, s, m, h, or bare seconds).
+    #[arg(long, value_name = "DURATION|off", default_value = "off", value_parser = parse_max_age)]
+    pub max_age: std::time::Duration,
+
+    /// Prometheus metrics HTTP listener address (serves GET /metrics).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub metrics: Option<SocketAddr>,
+}
+
+fn parse_selene_size(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let digits_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (number, suffix) = trimmed.split_at(digits_end);
+    if number.is_empty() {
+        return Err(format!("invalid byte size {text:?}"));
+    }
+    let multiplier = match suffix.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1u64,
+        "K" | "KB" | "KIB" => 1u64 << 10,
+        "M" | "MB" | "MIB" => 1u64 << 20,
+        "G" | "GB" | "GIB" => 1u64 << 30,
+        "T" | "TB" | "TIB" => 1u64 << 40,
+        _ => return Err(format!("invalid byte size {text:?}")),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|value| value.checked_mul(multiplier))
+        .ok_or_else(|| format!("invalid byte size {text:?}"))
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Release tag or version to install (for example `v0.8.0` or `0.8.0`); defaults to the latest release.
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<String>,
+
+    /// Check whether a newer release is available without modifying the installation.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Reinstall even when the installed binary already matches the target version.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Internal detached background auto-update check spawned by installer-managed binaries.
+    #[arg(long, hide = true, conflicts_with_all = ["version", "check", "force"])]
+    pub background: bool,
 }
 
 #[derive(Debug, Args)]
@@ -126,6 +259,15 @@ pub struct CacheArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
+    /// Search Hugging Face for published Flare cores.
+    ///
+    /// Select up to 50 matches, balancing cores with positive download counts
+    /// against recently updated cores without tracking. Measured zeros fill
+    /// remaining places. With no options, show single-GPU builds for the detected
+    /// platform or all matches if detection is ambiguous. Hub metadata cannot
+    /// establish publisher trust or memory fit.
+    #[command(visible_alias = "discover")]
+    Search(ModelSearch),
     /// List local models, versions, and storage usage.
     List(CacheList),
     /// Show details for a local model, version, or core.
@@ -140,6 +282,45 @@ pub enum CacheCommand {
     Remove(CacheRemove),
     /// Free unused model storage.
     Gc(CacheGc),
+}
+
+#[derive(Debug, Args)]
+pub struct ModelSearch {
+    /// Match part of the repository ID, ignoring case. Omit to browse the catalog.
+    pub query: Option<String>,
+
+    /// Check builds for this GPU platform without probing local GPUs.
+    #[arg(long, ignore_case = true, conflicts_with = "gpus",
+        value_parser = PossibleValuesParser::new(flare_helios::core::naming::PLATFORMS)
+            .map(|value| value.to_ascii_lowercase()))]
+    pub platform: Option<String>,
+
+    /// Select visible GPU indices on one platform. Multiple indices request local TP.
+    /// Defaults TP to the number selected.
+    #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
+        value_parser = clap::value_parser!(i32).range(0..))]
+    pub gpus: Vec<i32>,
+
+    /// Match exactly N ranks. For N > 1, integrated GPUs and GB300 default to
+    /// multi-host. Other platforms default to single-host.
+    #[arg(long, visible_alias = "tp", value_name = "N")]
+    pub tensor_parallel: Option<std::num::NonZeroU32>,
+
+    /// Override the default layout for a tensor-parallel search.
+    #[arg(long, value_parser = PossibleValuesParser::new(["single-host", "multi-host"])
+        .map(|layout| match layout.as_str() {
+            "multi-host" => flare::catalog::Topology::MultiHost,
+            _ => flare::catalog::Topology::SingleHost,
+        }))]
+    pub topology: Option<flare::catalog::Topology>,
+
+    /// Include repositories with unknown or unavailable builds for this target.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Print search results as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -276,6 +457,7 @@ impl From<&HubOptions> for flare::options::HubOptions {
             rank: options.rank,
             core_cache: options.core_cache.clone(),
             hub_cache: options.hub_cache.clone(),
+            auto_gpu_count: None,
         }
     }
 }
@@ -499,6 +681,9 @@ pub enum AgentCommand {
         hosts: Vec<String>,
         #[arg(long, value_name = "CODE")]
         code: Option<String>,
+        /// Allow pairing an mDNS-discovered host without a join code or interactive confirmation.
+        #[arg(long)]
+        accept_mdns: bool,
         #[arg(long, value_name = "PATH")]
         agents_file: Option<PathBuf>,
         #[arg(long, value_name = "PATH")]
@@ -507,7 +692,7 @@ pub enum AgentCommand {
     /// Install and restart this host's agent service, and prepare controller pairing.
     Install {
         /// One-time code a controller presents to pair.
-        #[arg(long, value_name = "CODE")]
+        #[arg(long, value_name = "CODE", conflicts_with = "accept_first")]
         join_code: Option<String>,
         /// Pair the first controller that connects, without a code.
         #[arg(long)]
@@ -544,6 +729,8 @@ pub struct OrbitArgs {
 pub const DEFAULT_DISCOVER_SECONDS: u64 = 3;
 /// Default rendezvous TCP port used by `flare orbit prepare`.
 pub const DEFAULT_PREPARE_RENDEZVOUS_PORT: u16 = 29600;
+/// Default GitHub repository hosting Flare CLI release archives for `flare update` and `flare orbit update`.
+pub const DEFAULT_RELEASE_REPO: &str = "NVIDIA/hyperflare-inference";
 
 #[derive(Debug, Subcommand)]
 pub enum OrbitCommand {
@@ -554,6 +741,9 @@ pub enum OrbitCommand {
         /// The join code shown when the agent was installed.
         #[arg(long, value_name = "CODE")]
         code: Option<String>,
+        /// Allow pairing an mDNS-discovered host without a join code or interactive confirmation.
+        #[arg(long)]
+        accept_mdns: bool,
     },
     /// Manage the controllers a paired agent trusts.
     Controllers {
@@ -682,6 +872,32 @@ pub enum OrbitCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Update paired remote agents to a published GitHub CLI release.
+    Update {
+        /// Restrict updates to nodes in this cluster (defaults to all paired nodes).
+        #[arg(long, value_name = "NAME", conflicts_with = "nodes")]
+        cluster: Option<String>,
+        /// Restrict updates to these comma-separated node names.
+        #[arg(
+            long,
+            value_name = "NODE,...",
+            value_delimiter = ',',
+            conflicts_with = "cluster"
+        )]
+        nodes: Option<Vec<String>>,
+        /// Release tag or version to install (for example `v0.2.0` or `0.2.0`); defaults to the latest GitHub release.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Also stop ephemeral running groups that cannot be automatically relaunched (saved groups are stopped and relaunched automatically).
+        #[arg(long)]
+        stop: bool,
+        /// Reinstall even when an agent already reports the target version.
+        #[arg(long)]
+        force: bool,
+        /// Show the resolved release and per-node update plan without modifying any node.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -728,37 +944,12 @@ impl OrbitPush {
     pub fn run_args(&self) -> Run {
         Run {
             core: Some(PathBuf::from(&self.core)),
-            host: "127.0.0.1".parse().unwrap(),
-            port: 8000,
-            served_model_name: None,
-            no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
-            roce_hairpin: false,
-            rendezvous: None,
-            rank: None,
-            hosts: Vec::new(),
-            agents_file: None,
-            controller_key: None,
             transfer_streams: self.transfer_streams,
-            stage_only: false,
-            plan_memory: false,
-            plan_free_memory: Vec::new(),
-            prestaged: false,
-            api_key_file: None,
-            video_dir: None,
-            scheduler_policy: "balanced".into(),
-            scheduler_terminal_value: None,
-            scheduler_terminal_age_price: None,
-            scheduler_checkpoint_extra_work_fraction: None,
-            sleep_on_idle: None,
-            sleep_on_idle_level: None,
-            wake_on_request: false,
-            no_wake_on_request: false,
-            bypass_performance_check: false,
-            scheduler: SchedulerOptions::default(),
             serving: self.serving.clone(),
+            ..Run::orbit_defaults()
         }
     }
 }
@@ -857,6 +1048,16 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = core_parameter,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub core_parameter: Vec<(String, f32)>,
+
     /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
     /// advertised unless rank zero's server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
@@ -867,19 +1068,6 @@ pub struct OrbitRun {
         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: Option<String>,
 
-    /// Value per terminal retirement in prompt-token units [default: 256].
-    #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
-    pub scheduler_terminal_value: Option<f64>,
-
-    /// Terminal waiting cost in value/ms², independent of output cadence [default: 1].
-    #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
-    pub scheduler_terminal_age_price: Option<f64>,
-
-    /// Extra checkpoint work as a fraction of prefill work [default: 0.05; 0 disables extras].
-    /// Terminal checkpoints also earn allowance from completed decode work.
-    #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
-    pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
-
     /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
     #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
     pub sleep_on_idle: Option<std::time::Duration>,
@@ -888,17 +1076,28 @@ pub struct OrbitRun {
     #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
     pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
 
-    /// Automatically wake a sleeping server when an inference request arrives [default: server.wake_on_request, else false].
+    /// Automatically wake a sleeping server when an inference request arrives [default: enabled when --sleep-on-idle is set, else server.wake_on_request or false].
     #[arg(long, overrides_with = "no_wake_on_request", help_heading = "Serving options")]
     pub wake_on_request: bool,
 
-    /// Disable automatic wake-on-request, overriding [server] wake_on_request = true.
+    /// Disable automatic wake-on-request, overriding --sleep-on-idle and [server] wake_on_request = true.
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
 
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
+
+    /// Exact browser origin (http://host[:port] or https://host[:port]) permitted on rank zero
+    /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests
+    /// (repeatable; overrides rank zero's [server].allowed_origins).
+    #[arg(
+        long = "allow-origin",
+        value_name = "ORIGIN",
+        value_parser = flare_helios::server::normalize_browser_origin,
+        help_heading = "Serving options"
+    )]
+    pub allow_origin: Vec<String>,
 
     #[command(flatten)]
     pub scheduler: SchedulerOptions,
@@ -918,11 +1117,11 @@ impl OrbitRun {
     pub fn rank_options(&self, matches: &clap::ArgMatches) -> Vec<String> {
         let mut options = self.serving.rank_options(Shape::Mesh);
         // Explicit defaults must override saved values, while omitted defaults must not.
-        if self.serving.kv_cache_limit == KvCacheLimit::Memory
+        if self.serving.kv_cache_limit == KvCacheLimit::Auto
             && matches.value_source("kv_cache_limit")
                 == Some(clap::parser::ValueSource::CommandLine)
         {
-            options.extend(["--kv-cache-limit".into(), "memory".into()]);
+            options.extend(["--kv-cache-limit".into(), "auto".into()]);
         }
         options
     }
@@ -939,23 +1138,20 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        for (name, value) in core_parameter_map(&self.core_parameter) {
+            options.extend(["--core-parameter".into(), format!("{name}={value}")]);
+        }
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
         if let Some(policy) = &self.scheduler_policy {
             options.extend(["--scheduler-policy".into(), policy.clone()]);
         }
-        if let Some(value) = self.scheduler_terminal_value {
-            options.extend(["--scheduler-terminal-value".into(), value.to_string()]);
-        }
-        if let Some(price) = self.scheduler_terminal_age_price {
-            options.extend(["--scheduler-terminal-age-price".into(), price.to_string()]);
-        }
-        if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
-            options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
-        }
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
+        }
+        for origin in &self.allow_origin {
+            options.extend(["--allow-origin".into(), origin.clone()]);
         }
         if let Some(idle) = self.sleep_on_idle {
             let value = if idle.is_zero() {
@@ -981,40 +1177,31 @@ impl OrbitRun {
     pub fn run_args(&self) -> Run {
         Run {
             core: Some(PathBuf::from(self.core.as_deref().unwrap_or_default())),
-            host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
-            port: self.port.unwrap_or(8000),
-            served_model_name: self.served_model_name.clone(),
+            server: ServerOptions {
+                host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
+                port: self.port.unwrap_or(8000),
+                served_model_name: self.served_model_name.clone(),
+                core_parameter: self.core_parameter.clone(),
+                scheduler_policy: self.scheduler_policy.clone().unwrap_or_else(|| "balanced".into()),
+                sleep_on_idle: self.sleep_on_idle,
+                sleep_on_idle_level: self.sleep_on_idle_level,
+                wake_on_request: self.wake_on_request,
+                no_wake_on_request: self.no_wake_on_request,
+                sleep_on_idle_from_config: false,
+                wake_on_request_from_config: false,
+                config_memory_limit: self.config_memory_limit,
+            },
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
             roce_hairpin: self.roce_hairpin,
-            rendezvous: None,
-            rank: None,
-            hosts: Vec::new(),
-            agents_file: None,
-            controller_key: None,
             transfer_streams: self.transfer_streams,
-            stage_only: false,
-            plan_memory: false,
-            plan_free_memory: Vec::new(),
-            prestaged: false,
             api_key_file: self.api_key_file.clone(),
-            video_dir: None,
-            scheduler_policy: self
-                .scheduler_policy
-                .clone()
-                .unwrap_or_else(|| "balanced".into()),
-            scheduler_terminal_value: self.scheduler_terminal_value,
-            scheduler_terminal_age_price: self.scheduler_terminal_age_price,
-            scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
-            sleep_on_idle: self.sleep_on_idle,
-            sleep_on_idle_level: self.sleep_on_idle_level,
-            wake_on_request: self.wake_on_request,
-            no_wake_on_request: self.no_wake_on_request,
-            bypass_performance_check: false,
+            allow_origin: self.allow_origin.clone(),
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
+            ..Run::orbit_defaults()
         }
     }
 }
@@ -1029,16 +1216,38 @@ pub enum TrustCommand {
     },
 }
 
-#[derive(Clone, Debug, Args)]
-#[command(
-    args_override_self = true,
-    after_help = "Examples:\n  flare run model.safetensors --gpus 0 --host 127.0.0.1 --port 8000\n  flare run model.safetensors --embedding-table-storage ram --mtp-draft-tokens 3\n\nConcurrency and draft limits must fit the core's prepared capacities.\nOmitted options use host configuration, then core defaults."
-)]
-pub struct Run {
-    /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
-    #[arg(value_name = "CORE", required_unless_present = "rank")]
-    pub core: Option<PathBuf>,
+#[derive(Debug, Args)]
+#[command(args_override_self = true)]
+pub struct PlanArgs {
+    /// Local core, MODEL[@VERSION], or cached Hugging Face repository.
+    #[arg(value_name = "CORE")]
+    core: PathBuf,
 
+    #[command(flatten)]
+    pub server: ServerOptions,
+
+    #[command(flatten)]
+    pub load: CoreOptions,
+
+    /// Print the serving plan as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl PlanArgs {
+    pub fn into_run(self) -> Run {
+        Run {
+            core: Some(self.core),
+            server: self.server,
+            serving: ServingOptions { load: self.load, ..Default::default() },
+            ..Run::orbit_defaults()
+        }
+    }
+}
+
+/// Listener and policy settings visible in a serving plan.
+#[derive(Debug, Clone, Args)]
+pub struct ServerOptions {
     /// IP address for the HTTP server [default: server.host, else 127.0.0.1].
     #[arg(
         long,
@@ -1063,6 +1272,65 @@ pub struct Run {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = core_parameter,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub core_parameter: Vec<(String, f32)>,
+
+    /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
+    /// Interactive is balanced with a 50 ms first-token target.
+    #[arg(long, value_name = "MODE", default_value = "balanced",
+        value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
+    pub scheduler_policy: String,
+
+    /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
+    #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
+    pub sleep_on_idle: Option<std::time::Duration>,
+
+    /// Sleep level used by --sleep-on-idle: 1, 2, or auto [default: server.sleep_on_idle_level, else auto].
+    #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
+    pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
+
+    /// Automatically wake a sleeping server when an inference request arrives [default: enabled when --sleep-on-idle is set, else server.wake_on_request or false].
+    #[arg(long, overrides_with = "no_wake_on_request", help_heading = "Serving options")]
+    pub wake_on_request: bool,
+
+    /// Disable automatic wake-on-request, overriding --sleep-on-idle and [server] wake_on_request = true.
+    #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
+    pub no_wake_on_request: bool,
+
+    /// Whether `sleep_on_idle` originated from host `config.toml` rather than the CLI.
+    #[arg(skip)]
+    pub sleep_on_idle_from_config: bool,
+
+    /// Whether `wake_on_request` originated from host `config.toml` rather than the CLI.
+    #[arg(skip)]
+    pub wake_on_request_from_config: bool,
+
+    /// `[memory] limit` or `reserve` inherited from this host's `config.toml`; applied locally
+    /// without leaking into `--hosts` peer forwarding.
+    #[arg(skip)]
+    pub config_memory_limit: Option<MemoryLimit>,
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(
+    args_override_self = true,
+    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults."
+)]
+pub struct Run {
+    /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
+    #[arg(value_name = "CORE", required_unless_present = "rank")]
+    pub core: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub server: ServerOptions,
+
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
@@ -1071,7 +1339,7 @@ pub struct Run {
     /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
     /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
     /// proxy relaying. Combine with --roce-proxy for host CPU proxy relaying instead.
-    #[arg(long, group = "roce_topology", help_heading = "Multi-host options")]
+    #[arg(long, hide = true, group = "roce_topology", help_heading = "Multi-host options")]
     pub roce_ring: bool,
 
     /// Experimental hardware-hairpin chain in rank order: hosts cabled as an open chain with no
@@ -1079,6 +1347,7 @@ pub struct Run {
     /// RoCEv2 packets in hardware. Combine with --roce-proxy for host CPU proxy relaying instead.
     #[arg(
         long,
+        hide = true,
         group = "roce_topology",
         conflicts_with = "roce_ring",
         help_heading = "Multi-host options"
@@ -1089,6 +1358,7 @@ pub struct Run {
     /// hardware hairpin (connects neighbor RoCE QPs only; also emulates a ring/chain on a switch).
     #[arg(
         long,
+        hide = true,
         requires = "roce_topology",
         conflicts_with = "roce_hairpin",
         help_heading = "Multi-host options"
@@ -1100,6 +1370,7 @@ pub struct Run {
     /// reject hardware-hairpin grants rather than silently running CPU relay).
     #[arg(
         long,
+        hide = true,
         requires = "roce_topology",
         conflicts_with = "roce_proxy",
         help_heading = "Multi-host options"
@@ -1107,11 +1378,19 @@ pub struct Run {
     pub roce_hairpin: bool,
 
     /// Rank zero's rendezvous address: where rank zero listens, or on a peer, where it joins rank zero.
-    #[arg(long, value_name = "HOST:PORT", help_heading = "Multi-host options")]
+    #[arg(long, hide = true, value_name = "HOST:PORT", help_heading = "Multi-host options")]
     pub rendezvous: Option<String>,
 
+    /// Owner-only file containing the shared rendezvous authentication token (64 hex chars or >= 32 bytes).
+    #[arg(long, hide = true, value_name = "PATH", help_heading = "Multi-host options")]
+    pub rendezvous_token_file: Option<PathBuf>,
+
+    /// Expected SHA-256 hex digest of the core's signed envelope.
+    #[arg(long, hide = true, value_name = "SHA256", help_heading = "Multi-host options")]
+    pub expected_envelope: Option<String>,
+
     /// This host's rank of a multi-host core.
-    #[arg(long, value_name = "N", help_heading = "Multi-host options")]
+    #[arg(long, hide = true, value_name = "N", help_heading = "Multi-host options")]
     pub rank: Option<usize>,
 
     /// Start peer ranks through paired agents, in rank order; rank zero runs locally.
@@ -1126,6 +1405,7 @@ pub struct Run {
     /// Paired agent registry [default: ~/.config/flare/orbit.toml].
     #[arg(
         long,
+        hide = true,
         value_name = "PATH",
         requires = "hosts",
         help_heading = "Multi-host options"
@@ -1135,6 +1415,7 @@ pub struct Run {
     /// Paired controller key [default: ~/.config/flare/orbit/controller.key].
     #[arg(
         long,
+        hide = true,
         value_name = "PATH",
         requires = "hosts",
         help_heading = "Multi-host options"
@@ -1142,37 +1423,17 @@ pub struct Run {
     pub controller_key: Option<PathBuf>,
 
     /// Parallel CX7 TCP streams per peer for core distribution [default: 8].
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64), help_heading = "Multi-host options")]
+    #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64), help_heading = "Multi-host options")]
     pub transfer_streams: Option<u8>,
 
     /// Distribute and verify rank cores, then exit before GPU initialization.
-    #[arg(long, help_heading = "Multi-host options")]
+    #[arg(long, hide = true, help_heading = "Multi-host options")]
     pub stage_only: bool,
-
-    /// Print the memory plan and KV capacity this configuration would get on the selected GPUs,
-    /// then exit without creating a CUDA context, allocating GPU memory, or reading weights.
-    #[arg(
-        long,
-        conflicts_with_all = ["hosts", "rank", "rendezvous", "stage_only"],
-        help_heading = "Planning options"
-    )]
-    pub plan_memory: bool,
-
-    /// Free GPU memory `--plan-memory` assumes before loading: one size for every GPU or one per
-    /// selected GPU [default: each GPU's CUDA driver total minus 606 MiB].
-    #[arg(
-        long,
-        value_name = "SIZE[,SIZE...]",
-        value_delimiter = ',',
-        value_parser = parse_size,
-        requires = "plan_memory",
-        help_heading = "Planning options"
-    )]
-    pub plan_free_memory: Vec<u64>,
 
     /// Use independently acquired, rank-local cores without distributing other ranks' files.
     #[arg(
         long,
+        hide = true,
         requires_all = ["core", "rank", "rendezvous"],
         conflicts_with = "hosts",
         help_heading = "Multi-host options"
@@ -1183,44 +1444,57 @@ pub struct Run {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
 
+    /// Disaggregated Prefill server URL (e.g. http://127.0.0.1:8001) sharing the same
+    /// centralized Selene pool (repeatable; requires --prefix-cache-pool with
+    /// --lossless-kv-compression off).
+    #[arg(
+        long = "prefill-server",
+        value_name = "URL",
+        value_parser = prefill_server_url,
+        conflicts_with = "no_prefill_server",
+        help_heading = "Serving options"
+    )]
+    pub prefill_server: Vec<String>,
+
+    /// Disable disaggregated prefill delegation even when [server].prefill_servers is
+    /// configured in config.toml (for example, when launching a Prefill or standalone
+    /// instance on the same host).
+    #[arg(long, help_heading = "Serving options")]
+    pub no_prefill_server: bool,
+
+    /// Decode-side policy when a disaggregated Prefill handoff RPC or Selene claim fails:
+    /// fallback (run local prefill) or strict (return HTTP 503) [default: fallback].
+    #[arg(
+        long,
+        value_name = "fallback|strict",
+        value_parser = parse_prefill_handoff_policy,
+        help_heading = "Serving options"
+    )]
+    pub prefill_handoff_policy: Option<flare_helios::server::HandoffPolicy>,
+
+    /// File containing the bearer API key sent to --prefill-server endpoints when Prefill
+    /// requires authentication.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub prefill_api_key_file: Option<PathBuf>,
+
+    /// Exact browser origin (http://host[:port] or https://host[:port]) permitted for
+    /// cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
+    /// Repeat to allow multiple origins. Wildcards and "null" are rejected.
+    #[arg(
+        long = "allow-origin",
+        value_name = "ORIGIN",
+        value_parser = flare_helios::server::normalize_browser_origin,
+        help_heading = "Serving options"
+    )]
+    pub allow_origin: Vec<String>,
+
     /// Directory for /v1/videos jobs and completed MP4 files [default: paths.video_dir, else ~/.cache/flare/videos].
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub video_dir: Option<PathBuf>,
 
-    /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
-    /// Interactive is balanced with a 50 ms first-token target.
-    #[arg(long, value_name = "MODE", default_value = "balanced",
-        value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
-    pub scheduler_policy: String,
-
-    /// Value per terminal retirement in prompt-token units [default: 256].
-    #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
-    pub scheduler_terminal_value: Option<f64>,
-
-    /// Terminal waiting cost in value/ms², independent of output cadence [default: 1].
-    #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
-    pub scheduler_terminal_age_price: Option<f64>,
-
-    /// Extra checkpoint work as a fraction of prefill work [default: 0.05; 0 disables extras].
-    /// Terminal checkpoints also earn allowance from completed decode work.
-    #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
-    pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
-
-    /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
-    #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
-    pub sleep_on_idle: Option<std::time::Duration>,
-
-    /// Sleep level used by --sleep-on-idle: 1, 2, or auto [default: server.sleep_on_idle_level, else auto].
-    #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
-    pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
-
-    /// Automatically wake a sleeping server when an inference request arrives [default: server.wake_on_request, else false].
-    #[arg(long, overrides_with = "no_wake_on_request", help_heading = "Serving options")]
-    pub wake_on_request: bool,
-
-    /// Disable automatic wake-on-request, overriding [server] wake_on_request = true.
-    #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
-    pub no_wake_on_request: bool,
+    /// Directory for /v1/audio/voices uploaded reference audio [default: paths.audio_voices_dir, else ~/.cache/flare/voices].
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub audio_voices_dir: Option<PathBuf>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1233,133 +1507,67 @@ pub struct Run {
     pub serving: ServingOptions,
 }
 
-/// Scheduler utility coefficients and the first-token guard; omitted values keep the policy's.
-#[derive(Debug, Args, Clone, Default, PartialEq, serde::Serialize)]
+/// Diagnostic scheduler options; omitted values keep the selected policy's defaults.
+#[derive(Debug, Args, Clone, Default, PartialEq)]
 pub struct SchedulerOptions {
-    /// Value of one output token in prompt-token units [default: 64].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "VALUE", value_parser = scheduler_positive, help_heading = "Scheduler options")]
-    pub scheduler_output_token_value: Option<f64>,
-
-    /// Price of unserved token throughput relative to other requests [default: 16].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
-    pub scheduler_token_fairness: Option<f64>,
-
-    /// Price of unserved output deliveries [default: 4; throughput: 0].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
-    pub scheduler_delivery_fairness: Option<f64>,
-
-    /// Waiting cost of a decoding request per ms of output age [default: 0.1; throughput: 0].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
-    pub scheduler_decode_age_price: Option<f64>,
-
-    /// Time constant of the served-rate estimates in ms [default: 100].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "MS", value_parser = scheduler_positive, help_heading = "Scheduler options")]
-    pub scheduler_adaptation_ms: Option<f64>,
-
-    /// Force the next round for a prompt still without output this long after arrival; 0 disables
-    /// [default: 0; interactive: 50].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "MS", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
-    pub scheduler_ttft_target_ms: Option<f64>,
-
-    /// Largest prefill chunk a forced round may use; 0 allows the largest prepared [default: 0].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "TOKENS", help_heading = "Scheduler options")]
-    pub scheduler_ttft_max_chunk: Option<usize>,
-
-    /// Other rounds allowed between two forced rounds of one prompt [default: 1].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "N", help_heading = "Scheduler options")]
-    pub scheduler_ttft_decode_interleave: Option<u32>,
-
-    /// Which overdue prompt forced rounds serve: oldest (arrival order), or shortest (fewest
-    /// remaining prefill chunks first; after each forced chunk of another prompt the next forced
-    /// round goes to the oldest, so long prompts keep at least every second one) [default: oldest].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "ORDER", value_parser = ["oldest", "shortest"], help_heading = "Scheduler options")]
-    pub scheduler_ttft_order: Option<String>,
-
-    /// Absorb a final message segment of at most chunk/16 tokens (64-512) into the preceding
-    /// prefill chunk instead of running it as its own prefill graph when the frontend does not
-    /// require preserving the interior message anchor (`!preserve_message_anchor`; the prompt-end
-    /// checkpoint is still captured) [default: false].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
-    pub scheduler_prefill_tail_merge: Option<bool>,
-
-    /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
-    /// short trailing partial chunk (< min(4096, chunk_size / 4) tokens), splitting across two
-    /// balanced page-aligned catalog chunks [default: false].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
-    pub scheduler_prefill_tail_balance: Option<bool>,
-
     /// Disable reading and writing the persistent Linux graph duration cache
     /// (`~/.cache/flare/scheduler-costs`), for example during profiling runs.
-    #[serde(skip)]
-    #[arg(long, help_heading = "Scheduler options")]
+    #[arg(long, hide = true, help_heading = "Scheduler options")]
     pub no_scheduler_cost_cache: bool,
-
-    /// Run a prefill piece shorter than ROWS tokens together with the pieces after it instead of
-    /// as its own prefill graph, when the chunk starts at the request's own checkpoint (an agent
-    /// turn's one-token answer end joins its next message). Skipped message checkpoints are never
-    /// a linear next turn's resume point; the last message stays whenever the tail merge does not
-    /// apply. 0 = off [default: 0].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "ROWS", help_heading = "Scheduler options")]
-    pub scheduler_prefill_merge_min_rows: Option<usize>,
 }
 
 impl SchedulerOptions {
-    fn entries(&self) -> serde_json::Map<String, serde_json::Value> {
-        match serde_json::to_value(self).expect("SchedulerOptions serializes to a JSON object") {
-            serde_json::Value::Object(map) => map,
-            _ => unreachable!("SchedulerOptions always serializes as a JSON object"),
-        }
-    }
-
     /// The equivalent command-line flags, for forwarding to rank zero.
     pub fn options(&self) -> Vec<String> {
         let mut flags = Vec::new();
-        for (name, value) in self.entries() {
-            flags.push(format!("--{}", name.replace('_', "-")));
-            flags.push(
-                value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned),
-            );
-        }
         if self.no_scheduler_cost_cache {
             flags.push("--no-scheduler-cost-cache".into());
         }
         flags
     }
+}
 
-    /// Writes the given values as `scheduler_*` server configuration keys.
-    pub fn configure(&self, config: &mut serde_json::Value) {
-        for (name, value) in self.entries() {
-            config[name] = value;
+/// CLI selector for auxiliary embedding table storage (`auto`, `disk`, or `ram`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingStorageArg {
+    Auto,
+    Disk,
+    Ram,
+}
+
+impl EmbeddingStorageArg {
+    pub fn to_storage(self) -> Option<Storage> {
+        match self {
+            Self::Auto => None,
+            Self::Disk => Some(Storage::Disk),
+            Self::Ram => Some(Storage::Ram),
+        }
+    }
+
+    pub fn from_storage(storage: Option<Storage>) -> Self {
+        match storage {
+            None => Self::Auto,
+            Some(Storage::Disk) => Self::Disk,
+            Some(Storage::Ram) => Self::Ram,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Disk => "disk",
+            Self::Ram => "ram",
         }
     }
 }
 
 /// Options that select a core's trust, loading, speculation and caching; every rank of a
 /// multi-host core loads with the same values.
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct ServingOptions {
-    /// Additional publisher verification profiles (JSON); does not grant execution trust.
-    /// Development cores default to ~/.config/flare/development-publisher.json.
-    /// Interactive acquisition can review and import a profile from the repository.
-    #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
-    pub publisher_keys: Vec<PathBuf>,
-    /// Verify stored allocation and table ranges before loading model GPU resources.
-    #[arg(long)]
-    pub verify_weights: bool,
+    #[command(flatten)]
+    pub load: CoreOptions,
+
     /// Permanently accept this exact signing key together with --dangerously-accept-publisher.
     #[arg(
         long,
@@ -1370,6 +1578,43 @@ pub struct ServingOptions {
     /// Exact Hugging Face publisher namespace acknowledged for unattended first use.
     #[arg(long, requires = "dangerously_approve_key", value_name = "NAMESPACE")]
     pub dangerously_accept_publisher: Option<String>,
+    /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
+    /// alone, leaving direct cables between ranks unused.
+    #[arg(long, hide = true, help_heading = "Multi-host options")]
+    pub roce_switch_only: bool,
+
+    /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
+    /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
+    /// host, and ranks exchange the resulting endpoints instead.
+    #[arg(skip)]
+    pub roce: Selection,
+}
+
+impl std::ops::Deref for ServingOptions {
+    type Target = CoreOptions;
+
+    fn deref(&self) -> &CoreOptions {
+        &self.load
+    }
+}
+
+impl std::ops::DerefMut for ServingOptions {
+    fn deref_mut(&mut self) -> &mut CoreOptions {
+        &mut self.load
+    }
+}
+
+/// Core selection, verification and sizing options shared by serving and planning.
+#[derive(Debug, Args, Clone, Default)]
+pub struct CoreOptions {
+    /// Additional publisher verification profiles (JSON); does not grant execution trust.
+    /// Development cores default to ~/.config/flare/development-publisher.json.
+    /// Interactive acquisition can review and import a profile from the repository.
+    #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+    pub publisher_keys: Vec<PathBuf>,
+    /// Verify stored allocation and table ranges before loading model GPU resources.
+    #[arg(long)]
+    pub verify_weights: bool,
     /// Persistent trust file [default: ~/.config/flare/trust.toml].
     #[arg(long, value_name = "PATH")]
     pub trust_store: Option<PathBuf>,
@@ -1393,22 +1638,26 @@ pub struct ServingOptions {
         help_heading = "Serving options")]
     pub gpus: Vec<i32>,
 
-    /// Shared KV capacity: memory, context, concurrency, or a positive token count (e.g. 262144).
+    /// Shared KV capacity: auto, memory, context, concurrency, or a positive token count (e.g. 262144).
+    /// `auto` uses `memory` on discrete and dedicated unified-memory GPUs, and `shared` on shared
+    /// unified-memory workstations without `--memory-limit`.
     #[arg(
         long,
-        default_value = "memory",
+        default_value = "auto",
         value_name = "MODE|TOKENS",
         help_heading = "Serving options"
     )]
     pub kv_cache_limit: KvCacheLimit,
 
-    /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM: off, auto, ram,
-    /// or a target total token capacity (512k, 2M).
+    /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM: auto, off, ram,
+    /// or a target total token capacity (512k, 2M) [default: memory.kv_cache_extend, else auto].
     #[arg(long, value_name = "MODE", help_heading = "Serving options")]
     pub kv_cache_extend: Option<KvCacheExtend>,
 
-    /// Per-GPU serving memory: occupied size (30G), free reserve (-30G), or total fraction (0.8).
-    /// Omitted: memory.reserve from configuration, then the core serving reserve.
+    /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
+    /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
+    /// on Windows uses at most 50% of unified memory. Greedy removes that ceiling and keeps
+    /// the usual reserves on all GPUs. Numeric limits replace those reserves.
     #[arg(
         long,
         allow_hyphen_values = true,
@@ -1437,36 +1686,54 @@ pub struct ServingOptions {
     )]
     pub pool_ram: Option<PoolMemoryLimit>,
 
-    /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
-    /// alone, leaving direct cables between ranks unused.
-    #[arg(long, help_heading = "Multi-host options")]
-    pub roce_switch_only: bool,
-
-    /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
-    /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
-    /// host, and ranks exchange the resulting endpoints instead.
-    #[arg(skip)]
-    pub roce: Selection,
-
     /// Maximum simultaneous requests [default: model/default configuration, then core setting].
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
-    /// Storage for auxiliary embedding tables (PLE/Engram) [default: disk].
-    /// `hybrid` retains complete tables in RAM in ascending layer order within
+    /// Storage for auxiliary embedding tables (PLE/Engram): auto, disk, or ram
+    /// [default: model/default configuration, else auto].
+    /// `disk` promotes complete tables to RAM in ascending layer order while they fit inside
     /// `--embedding-table-cache-size` and serves remaining tables from disk.
     #[arg(long, value_name = "MODE", help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["disk", "ram", "hybrid"])
+        value_parser = PossibleValuesParser::new(["auto", "disk", "ram"])
             .map(|value| match value.as_str() {
-                "disk" => Storage::Disk,
-                "ram" => Storage::Ram,
-                _ => Storage::Hybrid,
+                "auto" => EmbeddingStorageArg::Auto,
+                "disk" => EmbeddingStorageArg::Disk,
+                _ => EmbeddingStorageArg::Ram,
             }))]
-    pub embedding_table_storage: Option<Storage>,
+    pub embedding_table_storage: Option<EmbeddingStorageArg>,
 
-    /// Per-host RAM budget for disk-backed embedding rows (and promoted resident tables under
-    /// `--embedding-table-storage hybrid`), including index, counters and miss workspace; 0
-    /// disables [default: 4GiB on discrete GPUs, 1GiB on unified-memory GPUs].
+    /// Private Linux directory shared by discrete-GPU replicas using the same core and RAM tables.
+    /// Explicit `ram` storage is required, from this flag's pair, `config.toml` `[defaults]`, or
+    /// `[models.<name>]`; the load fails explicitly otherwise. Configurable host-wide as
+    /// `[paths] embedding_table_share`, which is advisory (loads that cannot share fall back to
+    /// private tables); this flag stays fail-closed. Suppress the host key for one launch with
+    /// `--no-embedding-table-share-directory`.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options",
+          overrides_with = "no_embedding_table_share_directory",
+          // Rank and Orbit forwarding carries arguments as UTF-8 strings; parsing as
+          // &str rejects a path that forwarding would otherwise mangle lossily.
+          value_parser = |raw: &str| -> Result<PathBuf, String> { Ok(PathBuf::from(raw)) })]
+    pub embedding_table_share_directory: Option<PathBuf>,
+
+    /// Disable host-configured embedding-table sharing for this launch: private tables even when
+    /// `config.toml` sets `[paths] embedding_table_share`.
+    #[arg(
+        long,
+        help_heading = "Serving options",
+        overrides_with = "embedding_table_share_directory"
+    )]
+    pub no_embedding_table_share_directory: bool,
+
+    /// Set when `[paths] embedding_table_share` supplied the directory (advisory provenance;
+    /// see `LoadOptions::embedding_table_share_from_config`). Never a flag.
+    #[arg(skip)]
+    pub embedding_table_share_from_config: bool,
+
+    /// Per-host RAM budget in `disk` mode: whole embedding tables promote to RAM while they fit
+    /// and any remaining budget backs the row cache for tables left on disk (including index,
+    /// counters, and miss workspace; 0 disables) [default: derived from available host RAM,
+    /// capped at 4 GiB discrete / 1 GiB unified].
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Serving options")]
     pub embedding_table_cache_size: Option<u64>,
 
@@ -1474,6 +1741,7 @@ pub struct ServingOptions {
     /// Enabled by default on discrete GPUs; disabled on unified-memory GPUs.
     #[arg(
         long,
+        hide = true,
         overrides_with = "no_embedding_table_resident_scales",
         help_heading = "Serving options"
     )]
@@ -1482,6 +1750,7 @@ pub struct ServingOptions {
     /// Read embedding scales from disk instead of retaining them in host RAM.
     #[arg(
         long,
+        hide = true,
         overrides_with = "embedding_table_resident_scales",
         help_heading = "Serving options"
     )]
@@ -1489,11 +1758,11 @@ pub struct ServingOptions {
 
     /// Disable advisory host row-cache warming from graph-published lookahead mailboxes
     /// [default: enabled for disk tables with a row cache when the core declares prefetch mailboxes].
-    #[arg(long, help_heading = "Serving options")]
+    #[arg(long, hide = true, help_heading = "Serving options")]
     pub no_embedding_table_prefetch: bool,
 
     /// Disk workers per embedding table; shares a fixed I/O budget [default: 4 on Windows, 1 elsewhere].
-    #[arg(long, value_name = "N", help_heading = "Advanced serving options",
+    #[arg(long, hide = true, value_name = "N", help_heading = "Advanced serving options",
         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
     pub embedding_table_workers: Option<usize>,
 
@@ -1501,26 +1770,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
 
-    /// Advanced: fix the total verification-row budget, including pending inputs, using
-    /// one exact captured packed graph per batch [default: adaptive within captured capacities].
-    /// Requires adaptive prefix selection at the captured draft depth.
-    #[arg(long, value_name = "N", help_heading = "Advanced speculation options")]
-    pub mtp_verification_token_budget: Option<NonZeroUsize>,
-
-    /// Advanced: retain all captured packed verification capacities up to N total rows,
-    /// including pending inputs [default: all captured capacities]. Requires adaptive
-    /// prefix selection at the captured draft depth.
-    #[arg(
-        long,
-        value_name = "N",
-        conflicts_with = "mtp_verification_token_budget",
-        help_heading = "Advanced speculation options"
-    )]
-    pub mtp_max_verification_token_budget: Option<NonZeroUsize>,
-
     /// Adapt verification width to acceptance estimates and execution cost [default: core setting].
     #[arg(
         long,
+        hide = true,
         overrides_with = "no_mtp_adaptive_verification",
         help_heading = "Speculation options"
     )]
@@ -1529,17 +1782,11 @@ pub struct ServingOptions {
     /// Use the maximum width where captured, otherwise width one [default: core setting].
     #[arg(
         long,
+        hide = true,
         overrides_with = "mtp_adaptive_verification",
         help_heading = "Speculation options"
     )]
     pub no_mtp_adaptive_verification: bool,
-
-    /// Exponent on completed prefix-survival scores, or a comma-separated `max_batch:alpha`
-    /// schedule with ascending batch limits (e.g. `8:0.8,16:0.55`); below 1 favors longer
-    /// prefixes [default: 1.0].
-    #[arg(long, value_name = "ALPHA", value_parser = verification_alpha,
-        help_heading = "Advanced speculation options")]
-    pub mtp_adaptive_verification_alpha: Option<AdaptiveVerificationAlpha>,
 
     /// Compress prefix checkpoints at the VRAM <-> DRAM boundary on CPU (`ZKV1`) or GPU (`GKV1`) [default: prefix_cache.compression, else off].
     #[arg(
@@ -1555,7 +1802,7 @@ pub struct ServingOptions {
     pub prefix_cache_memory: Option<u64>,
 
     /// Gated background D2H Copy Engine batch quantum, 1M..=16M [default: prefix_cache.background_batch_bytes, else 4M].
-    #[arg(long, value_name = "SIZE", value_parser = parse_background_batch_bytes, help_heading = "Prefix cache options")]
+    #[arg(long, hide = true, value_name = "SIZE", value_parser = parse_background_batch_bytes, help_heading = "Prefix cache options")]
     pub prefix_cache_background_batch_bytes: Option<usize>,
 
     /// Directory for prefix checkpoints and prepared inputs on disk [default: paths.prefix_cache, else disabled].
@@ -1576,7 +1823,8 @@ pub struct ServingOptions {
     pub prefix_cache_max_age: Option<std::time::Duration>,
 
     /// Share prefix checkpoints at `unix:PATH`, plain TCP `HOST:PORT`, or TLS `tls:HOST:PORT`.
-    /// Without a local tier, ranks in one process send records through a capture buffer.
+    /// Without a local tier, ranks in one process send uncompressed records directly to the pool
+    /// (or through a capture buffer when compression is enabled).
     /// Across rank processes, a pool without a local tier only restores [default: not shared].
     #[arg(long, value_name = "ADDRESS", value_parser = parse_pool_address,
         help_heading = "Prefix cache options")]
@@ -1590,6 +1838,33 @@ pub struct ServingOptions {
         help_heading = "Prefix cache options"
     )]
     pub prefix_cache_pool_ca: Option<PathBuf>,
+
+    /// Client TLS certificate chain PEM for mutual TLS with a `tls:` pool manager (requires --prefix-cache-pool-key).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires_all = ["prefix_cache_pool", "prefix_cache_pool_key"],
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_pool_cert: Option<PathBuf>,
+
+    /// Client TLS private key PEM for mutual TLS with a `tls:` pool manager (requires --prefix-cache-pool-cert).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires_all = ["prefix_cache_pool", "prefix_cache_pool_cert"],
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_pool_key: Option<PathBuf>,
+
+    /// File containing the shared bearer authentication token for a network pool manager.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "prefix_cache_pool",
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_pool_token_file: Option<PathBuf>,
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
@@ -1600,73 +1875,44 @@ fn served_model_name(value: &str) -> Result<String, String> {
     }
 }
 
+fn prefill_server_url(value: &str) -> Result<String, String> {
+    flare::configuration::validate_prefill_server_url(value)
+        .map_err(|error| format!("invalid --prefill-server URL: {error}"))
+}
+
+fn parse_prefill_handoff_policy(
+    value: &str,
+) -> Result<flare_helios::server::HandoffPolicy, String> {
+    value.parse()
+}
+
+fn core_parameter(value: &str) -> Result<(String, f32), String> {
+    let Some((name, raw)) = value.split_once('=') else {
+        return Err(format!(
+            "invalid core parameter '{value}'; expected NAME=VALUE"
+        ));
+    };
+    if name.is_empty() {
+        return Err("core parameter name must not be empty".into());
+    }
+    let wide = raw.parse::<f64>().map_err(|_| {
+        format!("core parameter '{name}' value '{raw}' must be a finite FP32 number")
+    })?;
+    let narrowed = flare_helios::model::contract::narrow_core_parameter(wide).ok_or_else(|| {
+        format!("core parameter '{name}' value '{raw}' must be a finite FP32 number")
+    })?;
+    Ok((name.to_owned(), narrowed))
+}
+
+fn core_parameter_map(entries: &[(String, f32)]) -> std::collections::BTreeMap<String, f32> {
+    entries.iter().cloned().collect()
+}
+
 fn deployment_id(value: &str) -> Result<String, String> {
     if value.trim().is_empty() {
         Err("deployment ID must not be empty".into())
     } else {
         Ok(value.to_owned())
-    }
-}
-
-fn scheduler_coefficient(value: &str) -> Result<f64, String> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .ok_or_else(|| "scheduler coefficient must be finite and nonnegative".into())
-}
-
-fn checkpoint_extra_work_fraction(value: &str) -> Result<f64, String> {
-    value.parse::<f64>().ok()
-        .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-        .ok_or_else(|| "checkpoint extra work fraction must be finite and between zero and one".into())
-}
-
-fn scheduler_positive(value: &str) -> Result<f64, String> {
-    value.parse::<f64>().ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| "scheduler coefficient must be finite and positive".into())
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum AdaptiveVerificationAlpha {
-    Scalar(f64),
-    Schedule(Vec<(usize, f64)>),
-}
-
-impl AdaptiveVerificationAlpha {
-    pub fn to_json_value(&self) -> serde_json::Value {
-        match self {
-            Self::Scalar(alpha) => serde_json::Value::from(*alpha),
-            Self::Schedule(_) => serde_json::Value::String(self.to_string()),
-        }
-    }
-}
-
-impl std::fmt::Display for AdaptiveVerificationAlpha {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Scalar(alpha) => write!(f, "{alpha}"),
-            Self::Schedule(entries) => {
-                for (index, (max_batch, alpha)) in entries.iter().enumerate() {
-                    if index > 0 {
-                        f.write_str(",")?;
-                    }
-                    write!(f, "{max_batch}:{alpha}")?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn verification_alpha(value: &str) -> Result<AdaptiveVerificationAlpha, String> {
-    let (alpha, schedule) =
-        flare_helios::scheduler::PolicyConfig::parse_adaptive_verification_alpha(value)?;
-    if schedule.is_empty() {
-        Ok(AdaptiveVerificationAlpha::Scalar(alpha))
-    } else {
-        Ok(AdaptiveVerificationAlpha::Schedule(schedule))
     }
 }
 
@@ -1679,94 +1925,98 @@ impl std::ops::Deref for Run {
 }
 
 impl Run {
-    /// Default `Run` arguments used by `flare orbit apply` when resolving saved group cores.
+    /// Core-parameter default overrides keyed by name; later occurrences win.
+    pub fn core_parameter_defaults(&self) -> std::collections::BTreeMap<String, f32> {
+        core_parameter_map(&self.server.core_parameter)
+    }
+
+    /// Defaults for Orbit and single-host previews before applying their respective options.
     pub fn orbit_defaults() -> Self {
         Self {
             core: None,
-            host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port: 8000,
-            served_model_name: None,
+            server: ServerOptions {
+                host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 8000,
+                served_model_name: None,
+                core_parameter: Vec::new(),
+                scheduler_policy: "balanced".to_owned(),
+                wake_on_request: false,
+                no_wake_on_request: false,
+                sleep_on_idle_from_config: false,
+                wake_on_request_from_config: false,
+                sleep_on_idle: None,
+                sleep_on_idle_level: None,
+                config_memory_limit: None,
+            },
             no_advertise: false,
             roce_ring: false,
             roce_chain: false,
             roce_proxy: false,
             roce_hairpin: false,
             rendezvous: None,
+            rendezvous_token_file: None,
+            expected_envelope: None,
             rank: None,
             hosts: Vec::new(),
             agents_file: None,
             controller_key: None,
             transfer_streams: None,
             stage_only: false,
-            plan_memory: false,
-            plan_free_memory: Vec::new(),
             prestaged: false,
             api_key_file: None,
+            prefill_server: Vec::new(),
+            no_prefill_server: false,
+            prefill_handoff_policy: None,
+            prefill_api_key_file: None,
+            allow_origin: Vec::new(),
             video_dir: None,
-            scheduler_policy: "balanced".to_owned(),
-            scheduler_terminal_value: None,
-            scheduler_terminal_age_price: None,
-            scheduler_checkpoint_extra_work_fraction: None,
+            audio_voices_dir: None,
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
-            wake_on_request: false,
-            no_wake_on_request: false,
-            sleep_on_idle: None,
-            sleep_on_idle_level: None,
-            serving: ServingOptions {
-                deployment: None,
-                publisher_keys: Vec::new(),
-                verify_weights: false,
-                dangerously_approve_key: None,
-                dangerously_accept_publisher: None,
-                trust_store: None,
-                hub: HubOptions {
-                    revision: None,
-                    filename: None,
-                    cache_dir: None,
-                    token_file: None,
-                    offline: false,
-                    tensor_parallel: Vec::new(),
-                    rank: None,
-                    core_cache: None,
-                    hub_cache: None,
-                },
-                gpus: Vec::new(),
-                kv_cache_limit: KvCacheLimit::Memory,
-                kv_cache_extend: None,
-                memory_limit: None,
-                pool_vram: None,
-                pool_ram: None,
-                roce_switch_only: false,
-                roce: Selection::default(),
-                max_concurrency: None,
-                embedding_table_storage: None,
-                embedding_table_cache_size: None,
-                embedding_table_resident_scales: false,
-                no_embedding_table_resident_scales: false,
-                no_embedding_table_prefetch: false,
-                embedding_table_workers: None,
-                mtp_draft_tokens: None,
-                mtp_verification_token_budget: None,
-                mtp_max_verification_token_budget: None,
-                mtp_adaptive_verification: false,
-                no_mtp_adaptive_verification: false,
-                mtp_adaptive_verification_alpha: None,
-                lossless_kv_compression: None,
-                prefix_cache_memory: None,
-                prefix_cache_background_batch_bytes: None,
-                prefix_cache_disk: None,
-                prefix_cache_disk_limit: None,
-                prefix_cache_drain_on_shutdown: None,
-                prefix_cache_max_age: None,
-                prefix_cache_pool: None,
-                prefix_cache_pool_ca: None,
-            },
+            serving: ServingOptions::default(),
         }
     }
 
     pub fn bind_address(&self) -> SocketAddr {
-        SocketAddr::new(self.host, self.port)
+        SocketAddr::new(self.server.host, self.server.port)
+    }
+
+    /// Validates disaggregated prefill-delegation flag combinations after config merging.
+    pub fn validate_disaggregated(&self) -> Result<(), String> {
+        if self.prefill_server.is_empty() {
+            if self.prefill_handoff_policy.is_some() {
+                return Err(
+                    "--prefill-handoff-policy requires --prefill-server (or [server].prefill_servers)"
+                        .into(),
+                );
+            }
+            if self.prefill_api_key_file.is_some() {
+                return Err(
+                    "--prefill-api-key-file requires --prefill-server (or [server].prefill_servers)"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.serving.load.prefix_cache_pool.is_none() {
+            return Err(
+                "--prefill-server requires --prefix-cache-pool pointing to a shared centralized Selene pool"
+                    .into(),
+            );
+        }
+        if self.serving.load.lossless_kv_compression.unwrap_or_default() != KvCompression::Off {
+            return Err(
+                "--prefill-server requires --lossless-kv-compression off (uncompressed raw handoff)"
+                    .into(),
+            );
+        }
+        if self.rank.is_some() || !self.hosts.is_empty() || self.rendezvous.is_some() {
+            return Err(
+                "--prefill-server supports single-host serving only (not multi-host --rank / --hosts)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Serving options every rank of a multi-host core must load with: they select the same
@@ -1781,7 +2031,11 @@ impl Run {
     }
 
     pub fn load_options(&self) -> LoadOptions {
-        self.serving.load_options(self.rank)
+        let mut options = self.serving.load_options(self.rank);
+        if options.memory_limit.is_none() {
+            options.memory_limit = self.server.config_memory_limit;
+        }
+        options
     }
 }
 
@@ -1795,7 +2049,7 @@ impl ServingOptions {
     /// Serving options every rank of a multi-host core must load with.
     pub fn rank_options(&self, shape: Shape) -> Vec<String> {
         let mut options = Vec::new();
-        if self.kv_cache_limit != KvCacheLimit::Memory {
+        if self.kv_cache_limit != KvCacheLimit::Auto {
             options.extend(["--kv-cache-limit".into(), self.kv_cache_limit.to_string()]);
         }
         if let Some(extend) = self.kv_cache_extend {
@@ -1840,34 +2094,33 @@ impl ServingOptions {
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
         }
-        if let Some(n) = self.mtp_verification_token_budget {
-            options.extend(["--mtp-verification-token-budget".into(), n.to_string()]);
-        }
-        if let Some(n) = self.mtp_max_verification_token_budget {
-            options.extend(["--mtp-max-verification-token-budget".into(), n.to_string()]);
-        }
         if self.mtp_adaptive_verification {
             options.push("--mtp-adaptive-verification".into());
         }
         if self.no_mtp_adaptive_verification {
             options.push("--no-mtp-adaptive-verification".into());
         }
-        if let Some(alpha) = &self.mtp_adaptive_verification_alpha {
-            options.extend([
-                "--mtp-adaptive-verification-alpha".into(),
-                alpha.to_string(),
-            ]);
-        }
         if let Some(storage) = self.embedding_table_storage {
             options.extend([
                 "--embedding-table-storage".into(),
-                match storage {
-                    Storage::Disk => "disk",
-                    Storage::Ram => "ram",
-                    Storage::Hybrid => "hybrid",
-                }
-                .into(),
+                storage.as_str().into(),
             ]);
+        }
+        // A `[paths] embedding_table_share` read from rank 0's own `config.toml` is advisory
+        // and host-local: peers apply their own host's key when their `flare run` parses
+        // their config, so it must not ride along as an explicit fail-closed flag. Only an
+        // explicitly requested directory forwards verbatim, like the other fail-closed
+        // serving flags; host-wide `[memory]`-style keys stay out of forwarding the same way.
+        if !self.embedding_table_share_from_config
+            && let Some(path) = &self.embedding_table_share_directory
+        {
+            options.extend([
+                "--embedding-table-share-directory".into(),
+                path.to_string_lossy().into_owned(),
+            ]);
+        }
+        if self.no_embedding_table_share_directory {
+            options.push("--no-embedding-table-share-directory".into());
         }
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
@@ -1925,6 +2178,21 @@ impl ServingOptions {
         if let Some(ca) = &self.prefix_cache_pool_ca {
             options.extend(["--prefix-cache-pool-ca".into(), ca.display().to_string()]);
         }
+        if let Some(cert) = &self.prefix_cache_pool_cert {
+            options.extend([
+                "--prefix-cache-pool-cert".into(),
+                cert.display().to_string(),
+            ]);
+        }
+        if let Some(key) = &self.prefix_cache_pool_key {
+            options.extend(["--prefix-cache-pool-key".into(), key.display().to_string()]);
+        }
+        if let Some(token_file) = &self.prefix_cache_pool_token_file {
+            options.extend([
+                "--prefix-cache-pool-token-file".into(),
+                token_file.display().to_string(),
+            ]);
+        }
         options
     }
 
@@ -1935,7 +2203,11 @@ impl ServingOptions {
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
-            embedding_table_storage: self.embedding_table_storage,
+            embedding_table_storage: self
+                .embedding_table_storage
+                .and_then(EmbeddingStorageArg::to_storage),
+            embedding_table_share_directory: self.embedding_table_share_directory.clone(),
+            embedding_table_share_from_config: self.embedding_table_share_from_config,
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
                 Some(true)
@@ -1948,12 +2220,8 @@ impl ServingOptions {
             embedding_table_workers: self.embedding_table_workers,
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
-            mtp_verification_token_budget: self
-                .mtp_verification_token_budget
-                .map(NonZeroUsize::get),
-            mtp_max_verification_token_budget: self
-                .mtp_max_verification_token_budget
-                .map(NonZeroUsize::get),
+            mtp_verification_token_budget: None,
+            mtp_max_verification_token_budget: None,
             adaptive_verification: if self.mtp_adaptive_verification {
                 Some(true)
             } else if self.no_mtp_adaptive_verification {
@@ -1972,6 +2240,9 @@ impl ServingOptions {
                 pool: self.prefix_cache_pool.clone().map(|address| PoolOptions {
                     address,
                     ca: self.prefix_cache_pool_ca.clone(),
+                    cert: self.prefix_cache_pool_cert.clone(),
+                    key: self.prefix_cache_pool_key.clone(),
+                    token_file: self.prefix_cache_pool_token_file.clone(),
                 }),
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
@@ -1985,10 +2256,41 @@ pub(crate) fn parse_background_batch_bytes(value: &str) -> Result<usize, String>
     flare_helios::offload::validate_background_batch_bytes(bytes).map_err(|e| e.to_string())
 }
 
+/// Parse a 64-character hex SHA-256 signed-envelope digest.
+pub(crate) fn parse_expected_envelope(hex_str: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 || !trimmed.is_ascii() {
+        return Err(
+            "invalid --expected-envelope SHA-256 hex digest: expected 64 hex characters".into(),
+        );
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid --expected-envelope SHA-256 hex digest: invalid hex".to_string())?;
+        let lo = (chunk[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid --expected-envelope SHA-256 hex digest: invalid hex".to_string())?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn parse_expected_envelope_accepts_valid_sha256_and_rejects_malformed() {
+        let parsed = parse_expected_envelope(&format!("  {}  ", "aB".repeat(32))).unwrap();
+        assert_eq!(parsed, [0xabu8; 32]);
+        assert!(parse_expected_envelope("").is_err());
+        assert!(parse_expected_envelope(&"a".repeat(63)).is_err());
+        assert!(parse_expected_envelope(&"a".repeat(65)).is_err());
+        assert!(parse_expected_envelope(&format!("{}zz", "00".repeat(31))).is_err());
+    }
 
     #[test]
     fn prestaged_requires_manual_rank_core_and_rendezvous() {
@@ -2047,6 +2349,54 @@ mod tests {
     }
 
     #[test]
+    fn model_search_accepts_browsing_and_validates_the_target_platform() {
+        let parse = |args: &[&str]| {
+            let Command::Models(models) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected models");
+            };
+            let CacheCommand::Search(search) = models.command else {
+                panic!("expected search");
+            };
+            search
+        };
+        let browse = parse(&["flare", "models", "search"]);
+        assert!(browse.query.is_none() && browse.platform.is_none());
+        assert!(!browse.all && !browse.json);
+
+        let search = parse(&[
+            "flare",
+            "models",
+            "discover",
+            "Qwen",
+            "--platform",
+            "GB10",
+            "--all",
+            "--json",
+        ]);
+        assert_eq!(search.query.as_deref(), Some("Qwen"));
+        assert_eq!(search.platform.as_deref(), Some("gb10"));
+        assert!(search.all && search.json);
+        let selected = parse(&["flare", "models", "search", "--gpus", "1,2", "--tp=2"]);
+        assert_eq!(selected.gpus, [1, 2]);
+        assert_eq!(selected.tensor_parallel.unwrap().get(), 2);
+        let target = parse(&[
+            "flare", "models", "search", "--platform", "GB300", "--tensor-parallel", "4",
+        ]);
+        assert_eq!(target.platform.as_deref(), Some("gb300"));
+        assert_eq!(target.tensor_parallel.unwrap().get(), 4);
+        for invalid in [
+            &["--tp", "0"][..],
+            &["--gpus", "-1"],
+            &["--platform", "gb10", "--gpus", "1"],
+        ] {
+            assert!(Cli::try_parse_from(["flare", "models", "search"].iter().chain(invalid)).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["flare", "models", "search", "--platform", "gb10-tp1"]).is_err()
+        );
+    }
+
+    #[test]
     fn canonical_core_cache_flag_accepts_hidden_legacy_aliases() {
         use clap::CommandFactory;
         for flag in ["--core-cache", "--model-cache", "--package-cache"] {
@@ -2074,33 +2424,60 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_extra_work_fraction_rejects_invalid_ranges() {
-        for value in ["-1", "1.01", "NaN", "inf", "-inf"] {
-            assert!(Cli::try_parse_from(["flare", "run", "model", "--scheduler-checkpoint-extra-work-fraction", value]).is_err());
-            assert!(Cli::try_parse_from(["flare", "orbit", "run", "model", "--scheduler-checkpoint-extra-work-fraction", value]).is_err());
-        }
-        for value in ["0", "0.05", "1"] {
-            assert!(Cli::try_parse_from(["flare", "run", "model", "--scheduler-checkpoint-extra-work-fraction", value]).is_ok());
-        }
-    }
-
-    #[test]
-    fn scheduler_tail_merge_and_cost_cache_flags_validate_and_drop_dead_knobs() {
+    fn retired_flags_are_rejected_and_hidden_flags_still_parse_outside_help() {
         use clap::CommandFactory;
+        let retired = [
+            ("--plan-memory", None),
+            ("--plan-free-memory", Some("95G")),
+            ("--scheduler-terminal-value", Some("256")),
+            ("--scheduler-terminal-age-price", Some("1")),
+            ("--scheduler-checkpoint-extra-work-fraction", Some("0.05")),
+            ("--scheduler-output-token-value", Some("64")),
+            ("--scheduler-token-fairness", Some("16")),
+            ("--scheduler-delivery-fairness", Some("4")),
+            ("--scheduler-decode-age-price", Some("0.1")),
+            ("--scheduler-adaptation-ms", Some("100")),
+            ("--scheduler-ttft-target-ms", Some("50")),
+            ("--scheduler-ttft-max-chunk", Some("4096")),
+            ("--scheduler-ttft-decode-interleave", Some("1")),
+            ("--scheduler-ttft-order", Some("oldest")),
+            ("--scheduler-prefill-tail-merge", Some("true")),
+            ("--scheduler-prefill-tail-balance", Some("true")),
+            ("--scheduler-prefill-merge-min-rows", Some("64")),
+            ("--mtp-verification-token-budget", Some("24")),
+            ("--mtp-max-verification-token-budget", Some("24")),
+            ("--mtp-adaptive-verification-alpha", Some("1.0")),
+        ];
+        assert_eq!(retired.len(), 20);
+        for (flag, value) in retired {
+            let mut argv = vec!["flare", "run", "model.safetensors", flag];
+            if let Some(val) = value {
+                argv.push(val);
+            }
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "retired flag {flag} must be rejected by flare run"
+            );
+            let mut orbit_argv = vec!["flare", "orbit", "run", "model.safetensors", flag];
+            if let Some(val) = value {
+                orbit_argv.push(val);
+            }
+            assert!(
+                Cli::try_parse_from(&orbit_argv).is_err(),
+                "retired flag {flag} must be rejected by flare orbit run"
+            );
+        }
+
         let default_run = run(&["flare", "run", "model.safetensors"]);
         assert!(!default_run.scheduler.no_scheduler_cost_cache);
-        assert_eq!(default_run.scheduler.scheduler_prefill_tail_merge, None);
 
         let enabled = run(&[
             "flare",
             "run",
             "model.safetensors",
-            "--scheduler-prefill-tail-merge",
-            "true",
             "--no-scheduler-cost-cache",
         ]);
         assert!(enabled.scheduler.no_scheduler_cost_cache);
-        assert_eq!(enabled.scheduler.scheduler_prefill_tail_merge, Some(true));
 
         let Command::Orbit(orbit) = Cli::try_parse_from([
             "flare",
@@ -2134,31 +2511,33 @@ mod tests {
             run_help.contains("--bypass-performance-check\n          Skip Linux PCIe TP>1 host performance checks"),
             "bypass-performance-check docstring must remain attached to its flag:\n{run_help}"
         );
-        assert!(
-            run_help.contains("--no-scheduler-cost-cache\n          Disable reading and writing the persistent Linux graph duration cache"),
-            "no-scheduler-cost-cache docstring must describe only the cost cache:\n{run_help}"
-        );
-
-        assert!(
-            Cli::try_parse_from([
-                "flare",
-                "run",
-                "model.safetensors",
-                "--scheduler-prefill-tail-merge",
-                "tools-only",
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "flare",
-                "run",
-                "model.safetensors",
-                "--scheduler-eager-message-offers",
-                "false",
-            ])
-            .is_err()
-        );
+        for hidden in [
+            "--no-scheduler-cost-cache",
+            "--roce-ring",
+            "--roce-chain",
+            "--roce-proxy",
+            "--roce-hairpin",
+            "--roce-switch-only",
+            "--rendezvous",
+            "--rank",
+            "--agents-file",
+            "--controller-key",
+            "--transfer-streams",
+            "--stage-only",
+            "--prestaged",
+            "--embedding-table-resident-scales",
+            "--no-embedding-table-resident-scales",
+            "--no-embedding-table-prefetch",
+            "--embedding-table-workers",
+            "--prefix-cache-background-batch-bytes",
+            "--mtp-adaptive-verification",
+            "--no-mtp-adaptive-verification",
+        ] {
+            assert!(
+                !run_help.contains(hidden),
+                "hidden flag {hidden} must not appear in flare run --help:\n{run_help}"
+            );
+        }
     }
 
     #[test]
@@ -2175,16 +2554,8 @@ mod tests {
                     "8000",
                     "--scheduler-policy",
                     "balanced",
-                    "--scheduler-terminal-value",
-                    "256",
-                    "--scheduler-terminal-age-price",
-                    "0",
-                    "--scheduler-checkpoint-extra-work-fraction",
-                    "0",
-                    "--mtp-adaptive-verification-alpha",
-                    "1.0",
                     "--kv-cache-limit",
-                    "memory",
+                    "auto",
                     "--embedding-table-cache-size",
                     "0",
                     "--gpus",
@@ -2214,14 +2585,6 @@ mod tests {
                 "8001".into(),
                 "--scheduler-policy".into(),
                 "throughput".into(),
-                "--scheduler-terminal-value".into(),
-                "512".into(),
-                "--scheduler-terminal-age-price".into(),
-                "2".into(),
-                "--scheduler-checkpoint-extra-work-fraction".into(),
-                "0.25".into(),
-                "--mtp-adaptive-verification-alpha".into(),
-                "0.5".into(),
                 "--kv-cache-limit".into(),
                 "context".into(),
                 "--embedding-table-cache-size".into(),
@@ -2232,41 +2595,19 @@ mod tests {
             let Command::Run(effective) = Cli::try_parse_from(saved).unwrap().command else {
                 panic!()
             };
-            assert_eq!(effective.port, if explicit { 8000 } else { 8001 });
-            assert_eq!(effective.scheduler_checkpoint_extra_work_fraction, Some(if explicit { 0.0 } else { 0.25 }));
-            assert_eq!(orbit.run_args().scheduler_checkpoint_extra_work_fraction, orbit.scheduler_checkpoint_extra_work_fraction);
+            assert_eq!(effective.server.port, if explicit { 8000 } else { 8001 });
             assert_eq!(
-                effective.scheduler_terminal_value,
-                Some(if explicit { 256.0 } else { 512.0 })
-            );
-            assert_eq!(
-                effective.scheduler_terminal_age_price,
-                Some(if explicit { 0.0 } else { 2.0 })
-            );
-            assert_eq!(
-                orbit.run_args().scheduler_terminal_value,
-                orbit.scheduler_terminal_value
-            );
-            assert_eq!(
-                orbit.run_args().scheduler_terminal_age_price,
-                orbit.scheduler_terminal_age_price
-            );
-            assert_eq!(
-                effective.mtp_adaptive_verification_alpha,
-                Some(AdaptiveVerificationAlpha::Scalar(if explicit { 1.0 } else { 0.5 }))
-            );
-            assert_eq!(
-                effective.host.to_string(),
+                effective.server.host.to_string(),
                 if explicit { "127.0.0.1" } else { "0.0.0.0" }
             );
             assert_eq!(
-                effective.scheduler_policy,
+                effective.server.scheduler_policy,
                 if explicit { "balanced" } else { "throughput" }
             );
             assert_eq!(
                 effective.serving.kv_cache_limit,
                 if explicit {
-                    KvCacheLimit::Memory
+                    KvCacheLimit::Auto
                 } else {
                     KvCacheLimit::Context
                 }
@@ -2279,27 +2620,6 @@ mod tests {
                 run_matches.value_source("gpus") == Some(clap::parser::ValueSource::CommandLine),
                 explicit
             );
-        }
-    }
-
-    #[test]
-    fn terminal_preferences_parse_independently_and_reject_invalid_numbers() {
-        let defaults = run(&["flare", "run", "model"]);
-        assert_eq!(defaults.scheduler_terminal_value, None);
-        assert_eq!(defaults.scheduler_terminal_age_price, None);
-        for flag in [
-            "--scheduler-terminal-value",
-            "--scheduler-terminal-age-price",
-        ] {
-            for value in ["0", "0.5", "256", "1024"] {
-                assert!(Cli::try_parse_from(["flare", "run", "model", flag, value]).is_ok());
-            }
-            for value in ["-1", "NaN", "inf", "garbage"] {
-                assert!(
-                    Cli::try_parse_from(["flare", "run", "model", &format!("{flag}={value}")])
-                        .is_err()
-                );
-            }
         }
     }
 
@@ -2397,9 +2717,8 @@ mod tests {
     fn omitted_limits_preserve_core_defaults() {
         let args = run(&["flare", "run", "model.safetensors"]);
         assert_eq!(args.bind_address().to_string(), "127.0.0.1:8000");
-        assert_eq!(args.served_model_name, None);
-        assert_eq!(args.scheduler_policy, "balanced");
-        assert_eq!(args.mtp_adaptive_verification_alpha, None);
+        assert_eq!(args.server.served_model_name, None);
+        assert_eq!(args.server.scheduler_policy, "balanced");
         let options = args.load_options();
         assert_eq!(options.device_labels, None);
         assert_eq!(options.embedding_table_storage, None);
@@ -2410,7 +2729,8 @@ mod tests {
                 .contains(&"--embedding-table-cache-size".to_owned())
         );
         assert_eq!(options.max_concurrency, None);
-        assert_eq!(options.kv_cache_limit, KvCacheLimit::Memory);
+        assert_eq!(options.kv_cache_limit, KvCacheLimit::Auto);
+        assert_eq!(options.kv_cache_extend, KvCacheExtend::Auto);
         assert_eq!(options.memory_limit, None);
         assert_eq!(options.mtp_draft_tokens, None);
         assert_eq!(options.mtp_verification_token_budget, None);
@@ -2429,7 +2749,7 @@ mod tests {
                 "--scheduler-policy",
                 "throughput"
             ])
-            .scheduler_policy,
+            .server.scheduler_policy,
             "throughput"
         );
         assert!(
@@ -2482,6 +2802,24 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn share_directory_rejects_non_utf8_for_forwarding() {
+        let mut args: Vec<std::ffi::OsString> = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "ram",
+            "--embedding-table-share-directory",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        args.push(std::os::unix::ffi::OsStringExt::from_vec(b"/run/flare-\xff".to_vec()));
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
     #[test]
     fn explicit_options_reach_the_loader() {
         let args = run(&[
@@ -2501,6 +2839,8 @@ mod tests {
             "--mtp-draft-tokens=0",
             "--embedding-table-storage",
             "ram",
+            "--embedding-table-share-directory",
+            "/run/flare-tables",
             "--prefix-cache-memory",
             "1.5GiB",
             "--prefix-cache-disk",
@@ -2511,30 +2851,83 @@ mod tests {
         assert_eq!(args.core, Some(PathBuf::from("model.safetensors")));
         assert_eq!(args.bind_address().to_string(), "[::1]:8001");
         assert_eq!(args.api_key_file, Some(PathBuf::from("key.txt")));
+        assert!(args.allow_origin.is_empty());
+        let with_origins = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--allow-origin",
+            "HTTP://LOCALHOST:3000",
+            "--allow-origin",
+            "https://ui.example:443",
+        ]);
+        assert_eq!(
+            with_origins.allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+        for invalid in [
+            "*",
+            "null",
+            "http://*",
+            "ftp://example.com",
+            "http://user@localhost:3000",
+            "http://localhost:3000/app",
+            "http://localhost:3000?x=1",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--allow-origin",
+                    invalid,
+                ])
+                .is_err(),
+                "expected invalid --allow-origin to fail: {invalid:?}"
+            );
+        }
         let options = args.load_options();
         assert_eq!(options.device_labels, Some(vec![2, 0]));
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));
+        assert_eq!(
+            options.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables")),
+        );
+        assert!(args.rank_options().windows(2).any(|pair| {
+            pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/flare-tables"
+        }));
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
 
-        let hybrid = run(&[
+        let disk = run(&[
             "flare",
             "run",
             "model.safetensors",
             "--embedding-table-storage",
-            "hybrid",
+            "disk",
             "--embedding-table-cache-size",
             "23GiB",
         ]);
-        let hybrid_opts = hybrid.load_options();
-        assert_eq!(hybrid_opts.embedding_table_storage, Some(Storage::Hybrid));
-        assert_eq!(hybrid_opts.embedding_table_cache_bytes, Some(23 << 30));
-        let forwarded = hybrid.serving.rank_options(Shape::Mesh);
+        let disk_opts = disk.load_options();
+        assert_eq!(disk_opts.embedding_table_storage, Some(Storage::Disk));
+        assert_eq!(disk_opts.embedding_table_cache_bytes, Some(23 << 30));
+        let forwarded = disk.serving.rank_options(Shape::Mesh);
         assert!(
             forwarded
                 .windows(2)
-                .any(|w| w[0] == "--embedding-table-storage" && w[1] == "hybrid"),
-            "forwarded args missing hybrid storage: {forwarded:?}"
+                .any(|w| w[0] == "--embedding-table-storage" && w[1] == "disk"),
+            "forwarded args missing disk storage: {forwarded:?}"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--embedding-table-storage",
+                "hybrid",
+            ])
+            .is_err(),
+            "unsupported embedding table storage value must be rejected by CLI parsing"
         );
         assert_eq!(
             options.prefix_cache,
@@ -2548,6 +2941,69 @@ mod tests {
                 pool: None,
             }
         );
+    }
+
+    #[test]
+    fn shared_embedding_directory_parses_without_explicit_storage() {
+        // `config.toml` supplies `embedding_table_storage` only after clap parsing, and saved
+        // Orbit groups merge their flags the same way, so the share directory must parse on its
+        // own; the load-time check in `runtime_core/model.rs` rejects any non-RAM resolution
+        // explicitly instead of a clap-level `requires`.
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-share-directory",
+            "/run/flare-tables",
+        ]);
+        assert_eq!(args.embedding_table_storage, None);
+        assert_eq!(
+            args.load_options().embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables")),
+        );
+        assert!(args.rank_options().windows(2).any(|pair| {
+            pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/flare-tables"
+        }));
+    }
+
+    #[test]
+    fn no_shared_embedding_directory_opt_out_overrides_and_forwards() {
+        // `--no-embedding-table-share-directory` suppresses the host `[paths]` key (config
+        // suppression is covered in config.rs) and last-flag-wins holds between the pair.
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-share-directory",
+            "/run/a",
+            "--no-embedding-table-share-directory",
+        ]);
+        assert_eq!(args.embedding_table_share_directory, None);
+        assert!(args.no_embedding_table_share_directory);
+        assert!(
+            args.rank_options()
+                .iter()
+                .any(|flag| flag == "--no-embedding-table-share-directory")
+        );
+        assert!(
+            !args
+                .rank_options()
+                .windows(2)
+                .any(|pair| pair[0] == "--embedding-table-share-directory")
+        );
+        let last_wins = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-embedding-table-share-directory",
+            "--embedding-table-share-directory",
+            "/run/b",
+        ]);
+        assert_eq!(
+            last_wins.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/b")),
+        );
+        assert!(!last_wins.no_embedding_table_share_directory);
     }
 
     #[test]
@@ -2806,128 +3262,6 @@ mod tests {
     }
 
     #[test]
-    fn verification_token_budget_reaches_loader_and_peer_ranks() {
-        for budget in ["24", "32"] {
-            let args = run(&[
-                "flare",
-                "run",
-                "model.safetensors",
-                "--mtp-verification-token-budget",
-                budget,
-            ]);
-            assert_eq!(
-                args.load_options().mtp_verification_token_budget,
-                Some(budget.parse().unwrap())
-            );
-            assert_eq!(
-                args.rank_options(),
-                vec!["--mtp-verification-token-budget", budget]
-            );
-        }
-        for invalid in ["0", "-1", "unbounded"] {
-            assert!(
-                Cli::try_parse_from([
-                    "flare",
-                    "run",
-                    "model.safetensors",
-                    "--mtp-verification-token-budget",
-                    invalid
-                ])
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn maximum_verification_token_budget_reaches_loader_and_peer_ranks() {
-        for budget in ["24", "32"] {
-            let args = run(&[
-                "flare",
-                "run",
-                "model.safetensors",
-                "--mtp-max-verification-token-budget",
-                budget,
-            ]);
-            assert_eq!(
-                args.load_options().mtp_max_verification_token_budget,
-                Some(budget.parse().unwrap())
-            );
-            assert_eq!(
-                args.rank_options(),
-                vec!["--mtp-max-verification-token-budget", budget]
-            );
-        }
-        for invalid in ["0", "-1", "unbounded"] {
-            assert!(
-                Cli::try_parse_from([
-                    "flare",
-                    "run",
-                    "model.safetensors",
-                    "--mtp-max-verification-token-budget",
-                    invalid
-                ])
-                .is_err()
-            );
-        }
-        assert!(
-            Cli::try_parse_from([
-                "flare",
-                "run",
-                "model.safetensors",
-                "--mtp-verification-token-budget",
-                "24",
-                "--mtp-max-verification-token-budget",
-                "24"
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn adaptive_verification_alpha_is_validated_and_forwarded() {
-        for (value, expected) in [
-            ("0.5", AdaptiveVerificationAlpha::Scalar(0.5)),
-            ("1.0", AdaptiveVerificationAlpha::Scalar(1.0)),
-            ("2.0", AdaptiveVerificationAlpha::Scalar(2.0)),
-            (
-                "8:0.8,16:0.55",
-                AdaptiveVerificationAlpha::Schedule(vec![(8, 0.8), (16, 0.55)]),
-            ),
-        ] {
-            let args = run(&[
-                "flare",
-                "run",
-                "model.safetensors",
-                "--mtp-adaptive-verification-alpha",
-                value,
-            ]);
-            assert_eq!(args.mtp_adaptive_verification_alpha, Some(expected));
-            let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
-            forwarded.extend(args.rank_options());
-            let Command::Run(peer) = Cli::try_parse_from(forwarded).unwrap().command else {
-                panic!()
-            };
-            assert_eq!(
-                peer.mtp_adaptive_verification_alpha,
-                args.mtp_adaptive_verification_alpha
-            );
-        }
-        for value in [
-            "0", "-0.5", "NaN", "inf", "-inf", "invalid", "8:0.8,8:0.6", "0:0.5",
-        ] {
-            assert!(
-                Cli::try_parse_from([
-                    "flare",
-                    "run",
-                    "model.safetensors",
-                    &format!("--mtp-adaptive-verification-alpha={value}")
-                ])
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
     fn last_verification_flag_wins() {
         let enable = "--mtp-adaptive-verification";
         let disable = "--no-mtp-adaptive-verification";
@@ -3005,7 +3339,7 @@ mod tests {
                 "--served-model-name",
                 name,
             ]);
-            assert_eq!(args.served_model_name.as_deref(), Some(name));
+            assert_eq!(args.server.served_model_name.as_deref(), Some(name));
         }
         for name in ["", " ", "\t"] {
             assert!(
@@ -3017,6 +3351,113 @@ mod tests {
                     name
                 ])
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn core_parameter_flag_parses_repeats_last_wins_and_forwards_to_rank_zero() {
+        use clap::{CommandFactory, FromArgMatches};
+        use std::collections::BTreeMap;
+
+        assert!(run(&["flare", "run", "model.safetensors"]).core_parameter_defaults().is_empty());
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--core-parameter",
+            "gain=0.5",
+            "--core-parameter=bias=-1.25",
+            "--core-parameter",
+            "zero=-0.0",
+            "--core-parameter",
+            "gain=1.5",
+            "--core-parameter",
+            "tiny=1e-45",
+        ]);
+        let defaults = args.core_parameter_defaults();
+        assert_eq!(defaults.get("gain"), Some(&1.5));
+        assert_eq!(defaults.get("bias"), Some(&-1.25));
+        assert_eq!(defaults["zero"].to_bits(), 0.0f32.to_bits());
+        assert_eq!(defaults.get("tiny"), Some(&1e-45f32));
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--core-parameter",
+                "gain=0.5",
+                "--core-parameter",
+                "bias=2.0",
+                "--core-parameter",
+                "gain=0.75",
+            ])
+            .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit),
+            ..
+        }) = Cli::from_arg_matches(&matches).unwrap().command
+        else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        let rank_zero = orbit.rank_zero_options();
+        assert!(rank_zero.windows(2).any(|w| w == ["--core-parameter", "bias=2"]));
+        assert!(rank_zero.windows(2).any(|w| w == ["--core-parameter", "gain=0.75"]));
+        assert!(!orbit.rank_options(run_matches).iter().any(|arg| arg.contains("core-parameter")));
+
+        // Saved group defaults precede a later launch's overrides.
+        let mut combined = vec![
+            "flare".to_owned(),
+            "run".into(),
+            "model.safetensors".into(),
+            "--core-parameter".into(),
+            "gain=0.25".into(),
+            "--core-parameter".into(),
+            "keep=3".into(),
+        ];
+        combined.extend(rank_zero);
+        let combined_refs: Vec<_> = combined.iter().map(String::as_str).collect();
+        assert_eq!(
+            run(&combined_refs).core_parameter_defaults(),
+            BTreeMap::from([
+                ("bias".into(), 2.0),
+                ("gain".into(), 0.75),
+                ("keep".into(), 3.0),
+            ])
+        );
+
+        for bad in [
+            "gain",
+            "=1.0",
+            "gain=",
+            "gain=abc",
+            "gain=true",
+            "gain=NaN",
+            "gain=inf",
+            "gain=-inf",
+            "gain=1e100",
+            "gain=1e-100",
+            "gain= 1.0",
+            "gain=1.0 ",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--core-parameter",
+                    bad,
+                ])
+                .is_err(),
+                "expected rejection for --core-parameter {bad:?}"
             );
         }
     }
@@ -3064,10 +3505,7 @@ mod tests {
         ]);
         assert_eq!(
             single.load_options().prefix_cache.pool,
-            Some(PoolOptions {
-                address: "unix:/run/selene.sock".into(),
-                ca: None
-            })
+            Some(PoolOptions::new("unix:/run/selene.sock"))
         );
         assert_eq!(
             single.rank_options(),
@@ -3115,10 +3553,7 @@ mod tests {
             ]);
             assert_eq!(
                 args.load_options().prefix_cache.pool,
-                Some(PoolOptions {
-                    address: address.into(),
-                    ca: None
-                })
+                Some(PoolOptions::new(address))
             );
             // Every rank receives the same pool settings.
             assert_eq!(args.rank_options(), ["--prefix-cache-pool", address]);
@@ -3149,7 +3584,10 @@ mod tests {
             args.load_options().prefix_cache.pool,
             Some(PoolOptions {
                 address: "tls:selene.local:7000".into(),
-                ca: Some("/etc/selene/ca.pem".into())
+                ca: Some("/etc/selene/ca.pem".into()),
+                cert: None,
+                key: None,
+                token_file: None,
             })
         );
         assert_eq!(
@@ -3159,6 +3597,79 @@ mod tests {
                 "tls:selene.local:7000",
                 "--prefix-cache-pool-ca",
                 "/etc/selene/ca.pem"
+            ]
+        );
+        let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+        forwarded.extend(args.rank_options());
+        let Command::Run(peer) = Cli::try_parse_from(forwarded).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(
+            peer.load_options().prefix_cache.pool,
+            args.load_options().prefix_cache.pool
+        );
+    }
+
+    #[test]
+    fn pool_auth_flags_validate_pairing_and_reach_every_rank() {
+        let rejected = |arguments: &[&str]| {
+            let mut all = vec!["flare", "run", "model.safetensors"];
+            all.extend(arguments);
+            Cli::try_parse_from(all).is_err()
+        };
+        assert!(rejected(&["--prefix-cache-pool-cert", "/c.pem", "--prefix-cache-pool-key", "/c.key"]));
+        assert!(rejected(&[
+            "--prefix-cache-pool",
+            "tls:selene.local:7000",
+            "--prefix-cache-pool-cert",
+            "/c.pem",
+        ]));
+        assert!(rejected(&[
+            "--prefix-cache-pool",
+            "tls:selene.local:7000",
+            "--prefix-cache-pool-key",
+            "/c.key",
+        ]));
+        assert!(rejected(&["--prefix-cache-pool-token-file", "/tok"]));
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-pool",
+            "tls:selene.local:7000",
+            "--prefix-cache-pool-ca",
+            "/etc/selene/ca.pem",
+            "--prefix-cache-pool-cert",
+            "/etc/selene/client.pem",
+            "--prefix-cache-pool-key",
+            "/etc/selene/client.key",
+            "--prefix-cache-pool-token-file",
+            "/etc/selene/pool.token",
+        ]);
+        assert_eq!(
+            args.load_options().prefix_cache.pool,
+            Some(PoolOptions {
+                address: "tls:selene.local:7000".into(),
+                ca: Some("/etc/selene/ca.pem".into()),
+                cert: Some("/etc/selene/client.pem".into()),
+                key: Some("/etc/selene/client.key".into()),
+                token_file: Some("/etc/selene/pool.token".into()),
+            })
+        );
+        assert_eq!(
+            args.rank_options(),
+            [
+                "--prefix-cache-pool",
+                "tls:selene.local:7000",
+                "--prefix-cache-pool-ca",
+                "/etc/selene/ca.pem",
+                "--prefix-cache-pool-cert",
+                "/etc/selene/client.pem",
+                "--prefix-cache-pool-key",
+                "/etc/selene/client.key",
+                "--prefix-cache-pool-token-file",
+                "/etc/selene/pool.token",
             ]
         );
         let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
@@ -3305,7 +3816,7 @@ mod tests {
 
     #[test]
     fn memory_limits_accept_signed_values_and_reach_every_rank() {
-        for value in ["30g", "-30g", "0.8", "-0G"] {
+        for value in ["30g", "-30g", "0.8", "-0G", "greedy"] {
             for flags in [
                 vec!["--memory-limit".to_owned(), value.to_owned()],
                 vec![format!("--memory-limit={value}")],
@@ -4059,90 +4570,7 @@ mod cache_cli_tests {
     }
 
     #[test]
-    fn scheduler_prefill_tail_balance_flags_override_forward_and_configure() {
-        let parse_run = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
-            Command::Run(run) => *run,
-            other => panic!("expected Run command, got {other:?}"),
-        };
-
-        let default_args = parse_run(&["flare", "run", "model.safetensors"]);
-        assert_eq!(default_args.scheduler.scheduler_prefill_tail_balance, None);
-        assert!(default_args.scheduler.options().is_empty());
-        let mut default_cfg = serde_json::json!({});
-        default_args.scheduler.configure(&mut default_cfg);
-        assert!(default_cfg.get("scheduler_prefill_tail_balance").is_none());
-
-        let disabled = parse_run(&[
-            "flare",
-            "run",
-            "model.safetensors",
-            "--scheduler-prefill-tail-balance",
-            "false",
-        ]);
-        assert_eq!(
-            disabled.scheduler.options(),
-            vec!["--scheduler-prefill-tail-balance", "false"]
-        );
-        let mut disabled_cfg = serde_json::json!({});
-        disabled.scheduler.configure(&mut disabled_cfg);
-        assert_eq!(
-            disabled_cfg["scheduler_prefill_tail_balance"],
-            serde_json::Value::Bool(false)
-        );
-        // Forwarded flag round-trips back through clap cleanly.
-        let mut forwarded = vec!["flare".into(), "run".into(), "model.safetensors".into()];
-        forwarded.extend(disabled.scheduler.options());
-        let reparsed = parse_run(&forwarded.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(reparsed.scheduler, disabled.scheduler);
-
-        let enabled = parse_run(&[
-            "flare",
-            "run",
-            "model.safetensors",
-            "--scheduler-prefill-tail-balance",
-            "true",
-        ]);
-        assert_eq!(
-            enabled.scheduler.options(),
-            vec!["--scheduler-prefill-tail-balance", "true"]
-        );
-        let mut enabled_cfg = serde_json::json!({});
-        enabled.scheduler.configure(&mut enabled_cfg);
-        assert_eq!(
-            enabled_cfg["scheduler_prefill_tail_balance"],
-            serde_json::Value::Bool(true)
-        );
-    }
-
-    #[test]
-    fn plan_memory_flags_parse_and_do_not_collide_with_orbit_dry_run() {
-        let Command::Run(run) = Cli::try_parse_from([
-            "flare",
-            "run",
-            "model.safetensors",
-            "--plan-memory",
-            "--plan-free-memory",
-            "95G,95G",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!("expected Run command");
-        };
-        assert!(run.plan_memory);
-        assert_eq!(run.plan_free_memory, vec![95 << 30, 95 << 30]);
-
-        assert!(
-            Cli::try_parse_from([
-                "flare",
-                "run",
-                "model.safetensors",
-                "--plan-free-memory",
-                "95G",
-            ])
-            .is_err(),
-            "--plan-free-memory must require --plan-memory"
-        );
+    fn orbit_dry_run_does_not_collide_with_flare_run() {
         assert!(
             Cli::try_parse_from(["flare", "run", "model.safetensors", "--dry-run"]).is_err(),
             "flare run must not collide with flare orbit run --dry-run"
@@ -4158,6 +4586,462 @@ mod cache_cli_tests {
             panic!("expected Orbit run command");
         };
         assert!(orbit_run.dry_run);
-        assert!(!orbit_run.run_args().plan_memory);
+    }
+
+    #[test]
+    fn embedding_table_storage_auto_parses_and_forwards() {
+        let Command::Run(args) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "auto",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Run command");
+        };
+        assert_eq!(
+            args.serving.embedding_table_storage,
+            Some(EmbeddingStorageArg::Auto)
+        );
+        assert_eq!(args.load_options().embedding_table_storage, None);
+        assert!(
+            args.rank_options()
+                .windows(2)
+                .any(|w| w == ["--embedding-table-storage", "auto"])
+        );
+    }
+
+    #[test]
+    fn code_subcommand_forwards_flags_and_help_without_colliding_with_agent() {
+        let parsed = Cli::try_parse_from([
+            "flare",
+            "code",
+            "exec",
+            "--json",
+            "--output-schema",
+            "schema.json",
+            "--help",
+            "fix the bug",
+        ])
+        .unwrap();
+        let Command::Code { args } = parsed.command else {
+            panic!("expected Code command");
+        };
+        let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(
+            strings,
+            vec![
+                "exec",
+                "--json",
+                "--output-schema",
+                "schema.json",
+                "--help",
+                "fix the bug",
+            ]
+        );
+
+        let with_config = Cli::try_parse_from([
+            "flare",
+            "--config",
+            "/tmp/custom.toml",
+            "code",
+            "--url",
+            "http://127.0.0.1:8000",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_config.config,
+            Some(PathBuf::from("/tmp/custom.toml"))
+        );
+        let Command::Code { args } = with_config.command else {
+            panic!("expected Code command");
+        };
+        let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(strings, vec!["--url", "http://127.0.0.1:8000"]);
+    }
+
+    #[test]
+    fn pair_accept_mdns_parses_on_agent_and_orbit_subcommands() {
+        let Command::Agent(AgentArgs {
+            command:
+                Some(AgentCommand::Pair {
+                    hosts,
+                    code,
+                    accept_mdns,
+                    ..
+                }),
+            ..
+        }) = Cli::try_parse_from(["flare", "agent", "pair", "spark-1", "--accept-mdns"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected agent pair command");
+        };
+        assert_eq!(hosts, ["spark-1"]);
+        assert_eq!(code, None);
+        assert!(accept_mdns);
+
+        let Command::Agent(AgentArgs {
+            command: Some(AgentCommand::Pair { accept_mdns, .. }),
+            ..
+        }) = Cli::try_parse_from(["flare", "agent", "pair", "spark-1"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected agent pair command");
+        };
+        assert!(!accept_mdns);
+
+        let Command::Orbit(OrbitArgs {
+            command:
+                OrbitCommand::Pair {
+                    hosts,
+                    code,
+                    accept_mdns,
+                },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "pair", "spark-2", "--accept-mdns"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit pair command");
+        };
+        assert_eq!(hosts, ["spark-2"]);
+        assert_eq!(code, None);
+        assert!(accept_mdns);
+
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Pair { accept_mdns, .. },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "pair", "spark-2"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit pair command");
+        };
+        assert!(!accept_mdns);
+    }
+
+    #[test]
+    fn orbit_update_parses_defaults_and_options() {
+        let Command::Orbit(OrbitArgs {
+            command:
+                OrbitCommand::Update {
+                    cluster,
+                    nodes,
+                    version,
+                    stop,
+                    force,
+                    dry_run,
+                },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "update"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit update command");
+        };
+        assert_eq!(cluster, None);
+        assert_eq!(nodes, None);
+        assert_eq!(version, None);
+        assert!(!stop);
+        assert!(!force);
+        assert!(!dry_run);
+
+        let Command::Orbit(OrbitArgs {
+            command:
+                OrbitCommand::Update {
+                    cluster,
+                    nodes,
+                    version,
+                    stop,
+                    force,
+                    dry_run,
+                },
+            ..
+        }) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "update",
+            "--cluster",
+            "lab",
+            "--version",
+            "v0.5.0",
+            "--stop",
+            "--force",
+            "--dry-run",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected orbit update command");
+        };
+        assert_eq!(cluster.as_deref(), Some("lab"));
+        assert_eq!(nodes, None);
+        assert_eq!(version.as_deref(), Some("v0.5.0"));
+        assert!(stop);
+        assert!(force);
+        assert!(dry_run);
+
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Update { nodes, .. },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "update", "--nodes", "spark-1,spark-2"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit update command");
+        };
+        assert_eq!(nodes, Some(vec!["spark-1".into(), "spark-2".into()]));
+
+        // --cluster and --nodes are mutually exclusive.
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "update",
+                "--cluster",
+                "lab",
+                "--nodes",
+                "spark-1",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn update_cli_parses_defaults_and_options() {
+        let Command::Update(args) = Cli::try_parse_from(["flare", "update"]).unwrap().command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version, None);
+        assert!(!args.check);
+        assert!(!args.force);
+        assert!(!args.background);
+
+        let Command::Update(args) = Cli::try_parse_from([
+            "flare",
+            "update",
+            "--version",
+            "0.8.0",
+            "--check",
+            "--force",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version.as_deref(), Some("0.8.0"));
+        assert!(args.check);
+        assert!(args.force);
+        assert!(!args.background);
+
+        let Command::Update(args) = Cli::try_parse_from(["flare", "update", "--background"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version, None);
+        assert!(!args.check);
+        assert!(!args.force);
+        assert!(args.background);
+
+        assert!(
+            Cli::try_parse_from(["flare", "update", "--background", "--version", "0.8.0"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["flare", "update", "--background", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "update", "--background", "--force"]).is_err());
+    }
+
+    #[test]
+    fn selene_size_parser_uses_binary_suffixes() {
+        assert_eq!(parse_selene_size("4096").unwrap(), 4096);
+        assert_eq!(parse_selene_size("4096B").unwrap(), 4096);
+        assert_eq!(parse_selene_size(" 1K ").unwrap(), 1024);
+        assert_eq!(parse_selene_size("1KB").unwrap(), 1024);
+        assert_eq!(parse_selene_size("1KiB").unwrap(), 1024);
+        assert_eq!(parse_selene_size("2m").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("2MB").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("2MiB").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("3G").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("3GB").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("3GiB").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("1T").unwrap(), 1 << 40);
+        assert_eq!(parse_selene_size("1TB").unwrap(), 1 << 40);
+        assert_eq!(parse_selene_size("1TiB").unwrap(), 1 << 40);
+        assert!(parse_selene_size("").is_err());
+        assert!(parse_selene_size("1X").is_err());
+        assert!(parse_selene_size("K").is_err());
+        assert!(parse_selene_size("99999999999999999999T").is_err());
+    }
+
+    #[test]
+    fn disaggregated_prefill_flags_parse_and_validate() {
+        // Zero-argument `flare run <CORE>` stays valid and unchanged.
+        let Command::Run(bare) = Cli::try_parse_from(["flare", "run", "model"]).unwrap().command
+        else {
+            panic!("expected run command");
+        };
+        assert!(bare.prefill_server.is_empty());
+        assert_eq!(bare.prefill_handoff_policy, None);
+        assert_eq!(bare.prefill_api_key_file, None);
+        bare.validate_disaggregated().unwrap();
+
+        // Repeatable --prefill-server with shared pool and uncompressed mode succeeds.
+        let Command::Run(valid) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefix-cache-pool",
+            "unix:/run/selene/pool.sock",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+            "--prefill-server",
+            "http://127.0.0.1:8002",
+            "--prefill-handoff-policy",
+            "strict",
+            "--prefill-api-key-file",
+            "/tmp/prefill.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(
+            valid.prefill_server,
+            vec!["http://127.0.0.1:8001", "http://127.0.0.1:8002"]
+        );
+        assert_eq!(
+            valid.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Strict)
+        );
+        assert_eq!(
+            valid.prefill_api_key_file,
+            Some(PathBuf::from("/tmp/prefill.key"))
+        );
+        valid.validate_disaggregated().unwrap();
+
+        // Missing --prefix-cache-pool is rejected.
+        let Command::Run(no_pool) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(no_pool.validate_disaggregated().is_err());
+
+        // Non-off compression is rejected.
+        let Command::Run(compressed) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefix-cache-pool",
+            "unix:/run/selene/pool.sock",
+            "--lossless-kv-compression",
+            "cpu",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(compressed.validate_disaggregated().is_err());
+
+        // --prefill-handoff-policy without --prefill-server is rejected.
+        let Command::Run(orphan_policy) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-handoff-policy",
+            "strict",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(orphan_policy.validate_disaggregated().is_err());
+
+        // Invalid URLs (bad scheme, missing host, whitespace) are rejected at parse time.
+        for bad in [
+            "ftp://127.0.0.1:8001",
+            "http://:8001",
+            "http://bad host:99999",
+            "http://[::1",
+        ] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "model", "--prefill-server", bad]).is_err(),
+                "expected invalid URL {bad:?} to fail parsing"
+            );
+        }
+
+        // Orphan --prefill-api-key-file without --prefill-server is rejected.
+        let Command::Run(orphan_key) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-api-key-file",
+            "/tmp/prefill.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(orphan_key.validate_disaggregated().is_err());
+
+        // Multi-host flags (--rank, --hosts, --rendezvous) are rejected with --prefill-server.
+        for extra in [
+            vec!["--rank", "0"],
+            vec!["--hosts", "10.0.0.2"],
+            vec!["--rendezvous", "10.0.0.1:29630"],
+        ] {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model",
+                "--prefix-cache-pool",
+                "unix:/run/selene/pool.sock",
+                "--prefill-server",
+                "http://127.0.0.1:8001",
+            ];
+            argv.extend(extra.iter().copied());
+            let Command::Run(multi) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected run command");
+            };
+            assert!(
+                multi.validate_disaggregated().is_err(),
+                "expected multi-host args {extra:?} to be rejected"
+            );
+        }
+
+        // --no-prefill-server conflicts with --prefill-server.
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model",
+                "--prefill-server",
+                "http://127.0.0.1:8001",
+                "--no-prefill-server",
+            ])
+            .is_err()
+        );
     }
 }

@@ -10,7 +10,7 @@ mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
 use super::{inference, observation::ObservationOptions};
-pub(super) use decode::{attach_raw_strict_tool_parameters, decode};
+pub(super) use decode::{attach_raw_strict_tool_parameters, decode, decode_with_compaction};
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 
@@ -26,6 +26,7 @@ impl Protocol {
         match path {
             "/v1/messages" | "/v1/messages/count_tokens" => Self::Messages,
             "/v1/responses" => Self::Responses,
+            path if path.starts_with("/v1/responses/") => Self::Responses,
             "/v1/completions" => Self::Completions,
             _ => Self::Chat,
         }
@@ -78,7 +79,9 @@ pub(super) struct Decoded {
     pub metadata: Value,
     pub text_format: Option<Value>,
     pub previous_response_id: Option<String>,
+    pub store: bool,
     pub generate: bool,
+    pub compaction: bool,
     pub instructions: Option<String>,
 }
 

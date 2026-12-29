@@ -22,6 +22,10 @@ steps under Ignition's diagnostic direct execution (`ignition debug-serve --dire
 
 import contextlib
 import fcntl
+import hashlib
+import hmac
+import io
+import ipaddress
 import json
 import os
 import pickle
@@ -36,29 +40,72 @@ import tempfile
 import threading
 import time
 import traceback
-from dataclasses import dataclass, is_dataclass, replace
+import types
+from dataclasses import MISSING, dataclass, fields, is_dataclass, replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Union, get_args, get_origin, get_type_hints
 
-from .source_identity import source_identity
+from .source_identity import is_prepared_object_module, source_identity
 
-PROTOCOL = 6
+PROTOCOL = 7
 MAX_WORLD = 16
 # Peers wait here while rank zero compiles the complete serving catalog.
 _PREPARATION_TIMEOUT = timedelta(hours=2)
+_PREPARE_REPORT_TIMEOUT = _PREPARATION_TIMEOUT.total_seconds()
 _HANDSHAKE_SECONDS = 30
-_MAX_MESSAGE = 1 << 30
+_HANDSHAKE_BYTES = 65536
+_MAX_MESSAGE = 64 << 20
+_MAX_HEADER = 65536
 _SHUTDOWN_SECONDS = 120
-_JSON, _PICKLE = b"J", b"P"
+_JSON, _STRUCT = b"J", b"S"
+
+_SAFE_BUILTINS = frozenset({
+    "bool", "bytearray", "bytes", "complex", "dict", "float", "frozenset",
+    "int", "list", "object", "range", "set", "slice", "str", "tuple",
+})
+_SAFE_STDLIB_SYMBOLS = {
+    "builtins": _SAFE_BUILTINS,
+    "collections": frozenset({"OrderedDict", "defaultdict"}),
+    "copyreg": frozenset({"_reconstructor"}),
+    "datetime": frozenset({"timedelta"}),
+    "decimal": frozenset({"Decimal"}),
+    "fractions": frozenset({"Fraction"}),
+    "pathlib": frozenset({"Path", "PosixPath", "PurePosixPath", "PureWindowsPath", "WindowsPath"}),
+    "pathlib._local": frozenset({"Path", "PosixPath", "PurePosixPath", "PureWindowsPath", "WindowsPath"}),
+    "types": frozenset({"SimpleNamespace"}),
+}
 
 
-def _send(sock, kind, payload):
+def _canonical_json(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _loads_json(data):
+    try:
+        return json.loads(data)
+    except RecursionError as error:
+        raise ValueError("malformed JSON nesting depth") from error
+
+
+def _apply_deadline(sock, deadline: float | None) -> None:
+    if deadline is None:
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("rank rendezvous handshake timed out")
+    sock.settimeout(max(0.001, remaining))
+
+
+def _send(sock, kind, payload, *, deadline=None):
+    _apply_deadline(sock, deadline)
     sock.sendall(kind + struct.pack("<Q", len(payload)) + payload)
 
 
-def _receive_exact(sock, count):
+def _receive_exact(sock, count, *, deadline=None):
     data = bytearray()
     while len(data) < count:
+        _apply_deadline(sock, deadline)
         chunk = sock.recv(min(count - len(data), 1 << 20))
         if not chunk:
             raise ConnectionError("rank rendezvous connection closed")
@@ -66,29 +113,398 @@ def _receive_exact(sock, count):
     return bytes(data)
 
 
-def _receive(sock, kind):
-    header = _receive_exact(sock, 9)
+def _receive(sock, kind, *, limit=_MAX_MESSAGE, deadline=None):
+    header = _receive_exact(sock, 9, deadline=deadline)
     size = struct.unpack("<Q", header[1:])[0]
-    if header[:1] != kind or size > _MAX_MESSAGE:
+    if header[:1] != kind or size > limit:
         raise ConnectionError("unexpected rank rendezvous message")
-    return _receive_exact(sock, size)
+    return _receive_exact(sock, size, deadline=deadline)
 
 
-def send_json(sock, value):
-    _send(sock, _JSON, json.dumps(value, sort_keys=True).encode())
+def _send_raw_json(sock, value, *, deadline=None):
+    payload = _canonical_json(value)
+    if len(payload) > _HANDSHAKE_BYTES:
+        raise ValueError("handshake message exceeds bounded capacity")
+    _send(sock, _JSON, payload, deadline=deadline)
 
 
-def receive_json(sock):
-    return json.loads(_receive(sock, _JSON))
+def _receive_raw_json(sock, *, deadline=None):
+    return _loads_json(_receive(sock, _JSON, limit=_HANDSHAKE_BYTES, deadline=deadline))
 
 
-def send_object(sock, value):
-    _send(sock, _PICKLE, pickle.dumps(value))
+def _topology_digest(topology) -> str:
+    return hashlib.sha256(_canonical_json(topology)).hexdigest()
 
 
-def receive_object(sock):
-    """Unpickle a message from rank zero, which every peer was told to trust."""
-    return pickle.loads(_receive(sock, _PICKLE))
+def _handshake_context(
+    *,
+    protocol,
+    channel,
+    rank,
+    world,
+    identity,
+    server_nonce,
+    peer_nonce,
+    topology_sha256: str | None = None,
+    session: str | None = None,
+) -> bytes:
+    payload = {
+        "protocol": protocol,
+        "channel": channel,
+        "rank": rank,
+        "world": world,
+        "identity": identity,
+        "server_nonce": server_nonce,
+        "peer_nonce": peer_nonce,
+    }
+    if channel == "control":
+        if not isinstance(topology_sha256, str) or not topology_sha256:
+            raise ValueError("control handshake requires topology digest")
+        payload["topology_sha256"] = topology_sha256
+    elif channel == "executor":
+        if not isinstance(session, str) or not session:
+            raise ValueError("executor handshake requires session identifier")
+        payload["session"] = session
+    else:
+        raise ValueError(f"unsupported handshake channel {channel!r}")
+    return _canonical_json(payload)
+
+
+def _handshake_proof(key: bytes, role: bytes, **binding) -> str:
+    return hmac.digest(key, role + _handshake_context(**binding), "sha256").hex()
+
+
+def _handshake_session_key(key: bytes, **binding) -> bytes:
+    return hmac.digest(key, b"rendezvous-session" + _handshake_context(**binding), "sha256")
+
+
+class AuthChannel:
+    """Authenticate each rendezvous frame, its direction role, and its monotonic sequence."""
+
+    def __init__(self, sock: socket.socket, key: bytes, *, server: bool):
+        self.sock = sock
+        self.key = key
+        self.send_role, self.receive_role = (b"root", b"peer") if server else (b"peer", b"root")
+        self.sent = 0
+        self.received = 0
+        self._send_lock = threading.Lock()
+        self._recv_lock = threading.Lock()
+
+    def fileno(self) -> int:
+        return self.sock.fileno()
+
+    def getsockname(self):
+        return self.sock.getsockname()
+
+    def getpeername(self):
+        return self.sock.getpeername()
+
+    def settimeout(self, timeout):
+        return self.sock.settimeout(timeout)
+
+    def setsockopt(self, *args, **kwargs):
+        return self.sock.setsockopt(*args, **kwargs)
+
+    def shutdown(self, how: int):
+        return self.sock.shutdown(how)
+
+    def close(self):
+        return self.sock.close()
+
+    def send_frame(self, kind: str, payload: bytes = b"") -> None:
+        if len(payload) > _MAX_MESSAGE:
+            raise ValueError("authenticated rendezvous payload exceeds bounded capacity")
+        with self._send_lock:
+            header = _canonical_json({
+                "kind": kind,
+                "sequence": self.sent,
+                "bytes": len(payload),
+            })
+            if len(header) > _MAX_HEADER:
+                raise ValueError("authenticated rendezvous header exceeds bounded capacity")
+            signature = hmac.digest(
+                self.key,
+                self.send_role + struct.pack("<I", len(header)) + header + payload,
+                "sha256",
+            )
+            self.sock.sendall(struct.pack("<I", len(header)) + header + payload + signature)
+            self.sent += 1
+
+    def receive_frame(self, expected: str | None = None) -> tuple[str, bytes]:
+        with self._recv_lock:
+            header_len, = struct.unpack("<I", _receive_exact(self.sock, 4))
+            if header_len > _MAX_HEADER:
+                raise ValueError("authenticated rendezvous header exceeds bounded capacity")
+            header = _receive_exact(self.sock, header_len)
+            message = _loads_json(header)
+            if not isinstance(message, dict):
+                raise ValueError("authenticated rendezvous header must be a JSON object")
+            length = message.get("bytes")
+            if type(length) is not int or not 0 <= length <= _MAX_MESSAGE:
+                raise ValueError("invalid authenticated rendezvous payload length")
+            payload = _receive_exact(self.sock, length)
+            signature = _receive_exact(self.sock, 32)
+            actual = hmac.digest(
+                self.key,
+                self.receive_role + struct.pack("<I", len(header)) + header + payload,
+                "sha256",
+            )
+            if not hmac.compare_digest(signature, actual):
+                raise ValueError("rendezvous message authentication failed")
+            seq = message.get("sequence")
+            if type(seq) is not int or seq != self.received:
+                raise ValueError("rendezvous message sequence differs")
+            kind = message.get("kind")
+            if not isinstance(kind, str):
+                raise ValueError("invalid rendezvous message kind")
+            if expected is not None and kind != expected:
+                raise ValueError(f"expected rendezvous {expected!r}, received {kind!r}")
+            self.received += 1
+            return kind, payload
+
+    def send_json(self, value) -> None:
+        self.send_frame("json", json.dumps(value, sort_keys=True).encode("utf-8"))
+
+    def receive_json(self):
+        _, payload = self.receive_frame("json")
+        return _loads_json(payload)
+
+
+def send_json(target, value):
+    if isinstance(target, AuthChannel):
+        target.send_json(value)
+        return
+    _send(target, _JSON, json.dumps(value, sort_keys=True).encode("utf-8"))
+
+
+def receive_json(target):
+    if isinstance(target, AuthChannel):
+        return target.receive_json()
+    return _loads_json(_receive(target, _JSON))
+
+
+class _RestrictedAssignmentUnpickler(pickle.Unpickler):
+    """Restrict pickled assignment globals to safe containers, paths, dtypes, and bound recipe modules."""
+
+    def find_class(self, module, name):
+        if not isinstance(module, str) or not isinstance(name, str):
+            raise pickle.UnpicklingError("invalid pickle global")
+        allowed = _SAFE_STDLIB_SYMBOLS.get(module)
+        if allowed is not None:
+            if name not in allowed:
+                raise pickle.UnpicklingError(f"blocked pickle global {module}.{name}")
+            return super().find_class(module, name)
+        if module == "torch":
+            if not name.isidentifier() or name.startswith("_"):
+                raise pickle.UnpicklingError(f"blocked pickle global {module}.{name}")
+            obj = super().find_class(module, name)
+            import torch
+
+            if not isinstance(obj, torch.dtype):
+                raise pickle.UnpicklingError(f"blocked pickle global {module}.{name}")
+            return obj
+        if module == "ignition.cli" or module.startswith("ignition.cli."):
+            raise pickle.UnpicklingError(f"blocked pickle cli module {module}.{name}")
+        if not is_prepared_object_module(module):
+            raise pickle.UnpicklingError(f"blocked pickle module {module}.{name}")
+        if any(not part.isidentifier() or part.startswith("__") for part in name.split(".")):
+            raise pickle.UnpicklingError(f"blocked pickle symbol {module}.{name}")
+        obj = super().find_class(module, name)
+        if isinstance(obj, types.ModuleType):
+            raise pickle.UnpicklingError(f"blocked pickle module reference {module}.{name}")
+        obj_module = getattr(obj, "__module__", None)
+        if (
+            not isinstance(obj_module, str)
+            or obj_module == "ignition.cli"
+            or obj_module.startswith("ignition.cli.")
+            or not is_prepared_object_module(obj_module)
+        ):
+            raise pickle.UnpicklingError(f"blocked re-exported pickle global {module}.{name}")
+        return obj
+
+
+def _loads_restricted_assignment(payload: bytes):
+    return _RestrictedAssignmentUnpickler(io.BytesIO(payload)).load()
+
+
+def send_assignment(channel, value) -> None:
+    if not isinstance(channel, AuthChannel):
+        raise RuntimeError("preparation assignment requires an authenticated control channel")
+    channel.send_frame("assignment", pickle.dumps(value))
+
+
+def receive_assignment(channel):
+    if not isinstance(channel, AuthChannel):
+        raise RuntimeError("preparation assignment requires an authenticated control channel")
+    _, payload = channel.receive_frame("assignment")
+    return _loads_restricted_assignment(payload)
+
+
+def _encode_structured(value) -> bytes:
+    if value is None:
+        header = _canonical_json({"none": True})
+        return struct.pack("<I", len(header)) + header
+    if not isinstance(value, dict):
+        raise TypeError("structured executor message must be a dict or None")
+    chunks: list[bytes] = []
+    header_obj = {"value": dict(value)}
+    uploads_target = None
+    uploads = None
+    if "uploads" in value:
+        uploads_target = "root"
+        uploads = value["uploads"]
+        header_obj["value"]["uploads"] = None
+    elif isinstance(value.get("step"), dict) and "uploads" in value["step"]:
+        uploads_target = "step"
+        step_copy = dict(value["step"])
+        uploads = step_copy["uploads"]
+        step_copy["uploads"] = None
+        header_obj["value"]["step"] = step_copy
+    if uploads_target is not None:
+        meta = []
+        for buf, off, data in uploads:
+            raw = bytes(data) if not isinstance(data, bytes) else data
+            meta.append([str(buf), int(off), len(raw)])
+            chunks.append(raw)
+        header_obj["uploads_target"] = uploads_target
+        header_obj["uploads_meta"] = meta
+        header_obj["uploads_tuple"] = isinstance(uploads, tuple)
+    header = _canonical_json(header_obj)
+    if len(header) > _MAX_HEADER:
+        raise ValueError("structured executor header exceeds bounded capacity")
+    return b"".join((struct.pack("<I", len(header)), header, *chunks))
+
+
+def _decode_structured(raw: bytes):
+    if len(raw) < 4:
+        raise ValueError("truncated structured executor message")
+    header_len, = struct.unpack("<I", raw[:4])
+    if header_len > _MAX_HEADER or 4 + header_len > len(raw):
+        raise ValueError("invalid structured executor header length")
+    header = _loads_json(raw[4:4 + header_len])
+    if not isinstance(header, dict):
+        raise ValueError("structured executor header must be a JSON object")
+    blob = memoryview(raw)[4 + header_len:]
+    if header.get("none"):
+        if len(blob) != 0:
+            raise ValueError("stop message cannot carry upload bytes")
+        return None
+    value = header.get("value")
+    if not isinstance(value, dict):
+        raise ValueError("structured executor payload must be a JSON object")
+    if "uploads_meta" in header:
+        target = header.get("uploads_target")
+        meta = header["uploads_meta"]
+        if target not in ("root", "step") or not isinstance(meta, list):
+            raise ValueError("invalid structured upload metadata")
+        uploads = []
+        cursor = 0
+        for entry in meta:
+            if not isinstance(entry, list) or len(entry) != 3:
+                raise ValueError("invalid structured upload descriptor")
+            buf, off, size = entry
+            if (
+                not isinstance(buf, str)
+                or type(off) is not int
+                or type(size) is not int
+                or size < 0
+                or cursor + size > len(blob)
+            ):
+                raise ValueError("invalid structured upload bounds")
+            uploads.append((buf, off, bytes(blob[cursor:cursor + size])))
+            cursor += size
+        if cursor != len(blob):
+            raise ValueError("structured upload payload size differs from descriptors")
+        restored = tuple(uploads) if header.get("uploads_tuple") else uploads
+        if target == "root":
+            value["uploads"] = restored
+        else:
+            if not isinstance(value.get("step"), dict):
+                raise ValueError("missing step object for structured uploads")
+            value["step"]["uploads"] = restored
+    elif len(blob) != 0:
+        raise ValueError("unexpected binary payload without upload metadata")
+    return value
+
+
+def send_structured(target, value) -> None:
+    payload = _encode_structured(value)
+    if isinstance(target, AuthChannel):
+        target.send_frame("struct", payload)
+        return
+    _send(target, _STRUCT, payload)
+
+
+def receive_structured(target):
+    if isinstance(target, AuthChannel):
+        _, raw = target.receive_frame("struct")
+    else:
+        raw = _receive(target, _STRUCT)
+    return _decode_structured(raw)
+
+
+def _hint_contains(hint, target_type) -> bool:
+    if hint is target_type:
+        return True
+    origin = get_origin(hint)
+    if origin is types.UnionType or origin is Union:
+        return any(_hint_contains(arg, target_type) for arg in get_args(hint))
+    return origin is target_type
+
+
+def _encode_export_options(options) -> dict | None:
+    from .core_snapshot import ExportOptions
+
+    if options is None:
+        return None
+    if not isinstance(options, ExportOptions):
+        raise TypeError(f"expected ExportOptions or None; got {type(options).__name__}")
+    encoded = {}
+    for item in fields(ExportOptions):
+        value = getattr(options, item.name)
+        encoded[item.name] = str(value) if isinstance(value, Path) else value
+    return encoded
+
+
+def _decode_export_options(data):
+    from .core_snapshot import ExportOptions
+
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("export options must be a JSON object")
+    option_fields = fields(ExportOptions)
+    allowed = {item.name for item in option_fields}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(f"unexpected export options fields: {', '.join(unknown)}")
+    hints = get_type_hints(ExportOptions)
+    kwargs = {}
+    for item in option_fields:
+        if item.name not in data:
+            if item.default is not MISSING or item.default_factory is not MISSING:
+                continue
+            raise ValueError(f"missing required export option {item.name!r}")
+        value = data[item.name]
+        hint = hints.get(item.name, item.type)
+        if value is None:
+            if not _hint_contains(hint, type(None)):
+                raise ValueError(f"export option {item.name!r} cannot be None")
+        elif _hint_contains(hint, Path):
+            if not isinstance(value, str):
+                raise ValueError(f"export option {item.name!r} must be a path string or None")
+            value = Path(value)
+        elif _hint_contains(hint, bool) and not _hint_contains(hint, int):
+            if type(value) is not bool:
+                raise ValueError(f"export option {item.name!r} must be a boolean")
+        elif _hint_contains(hint, int) and not _hint_contains(hint, bool):
+            if type(value) is not int:
+                raise ValueError(f"export option {item.name!r} must be an integer or None")
+        elif _hint_contains(hint, dict):
+            if not isinstance(value, dict):
+                raise ValueError(f"export option {item.name!r} must be a JSON object or None")
+        kwargs[item.name] = value
+    return ExportOptions(**kwargs)
 
 
 def _export_channels(channels):
@@ -161,7 +577,7 @@ def topology_gpu(topology, index):
 
     gpu = topology["gpu"]
     return Gpu(index, gpu["name"], gpu["uuid"], gpu["total_bytes"], gpu["free_bytes"],
-               tuple(gpu["capability"]), integrated=bool(gpu["integrated"]))
+               tuple(gpu["capability"]), integrated=bool(gpu.get("integrated", False)))
 
 
 def interface_of(address):
@@ -186,11 +602,80 @@ def _use_interface(address):
 
 
 def parse_address(text):
-    host, colon, port = text.rpartition(":")
-    if not colon or not port.isdecimal():
+    if not isinstance(text, str) or text.startswith("-"):
         raise ValueError(f"rank rendezvous address must be IPv4:PORT; got {text!r}")
-    socket.inet_aton(host)
-    return host, int(port)
+    host, colon, port = text.rpartition(":")
+    if not colon or not port.isascii() or not port.isdigit():
+        raise ValueError(f"rank rendezvous address must be IPv4:PORT; got {text!r}")
+    port_num = int(port)
+    if not 0 <= port_num <= 65535:
+        raise ValueError(f"rank rendezvous port must be 0..65535; got {port_num}")
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError as error:
+        raise ValueError(f"rank rendezvous address must be IPv4:PORT; got {text!r}") from error
+    return host, port_num
+
+
+def _cleanup_export_stage(stage_box, lock):
+    """Reclaim an active export staging directory before abrupt process exit.
+
+    Holds ``lock`` across the entire reclamation so another thread cannot exit
+    via ``os._exit`` while removal is in progress, and places a regular-file
+    sentinel at ``stage_path`` while ``rmtree`` runs so ``create_dir_all`` on
+    the exporting thread fails instead of repopulating the staging tree.
+    """
+    with lock:
+        stage = stage_box[0]
+        stage_box[0] = None
+        if stage is None:
+            return
+        sentinel_path = None
+        raw_path = getattr(stage, "path", "")
+        stage_path = Path(raw_path) if isinstance(raw_path, (str, os.PathLike)) and str(raw_path) else None
+        try:
+            if stage_path is not None and stage_path.name:
+                tombstone = stage_path.with_name(f"{stage_path.name}.aborted.{os.getpid()}")
+                renamed = False
+                try:
+                    os.rename(stage_path, tombstone)
+                    renamed = True
+                except OSError:
+                    pass
+                if renamed:
+                    for attempt in range(2):
+                        try:
+                            fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                        except FileExistsError:
+                            # The exporting thread recreated stage_path right after rename.
+                            if attempt == 0:
+                                shutil.rmtree(stage_path, ignore_errors=True)
+                                continue
+                            break
+                        except OSError:
+                            break
+                        else:
+                            os.close(fd)
+                            sentinel_path = stage_path
+                            break
+                    shutil.rmtree(tombstone, ignore_errors=True)
+                if sentinel_path is None:
+                    shutil.rmtree(stage_path, ignore_errors=True)
+            with contextlib.suppress(BaseException):
+                stage.close()
+        finally:
+            if sentinel_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(sentinel_path)
+
+
+def _join_before(thread, deadline, message):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(message)
+    thread.join(timeout=remaining)
+    if thread.is_alive():
+        raise TimeoutError(message)
 
 
 def _watch_until_closed(sockets, finished, reason, *, cleanup=None):
@@ -199,7 +684,7 @@ def _watch_until_closed(sockets, finished, reason, *, cleanup=None):
         poller = select.poll()
         for sock in sockets:
             poller.register(sock.fileno(), select.POLLRDHUP | select.POLLHUP | select.POLLERR)
-        while True:
+        while not finished.is_set():
             events = poller.poll(200)
             if finished.is_set():
                 return
@@ -218,8 +703,8 @@ def _watch_until_closed(sockets, finished, reason, *, cleanup=None):
 class _Peer:
     rank: int
     topology: dict
-    control: socket.socket
-    executor: socket.socket | None = None
+    control: AuthChannel
+    executor: AuthChannel | None = None
 
 
 def _validate_b12x_environment(environment):
@@ -315,12 +800,50 @@ def _terminate_process_group(proc, *, grace_seconds: float = 5.0):
             pass
 
 
+def _validate_topology(topology, reject):
+    if not isinstance(topology, dict):
+        reject("rank topology must be a JSON object")
+    host = topology.get("host")
+    boot_id = topology.get("boot_id")
+    gpu = topology.get("gpu")
+    rdma = topology.get("rdma")
+    if not isinstance(host, str) or not host:
+        reject("rank topology must include a non-empty host string")
+    if not isinstance(boot_id, str) or not boot_id:
+        reject("rank topology must include a non-empty boot_id string")
+    if not isinstance(gpu, dict):
+        reject("rank topology must include a gpu object")
+    capability = gpu.get("capability")
+    if (
+        not isinstance(gpu.get("name"), str)
+        or not gpu.get("name")
+        or not isinstance(gpu.get("uuid"), str)
+        or not gpu.get("uuid")
+        or type(gpu.get("total_bytes")) is not int
+        or gpu["total_bytes"] <= 0
+        or type(gpu.get("free_bytes")) is not int
+        or gpu["free_bytes"] < 0
+        or not isinstance(capability, list)
+        or len(capability) != 2
+        or any(type(part) is not int for part in capability)
+        or ("integrated" in gpu and type(gpu["integrated"]) is not bool)
+    ):
+        reject("rank topology gpu object is missing or has invalid required fields")
+    if not isinstance(rdma, list) or not all(isinstance(item, str) for item in rdma):
+        reject("rank topology must include an rdma device list")
+
+
 class _RendezvousBase:
     """Shared listener, handshake validation, and peer-topology checks for rank zero."""
 
-    def __init__(self, address, world, *, identity, topology, listener_fd=None):
+    def __init__(self, address, world, *, identity, topology,
+                 checkpoint_token_file="~/.config/flare/agent.token", listener_fd=None):
         if type(world) is not int or not 2 <= world <= MAX_WORLD:
             raise ValueError(f"multi-host tensor parallelism requires between 2 and {MAX_WORLD} ranks")
+        from .checkpoint_source import token
+
+        self.checkpoint_token_file = checkpoint_token_file
+        self._key = token(checkpoint_token_file)
         self.address, self.world = parse_address(address), world
         self.identity, self.topology = identity, topology
         if listener_fd is not None:
@@ -355,9 +878,12 @@ class _RendezvousBase:
                 sock, origin = self.listener.accept()
             except TimeoutError:
                 continue
+            handshake_deadline = time.monotonic() + _HANDSHAKE_SECONDS
+            if deadline is not None:
+                handshake_deadline = min(handshake_deadline, deadline)
             try:
-                self._admit(sock, origin, report)
-            except (OSError, ValueError, ConnectionError) as error:
+                self._admit(sock, origin, report, deadline=handshake_deadline)
+            except (OSError, ValueError, KeyError, TypeError, RecursionError, ConnectionError) as error:
                 if report is not None:
                     report(f"rejected rank connection from {origin[0]}: {error}")
                 sock.close()
@@ -367,32 +893,91 @@ class _RendezvousBase:
             raise ValueError("every multi-host tensor-parallel rank must run on a different host")
         return self.topologies
 
-    def _receive_hello(self, sock):
-        sock.settimeout(_HANDSHAKE_SECONDS)
-        hello = receive_json(sock)
-        rank = hello.get("rank")
+    def _receive_hello(self, sock, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + _HANDSHAKE_SECONDS
+        hello = _receive_raw_json(sock, deadline=deadline)
 
         def reject(reason):
-            send_json(sock, {"accepted": False, "reason": reason})
+            _send_raw_json(sock, {"accepted": False, "reason": reason}, deadline=deadline)
             raise ValueError(reason)
 
-        if hello.get("protocol") != PROTOCOL:
-            reject(f"rank protocol {hello.get('protocol')} differs from {PROTOCOL}")
+        if not isinstance(hello, dict):
+            reject("rank hello must be a JSON object")
+        protocol = hello.get("protocol")
+        rank = hello.get("rank")
+        world = hello.get("world")
+        if type(protocol) is not int or protocol != PROTOCOL:
+            reject(f"rank protocol {protocol!r} differs from {PROTOCOL}")
         if type(rank) is not int or not 1 <= rank < self.world:
             reject(f"rank {rank!r} is outside 1..{self.world - 1}")
-        if hello.get("world") != self.world:
-            reject(f"world size {hello.get('world')} differs from rank zero's {self.world}")
+        if type(world) is not int or world != self.world:
+            reject(f"world size {world!r} differs from rank zero's {self.world}")
         return hello, rank, reject
 
-    def _admit_control(self, sock, origin, hello, rank, reject, reply, report):
+    def _authenticate_peer(
+        self, sock, *, channel, rank, reject, deadline=None,
+        topology_sha256: str | None = None, session: str | None = None,
+    ):
+        if deadline is None:
+            deadline = time.monotonic() + _HANDSHAKE_SECONDS
+        server_nonce = secrets.token_hex(32)
+        _send_raw_json(sock, {
+            "protocol": PROTOCOL,
+            "channel": channel,
+            "rank": rank,
+            "world": self.world,
+            "identity": self.identity,
+            "nonce": server_nonce,
+        }, deadline=deadline)
+        reply = _receive_raw_json(sock, deadline=deadline)
+        if not isinstance(reply, dict):
+            reject("rank authentication reply must be a JSON object")
+        peer_nonce = reply.get("nonce")
+        peer_proof = reply.get("proof")
+        if (
+            not isinstance(peer_nonce, str)
+            or len(peer_nonce) != 64
+            or not isinstance(peer_proof, str)
+            or not peer_proof
+        ):
+            reject("rank authentication failed")
+        binding = {
+            "protocol": PROTOCOL,
+            "channel": channel,
+            "rank": rank,
+            "world": self.world,
+            "identity": self.identity,
+            "server_nonce": server_nonce,
+            "peer_nonce": peer_nonce,
+            "topology_sha256": topology_sha256,
+            "session": session,
+        }
+        expected_peer_proof = _handshake_proof(self._key, b"rendezvous-peer", **binding)
+        if not hmac.compare_digest(peer_proof, expected_peer_proof):
+            reject("rank authentication failed")
+        server_proof = _handshake_proof(self._key, b"rendezvous-root", **binding)
+        _send_raw_json(sock, {"proof": server_proof}, deadline=deadline)
+        session_key = _handshake_session_key(self._key, **binding)
+        return AuthChannel(sock, session_key, server=True)
+
+    def _admit_control(self, sock, origin, hello, rank, reject, reply, report, *, deadline=None):
         if hello.get("identity") != self.identity:
             reject("source identity differs from rank zero's; every host must run the same checkout")
+        _validate_topology(hello.get("topology"), reject)
+        auth_channel = self._authenticate_peer(
+            sock, channel="control", rank=rank, reject=reject, deadline=deadline,
+            topology_sha256=_topology_digest(hello["topology"]),
+        )
+        _apply_deadline(sock, deadline)
         if rank in self.peers:
-            reject(f"rank {rank} has already joined")
-        self.peers[rank] = _Peer(rank, hello["topology"], sock)
-        send_json(sock, reply)
-        sock.settimeout(None)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            reason = f"rank {rank} has already joined"
+            auth_channel.send_json({"accepted": False, "reason": reason})
+            raise ValueError(reason)
+        auth_channel.send_json(reply)
+        auth_channel.settimeout(None)
+        auth_channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.peers[rank] = _Peer(rank, hello["topology"], auth_channel)
         if report is not None:
             report(f"rank {rank} joined from {hello['topology']['host']} ({origin[0]})")
 
@@ -405,8 +990,12 @@ class HostSessionRendezvous(_RendezvousBase):
     collectives cleanly between deployments while idle ranks wait without touching CUDA.
     """
 
-    def __init__(self, address, world, *, identity, topology):
-        super().__init__(address, world, identity=identity, topology=topology)
+    def __init__(self, address, world, *, identity, topology,
+                 checkpoint_token_file="~/.config/flare/agent.token"):
+        super().__init__(
+            address, world, identity=identity, topology=topology,
+            checkpoint_token_file=checkpoint_token_file,
+        )
         self._closed = False
 
     def accept(self, *, timeout=None, report=None):
@@ -418,11 +1007,14 @@ class HostSessionRendezvous(_RendezvousBase):
             report=report,
         )
 
-    def _admit(self, sock, origin, report):
-        hello, rank, reject = self._receive_hello(sock)
+    def _admit(self, sock, origin, report, *, deadline=None):
+        hello, rank, reject = self._receive_hello(sock, deadline=deadline)
         if hello.get("channel") != "control":
             reject(f"unexpected rank channel {hello.get('channel')!r} for multi-deployment session")
-        self._admit_control(sock, origin, hello, rank, reject, {"accepted": True, "mode": "session"}, report)
+        self._admit_control(
+            sock, origin, hello, rank, reject, {"accepted": True, "mode": "session"}, report,
+            deadline=deadline,
+        )
 
     def run_child(self, child_world, child_rendezvous, *, label, root_runner, cancel_root=None):
         """Dispatch one `child_world`-rank child export across peers `1..child_world-1` and run `root_runner`."""
@@ -546,12 +1138,16 @@ class HostRendezvous(_RendezvousBase):
 
     def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
                  checkpoint_fabric=None, b12x_environment=(), listener_fd=None):
-        super().__init__(address, world, identity=identity, topology=topology, listener_fd=listener_fd)
-        self.checkpoint_token_file = checkpoint_token_file
+        super().__init__(
+            address, world, identity=identity, topology=topology,
+            checkpoint_token_file=checkpoint_token_file, listener_fd=listener_fd,
+        )
         self.checkpoint_fabric = checkpoint_fabric
         self.b12x_environment = _validate_b12x_environment(b12x_environment)
         self.session = secrets.token_hex(16)
         self.store = None
+        self._export_stage_lock = threading.Lock()
+        self._active_export_stage = [None]
 
     def accept(self, *, timeout=None, report=None):
         """Wait until every peer rank has knocked and opened its executor connection."""
@@ -565,22 +1161,34 @@ class HostRendezvous(_RendezvousBase):
             report=report,
         )
 
-    def _admit(self, sock, origin, report):
-        hello, rank, reject = self._receive_hello(sock)
+    def _admit(self, sock, origin, report, *, deadline=None):
+        hello, rank, reject = self._receive_hello(sock, deadline=deadline)
         if hello.get("channel") == "control":
             self._admit_control(
                 sock, origin, hello, rank, reject,
                 {"accepted": True, "session": self.session, "b12x_environment": self.b12x_environment},
                 report,
+                deadline=deadline,
             )
         elif hello.get("channel") == "executor":
             peer = self.peers.get(rank)
-            if hello.get("session") != self.session or peer is None or peer.executor is not None:
+            session_id = hello.get("session")
+            if (
+                not isinstance(session_id, str)
+                or not hmac.compare_digest(session_id, self.session)
+                or peer is None
+                or peer.executor is not None
+            ):
                 reject(f"rank {rank} executor connection does not match an admitted control connection")
-            peer.executor = sock
-            send_json(sock, {"accepted": True})
-            sock.settimeout(None)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            auth_channel = self._authenticate_peer(
+                sock, channel="executor", rank=rank, reject=reject, deadline=deadline,
+                session=self.session,
+            )
+            _apply_deadline(sock, deadline)
+            auth_channel.send_json({"accepted": True})
+            auth_channel.settimeout(None)
+            auth_channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            peer.executor = auth_channel
         else:
             reject(f"unknown rank channel {hello.get('channel')!r}")
 
@@ -604,33 +1212,48 @@ class HostRendezvous(_RendezvousBase):
             raise ValueError("multi-host preparation sends peers a Hugging Face checkpoint from the hub cache, "
                              f"not the directory {snapshot}")
         controls = [self.peers[rank].control for rank in range(1, self.world)]
-        _watch_until_closed(controls, self.stopping, "a tensor-parallel peer disconnected before shutdown")
-        from .checkpoint_source import RootSource, SourceServer, token
+        _watch_until_closed(
+            controls,
+            self.stopping,
+            "a tensor-parallel peer disconnected before shutdown",
+            cleanup=lambda: _cleanup_export_stage(self._active_export_stage, self._export_stage_lock),
+        )
+        from .checkpoint_source import RootSource, SourceServer
 
         source = RootSource(snapshot, checkpoint)
         readers = []
         fabric = None
         try:
-            key = token(self.checkpoint_token_file)
+            key = self._key
             with phase(progress, "Admit checkpoint range readers"):
                 if self.checkpoint_fabric is not None:
                     from .checkpoint_fabric import FabricSource
 
                     fabric = FabricSource(source, key, self.identity, self.world, **self.checkpoint_fabric)
                     for control in controls:
-                        send_object(control, ("checkpoint-fabric", self.checkpoint_fabric))
-                    endpoints = [fabric.transport.endpoint, *(receive_object(control) for control in controls)]
+                        send_json(control, {"cmd": "checkpoint-fabric", "config": self.checkpoint_fabric})
+                    endpoints = [fabric.transport.endpoint]
                     for control in controls:
-                        send_object(control, endpoints)
+                        reply = receive_json(control)
+                        if not isinstance(reply, dict) or "endpoint" not in reply:
+                            raise RuntimeError("peer did not send its checkpoint fabric endpoint")
+                        endpoints.append(reply["endpoint"])
+                    for control in controls:
+                        send_json(control, {"endpoints": endpoints})
                     fabric.transport.configure(endpoints)
                     for control in controls:
-                        if receive_object(control) != {"fabric_ready": True}:
+                        if receive_json(control) != {"fabric_ready": True}:
                             raise RuntimeError("peer did not confirm its checkpoint fabric endpoints")
                     if progress is not None:
                         progress(f"checkpoint ranges: fabric TCP, {fabric.streams} streams per peer")
                 for rank, control in enumerate(controls, 1):
-                    send_object(control, ("checkpoint-source", checkpoint))
-                    reader = SourceServer(source, control, key, rank, self.identity,
+                    send_json(control, {
+                        "cmd": "checkpoint-source",
+                        "repository": checkpoint.repository,
+                        "revision": checkpoint.revision,
+                    })
+                    control_sock = control.sock if isinstance(control, AuthChannel) else control
+                    reader = SourceServer(source, control_sock, key, rank, self.identity,
                                           transport=None if fabric is None else {"streams": fabric.streams})
                     readers.append(reader)
                     reader.thread.start()
@@ -644,10 +1267,12 @@ class HostRendezvous(_RendezvousBase):
                 from .core_snapshot import _OPTIONS
 
                 active_options = _OPTIONS.get()
+                worker_sm_count = 0 if core_storage is None else getattr(core_storage, "worker_sm_count", 0)
                 assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": prepare,
-                              "exporting": core_storage is not None, "export_options": active_options}
+                              "exporting": core_storage is not None, "export_options": active_options,
+                              "worker_sm_count": worker_sm_count}
                 for control in controls:
-                    send_object(control, assignment)
+                    send_assignment(control, assignment)
                 dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
                                         timeout=_PREPARATION_TIMEOUT)
             model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
@@ -657,15 +1282,38 @@ class HostRendezvous(_RendezvousBase):
             else:
                 model.manifest()
             # Loading owns each socket's reader until its authenticated end marker is acknowledged.
+            deadline = time.monotonic() + _PREPARE_REPORT_TIMEOUT
             for reader in readers:
+                _join_before(
+                    reader.thread,
+                    deadline,
+                    f"rank {getattr(reader, 'rank', '?')} checkpoint reader timed out",
+                )
                 reader.join()
             if fabric is not None:
+                _join_before(fabric.thread, deadline, "checkpoint fabric admission timed out")
+                for fabric_reader in fabric.readers.values():
+                    _join_before(
+                        fabric_reader.thread,
+                        deadline,
+                        f"rank {getattr(fabric_reader, 'rank', '?')} checkpoint fabric reader timed out",
+                    )
                 fabric.join()
             with phase(progress, "Wait for tensor-parallel ranks", total=len(controls)) as stage:
                 reports = []
-                for control in controls:
-                    message = receive_object(control)
-                    if "report" not in message:
+                for rank, control in enumerate(controls, 1):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"rank {rank} preparation report timed out")
+                    control.settimeout(remaining)
+                    try:
+                        message = receive_json(control)
+                    except TimeoutError as error:
+                        raise TimeoutError(f"rank {rank} preparation report timed out") from error
+                    finally:
+                        with contextlib.suppress(OSError):
+                            control.settimeout(None)
+                    if not isinstance(message, dict) or "report" not in message:
                         raise RuntimeError(f"peer preparation failed: {message}")
                     reports.append(message["report"])
                     stage.update(advance=1)
@@ -677,11 +1325,40 @@ class HostRendezvous(_RendezvousBase):
         except BaseException:  # noqa: BLE001 - Preparation interruption must end every rank.
             traceback.print_exc()
             print("flare: terminating tensor-parallel rank group: preparation failed", flush=True)
+            self.abort()
+            if fabric is not None:
+                with contextlib.suppress(BaseException):
+                    fabric.close()
+                fabric = None
+            with contextlib.suppress(BaseException):
+                source.close()
             os._exit(1)
         finally:
             if fabric is not None:
                 fabric.close()
             source.close()
+
+    def abort(self):
+        """Close peer channels immediately after an unrecoverable root failure."""
+        import torch.distributed as dist
+
+        self.stopping.set()
+        listener = getattr(self, "listener", None)
+        if listener is not None:
+            with contextlib.suppress(OSError):
+                listener.close()
+        for peer in self.peers.values():
+            for sock in (peer.control, peer.executor):
+                if sock is not None:
+                    if hasattr(sock, "shutdown"):
+                        with contextlib.suppress(OSError):
+                            sock.shutdown(socket.SHUT_RDWR)
+                    with contextlib.suppress(OSError):
+                        sock.close()
+        if dist.is_initialized():
+            with contextlib.suppress(Exception):
+                dist.destroy_process_group()
+        self.store = None
 
     def finish(self):
         """Wait for every peer to report its exit, then release the rendezvous."""
@@ -694,10 +1371,10 @@ class HostRendezvous(_RendezvousBase):
             peer = self.peers[rank]
             peer.control.settimeout(max(1.0, deadline - time.monotonic()))
             try:
-                message = receive_object(peer.control)
-                if message.get("exit") != 0:
+                message = receive_json(peer.control)
+                if not isinstance(message, dict) or message.get("exit") != 0:
                     failures.append(f"rank {rank}: {message}")
-            except (OSError, ConnectionError, EOFError) as error:
+            except (OSError, ConnectionError, EOFError, ValueError) as error:
                 failures.append(f"rank {rank}: {error}")
         for peer in self.peers.values():
             for sock in (peer.control, peer.executor):
@@ -716,13 +1393,16 @@ class HostRankGroup:
     def __init__(self, rendezvous, model, reports, *, checkpoint_fabric=None):
         self.rendezvous, self.model = rendezvous, model
         self.memory_report = {"world_size": rendezvous.world, "ranks": [model.memory_report, *reports]}
-        self._started = self._closed = False
+        self._started = self._closed = self._aborted = False
         self.checkpoint_fabric = checkpoint_fabric
 
     def _close_checkpoint_fabric(self):
-        if self.checkpoint_fabric is not None:
-            self.checkpoint_fabric.close()
-            self.checkpoint_fabric = None
+        fabric = self.checkpoint_fabric
+        if fabric is not None:
+            try:
+                fabric.close()
+            finally:
+                self.checkpoint_fabric = None
 
     @property
     def controls(self):
@@ -758,13 +1438,29 @@ class HostRankGroup:
         cache_only = path is None
         if settings is None or (settings.cache is None and (cache_only or settings.no_weights or settings.reuse_weights is not None)):
             raise RuntimeError("export requires the configured core cache")
-        native_stage = flare_heliopause.NativeExportStage(
-            None if cache_only else Path(path), staging, settings.cache)
+        stage_box = getattr(self.rendezvous, "_active_export_stage", None)
+        stage_lock = getattr(self.rendezvous, "_export_stage_lock", None)
+        native_stage = None
+        export_dispatched = False
+        export_received = False
         try:
+            if stage_box is not None and stage_lock is not None:
+                with stage_lock:
+                    native_stage = flare_heliopause.NativeExportStage(
+                        None if cache_only else Path(path), staging, settings.cache)
+                    stage_box[0] = native_stage
+            else:
+                native_stage = flare_heliopause.NativeExportStage(
+                    None if cache_only else Path(path), staging, settings.cache)
             roots = [Path(native_stage.rank_path(rank))
                      for rank in range(self.rendezvous.world)]
+            export_dispatched = True
             for control in self.controls:
-                send_object(control, ("export", options, settings))
+                send_json(control, {
+                    "cmd": "export",
+                    "options": options,
+                    "settings": _encode_export_options(settings),
+                })
             with bind_export_options(settings):
                 core = export_model(self.model, images, storage, roots[0], options=options,
                                        progress=progress, sources=True)
@@ -799,8 +1495,10 @@ class HostRankGroup:
                         received = json.loads(flare_heliopause.export_receive_ranks(*receive_args))
                     for rank_channels, result in zip(channels, received, strict=True):
                         _restore_export_channels(rank_channels, result["channels"])
+                    export_received = True
                 finally:
-                    self._close_checkpoint_fabric()
+                    if export_received:
+                        self._close_checkpoint_fabric()
                 inventories = [root_inventory, *(result["inventory"] for result in received)]
                 for rank, result in enumerate(received, 1):
                     report = result["stats"]
@@ -816,9 +1514,30 @@ class HostRankGroup:
                                  cluster=(self.rendezvous.world, export_id), form=form,
                                  cache_only=cache_only)
             print_inventory(inventories, console=getattr(progress, "console", None))
+        except BaseException:
+            if export_dispatched and not export_received:
+                # Peers are mid-export or waiting in send_export_sources rather than at the
+                # control-command loop; close their channels immediately so they abort and
+                # reclaim peer staging directories instead of stalling until _SHUTDOWN_SECONDS.
+                self._aborted = True
+                try:
+                    abort = getattr(self.rendezvous, "abort", None)
+                    if callable(abort):
+                        abort()
+                finally:
+                    with contextlib.suppress(BaseException):
+                        self._close_checkpoint_fabric()
+            raise
         finally:
             with phase(progress, "Clear export staging"):
-                native_stage.close()
+                if stage_box is not None and stage_lock is not None:
+                    with stage_lock:
+                        stage = stage_box[0]
+                        stage_box[0] = None
+                        if stage is not None:
+                            stage.close()
+                elif native_stage is not None:
+                    native_stage.close()
         return result
 
     def start_server(self, *, bind="127.0.0.1:8000", template_defaults=None, options=None):
@@ -827,7 +1546,7 @@ class HostRankGroup:
         try:
             self._close_checkpoint_fabric()
             for control in self.controls:
-                send_object(control, "serve")
+                send_json(control, {"cmd": "serve"})
             self._started = True
             return self.model.start_server(bind=bind, template_defaults=template_defaults,
                                            peers=self.connections, options=options)
@@ -847,7 +1566,7 @@ class HostRankGroup:
             raise RuntimeError("prepared rank group has already been consumed or closed")
         self._close_checkpoint_fabric()
         for control in self.controls:
-            send_object(control, ("direct", {"eager": eager}))
+            send_json(control, {"cmd": "direct", "eager": bool(eager)})
         self._started = True
         return self.connections
 
@@ -857,9 +1576,13 @@ class HostRankGroup:
         self.rendezvous.stopping.set()
         try:
             self._close_checkpoint_fabric()
+            if getattr(self, "_aborted", False):
+                self.model.close()
+                self._closed = True
+                return
             if not self._started:
                 for control in self.controls:
-                    send_object(control, "close")
+                    send_json(control, {"cmd": "close"})
             self.model.close()
             self.rendezvous.finish()
             self._closed = True
@@ -875,16 +1598,20 @@ class HostRankGroup:
         self.close()
 
 
-def knock(address, rank, world, *, identity, topology, timeout=600.0, report=None):
+def knock(address, rank, world, *, identity, topology,
+          checkpoint_token_file="~/.config/flare/agent.token", timeout=600.0, report=None):
     """Join rank zero's rendezvous, retrying until it listens.
 
-    Returns the control socket, executor socket, and validated recipe
-    `b12x_environment` mapping sent during admission.
+    Returns the authenticated control channel, executor channel (or None for
+    multi-deployment sessions), and validated recipe `b12x_environment` mapping.
     """
+    from .checkpoint_source import token
+
+    key = token(checkpoint_token_file)
     host, port = parse_address(address)
     deadline = time.monotonic() + timeout
 
-    def connect(hello):
+    def connect(channel, hello, *, topology_sha256=None, session=None):
         while True:
             try:
                 sock = socket.create_connection((host, port), timeout=_HANDSHAKE_SECONDS)
@@ -893,25 +1620,83 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
                 if time.monotonic() > deadline:
                     raise
                 time.sleep(1.0)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        send_json(sock, hello)
-        reply = receive_json(sock)
-        if not reply.get("accepted"):
+        try:
+            handshake_deadline = time.monotonic() + _HANDSHAKE_SECONDS
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _send_raw_json(sock, hello, deadline=handshake_deadline)
+            challenge = _receive_raw_json(sock, deadline=handshake_deadline)
+            if not isinstance(challenge, dict):
+                raise ValueError("rank zero handshake message must be a JSON object")
+            if challenge.get("accepted") is False:
+                raise RuntimeError(f"rank zero rejected rank {rank}: {challenge.get('reason')}")
+            if (
+                challenge.get("protocol") != PROTOCOL
+                or challenge.get("channel") != channel
+                or challenge.get("rank") != rank
+                or challenge.get("world") != world
+                or challenge.get("identity") != identity
+            ):
+                raise ValueError("rank zero handshake parameters differ")
+            server_nonce = challenge.get("nonce")
+            if not isinstance(server_nonce, str) or len(server_nonce) != 64:
+                raise ValueError("rank zero handshake nonce is invalid")
+            peer_nonce = secrets.token_hex(32)
+            binding = {
+                "protocol": PROTOCOL,
+                "channel": channel,
+                "rank": rank,
+                "world": world,
+                "identity": identity,
+                "server_nonce": server_nonce,
+                "peer_nonce": peer_nonce,
+                "topology_sha256": topology_sha256,
+                "session": session,
+            }
+            peer_proof = _handshake_proof(key, b"rendezvous-peer", **binding)
+            _send_raw_json(sock, {"nonce": peer_nonce, "proof": peer_proof}, deadline=handshake_deadline)
+            verify = _receive_raw_json(sock, deadline=handshake_deadline)
+            if not isinstance(verify, dict):
+                raise ValueError("rank zero authentication failed")
+            if verify.get("accepted") is False:
+                raise RuntimeError(f"rank zero rejected rank {rank}: {verify.get('reason')}")
+            expected_server_proof = _handshake_proof(key, b"rendezvous-root", **binding)
+            server_proof = verify.get("proof")
+            if not isinstance(server_proof, str) or not hmac.compare_digest(server_proof, expected_server_proof):
+                raise ValueError("rank zero authentication failed")
+            session_key = _handshake_session_key(key, **binding)
+            auth_channel = AuthChannel(sock, session_key, server=False)
+            _apply_deadline(sock, handshake_deadline)
+            reply = auth_channel.receive_json()
+            if not isinstance(reply, dict) or not reply.get("accepted"):
+                reason = reply.get("reason") if isinstance(reply, dict) else reply
+                raise RuntimeError(f"rank zero rejected rank {rank}: {reason}")
+            auth_channel.settimeout(None)
+            return auth_channel, reply
+        except BaseException:
             sock.close()
-            raise RuntimeError(f"rank zero rejected rank {rank}: {reply.get('reason')}")
-        sock.settimeout(None)
-        return sock, reply
+            raise
 
-    control, reply = connect({"protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
-                              "identity": identity, "topology": topology})
+    control, reply = connect(
+        "control",
+        {"protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
+         "identity": identity, "topology": topology},
+        topology_sha256=_topology_digest(topology),
+    )
     if reply.get("mode") == "session":
         if report is not None:
             report(f"joined rank zero multi-deployment session at {host}:{port} as rank {rank} of {world}")
         return control, None, None
     try:
         b12x_environment = _validate_b12x_environment(reply.get("b12x_environment"))
-        executor, _ = connect({"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
-                               "session": reply["session"]})
+        session_id = reply.get("session")
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("rank zero session identifier is invalid")
+        executor, _ = connect(
+            "executor",
+            {"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
+             "session": session_id},
+            session=session_id,
+        )
     except BaseException:
         control.close()
         raise
@@ -920,7 +1705,7 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
     return control, executor, b12x_environment
 
 
-def serve_peer_session(control, *, rank, gpu, config=None, checkpoint_token_file=None,
+def serve_peer_session(control, *, rank, gpu, world=None, config=None, checkpoint_token_file=None,
                        progress=None, runner=None):
     """Supervise fresh child `ignition join` processes for a multi-deployment export session."""
     import signal
@@ -967,8 +1752,10 @@ def serve_peer_session(control, *, rank, gpu, config=None, checkpoint_token_file
         while True:
             try:
                 command = receive_json(control)
-            except (OSError, ConnectionError):
+            except (OSError, ConnectionError, ValueError):
                 return 1
+            if not isinstance(command, dict):
+                raise RuntimeError("peer session command must be a JSON object")
             cmd = command.get("cmd")
             if cmd == "finish":
                 if progress is not None:
@@ -976,13 +1763,29 @@ def serve_peer_session(control, *, rank, gpu, config=None, checkpoint_token_file
                 return 0
             if cmd != "run_child":
                 raise RuntimeError(f"unexpected peer session command {cmd!r}")
-            child_rv = command["rendezvous"]
-            child_world = int(command["world"])
+            child_rv = command.get("rendezvous")
+            child_host, child_port = parse_address(child_rv)
+            if not 1 <= child_port <= 65535:
+                raise ValueError(f"invalid child rendezvous port {child_port}")
+            canonical_rv = f"{child_host}:{child_port}"
+            peer_addr = control.getpeername()
+            if isinstance(peer_addr, tuple) and len(peer_addr) >= 2 and child_host != peer_addr[0]:
+                raise ValueError(
+                    f"child rendezvous host {child_host!r} differs from rank zero peer {peer_addr[0]!r}"
+                )
+            raw_world = command.get("world")
+            if type(raw_world) is not int or not 2 <= raw_world <= MAX_WORLD or raw_world <= rank:
+                raise ValueError(f"invalid child world size {raw_world!r} for rank {rank}")
+            if world is not None and raw_world > world:
+                raise ValueError(f"child world size {raw_world} exceeds session world {world}")
+            child_world = raw_world
             label = command.get("label", f"tp{child_world}")
+            if not isinstance(label, str) or not label or len(label) > 128 or any(ord(ch) < 32 for ch in label):
+                raise ValueError(f"invalid child deployment label {label!r}")
             if progress is not None:
-                progress(f"starting {label} child join (ranks={child_world}, rendezvous={child_rv})")
+                progress(f"starting {label} child join (ranks={child_world}, rendezvous={canonical_rv})")
             child_argv = [
-                "join", child_rv,
+                "join", canonical_rv,
                 "--rank", str(rank),
                 "--ranks", str(child_world),
                 "--gpu", str(gpu),
@@ -1045,6 +1848,8 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
     finished = threading.Event()
     owned_sources = []
     peer_lcm_atom_dir = [None]
+    peer_export_stage_lock = threading.Lock()
+    peer_export_stage = [None]
 
     def _cleanup_peer_atom_dir():
         atom_path = peer_lcm_atom_dir[0]
@@ -1062,41 +1867,76 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             )
         return peer_lcm_atom_dir[0]
 
-    _watch_until_closed([control], finished, "rank zero disconnected before shutdown",
-                        cleanup=lambda: ([source.close() for source in owned_sources], _cleanup_peer_atom_dir()))
+    def _cleanup_on_disconnect():
+        for owned_source in list(owned_sources):
+            with contextlib.suppress(BaseException):
+                owned_source.close()
+        with contextlib.suppress(BaseException):
+            _cleanup_peer_atom_dir()
+        with contextlib.suppress(BaseException):
+            _cleanup_export_stage(peer_export_stage, peer_export_stage_lock)
+
+    _watch_until_closed(
+        [control],
+        finished,
+        "rank zero disconnected before shutdown",
+        cleanup=_cleanup_on_disconnect,
+    )
     # Rank zero coordinates shutdown; a terminal interrupt must not end a peer mid-drain.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     source = source_scope = fabric = None
     try:
+        from types import SimpleNamespace
         from .checkpoint_source import RemoteSource, token
 
-        command = receive_object(control)
-        if isinstance(command, tuple) and command[0] == "checkpoint-fabric":
+        command = receive_json(control)
+        if isinstance(command, dict) and command.get("cmd") == "checkpoint-fabric":
             from .checkpoint_fabric import FabricTransport
 
-            fabric = FabricTransport(rank, world, **command[1])
-            send_object(control, fabric.endpoint)
-            fabric.configure(receive_object(control))
-            send_object(control, {"fabric_ready": True})
-            command = receive_object(control)
-        if not (isinstance(command, tuple) and command[0] == "checkpoint-source"):
+            fabric = FabricTransport(rank, world, **command["config"])
+            send_json(control, {"endpoint": fabric.endpoint})
+            endpoints_msg = receive_json(control)
+            if not isinstance(endpoints_msg, dict) or "endpoints" not in endpoints_msg:
+                raise RuntimeError("rank zero did not provide checkpoint fabric endpoints")
+            fabric.configure(endpoints_msg["endpoints"])
+            send_json(control, {"fabric_ready": True})
+            command = receive_json(control)
+        if not (isinstance(command, dict) and command.get("cmd") == "checkpoint-source"):
             raise RuntimeError(f"rank zero sent {command!r} before its checkpoint")
-        _, checkpoint = command
-        source = RemoteSource(control, token(checkpoint_token_file), rank,
-                              source_identity() if identity is None else identity, checkpoint,
+        checkpoint_ref = SimpleNamespace(repository=command["repository"], revision=command["revision"])
+        control_sock = control.sock if isinstance(control, AuthChannel) else control
+        source = RemoteSource(control_sock, token(checkpoint_token_file), rank,
+                              source_identity() if identity is None else identity, checkpoint_ref,
                               directory=export_staging, on_created=owned_sources.append, fabric=fabric)
         source_scope = source.activate()
         snapshot = source_scope.__enter__()
-        assignment = receive_object(control)
+        assignment = receive_assignment(control)
+        if not isinstance(assignment, dict) or not callable(assignment.get("prepare")):
+            raise ValueError("invalid preparation assignment payload")
         config = _remap_peer_config(assignment["config"], kernel_cache=kernel_cache)
         prepare = assignment["prepare"]
-        store_host, store_port = assignment["store"]
+        store = assignment.get("store")
+        if (
+            not isinstance(store, (tuple, list))
+            or len(store) != 2
+            or not isinstance(store[0], str)
+            or type(store[1]) is not int
+            or not 1 <= store[1] <= 65535
+        ):
+            raise ValueError(f"invalid tensor-parallel store address {store!r}")
+        store_host, store_port = store
+        if hasattr(control, "getpeername"):
+            peer_addr = control.getpeername()
+            if isinstance(peer_addr, tuple) and len(peer_addr) >= 2 and store_host != peer_addr[0]:
+                raise ValueError(
+                    f"store host {store_host!r} differs from rank zero peer {peer_addr[0]!r}"
+                )
         _use_interface(control.getsockname()[0])
         import torch.distributed as dist
 
         store = dist.TCPStore(store_host, store_port, world, False, timeout=_PREPARATION_TIMEOUT)
         dist.init_process_group("gloo", store=store, rank=rank, world_size=world, timeout=_PREPARATION_TIMEOUT)
-        from .core_snapshot import export_options as bind_peer_export_options
+        from .core_snapshot import bind_export_options, export_options as bind_peer_export_options
 
         recorder = storage = None
         prep_options = assignment.get("export_options")
@@ -1107,19 +1947,22 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             else None
         )
         prep_cache = None if (prep_options is not None and prep_options.cache is None) else core_cache
-        prep_context = (
-            bind_peer_export_options(
-                prep_cache,
-                no_weights=False if prep_options is None else prep_options.no_weights,
-                reuse_weights=None if prep_options is None else prep_options.reuse_weights,
-                kernel_cache=kernel_cache,
-                remote_cache=True if prep_options is None else prep_options.remote_cache,
+        if prep_options is not None:
+            prep_context = bind_export_options(replace(
+                prep_options,
+                cache=None if prep_cache is None else Path(prep_cache),
+                kernel_cache=None if kernel_cache is None else Path(kernel_cache),
                 lcm_atom_dir=prep_atom_dir,
+            ))
+        elif prep_lcm_shards is not None:
+            prep_context = bind_peer_export_options(
+                prep_cache,
+                kernel_cache=kernel_cache,
+                remote_cache=True,
                 lcm_shards=prep_lcm_shards,
             )
-            if (prep_options is not None or prep_lcm_shards is not None)
-            else contextlib.nullcontext()
-        )
+        else:
+            prep_context = contextlib.nullcontext()
         with prep_context:
             if assignment.get("exporting"):
                 import torch
@@ -1130,7 +1973,16 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 recorder = ModuleImages()
                 with recorder:
                     torch.cuda.set_device(0)
-                    storage = CoreStorage(rank=rank, world=world, device=0, local_ranks=1)
+                    peer_worker_sm_count = assignment.get("worker_sm_count", 0)
+                    if peer_worker_sm_count is None:
+                        peer_worker_sm_count = 0
+                    storage = CoreStorage(
+                        rank=rank,
+                        world=world,
+                        device=0,
+                        local_ranks=1,
+                        worker_sm_count=peer_worker_sm_count,
+                    )
                     with storage:
                         model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress,
                                         core_storage=storage)
@@ -1147,18 +1999,22 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             model.export_manifest()
         else:
             model.manifest()
-        send_object(control, {"report": model.memory_report})
-        command = receive_object(control)
-        if isinstance(command, tuple) and command[0] == "export":
+        send_json(control, {"report": json.loads(json.dumps(model.memory_report, default=str))})
+        command = receive_json(control)
+        if isinstance(command, dict) and command.get("cmd") == "export":
             import flare_heliopause
             from .runtime_core import export_model
-            from .core_snapshot import export_options
 
-            _, options, settings = command
-            native_stage = flare_heliopause.NativeExportStage(
-                None, export_staging, core_cache)
+            options = command["options"]
+            settings = _decode_export_options(command.get("settings"))
+            if settings is None:
+                raise ValueError("export command requires export options")
             core = None
             try:
+                with peer_export_stage_lock:
+                    native_stage = flare_heliopause.NativeExportStage(
+                        None, export_staging, core_cache)
+                    peer_export_stage[0] = native_stage
                 path = Path(native_stage.rank_path(rank))
                 # Peer hosts never commit a local model entry; capture transient blobs inside the
                 # export stage when rank zero uses the core cache, or stage raw files directly on
@@ -1167,18 +2023,16 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 if progress is not None:
                     progress(f"exporting rank {rank}")
                 export_atom_dir = _ensure_peer_atom_dir() if settings.lcm_atom_dir is not None else None
-                context = export_options(
-                    peer_cache,
-                    no_weights=settings.no_weights,
-                    reuse_weights=settings.reuse_weights,
+                context = bind_export_options(replace(
+                    settings,
+                    cache=peer_cache,
                     remote_cache=peer_cache is not None,
-                    kernel_cache=kernel_cache,
+                    kernel_cache=None if kernel_cache is None else Path(kernel_cache),
                     lcm_atom_dir=export_atom_dir,
-                    lcm_shards=settings.lcm_shards,
-                )
+                ))
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
-                                           bundle_only=True, sources=True)
+                                           progress=progress, bundle_only=True, sources=True)
                 inventory = core.memory_inventory
                 # Release GPU weights, graphs, and host regions before hashing and
                 # streaming staged export artifacts so unified-memory peers do not
@@ -1190,30 +2044,34 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 source.close_transport()
             finally:
                 core = None
-                native_stage.close()
+                with peer_export_stage_lock:
+                    stage = peer_export_stage[0]
+                    peer_export_stage[0] = None
+                    if stage is not None:
+                        stage.close()
                 _cleanup_peer_atom_dir()
-            command = receive_object(control)
-            if command != "close":
+            command = receive_json(control)
+            if not (isinstance(command, dict) and command.get("cmd") == "close"):
                 raise RuntimeError("exported peer rank only accepts close handoff")
         source.close_transport()
         if fabric is not None:
             fabric.close()
             fabric = None
-        if command == "serve":
+        if isinstance(command, dict) and command.get("cmd") == "serve":
             if progress is not None:
                 progress("serving")
             model.serve_rank(executor, rank=rank, world=world)
             if progress is not None:
                 progress("drained")
-        elif isinstance(command, tuple) and command[0] == "direct":
+        elif isinstance(command, dict) and command.get("cmd") == "direct":
             from ignition.direct.executor import serve_peer as serve_direct
 
             if progress is not None:
                 progress("executing rank zero's direct diagnostic steps")
-            serve_direct(model, executor, **command[1])
+            serve_direct(model, executor, eager=bool(command["eager"]))
             if progress is not None:
                 progress("drained")
-        elif command != "close":
+        elif not (isinstance(command, dict) and command.get("cmd") == "close"):
             raise RuntimeError("invalid prepared rank handoff")
         executor.close()
         model.close()
@@ -1226,7 +2084,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         source.close()
         _cleanup_peer_atom_dir()
         finished.set()
-        send_object(control, {"exit": 0})
+        send_json(control, {"exit": 0})
         control.close()
     except BaseException:  # noqa: BLE001 - Never unwind CUDA resources around a stranded collective.
         traceback.print_exc()
@@ -1238,7 +2096,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             fabric.close(check=False)
         _cleanup_peer_atom_dir()
         try:
-            send_object(control, {"exit": 1, "error": traceback.format_exc(limit=3)})
+            send_json(control, {"exit": 1, "error": traceback.format_exc(limit=3)})
         except OSError:
             pass
         os._exit(1)

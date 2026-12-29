@@ -260,6 +260,58 @@ def test_collective_tuning_requires_matching_step_before_authorization(monkeypat
     assert job.closed
 
 
+def _check_full_group_reports(coordinator, rank):
+    import pickle
+    from unittest.mock import patch
+    from b12x.preparation.types import (
+        CollectiveTuningRequirement, FrozenMapping, PreparationProgress, TuningCacheRequirement,
+    )
+
+    def prepare(progress):
+        received = []
+
+        def advance(*, collective_key=None, collective_tuning=None, cache=None):
+            if collective_tuning is None and cache is None:
+                return progress
+            received.extend(collective_tuning if cache is None else cache)
+            return PreparationProgress(False, False, (), True)
+
+        job = SimpleNamespace(advance=advance, result=lambda: received, close=lambda: None)
+        return coordinator.prepare(SimpleNamespace(begin=lambda *a, **kw: job), ())
+
+    def report(exchange, step, **payload):
+        req = CollectiveTuningRequirement("tp4.reduce", coordinator.ranks, step, FrozenMapping(payload))
+        peers = exchange(PreparationProgress(True, False, (), False, ready_collective_tuning=req))
+        assert [peer.step for peer in peers] == [step] * 4
+        return [peer.payload for peer in peers]
+
+    # prepare polls once more per job to confirm completion on all ranks.
+    for exchange, polls in ((coordinator, 1), (prepare, 2)):
+        with patch.object(dist, "all_gather", wraps=dist.all_gather) as gather:
+            queued = report(exchange, "queued/1/0/0/0", indices=(0,))
+            assert all(item["indices"] == (0,) for item in queued)
+            samples = report(exchange, "samples/1/0/0", indices=(0,), samples=((rank + 1.0, rank + 2.0),),
+                             cancel=rank == 2)
+            assert [item["samples"] for item in samples] == [((i + 1.0, i + 2.0),) for i in range(4)]
+            assert [item["cancel"] for item in samples] == [False, False, True, False]
+            assert gather.call_count == 2 * polls
+
+        # Only rank 3 overflows. All ranks must defer the report, never the whole poll.
+        count = 512 if rank == 3 else 2
+        with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as objects:
+            large = report(exchange, "samples/2/0/0", indices=(1,), samples=((1.0,) * count,), cancel=False)
+            assert [len(item["samples"][0]) for item in large] == [2, 2, 2, 512]
+            assert objects.call_count == 1
+            assert isinstance(objects.call_args.args[1], CollectiveTuningRequirement)
+
+    # A large cache record has no inline report to demote. Encode each poll once.
+    cache = TuningCacheRequirement(coordinator.ranks, {}, {"rank": rank, "record": "x" * 4096})
+    with patch.object(pickle, "dumps", wraps=pickle.dumps) as encode:
+        entries = prepare(PreparationProgress(True, False, (), False, ready_cache=cache))
+        assert [entry.records["rank"] for entry in entries] == [0, 1, 2, 3]
+        assert encode.call_count == 2  # cache and completion
+
+
 def _gloo_subgroup_worker(rank, rendezvous, result_queue):
     import time
     from datetime import timedelta
@@ -271,6 +323,8 @@ def _gloo_subgroup_worker(rank, rendezvous, result_queue):
         subgroups = [dist.new_group(ranks=[0, 1], backend="gloo"), dist.new_group(ranks=[2, 3], backend="gloo")]
         coordinator.register_group((0, 1), subgroups[0])
         coordinator.register_group((2, 3), subgroups[1])
+
+        _check_full_group_reports(coordinator, rank)
 
         heavy = tuple(f"cand-{i:04d}-" + ("x" * 200) for i in range(600))
         req_tp4 = CollectiveTuningRequirement(
@@ -344,3 +398,71 @@ def test_collective_tuning_subgroup_exchange_over_gloo(tmp_path):
     results = sorted(queue.get(timeout=5) for _ in range(4))
     assert [r[:2] for r in results] == [(i, f"ok-{i}") for i in range(4)]
     assert max(r[2] for r in results) < 5.0
+
+
+def _local_pair_worker(rank, rendezvous, sockets):
+    from datetime import timedelta
+    from unittest.mock import patch
+    from b12x.preparation.types import CollectiveTuningRequirement, FrozenMapping, PreparationProgress
+    from ignition.preparation.collectives import local_progress_pair
+
+    timeout = timedelta(seconds=15)
+    sockets[1 - rank].close()
+    connection = sockets[rank]
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def report(step, size):
+            req = CollectiveTuningRequirement("reduce", (0, 1), step, FrozenMapping({"data": bytes(size)}))
+            return coordinator(PreparationProgress(True, False, (), False, ready_collective_tuning=req))
+
+        def prepare(fail):
+            calls = 0
+
+            def advance(**kwargs):
+                nonlocal calls
+                calls += 1
+                if fail and rank == 1 and calls == 2:
+                    raise ValueError("sample failed")
+                return PreparationProgress(False, False, (), calls == 1 + rank)
+
+            job = SimpleNamespace(advance=advance, result=lambda: job, close=lambda: None)
+            coordinator.prepare(SimpleNamespace(begin=lambda *a, **kw: job), ())
+            assert calls == 1 + rank
+
+        with local_progress_pair(connection, timeout):
+            with patch.object(dist, "all_gather", wraps=dist.all_gather) as gather:
+                for step in ("queued/0", "samples/0"):
+                    values = report(step, rank + 1)
+                    assert [len(value.payload["data"]) for value in values] == [1, 2]
+                prepare(False)
+                with pytest.raises(RuntimeError, match="rank preparation failed.*1.*sample failed"):
+                    prepare(True)
+                assert gather.call_count == 0
+
+            # One large sender makes both ranks defer the payload to the Gloo group.
+            with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as objects:
+                values = report("samples/1", 4096 if rank else 1)
+                assert [len(value.payload["data"]) for value in values] == [1, 4096]
+                assert objects.call_count == 1
+                assert isinstance(objects.call_args.args[1], CollectiveTuningRequirement)
+
+        assert connection.gettimeout() is None
+        with patch.object(dist, "all_gather", wraps=dist.all_gather) as gather:
+            report("queued/2", 1)
+            assert gather.call_count == 1
+        connection.sendall(b"h")
+        assert connection.recv(1) == b"h"
+    finally:
+        connection.close()
+        dist.destroy_process_group()
+
+
+def test_local_pair_progress_and_socket_handoff(tmp_path):
+    import socket
+    import torch.multiprocessing as mp
+
+    root, peer = socket.socketpair()
+    with root, peer:
+        mp.spawn(_local_pair_worker, args=((tmp_path / "pair").as_uri(), (root, peer)), nprocs=2, join=True)

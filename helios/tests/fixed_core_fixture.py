@@ -90,14 +90,18 @@ __global__ void no_arguments() {}
 def prepare(root, shard_size=64 << 30, legacy=False, completion_token_capacity=8):
     with ModuleImages() as images:
         torch.cuda.set_device(0)
-        with CoreStorage() as storage:
+        # Linux cuMemAlloc_v2 places external allocations in 47/48-bit VA; use a
+        # Linux-only device window above 16 TiB so this fixture exercises external
+        # discovery and high-VA fixed replay without violating the 44-bit portable limit.
+        device_window = (1 << 44, 1 << 40) if os.name != "nt" else None
+        with CoreStorage(device_window=device_window) as storage:
             external = C.c_uint64()
             storage.cuda.call("cuMemAlloc_v2", C.byref(external), C.c_size_t(65536))
             source = tensor_from_pointer(external.value, shape=(128,), dtype=torch.float32,
                                          device=torch.device("cuda", 0), nbytes=65536)
             source.copy_(torch.arange(128, device="cuda", dtype=torch.float32))
             output = torch.zeros_like(source)
-            transient = torch.full((1 << 20,), 0xA5, dtype=torch.uint8, device="cuda")
+            transient = torch.full((2 << 20,), 0xA5, dtype=torch.uint8, device="cuda")
             unused = torch.empty(20 << 20, dtype=torch.uint8, device="cuda")
             unused_address = unused.data_ptr()
             indirect = torch.full((6 << 20,), 2, dtype=torch.float32, device="cuda")
@@ -124,6 +128,8 @@ def prepare(root, shard_size=64 << 30, legacy=False, completion_token_capacity=8
             records[..., 16:] = -1
             def run():
                 ready.wait()
+                # A nonblocking replay must see the end of a pageable upload.
+                torch.bitwise_not(transient[-1:], out=transient[-2:-1])
                 scratch = transient[:source.nbytes].view(source.dtype)
                 torch.add(source, region.device_view, out=scratch)
                 intermediate = scratch.clone()

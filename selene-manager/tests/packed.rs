@@ -148,6 +148,8 @@ async fn put_packed(
             published_tail_pages: u64::from(tail_pages),
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(packed_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -221,13 +223,14 @@ async fn put_packed(
 async fn force_eviction(writer: &mut Session) {
     let mut descriptor = support::descriptor();
     descriptor.ranks[0].row_bytes = 4096;
-    // 128 pages (512 KiB) + 4 KiB row = 516 KiB, which rounds up to a 1 MiB arena extent.
-    let payload = vec![0x5Au8; 128 * 4096 + 4096];
+    // 255 pages + 4 KiB row split into 4 x 256 KiB windows (MAX_WINDOW_PAGES = 64),
+    // filling the entire 1 MiB arena and forcing prior records to flush to NVMe.
+    let payload = vec![0x5Au8; 255 * 4096 + 4096];
     let outcome = support::put::put(
         writer,
         &descriptor,
         99,
-        key(8192),
+        key(16320),
         None,
         support::store_client::PutOptions {
             role: flare_selene::CaptureRole::Endpoint,
@@ -477,7 +480,7 @@ async fn recovery_keeps_the_packed_directory_after_row_truncation() {
             (key(64), true),
             (key(192), false),
             (key(256), true),
-            (key(8192), true)
+            (key(16320), true)
         ]
     );
 }
@@ -634,6 +637,8 @@ async fn packed_put_stores_compressed_v4_directly_in_dram_and_flushes_verbatim_t
             published_tail_pages: 2,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(packed_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -810,6 +815,8 @@ async fn mixed_cpu_and_gpu_packed_records_coexist_and_restore_by_dual_profile_re
             published_tail_pages: 1,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(parent_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept1 = writer
@@ -893,6 +900,8 @@ async fn mixed_cpu_and_gpu_packed_records_coexist_and_restore_by_dual_profile_re
             published_tail_pages: 1,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(child_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept2 = writer
@@ -1421,6 +1430,8 @@ async fn all_literal_and_literal_only_suffix_offers_retire_and_restore_as_v4() {
             published_tail_pages: 1,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(child_full_offer),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -1555,6 +1566,8 @@ async fn cancelled_accepted_put_with_fence_reclaims_granted_window_for_next_put(
             published_tail_pages: 2,
             mode: v2::CopyMode::SharedWindows as i32,
             packed: None,
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let _accept = writer
@@ -1708,6 +1721,8 @@ async fn put_packed_with_descriptor(
             published_tail_pages: u64::from(tail_pages),
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(packed_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let accept = writer
@@ -2332,6 +2347,8 @@ async fn multi_process_tp2_negotiates_packed_puts_claims_exports_and_isolates_ra
             published_tail_pages: 5,
             mode: v2::CopyMode::DataChannel as i32,
             packed: Some(tcp_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let tcp_accept = mp_tcp
@@ -2696,6 +2713,8 @@ async fn multi_process_tp2_negotiates_packed_puts_claims_exports_and_isolates_ra
             bucket: vec![4; 16],
             mode: v2::CopyMode::SharedWindows as i32,
             packed: Some(raw_bad_offer.clone()),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }))
         .await;
     let put_refused = raw_mp

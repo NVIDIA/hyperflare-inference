@@ -3,7 +3,7 @@
 
 """Coordinate restored graph measurements across every preparation rank."""
 
-from ignition.preparation.host_ranks import receive_json, receive_object, send_json, send_object
+from ignition.preparation.host_ranks import receive_json, receive_structured, send_json, send_structured
 
 
 class StateSnapshot:
@@ -103,7 +103,7 @@ class BenchmarkExecutor:
 
     def _exchange(self, command):
         for peer in self.peers:
-            send_object(peer, command)
+            send_structured(peer, command)
         results, failures = [], []
         try:
             results.append(self.local.execute(command))
@@ -154,7 +154,7 @@ def serve_peer(model, connection):
     """Execute benchmark commands until rank zero confirms its final drain."""
     rank = _RankBenchmark(model)
     while True:
-        command = receive_object(connection)
+        command = receive_structured(connection)
         try:
             reply = rank.execute(command)
         except Exception as error:

@@ -48,7 +48,21 @@ capacity suppresses all checkpoint cuts. When
 opens a reasoning block (`output.content.start == OutputStart::Reasoning`), an
 interior message boundary before the prompt end is kept as the conversation
 anchor without charging its split so stripped reasoning tags do not break
-multi-turn prefix reuse. Otherwise an interior message boundary is kept only
+multi-turn prefix reuse—unless the prepared chat template's generation prompt is
+probed to remain an exact token prefix of subsequent turns even when prior
+assistant reasoning is omitted or stripped, in which case interior anchor
+selection returns to the normal budget rule. When cross-turn prefix comparison
+observes a growing conversation whose prior trailing message mutated, the
+frontend drops the final message boundary (only when it equals the final
+message's shifted token end and lies strictly before the prompt end), preserves
+the preceding message anchor, and marks it deferrable
+(`defer_uneconomical_anchor`): on cached continuations, the scheduler defers the
+interior cut to the prompt end when predicted split overhead is nonzero and the
+full newly added prefix's marginal prefill duration (measured from the baseline
+interval start rather than the advancing chunk cursor) is strictly less than
+predicted split overhead plus snapshot-copy cost, latching the chosen anchor
+endpoint across multi-chunk prefill (both when deferred to prompt end and when
+retained at the interior boundary). Otherwise an interior message boundary is kept only
 when splitting prefill adds predicted work within
 `scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill work
 (exact zero split cost when the fraction is `0`), falling back to the prompt end
@@ -74,12 +88,27 @@ cannot retain the prompt-end row).
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus
 snapshot-copy time. Prefill and snapshot-copy estimates retain measured costs
-after expiry. Unknown prefill or unmeasured snapshot-copy costs exclude prefill
-extras without excluding the anchor: under a nonzero fraction unknown prefill
-retains the last eligible interior message boundary as a best-effort anchor,
-while under zero fraction it falls back to the prompt end. When the fraction is
-positive and snapshot-copy cost is unmeasured, terminal capture permits at most
-one in-flight discovery copy (priced at zero). Productive completed decode earns
+after expiry. Under a nonzero fraction, when the baseline prefill interval is
+unmeasured, prefill extras budget splits against the same fraction using minimum
+padded prefill-catalog capacity tokens plus one minimum-capacity fixed launch
+unit per chunk, while persisting spent fallback token work in request checkpoint
+accounting across reservation clears, guard revocation, and preemption. When
+`Snapshot(1)` duration is already measured while the baseline prefill interval
+is unmeasured, measured copy nanoseconds (and combined token-work plus
+nanosecond usage) are checked against a conservative measured lower bound on the
+baseline prefill interval (skipping extras as unknown when no measured prefill
+bucket bounds the interval); `checkpoint_copy_allowed` re-checks that baseline
+estimate or lower bound before launching a measured copy and counts unreserved
+measured copy cost for captures armed while `Snapshot(1)` was unmeasured. Once
+the baseline prefill interval is measured, candidates whose own sub-interval
+split overhead is unmeasured are skipped as unknown rather than mixed with
+capacity-token work, and remaining unmeasured cuts are re-evaluated against the
+measured baseline interval before any unmeasured split executes (preserving any
+already-spent fallback token fraction). An unmeasured snapshot-copy duration is
+priced at zero, and under a positive fraction at most one in-flight unmeasured
+non-anchor discovery copy is permitted across prefill extras and terminal
+captures. Under zero fraction, unknown prefill falls back to the prompt end and
+excludes all extras. Productive completed decode earns
 the same fraction of measured decode time for a distinct terminal endpoint; a
 coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption
@@ -107,12 +136,17 @@ independent of `page_tokens`, while prefix hashing uses fixed 64-token blocks.
 Complete pages hold immutable shared KV content; when `S % page_tokens != 0`,
 snapshot storage owns the whole physical tail page and restore copies it into a
 private allocation, while aligned maintenance never writes a shared full page.
-On two-tier KV pools (`device_pages < pages`), an idle, unpinned, GPU-quiescent
-checkpoint may migrate physical `PageId` backing between device VRAM
-(`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`, with any
-`Sizing.pin_in_device` KV planes remaining VRAM-resident across all page IDs)
-via `PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
-preserving logical page order and KV contents.
+On two-tier KV pools (`device_pages < pages`), an unpinned checkpoint whose
+recorded GPU uses have completed may migrate physical `PageId` backing between
+device VRAM (`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`,
+with any `Sizing.pin_in_device` KV planes remaining VRAM-resident across all
+page IDs). The migration pins the checkpoint and copies its pages on a
+low-priority copy stream while other frames run;
+`PrefixCheckpointCache::remap_tail_pages` then swaps in the destination pages,
+preserving logical page order and KV contents, only when no other pin remains
+and every GPU use recorded on the checkpoint has completed. Otherwise the
+checkpoint keeps its source pages and the destination pages return to the free
+list.
 
 The continuation state pool reserves row `0` for the null state. For runtime
 concurrency `C` and maximum loaded verification width `W`, request slot `s` owns
@@ -181,9 +215,15 @@ reasoning block) have priority `0`; all other candidates have priority
 `clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
 reuse hits, and completion refreshes latch `clock_base_l` to `inflation_l`.
 Retiring a ready leaf or a non-zero-cost (role-destroying) ancestor compaction
-advances `inflation_l` to at least the retired candidate's priority so abandoned
-entries age out smoothly under cache pressure without a sticky demotion cliff;
-cost-zero role-preserving interior compactions do not advance `inflation_l`.
+under cache pressure advances `inflation_l` to at least the retired candidate's
+priority so abandoned entries age out smoothly without a sticky demotion cliff;
+cost-zero role-preserving interior compactions and explicit branch evictions
+(`PrefixCheckpointCache::evict_branch`) do not advance `inflation_l`. Explicit
+branch eviction retires ready, unpinned `child_count == 0` checkpoints
+bottom-up along caller-supplied `PrefixHistory` chains strictly deeper than a
+retention token boundary while preserving GPU read retirement fences,
+`only_child` single-child compaction tracking, pinned chains, and live sibling
+branches.
 Successful completion refreshes at most two checkpoints (the published terminal
 and its direct parent from the cache record, local or host-restored) with one
 completion-time epoch without setting `reused`; grandparents retain their
@@ -195,17 +235,48 @@ readmission unchanged; duplicate publication retains maximum role,
 `prefill_ns`, and epoch before retirement refresh.
 
 Removable victims are unpinned leaves and single-child ancestors with no direct
-request pin. Under page pressure (`need_pages > 0`, for both non-aliased and
-snapshot-aliased caches), the allocator prefers checkpoints releasing usable KV
-pages (leaf tail pages or unblocked snapshot-backing pages) over zero-page
-compactions or blocked rows, ordering within each group by optional-capture
-protected-budget preference (`spends_protected_budget`) and GDSF priority using
-exact freeable snapshot-page counts. When free KV pages suffice and only a
-non-conflicting snapshot row is needed, GDSF priority runs directly so
-cost-zero interior compactions and lowest-density victims reclaim without
-displacing hotter high-cost prefixes. Two-tier online VMM device-to-host
-demotion (`demotion_key`) intentionally keeps binary subtree reuse-protection
-and demand-recency ordering independently of VRAM eviction.
+request pin. For mandatory writable KV allocation, Helios considers the same
+removable owners whether or not snapshots overlap. A checkpoint with a
+pending last-use fence can retire logically. Already retiring owners do
+not block a group, but their pages remain unavailable until the last
+owner retires and all associated GPU fences complete.
+
+For each complete group of owners, Helios counts writable leaf tails,
+exclusive backing and shared intervals covered by exactly those owners.
+An ancestor releases its tail only when the group also removes every
+descendant through its last leaf. Compaction transfers those pages to
+the child while it survives.
+
+Helios compares the group with private releases using the highest
+`clock_base_l` among owners whose work is lost, plus the sum of their
+reuse-weighted miss costs divided by the smaller of the page count and
+the deficit remaining after pending releases. Projected capacity
+affects eviction decisions only. Allocation still requires writable
+pages on the free list and compatible snapshot slots.
+
+A role-preserving compaction costs zero while a surviving heir retains
+the work, including through consecutive compactions. A group that
+preserves all work has zero priority. Ties favor fewer owners, then
+individual one-page priority, retention rank and checkpoint ID. Helios
+retires one member and reevaluates demand without reserving the rest.
+
+Without a complete group, or when quoting optional captures, the allocator
+prefers victims releasing writable leaf tails or unblocked backing, then
+applies protected-budget preference and GDSF priority using exact freeable
+snapshot-page counts. On shared read-only host-VMM topologies
+(`has_shared_host_kv()`), writable page-pressure filtering applies to both
+snapshot-aliased and pure paged-KV cores so read-only host-VMM checkpoints are
+not evicted ahead of checkpoints releasing writable device VRAM. When free KV
+pages suffice and only a non-conflicting snapshot row is needed, GDSF priority
+runs directly so cost-zero interior compactions and lowest-density victims
+reclaim without displacing hotter high-cost prefixes. Two-tier online VMM
+device-to-host demotion (`demotion_key`) intentionally keeps binary subtree
+reuse-protection and demand-recency ordering independently of VRAM eviction;
+when host VMM lacks unaliased free slots, demotion first compacts lossless
+role-preserving single-child ancestors whose snapshots free host VMM pages (on
+snapshot-aliased cores) and then evicts only strictly colder quiescent
+host-tier leaves ranked on `(is_protected, accessed)` without displacing a
+candidate's own hottest descendant or an equally-hot host leaf.
 
 Optional capture cannot displace an equal or higher `RetentionRank`. Optional
 `Anchor` and `Message` captures reclaim lower-rank victims in GDSF priority

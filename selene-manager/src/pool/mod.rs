@@ -134,6 +134,7 @@ pub fn entry_from(entry: &v2::IndexEntry) -> Checked<Entry> {
         row: entry.row,
         tier: tier_from(entry.tier)?,
         bytes: entry.bytes,
+        ephemeral: false,
     })
 }
 

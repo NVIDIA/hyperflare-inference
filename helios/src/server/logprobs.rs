@@ -157,7 +157,8 @@ mod tests {
             open: "<think>".into(), close: "</think>".into(), wrapping_newlines: 0, terminal_markers: vec![],
         });
         OutputConfig { syntax, control_tokens: vec![], content: Tags { structured: false,
-            start: if reasoning { OutputStart::Reasoning } else { OutputStart::Content }, tools: vec![] } }
+            start: if reasoning { OutputStart::Reasoning } else { OutputStart::Content }, tools: vec![] },
+            structured_allows_tools: false }
     }
     fn encoder(protocol: Protocol, frontend: Arc<Frontend>, streaming: bool) -> Encoder {
         let mut encoder = Encoder::new(protocol, "lp".into(), "model".into(), 1, 1,
@@ -295,7 +296,7 @@ mod tests {
         ] {
             let frontend = crate::server::output::tests::frontend(&["plan", boundary, "answer"]);
             let mut config = config(true);
-            config.syntax.tools = Some(ToolParser { kind, wrapping_newlines: 0, tag_separator: separator.into(), open: String::new(), close: String::new() });
+            config.syntax.tools = Some(ToolParser { kind, wrapping_newlines: 0, tag_separator: separator.into(), open: String::new(), close: String::new(), args_marker: String::new(), call_id_marker: String::new() });
             config.control_tokens = vec![(1, boundary.into())];
             for worker in [false, true] {
                 let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config.clone()));
@@ -453,6 +454,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let cfg = OutputConfig {
             syntax,
@@ -464,6 +467,7 @@ mod tests {
                     "name":"run","parameters":{"type":"object","properties":{"text":{"type":"string"}}}
                 }})],
             },
+            structured_allows_tools: false,
         };
         for (worker, streaming) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(cfg.clone()));

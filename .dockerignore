@@ -8,6 +8,13 @@ flare/**
 !flare/Cargo.lock
 !flare/src/
 !flare/src/**
+!flare-code/
+flare-code/**
+!flare-code/Cargo.toml
+!flare-code/Cargo.lock
+!flare-code/build.rs
+!flare-code/src/
+!flare-code/src/**
 !flare-cli/
 flare-cli/**
 !flare-cli/Cargo.toml

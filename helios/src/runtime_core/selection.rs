@@ -13,6 +13,19 @@ use serde_json::Value;
 use super::format::{Core, invalid};
 use crate::{Result, execution::REQUEST_LANES};
 
+/// Verification policy selected from the captured MTP graph catalog.
+#[derive(Debug, serde::Serialize)]
+pub struct SpeculationPlan {
+    pub enabled: bool,
+    pub maximum_draft_tokens: usize,
+    pub draft_tokens: usize,
+    pub fixed_width: Option<usize>,
+    pub widths: Vec<usize>,
+    pub eligible_widths: BTreeSet<usize>,
+    pub token_capacity: u64,
+    pub selected_token_capacity: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
@@ -25,7 +38,18 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
-    /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
+    /// Private Linux directory for sharing resident planes with replicas of the same core.
+    pub embedding_table_share_directory: Option<std::path::PathBuf>,
+    /// The share directory arrived from `[paths] embedding_table_share` in `config.toml`
+    /// (host-wide, advisory): loads that cannot share — no embedding catalog, non-RAM storage,
+    /// integrated GPUs, non-Linux hosts, an unopenable directory — fall back to private tables
+    /// with a startup note instead of failing, so a provisioned host key never breaks unrelated
+    /// models or per-invocation overrides. An explicit `--embedding-table-share-directory`
+    /// keeps the fail-closed contract.
+    pub embedding_table_share_from_config: bool,
+    /// Per-host RAM budget for disk-backed embedding tables: complete tables promote to host RAM
+    /// in ascending layer order while they fit, and remaining budget backs the disk row cache;
+    /// zero disables, absent selects by memory topology.
     pub embedding_table_cache_bytes: Option<u64>,
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
     /// When absent, enabled for disk tables on discrete GPUs.
@@ -78,21 +102,25 @@ impl LoadOptions {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
+    #[cfg(test)]
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         cache_bytes != 0
-            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && !self.no_embedding_table_prefetch
     }
 
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_tables && self.embedding_table_storage.unwrap_or_default().uses_disk_cache() {
+            if has_tables
+                && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            {
                 if integrated { 1 << 30 } else { 4 << 30 }
             } else {
                 0
@@ -100,7 +128,21 @@ impl LoadOptions {
         })
     }
 
-    pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+    /// Configuration is advisory. An explicit shared directory must work on every rank.
+    pub(super) fn embedding_share_requirement(&self, integrated: bool) -> Option<&'static str> {
+        self.embedding_table_share_directory.as_ref()?;
+        if !cfg!(target_os = "linux") {
+            Some("shared resident embedding tables require Linux")
+        } else if self.embedding_table_storage != Some(crate::engram::Storage::Ram) {
+            Some("shared embedding tables require RAM table storage")
+        } else if integrated {
+            Some("shared resident embedding tables require discrete GPUs")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn validate_limits(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
         self.prefix_cache
             .validate_compression()
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
@@ -113,7 +155,7 @@ impl LoadOptions {
             ));
         }
         if let super::KvCacheLimit::Tokens(tokens) = self.kv_cache_limit
-            && let Some(chunk) = config["prefill_chunk_size"].as_u64()
+            && let Some(chunk) = prefill_chunk_size
             && tokens.get() < chunk
         {
             return Err(invalid(format!(
@@ -151,39 +193,25 @@ impl LoadOptions {
                 "resident embedding scales require disk table storage; RAM storage already retains all planes",
             ));
         }
-        let execution = cores
-            .first()
-            .and_then(|p| p.execution.as_ref())
-            .ok_or_else(|| invalid("model core has no serving contract"))?;
-        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
-        let has_text = execution.graphs.iter().any(|g| {
-            crate::execution::GraphKind::try_from(g.kind.as_str())
-                .is_ok_and(crate::execution::GraphKind::is_text_forward)
-        });
-        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
-        let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
-        if zero_kv
-            && (self.prefix_cache.enabled()
-                || self.prefix_cache.compression != crate::offload::KvCompression::Off)
-        {
-            return Err(invalid(
-                "prefix cache offload is not supported for models without a KV cache",
-            ));
-        }
-        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Memory {
-            return Err(invalid(
-                "KV cache limits are not supported for models without a KV cache",
-            ));
-        }
-        let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
-        let prepared = usize::try_from(execution.max_active)
-            .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
+        Ok(())
+    }
+
+    pub(super) fn active_slots(&self, prepared: usize) -> Result<usize> {
         let active = self.max_concurrency.unwrap_or(prepared);
         if !(1..=64).contains(&prepared) || active == 0 || active > prepared {
             return Err(invalid(format!(
                 "runtime concurrency must be 1 through the captured maximum {prepared}"
             )));
         }
+        Ok(active)
+    }
+
+    pub(super) fn speculation(
+        &self,
+        execution: &super::protobuf::wire::Execution,
+        active: usize,
+        config: &Value,
+    ) -> Result<SpeculationPlan> {
         let raw_widths = config
             .get("speculative_widths")
             .map(|value| {
@@ -283,6 +311,53 @@ impl LoadOptions {
         }
         let selected_token_capacity = verification_token_limit.map_or(token_capacity, |budget| token_capacity.min(budget as u64));
         let widths: Vec<_> = widths.into_iter().filter(|_| enabled).collect();
+        Ok(SpeculationPlan {
+            enabled,
+            maximum_draft_tokens: maximum,
+            draft_tokens: drafts,
+            fixed_width: fixed,
+            widths,
+            eligible_widths,
+            token_capacity,
+            selected_token_capacity,
+        })
+    }
+
+    pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        self.validate_limits(config["prefill_chunk_size"].as_u64())?;
+        let execution = cores
+            .first()
+            .and_then(|p| p.execution.as_ref())
+            .ok_or_else(|| invalid("model core has no serving contract"))?;
+        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
+        let has_encode = execution.graphs.iter().any(|g| g.kind == "encode");
+        let has_text = execution.graphs.iter().any(|g| {
+            crate::execution::GraphKind::try_from(g.kind.as_str())
+                .is_ok_and(crate::execution::GraphKind::is_text_forward)
+        });
+        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
+        let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
+        if zero_kv
+            && (self.prefix_cache.enabled()
+                || self.prefix_cache.compression != crate::offload::KvCompression::Off)
+        {
+            return Err(invalid(
+                "prefix cache offload is not supported for models without a KV cache",
+            ));
+        }
+        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
+            return Err(invalid(
+                "KV cache limits are not supported for models without a KV cache",
+            ));
+        }
+        let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
+        let prepared = usize::try_from(execution.max_active)
+            .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
+        let active = self.active_slots(prepared)?;
+        let SpeculationPlan {
+            enabled, draft_tokens: drafts, fixed_width: fixed, widths, token_capacity,
+            selected_token_capacity, ..
+        } = self.speculation(execution, active, config)?;
         let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
@@ -298,6 +373,7 @@ impl LoadOptions {
             let mut names = HashSet::new();
             let mut variants = HashSet::new();
             let mut saw_diffusion = false;
+            let mut saw_encode = false;
             let mut saw_text = false;
             let mut saw_vision = false;
             let mut saw_text_lifecycle = false;
@@ -306,6 +382,8 @@ impl LoadOptions {
                 let kind = GraphKind::try_from(graph.kind.as_str())?;
                 if kind.is_diffusion() {
                     saw_diffusion = true;
+                } else if kind == GraphKind::Encode {
+                    saw_encode = true;
                 } else if kind == GraphKind::Vision {
                     saw_vision = true;
                 } else if kind.is_text_forward() {
@@ -345,6 +423,9 @@ impl LoadOptions {
                     GraphKind::ScoredPrefill | GraphKind::Vision => {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
                     }
+                    GraphKind::AudioEncode => {
+                        graph.batch_capacity == 1 && graph.token_capacity == 1
+                    }
                     GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
                     GraphKind::DiffusionEncode
                     | GraphKind::DiffusionDenoise
@@ -353,13 +434,29 @@ impl LoadOptions {
                             && graph.token_capacity > 0
                             && graph.speculation_enabled != Some(true)
                     }
+                    GraphKind::Encode => {
+                        graph.speculation_enabled != Some(true)
+                            && usize::try_from(graph.batch_capacity)
+                                .ok()
+                                .zip(usize::try_from(graph.token_capacity).ok())
+                                .zip(usize::try_from(graph.packed_token_capacity).ok())
+                                .is_some_and(|((b, t), p)| {
+                                    crate::execution::valid_encode_geometry(
+                                        b,
+                                        t,
+                                        p,
+                                        REQUEST_LANES,
+                                    )
+                                })
+                    }
                     _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
                 let mut output_names = HashSet::new();
                 let valid_outputs = graph.output_bindings.iter().all(|binding| {
                     !binding.buffer_name.is_empty()
                         && output_names.insert(binding.buffer_name.as_str())
-                }) && (kind != GraphKind::DiffusionDecode || !graph.output_bindings.is_empty());
+                }) && (!matches!(kind, GraphKind::DiffusionDecode | GraphKind::Encode)
+                    || !graph.output_bindings.is_empty());
                 let output_key: Vec<(String, bool)> = graph
                     .output_bindings
                     .iter()
@@ -371,7 +468,7 @@ impl LoadOptions {
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
                     || (kind == GraphKind::Speculative && (graph.packed_token_capacity < graph.batch_capacity
                         || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)))
-                    || (!matches!(kind, GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    || (!matches!(kind, GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Encode)
                         && graph.packed_token_capacity != 0)
                     || (graph.confidence_width > 0 && (kind != GraphKind::Speculative
                         || graph.draft_tokens != Some(graph.confidence_width)))
@@ -393,8 +490,17 @@ impl LoadOptions {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }
-            if saw_diffusion != has_diffusion || saw_text != has_text || saw_vision != has_vision {
+            if saw_diffusion != has_diffusion
+                || saw_encode != has_encode
+                || saw_text != has_text
+                || saw_vision != has_vision
+            {
                 return Err(invalid("selected graph families differ between ranks"));
+            }
+            if saw_encode && (saw_text || saw_diffusion || saw_vision || saw_text_lifecycle) {
+                return Err(invalid(
+                    "stateless encode graphs cannot be mixed with other graph families",
+                ));
             }
             if !saw_text && saw_text_lifecycle {
                 return Err(invalid(
@@ -425,8 +531,9 @@ impl LoadOptions {
             }
             let limits = batch_limits(&execution.graphs, enabled, active);
             execution.graphs.retain(|graph| {
-                within_batch_limit(graph, active, limits)
+                within_batch_limit(graph, active, &limits)
                     && (is_diffusion_kind(&graph.kind)
+                        || graph.kind == "encode"
                         || graph.speculation_enabled.is_none_or(|value| value == enabled))
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
@@ -451,9 +558,14 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
-            if !saw_diffusion && !saw_text {
+            if !saw_diffusion && !saw_encode && !saw_text {
                 return Err(invalid(format!(
                     "rank {rank} lacks serving graphs within selected geometry"
+                )));
+            }
+            if saw_encode && !execution.graphs.iter().any(|g| g.kind == "encode") {
+                return Err(invalid(format!(
+                    "rank {rank} lacks encode graph within selected geometry"
                 )));
             }
             if saw_diffusion {
@@ -587,7 +699,7 @@ impl LoadOptions {
         object.insert("max_active".into(), active.into());
         object.insert("speculative_widths".into(), serde_json::json!(widths));
         object.insert("speculative_fixed_width".into(), serde_json::json!(fixed));
-        if verification_token_limit.is_some() {
+        if self.mtp_verification_token_budget.is_some() || self.mtp_max_verification_token_budget.is_some() {
             object.insert(
                 "speculative_token_capacity".into(),
                 selected_token_capacity.into(),
@@ -610,10 +722,10 @@ fn is_diffusion_kind(kind: &str) -> bool {
         .is_ok_and(crate::execution::GraphKind::is_diffusion)
 }
 
-#[derive(Clone, Copy)]
 struct BatchLimits {
     text_max_batch: u64,
     diffusion_max_batch: u64,
+    encode_max_batch_by_tokens: std::collections::HashMap<u64, u64>,
 }
 
 fn batch_limits(
@@ -638,19 +750,38 @@ fn batch_limits(
         .map(|g| g.batch_capacity)
         .min()
         .unwrap_or(active as u64);
+    let mut encode_max_batch_by_tokens = std::collections::HashMap::<u64, u64>::new();
+    for graph in graphs
+        .iter()
+        .filter(|g| g.kind == "encode" && g.batch_capacity >= active as u64)
+    {
+        encode_max_batch_by_tokens
+            .entry(graph.token_capacity)
+            .and_modify(|limit| *limit = (*limit).min(graph.batch_capacity))
+            .or_insert(graph.batch_capacity);
+    }
     BatchLimits {
         text_max_batch,
         diffusion_max_batch,
+        encode_max_batch_by_tokens,
     }
 }
 
 fn within_batch_limit(
     graph: &super::protobuf::wire::ExecutionGraph,
     active: usize,
-    limits: BatchLimits,
+    limits: &BatchLimits,
 ) -> bool {
     if is_diffusion_kind(&graph.kind) {
         return graph.batch_capacity <= limits.diffusion_max_batch;
+    }
+    if graph.kind == "encode" {
+        let encode_max_batch = limits
+            .encode_max_batch_by_tokens
+            .get(&graph.token_capacity)
+            .copied()
+            .unwrap_or(active as u64);
+        return graph.batch_capacity <= encode_max_batch;
     }
     if graph.kind == "vision" {
         return graph.batch_capacity == 1;
@@ -677,6 +808,15 @@ impl BatchCatalog {
             functions: std::mem::take(&mut core.functions),
             graphs: std::mem::take(&mut core.graphs),
             execution: core.execution.take().unwrap(),
+        }
+    }
+
+    pub(super) fn view(&self) -> super::CatalogView<'_> {
+        super::CatalogView {
+            modules: &self.modules,
+            functions: &self.functions,
+            graphs: &self.graphs,
+            execution: Some(&self.execution),
         }
     }
 
@@ -722,7 +862,7 @@ pub(super) fn fixed_batch_staging(
     let graphs = &execution.graphs;
     let speculative = graphs.iter().any(|g| g.kind == "speculative");
     let limits = batch_limits(graphs, speculative, 1);
-    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, limits);
+    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, &limits);
     let same_embedding = embedding_tokens.is_none_or(|tokens| {
         graphs
             .iter()
@@ -756,7 +896,7 @@ pub(super) fn batch_catalog_ranges(core: &Core, maximum: usize) -> Vec<(usize, u
         let limits = batch_limits(graphs, speculative, slots);
         let count = graphs
             .iter()
-            .filter(|g| within_batch_limit(g, slots, limits))
+            .filter(|g| within_batch_limit(g, slots, &limits))
             .count();
         if count != previous_count || slots == 1 {
             ranges.push((slots, slots));
@@ -784,7 +924,7 @@ pub(super) fn reduce_batch_catalog(
     let before = execution.graphs.len();
     execution
         .graphs
-        .retain(|g| within_batch_limit(g, active, limits));
+        .retain(|g| within_batch_limit(g, active, &limits));
     if execution.graphs.len() == before {
         return Ok(false);
     }
@@ -831,7 +971,7 @@ fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     core.modules.retain(|module| {
         modules.contains(module.name.as_str())
             || !module.globals.is_empty()
-            || module.name == crate::queued_copy::MODULE_NAME
+            || crate::queued_copy::is_module_name(&module.name)
             || keep_module == Some(module.name.as_str())
     });
     Ok(())
@@ -1822,16 +1962,21 @@ mod tests {
 
     #[test]
     fn queued_upload_module_survives_batch_selection() {
-        let mut core = core();
-        core.modules.push(Module {
-            name: crate::queued_copy::MODULE_NAME.into(),
-            file: "uploads.cubin".into(),
-            globals: vec![],
-        });
-        let mut cores = [core];
-        LoadOptions { max_concurrency: Some(1), ..Default::default() }
-            .select(&mut cores, &mut config()).unwrap();
-        assert!(cores[0].modules.iter().any(|m| m.name == crate::queued_copy::MODULE_NAME));
+        for module_name in [
+            crate::queued_copy::MODULE_NAME,
+            crate::queued_copy::LEGACY_SM89_MODULE_NAME,
+        ] {
+            let mut core = core();
+            core.modules.push(Module {
+                name: module_name.into(),
+                file: "uploads.cubin".into(),
+                globals: vec![],
+            });
+            let mut cores = [core];
+            LoadOptions { max_concurrency: Some(1), ..Default::default() }
+                .select(&mut cores, &mut config()).unwrap();
+            assert!(cores[0].modules.iter().any(|m| m.name == module_name));
+        }
     }
 
     #[test]
@@ -3365,6 +3510,31 @@ mod tests {
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
+    }
+
+    #[test]
+    fn encode_batch_limits_preserve_longer_sequence_buckets() {
+        let make_encode = |name: &str, batch: u64, tokens: u64| wire::ExecutionGraph {
+            name: name.into(),
+            kind: "encode".into(),
+            batch_capacity: batch,
+            token_capacity: tokens,
+            packed_token_capacity: batch * tokens,
+            ..Default::default()
+        };
+        let graphs = vec![
+            make_encode("enc_b1_t16", 1, 16),
+            make_encode("enc_b4_t16", 4, 16),
+            make_encode("enc_b4_t32", 4, 32),
+            make_encode("enc_b8_t32", 8, 32),
+        ];
+        let limits = batch_limits(&graphs, false, 1);
+        let kept: Vec<&str> = graphs
+            .iter()
+            .filter(|g| within_batch_limit(g, 1, &limits))
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["enc_b1_t16", "enc_b4_t32"]);
     }
 
 }

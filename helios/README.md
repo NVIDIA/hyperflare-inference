@@ -46,7 +46,8 @@ without NASM on `PATH`, libjpeg-turbo builds without SIMD).
 
 During export, Ctrl-C and SIGTERM terminate Ignition directly, bypassing Python
 finalizers and CUDA graph destruction. During `flare run`, shutdown stops
-admission, grants active responses a five-second HTTP grace period, drains
+admission, closes the listening socket, grants active HTTP connections a
+four-second grace period within a five-second HTTP drain timeout, drains
 native execution, and exits `0`; unexpected runtime failure exits `1`. Failed
 CUDA drains retain prepared resources until process exit; worker recovery is
 unsupported.
@@ -114,7 +115,7 @@ specified in [manifest.md](manifest.md)) runs on one native OS thread;
 the optional Python qualification binding releases the GIL around native calls:
 
 ```text
-GraphExecutor(owner, manifest, *, peer_fds=None)
+GraphExecutor(owner, manifest, *, peer_fds=None, contract_json=None)
 executor.submit(graph_index, [(buffer_name, byte_offset, bytes), ...],
                 grammar_constrained=False) -> fence | None
 executor.poll() -> ExecutionCompletion | None
@@ -166,11 +167,9 @@ lists without copying accumulated contents while preserving Hugging Face
 spacing, Unicode, key order, and float formatting (following Transformers
 `utils/chat_template_utils.py` at revision
 `4cc2aa84301c9aa210b5513dab9fefae03981f6e`, Apache-2.0, with MiniJinja 2.24.0
-as a dev reference). Four exact deployed templates are upgraded in memory using
-SHA-256-guarded insertion patches in `helios/src/frontend/templates.rs`
-(`qwen38.patch.json`, `step5.patch.json`, `kimi3.patch.json`, and
-`kimi3_legacy.patch.json`, the Kimi K3 patches inserting
-`{%- mark ns.segments | length -%}`); Helios embeds no upstream template text.
+as a dev reference). Chat templates loaded with boundary marks enabled must
+include message-boundary mark annotations (`{%- mark -%}` or
+`{%- mark expression -%}`); Helios embeds no upstream template text.
 
 The Jinja renderer tracks which output bytes originate from request strings and
 object keys (`RenderedPrompt::ordinary`), propagating ordinary ranges through
@@ -192,33 +191,40 @@ inside `RenderedPrompt::ordinary`.
 
 `Frontend::encode`, `decode`, and `incremental_decoder` wrap Hugging Face's
 Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). Verify CPU
-parity and template throughput with:
+parity and template throughput (passing `--chat-template` with the annotated
+template under `FLARE_TEST_TEMPLATE_DIR` when the checkpoint snapshot's upstream
+template is unannotated) with:
 
 ```sh
 cargo run --manifest-path helios/Cargo.toml --features frontend,test-tools --bin test_frontend -- \
-  /absolute/path/to/model/snapshot tests/frontend/qwen38.json
+  /absolute/path/to/model/snapshot tests/frontend/qwen38.json \
+  --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 cargo bench --manifest-path helios/Cargo.toml --features frontend --bench template -- \
   NAME=/absolute/path/to/chat_template.jinja
 ```
 
 ## Embedding row cache
 
-Disk-backed embedding tables use a bounded host-RAM row cache defaulting to
+Disk-backed embedding tables use a bounded host-RAM budget defaulting to
 4 GiB per host on discrete GPUs or 1 GiB when any selected GPU shares host
 memory (`flare run --embedding-table-cache-size SIZE`; `0` disables; RAM tables
-allocate none), deducted from host memory before KV and snapshot sizing. On
-integrated (unified-memory) GPUs, disk readers and resident scale planes load
-in the background before `Plan cache`, while row-cache allocation and
-pre-faulting wait until after GPU KV cache, prefix-cache offload, and
-async-transfer allocations complete so unswappable CUDA allocations do not
-trigger Linux swap-out of the row cache; Linux startup also warns on stderr if
-`/proc/self/status` reports `VmSwap` while holding a nonzero row cache. Under
-`--embedding-table-storage hybrid`, complete tables are promoted into host RAM
-in ascending layer order (atomically across local rank groups) while they fit
-inside `--embedding-table-cache-size` and commit before KV sizing, while only
-leftover disk row-cache bytes above `CachedReader`'s minimum defer past KV,
-offload, and async-transfer allocations; RAM-promoted and uncached disk tables
-skip advisory lookahead prefetch. Cached
+allocate none), deducted from host memory before KV and snapshot sizing. Under
+`disk` storage, complete logical tables promote into host RAM in ascending layer
+order (atomically across local rank groups) while they fit inside
+`--embedding-table-cache-size`, and any remaining budget above `CachedReader`'s
+minimum backs the disk row cache for unpromoted tables; RAM-promoted and
+uncached disk tables skip advisory lookahead prefetch. On integrated
+(unified-memory) GPUs, promoted tables, disk readers, and resident scale planes
+load in the background before `Plan cache`, while leftover disk row-cache
+allocation and pre-faulting wait until after GPU KV cache, prefix-cache
+offload, and async-transfer allocations complete so unswappable CUDA allocations
+do not trigger Linux swap-out of the row cache; after all startup allocations
+(including host prefix-cache slabs) complete, Linux startup also inspects
+`/proc/self/smaps` for swapped RAM-resident embedding tables (both private
+anonymous and shared `memfd` mappings), re-faults swapped mappings via
+`MADV_POPULATE_READ` when cgroup-clamped host RAM retains at least `512 MiB` of
+headroom, and warns on stderr if resident embedding tables or process `VmSwap`
+(with a nonzero row cache) remain swapped at or above `1 MiB`. Cached
 entries hold immutable shared rows copied into pinned staging without altering
 consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers
@@ -279,7 +285,7 @@ byte for RGB/RGBA/grayscale-alpha and clamps grayscale to 8 bits (animated PNG
 rejected); single-frame GIF renders onto the canvas covering logical screen and
 frame (animated GIF rejected; MoonViT, padded-grid, and area-budget retain the
 transparent index as alpha); PNG/JPEG EXIF orientations 1–8 apply before resize
-(invalid metadata rejected; GIF has no EXIF); RGB conversion drops alpha and
+(out-of-range values decode unrotated; malformed metadata rejected; GIF has no EXIF); RGB conversion drops alpha and
 ignores embedded color profiles. `RgbImage` carries the profile's decoded
 channels, and semantic identities cover decoded channels plus processor settings
 (with area-budget hashing white-composited RGB bytes) while encoded-source keys cover
@@ -306,12 +312,15 @@ uint8 antialias implementation at `cf30153c4c131c8164ee7798e5022d810682e2cb`
 (license: [licenses/PyTorch.txt](licenses/PyTorch.txt)), preserving PyTorch's
 adaptive coefficient precision and intermediate uint8 rounding (`llm-multimodal`
 at `f0985ef65967615db2c79279aa07818499301bfd` uses Pillow precision and serves
-only as an interface reference). Qualify exact CPU image parity with:
+only as an interface reference). Qualify exact CPU image parity (passing
+`--chat-template` with the annotated template under `FLARE_TEST_TEMPLATE_DIR`
+when the checkpoint snapshot's upstream template is unannotated) with:
 
 ```sh
 cargo test --manifest-path helios/Cargo.toml --features images --offline
 cargo run --manifest-path helios/Cargo.toml --features images,test-tools --offline \
-  --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json
+  --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json \
+  --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 ```
 Area-budget reference fixtures in `tests/frontend/gemma4_images.json` pin Transformers
 `5.23.0`, PyTorch `2.14.1+cu132`, Torchvision `0.29.1+cu132`, and

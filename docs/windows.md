@@ -1,8 +1,9 @@
 # Native Windows serving
 
 Flare builds on Windows 11 x64 and ARM64 (`x86_64-pc-windows-msvc`,
-`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching an
-SM120 or SM121 GPU. The loader accepts payload format version 2 cores and
+`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching a
+supported GPU (`SM120` or `SM121` by default, or recipe-declared `SM80`, `SM86`,
+or `SM89`). The loader accepts payload format version 2 cores and
 signed format-4/format-6 logical-resource containers
 ([runtime core design](runtime-core-design.md)); loading logical-resource
 containers on Windows is not qualified.
@@ -13,9 +14,14 @@ host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
 binaries link the static C runtime (`+crt-static`), and the desktop client
 bundles its runtime files.
 
-On WDDM SM89 devices with one copy engine, expert offload uses two queued-frame
-kernels from the signed model core. Export the SM89 offload deployment with
-Ignition on a CUDA preparation host. The same core can serve on Linux and Windows.
+On WDDM adapters reporting one asynchronous copy engine (including discrete
+`SM80`, `SM86`, `SM89`, and `SM120` GPUs as well as integrated `SM121`
+adapters), offload ranks avoid queuing host-stream copies behind active
+`AsyncTransfer` graphs. Cores that include the `queued_upload` or
+`queued_upload_sm89` module pipeline two frames using SM-kernel uploads; cores
+without that module serialize frame submission. Export offload deployments with
+Ignition on a CUDA preparation host. The same core can serve on Linux and
+Windows.
 
 ## Build from Linux
 
@@ -140,22 +146,52 @@ the pool size to the core. A zero-byte host pool serves from disk.
 An explicit `--pool-ram` uses the configured limit and surfaces a registration
 failure at the attempted size.
 
-### Queued uploads on discrete Ada GPUs
+### Single-copy-engine WDDM offload scheduling
 
-When an SM89 WDDM adapter reports one asynchronous copy engine and the rank has
-expert offload enabled, a queued frame uploads request inputs and embedding rows
-from mapped host staging with CUDA kernels. One GPU thread waits for the host
-reader to publish the exact staging generation before the row copy runs. This
-keeps the copy engine available for the preceding frame's expert transfers
-while both model graphs are queued. On these ranks Flare reads completion
-records in mapped host memory after the frame's return event completes.
+When a WDDM adapter reports one asynchronous copy engine
+(`CU_DEVICE_ATTRIBUTE_TCC_DRIVER == 0` and
+`CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT == 1`) and a rank declares
+`Execution.async_transfers`, any copy queued on the model or copy stream behind
+a running graph can head-of-line block in-graph `AsyncTransfer` transfers on the
+shared copy engine:
+
+- **Deferred tuning status download:** Startup and wake tuning graphs complete
+  before Helios queues the 4-byte status readback on the model stream.
+- **Deferred frame readbacks:** `GraphExecutor::submit_step` does not queue
+  `copy.wait(&frame.produced)` or device-to-host telemetry/logprob/output
+  readbacks while a graph is executing. `GraphExecutor::poll` waits for
+  `frame.produced` to complete, reads mapped-host buffers directly when
+  available, and enqueues any required device-to-host copies on the copy stream
+  only afterward.
+- **Queued-frame uploads or frame serialization:** When the signed core bundles
+  a `queued_upload` module (or legacy `queued_upload_sm89` on `SM89`), a queued
+  second frame uploads request inputs and embedding rows from mapped host
+  staging via CUDA kernels while one GPU thread waits for the staging
+  generation, keeping two frames pipelined without occupying the copy engine.
+  When the core does not bundle a queued-upload module (for example `SM120` and
+  `SM121` offload cores), `GraphExecutor` serializes frame submission so a
+  following frame's host-to-device input upload cannot block the active frame's
+  `AsyncTransfer` fetches.
 
 ### Unified memory, WDDM commit limit, and virtual addresses
 
 On RTX Spark, CUDA totals include dedicated GPU carveout plus shared system
 RAM, Windows physical-memory APIs report CPU-visible RAM only, and NVML reports
-the carveout only. GPU planning uses CUDA's combined budget; compiler and
-tuning workers are bounded by CPU-visible RAM.
+the carveout only. Flare queries CUDA for the integrated attribute and combined
+capacity before deployment selection. CPU-visible RAM bounds compiler and
+tuning workers.
+
+On RTX Spark (Windows integrated SM121, classified as `unified_shared`), the CLI
+and desktop default to at most half the combined capacity for serving—including
+the model, graphs, caches, and host allocations that share the same DRAM—cap
+automatic concurrency at 4, and cap `--kv-cache-limit auto` at one full context
+plus up to 32,768 tokens per additional slot. Use
+`flare run CORE --memory-limit greedy` or select **Greedy (keep reserves)** in
+the desktop app to remove the 50% ceiling while retaining the usual reserves
+and promoting automatic concurrency and KV sizing to `unified_dedicated` (up to
+8 concurrent requests and `memory` KV growth). A numeric limit replaces the
+reserves as well as the ceiling. Other GPUs default to available memory after
+reserves. See [runtime memory limits](cli-design.md#runtime-memory-limits).
 
 WDDM charges every CUDA allocation (including dedicated carveout) against the
 system commit limit (CPU-visible RAM plus page files; system-managed page files
@@ -167,7 +203,12 @@ RAM.
 The runtime preserves recorded virtual addresses without relocating graphs.
 Windows backs mapped graph storage with host-backed CUDA VMM (requiring
 host-NUMA VMM support), rounding and merging Linux host allocations to Windows
-granularity without changing buffer addresses or graph parameters:
+granularity without changing buffer addresses or graph parameters. Each merged
+model host interval retains one virtual reservation. Windows backs that interval
+with allocation-granularity-aligned physical chunks of at most 128 GiB. The cap
+applies independently of CPU-GPU C2C support and does not limit total host storage
+or change device allocations. Linux retains one physical allocation per merged
+host-VMM interval.
 
 - **Address windows.** Ignition places rank-0 host storage at `12 TiB` on
   Windows and up to 4 Linux ranks, and at `32 TiB` for larger Linux layouts (up
@@ -179,12 +220,25 @@ granularity without changing buffer addresses or graph parameters:
   `cuMemAddressReserve` hangs indefinitely for `16 TiB` or `32 TiB` host
   addresses (even 2 MiB). Re-export Linux TP1 cores to a different filename so
   host storage lands at `12 TiB`.
-- **WDDM VA-width preflight.** Export and load query adapter GPU VA width via
-  `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_QUERY_GPUMMU_CAPS`) before calling
-  `cuMemAddressReserve`, failing with an error naming the reservation and width
-  if out of range. This covers Heliopause device windows and Helios device/host
-  core reservations, excluding Linux reservations and Ignition's own export
-  host-region reservations.
+- **WDDM VA-width preflight and portable capture ceiling.** On Windows, export
+  and load query adapter GPU VA width via `D3DKMTQueryAdapterInfo`
+  (`KMTQAITYPE_QUERY_GPUMMU_CAPS`) before calling `cuMemAddressReserve`, failing
+  with an error naming the reservation and width if out of range. This covers
+  Heliopause device windows, retained fixed capture allocations, and Helios
+  device/host core reservations, excluding Ignition's own export host-region
+  reservations. During capture on Linux and Windows, Heliopause also enforces a
+  `44`-bit (`16 TiB`) virtual-address ceiling on retained fixed allocations
+  (`preserve_address: true`, including `1 GiB`-rounded device reservations and
+  discovered external device allocations) whenever the configured window layout
+  fits within `16 TiB` (default Linux `device`/`peer` for `world_size <= 8`,
+  default Linux `mapped_host` for `world_size <= 4`, and explicit
+  `CoreStorage(device_window=...)` ranges ending at or below `16 TiB`).
+  Relocatable (`preserve_address: false`) device allocations, Linux
+  `mapped_host` layouts for `world_size > 4`, Linux `device`/`peer`/external
+  layouts for `world_size > 8`, and explicit Linux `device_window` overrides
+  extending above `16 TiB` are exempt from the static `44`-bit ceiling; on
+  Windows, the queried WDDM adapter VA width still applies to every retained
+  fixed allocation.
 
 ## Native desktop client
 

@@ -8,11 +8,13 @@
 
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, Upload,
+    kv_migration::{KvMigrationOutcome, KvMigrationStart},
     watchdog::{
-        CacheAligned, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
-        WatchdogState,
+        CacheAligned, GraphDeadline, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL,
+        WatchdogCallGuard, WatchdogState,
     },
 };
+use crate::offload::OffloadPriority;
 #[cfg(test)]
 use super::watchdog::WedgeReason;
 use crate::{Error, ExecutionError, Result, Shutdown, cache::Fence};
@@ -72,7 +74,21 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
 }
 
-fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+/// Additional `PAUSE` rounds after the initial pre-clock fast spin before entering hardware wait
+/// (`MONITORX`/`MWAITX` or `UMONITOR`/`UMWAIT`) so fast cross-core peer handoffs
+/// (`wait_peer_acks`, `wait_decision`) avoid hardware-wait entry/exit latency while longer waits
+/// still park coherently across >99% of `HANDOFF_POLL`.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const HW_WAIT_SPIN_ROUNDS: u32 = 64;
+
+fn spin_wait_until_with_clock<'a, T, E: FnMut() -> Duration>(
+    timeout: Duration,
+    use_hw_wait: bool,
+    mut poll: impl FnMut() -> Option<T>,
+    mut wait_or_poll: impl FnMut() -> std::ops::ControlFlow<T, Option<(&'a AtomicU64, u64)>>,
+    mut on_yield: impl FnMut(),
+    start_clock: impl FnOnce() -> E,
+) -> Option<T> {
     // Fast spin before reading the monotonic clock so back-to-back handoffs incur zero vDSO reads.
     for _ in 0..32 {
         if let Some(value) = poll() {
@@ -80,21 +96,91 @@ fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) ->
         }
         std::hint::spin_loop();
     }
-    let started = Instant::now();
+    let mut elapsed_fn = start_clock();
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let mut hw_wait_spins: u32 = 0;
     loop {
-        if let Some(value) = poll() {
-            return Some(value);
-        }
-        let elapsed = started.elapsed();
+        let elapsed = elapsed_fn();
         if elapsed >= timeout {
-            return None;
+            return poll();
         }
-        if elapsed < HANDOFF_POLL {
-            std::hint::spin_loop();
+        if elapsed >= HANDOFF_POLL {
+            on_yield();
+            if let Some(value) = poll() {
+                return Some(value);
+            }
         } else {
-            thread::yield_now();
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if use_hw_wait {
+                if hw_wait_spins < HW_WAIT_SPIN_ROUNDS {
+                    if let Some(value) = poll() {
+                        return Some(value);
+                    }
+                    std::hint::spin_loop();
+                    hw_wait_spins += 1;
+                    continue;
+                }
+                let remaining_us = timeout
+                    .saturating_sub(elapsed)
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64;
+                if remaining_us == 0 {
+                    std::hint::spin_loop();
+                    if let Some(value) = poll() {
+                        return Some(value);
+                    }
+                } else {
+                    match wait_or_poll() {
+                        std::ops::ControlFlow::Break(value) => return Some(value),
+                        std::ops::ControlFlow::Continue(Some((word, expected))) => {
+                            if super::transport::host_wait::wait_u64_change(
+                                word,
+                                expected,
+                                remaining_us.clamp(1, 25),
+                            ) {
+                                if let Some(value) = poll() {
+                                    return Some(value);
+                                }
+                                hw_wait_spins = 0;
+                            }
+                        }
+                        std::ops::ControlFlow::Continue(None) => {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                continue;
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+            let _ = (use_hw_wait, &mut wait_or_poll);
+            std::hint::spin_loop();
+            if let Some(value) = poll() {
+                return Some(value);
+            }
         }
     }
+}
+
+fn spin_wait_until<'a, T>(
+    timeout: Duration,
+    poll: impl FnMut() -> Option<T>,
+    wait_or_poll: impl FnMut() -> std::ops::ControlFlow<T, Option<(&'a AtomicU64, u64)>>,
+) -> Option<T> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let use_hw_wait = super::transport::host_wait::has_hw_wait();
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let use_hw_wait = false;
+    spin_wait_until_with_clock(
+        timeout,
+        use_hw_wait,
+        poll,
+        wait_or_poll,
+        thread::yield_now,
+        || {
+            let started = Instant::now();
+            move || started.elapsed()
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -246,9 +332,17 @@ struct DispatchRing {
     peer_exited: CacheAligned<AtomicBool>,
     parked: CacheAligned<AtomicUsize>,
     migration_epoch: CacheAligned<AtomicU64>,
-    migration_pairs: Mutex<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+    migration_job: Mutex<MigrationJobSlot>,
+    wake_seq: CacheAligned<AtomicU64>,
     idle_lock: Mutex<()>,
     idle_wake: Condvar,
+}
+
+#[derive(Clone, Default)]
+struct MigrationJobSlot {
+    pairs: Vec<(crate::cache::PageId, crate::cache::PageId)>,
+    priority: OffloadPriority,
+    required_fence: Fence,
 }
 
 // SAFETY: Rank zero is the sole writer to `slots[epoch & 1]`. For `epoch >= 3`, rank zero writes
@@ -277,7 +371,8 @@ impl DispatchRing {
             peer_exited: CacheAligned(AtomicBool::new(false)),
             parked: CacheAligned(AtomicUsize::new(0)),
             migration_epoch: CacheAligned(AtomicU64::new(0)),
-            migration_pairs: Mutex::new(Vec::new()),
+            migration_job: Mutex::new(MigrationJobSlot::default()),
+            wake_seq: CacheAligned(AtomicU64::new(0)),
             idle_lock: Mutex::new(()),
             idle_wake: Condvar::new(),
         }
@@ -315,6 +410,7 @@ impl DispatchRing {
             (*self.slots[slot].0.get()).write(fence, graph, requires_empty_queue, grammar, uploads)
         };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_wake.notify_all();
@@ -335,10 +431,12 @@ impl DispatchRing {
 
     fn commit(&self, epoch: u64) {
         self.decision.0.store((epoch << 1) | 1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
     }
 
     fn cancel(&self, epoch: u64) {
         self.decision.0.store(epoch << 1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
     }
 
     fn poll_peer_acks(&self, peer_count: usize, target: u64) -> Option<std::result::Result<(), WaitPeersError>> {
@@ -357,14 +455,44 @@ impl DispatchRing {
         None
     }
 
+    /// Capture `wake_seq` with `SeqCst` + `fence(SeqCst)` before polling wake sources so any
+    /// producer updating protocol state and then incrementing `wake_seq` (`SeqCst`) cannot slip
+    /// between the poll and `MONITORX`/`MWAITX` or `UMONITOR`/`UMWAIT`.
+    fn wait_seq_or_poll<T>(
+        &self,
+        poll: impl FnOnce() -> Option<T>,
+    ) -> std::ops::ControlFlow<T, Option<(&AtomicU64, u64)>> {
+        let seen = self.wake_seq.0.load(Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        match poll() {
+            Some(event) => std::ops::ControlFlow::Break(event),
+            None => std::ops::ControlFlow::Continue(Some((&self.wake_seq.0, seen))),
+        }
+    }
+
     fn wait_peer_acks(
         &self,
         peer_count: usize,
         target: u64,
         timeout: Duration,
     ) -> std::result::Result<(), WaitPeersError> {
-        spin_wait_until(timeout, || self.poll_peer_acks(peer_count, target))
-            .unwrap_or(Err(WaitPeersError::Timeout))
+        spin_wait_until(
+            timeout,
+            || self.poll_peer_acks(peer_count, target),
+            || {
+                if let Some(result) = self.poll_peer_acks(peer_count, target) {
+                    return std::ops::ControlFlow::Break(result);
+                }
+                let target_word = (0..peer_count)
+                    .find_map(|index| {
+                        let seen = self.peer_ack[index].0.load(Ordering::Acquire);
+                        (seen < target).then_some((&self.peer_ack[index].0, seen))
+                    })
+                    .filter(|_| !self.peer_exited());
+                std::ops::ControlFlow::Continue(target_word)
+            },
+        )
+        .unwrap_or(Err(WaitPeersError::Timeout))
     }
 
     fn poll_decision(&self, epoch: u64) -> Option<DecisionEvent> {
@@ -396,12 +524,17 @@ impl DispatchRing {
     }
 
     fn wait_decision(&self, epoch: u64, timeout: Duration) -> Result<DecisionEvent> {
-        spin_wait_until(timeout, || self.poll_decision(epoch))
-            .ok_or_else(|| invalid("rank step decision deadline expired"))
+        spin_wait_until(
+            timeout,
+            || self.poll_decision(epoch),
+            || self.wait_seq_or_poll(|| self.poll_decision(epoch)),
+        )
+        .ok_or_else(|| invalid("rank step decision deadline expired"))
     }
 
     fn request_drain(&self) {
         self.drain.0.store(true, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.idle_wake.notify_all();
     }
@@ -422,24 +555,32 @@ impl DispatchRing {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
 
-    fn publish_migration(&self, pairs: &[(crate::cache::PageId, crate::cache::PageId)]) {
+    fn publish_migration(
+        &self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) {
         {
             let mut slot = self
-                .migration_pairs
+                .migration_job
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            slot.clear();
-            slot.extend_from_slice(pairs);
+            slot.pairs.clear();
+            slot.pairs.extend_from_slice(pairs);
+            slot.priority = priority;
+            slot.required_fence = required_fence;
         }
         self.migration_epoch.0.fetch_add(1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_wake.notify_all();
         }
     }
 
-    fn migration_pairs(&self) -> Vec<(crate::cache::PageId, crate::cache::PageId)> {
-        self.migration_pairs
+    fn migration_job(&self) -> MigrationJobSlot {
+        self.migration_job
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -459,9 +600,11 @@ impl DispatchRing {
     }
 
     fn wait_loop_event(&self, next_epoch: u64, next_migration: u64) -> LoopEvent {
-        if let Some(event) =
-            spin_wait_until(HANDOFF_POLL, || self.poll_loop_event(next_epoch, next_migration))
-        {
+        if let Some(event) = spin_wait_until(
+            HANDOFF_POLL,
+            || self.poll_loop_event(next_epoch, next_migration),
+            || self.wait_seq_or_poll(|| self.poll_loop_event(next_epoch, next_migration)),
+        ) {
             return event;
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,7 +644,11 @@ impl DispatchRing {
 
     #[cfg(test)]
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
-        if let Some(event) = spin_wait_until(HANDOFF_POLL, || self.poll_next(next_epoch)) {
+        if let Some(event) = spin_wait_until(
+            HANDOFF_POLL,
+            || self.poll_next(next_epoch),
+            || self.wait_seq_or_poll(|| self.poll_next(next_epoch)),
+        ) {
             return event;
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -674,21 +821,60 @@ where
     }
 }
 
+struct RankFrame {
+    fence: Fence,
+    graph: usize,
+    deadline: GraphDeadline,
+}
+
+impl RankFrame {
+    fn new(fence: Fence, graph: usize, deadline: GraphDeadline) -> Self {
+        Self { fence, graph, deadline }
+    }
+}
+
+fn finish_rank_frame(started: &mut VecDeque<RankFrame>, watchdog: &WatchdogState) {
+    started.pop_front();
+    if let Some(next) = started.front_mut() {
+        next.deadline.promote(watchdog.graph_now(), watchdog);
+    }
+}
+
+fn rank_deadline_expired(
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
+    timeout: Duration,
+    base: &str,
+) -> Option<String> {
+    let frame = started.front_mut()?;
+    let now = watchdog.graph_now();
+    frame
+        .deadline
+        .observe_disk_and_expired(now, timeout, watchdog)
+        .then(|| frame.deadline.format_peer_deadline_error(base, frame.fence, frame.graph, now))
+}
+
 /// Drain every already-committed in-flight frame on a rank thread before closing its executor.
 fn drain_outstanding_frames<S, T>(
     state: &mut S,
     mut outstanding: impl FnMut(&S) -> usize,
     mut poll: impl FnMut(&mut S) -> Result<Option<T>>,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
     timeout: Duration,
     mut on_complete: impl FnMut(T),
 ) -> Result<()> {
     while outstanding(state) != 0 {
         if let Some(completion) = poll(state)? {
-            started.pop_front();
+            finish_rank_frame(started, watchdog);
             on_complete(completion);
-        } else if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired during drain"));
+        } else if let Some(message) = rank_deadline_expired(
+            started,
+            watchdog,
+            timeout,
+            "rank graph completion deadline expired during drain",
+        ) {
+            return Err(invalid(message));
         } else {
             std::hint::spin_loop();
             thread::yield_now();
@@ -718,7 +904,7 @@ enum Reply {
     Tuned(usize, Result<()>),
     Started(Result<()>),
     Complete(FrameCompletion),
-    MigratedKv(Result<()>),
+    MigratedKv(KvMigrationOutcome),
     Drained,
 }
 struct Peer {
@@ -742,7 +928,7 @@ struct InFlightFrame {
     fence: Fence,
     graph: usize,
     blocks_following: bool,
-    dispatched: Instant,
+    deadline: GraphDeadline,
     queued: bool,
     world_size: usize,
     completions: [Option<FrameCompletion>; MAX_RANKS],
@@ -760,6 +946,9 @@ impl protocol::PendingFrame for InFlightFrame {
     }
     fn committed(&self) -> bool {
         true
+    }
+    fn dispatched(&self) -> Instant {
+        self.deadline.dispatched
     }
     fn ready(&self) -> &[bool] {
         &[]
@@ -826,6 +1015,21 @@ trait ThreadedRankEngine {
         _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         Ok(())
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: OffloadPriority,
+        _required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        self.migrate_kv_pages(pairs)?;
+        Ok(KvMigrationStart::Completed)
+    }
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        Ok(None)
+    }
+    fn migration_in_flight(&self) -> bool {
+        false
     }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
@@ -913,12 +1117,34 @@ impl ThreadedRankEngine for GraphExecutor {
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
     }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        GraphExecutor::start_kv_migration(self, pairs, priority, required_fence)
+    }
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        GraphExecutor::poll_kv_migration(self)
+    }
+    fn migration_in_flight(&self) -> bool {
+        GraphExecutor::migration_in_flight(self)
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
     fn abandon(&mut self, error: Error) -> Shutdown {
         GraphExecutor::abandon(self, error)
     }
+}
+
+struct InFlightThreadedMigration {
+    local_done: bool,
+    peers_remaining: usize,
+    first_error: Option<Error>,
+    all_drained: bool,
+    started: Instant,
 }
 
 struct ThreadedCoordinator<E: ThreadedRankEngine> {
@@ -930,6 +1156,7 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     started: bool,
     next_epoch: u64,
     pending: VecDeque<InFlightFrame>,
+    migration: Option<InFlightThreadedMigration>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
     timeout: Duration,
@@ -952,17 +1179,30 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if manifest.grammar_delivery.is_some()
-            || ranks.iter().any(|rank| rank.grammar_delivery.is_some())
-        {
-            return Err(invalid(
-                "grammar_delivery is only supported on single-rank cores",
-            ));
+        let world = ranks.len() + 1;
+        if let Some(root_gd) = &manifest.grammar_delivery {
+            if root_gd.controller.is_peer() {
+                return Err(invalid(
+                    "rank 0 grammar_delivery controller must not be in peer mode",
+                ));
+            }
+            if root_gd.rank != 0 || root_gd.controller.world() != world {
+                return Err(invalid(
+                    "rank 0 grammar_delivery binding rank or world size disagrees with tensor-parallel group",
+                ));
+            }
         }
-        for rank in &ranks {
+        for (index, rank) in ranks.iter().enumerate() {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
                 return Err(invalid("rank graph I/O schemas differ"));
+            }
+            if let Some(peer_gd) = &rank.grammar_delivery
+                && peer_gd.rank != index + 1
+            {
+                return Err(invalid(
+                    "peer rank grammar_delivery binding rank differs from its position",
+                ));
             }
         }
         let max_uploads = manifest
@@ -973,8 +1213,10 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
+        let watchdog_state = Arc::new(WatchdogState::for_ranks(
+            std::iter::once(&manifest).chain(&ranks),
+        ));
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
-        let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,
             peers: Vec::new(),
@@ -984,6 +1226,7 @@ impl ThreadedExecutor {
             started: false,
             next_epoch: 1,
             pending: VecDeque::with_capacity(2),
+            migration: None,
             poison: None,
             shutdown: None,
             timeout: TIMEOUT,
@@ -1176,13 +1419,20 @@ impl ThreadedExecutor {
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         self.0.poll()
     }
-    #[cfg(feature = "server")]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     #[inline]
-    pub(crate) fn migrate_kv_pages(
+    pub(crate) fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
-        self.0.migrate_kv_pages(pairs)
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        self.0.start_kv_migration(pairs, priority, required_fence)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        self.0.poll_kv_migration()
     }
     #[inline]
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -1190,9 +1440,12 @@ impl ThreadedExecutor {
     }
     #[inline]
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
-        if !self.0.pending.is_empty() || self.0.local.outstanding() != 0 {
+        if !self.0.pending.is_empty()
+            || self.0.local.outstanding() != 0
+            || self.0.migration.is_some()
+        {
             return Err(invalid(
-                "cannot synchronize threaded executor while frames are outstanding",
+                "cannot synchronize threaded executor while frames or KV migrations are outstanding",
             ));
         }
         self.0.local.synchronize_idle()
@@ -1259,19 +1512,26 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         invalid("rank thread disconnected")
     }
-    #[cfg(any(feature = "server", test))]
-    fn migrate_kv_pages(
+    #[cfg(test)]
+    fn migration_in_flight(&self) -> bool {
+        self.migration.is_some()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
         if self.shutdown.is_some() {
             return Err(invalid("rank executor is closed"));
         }
-        if !self.pending.is_empty() || self.local.outstanding() != 0 {
-            return Err(invalid("cannot migrate KV pages while frames are outstanding"));
+        if self.migration.is_some() {
+            return Err(invalid("KV page migration is already in flight"));
         }
         if self.ring.peer_exited() {
             let error = Self::surface_peer_error(&self.peers);
@@ -1279,45 +1539,131 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Err(error);
         }
         if pairs.is_empty() {
-            return Ok(());
+            return Ok(KvMigrationStart::Completed);
         }
-        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
-        self.ring.publish_migration(pairs);
-        let local_result = self.local.migrate_kv_pages(pairs);
-        let mut first_error = local_result.err();
-        for (index, peer) in self.peers.iter().enumerate() {
-            match receive(&peer.receiver, Some(self.timeout)) {
-                Ok(Ok(Reply::MigratedKv(Ok(())))) => {}
-                Ok(Ok(Reply::MigratedKv(Err(error)))) => {
-                    first_error.get_or_insert(error);
+        // Dispatch to peers before starting local rank 0 so peer threads overlap immediately.
+        self.ring.publish_migration(pairs, priority, required_fence);
+        let (local_done, first_error, all_drained) =
+            match self.local.start_kv_migration(pairs, priority, required_fence) {
+                Ok(KvMigrationStart::Completed) => (true, None, true),
+                Ok(KvMigrationStart::Pending) => (false, None, true),
+                Err(error) => (true, Some(error), true),
+            };
+        if local_done && self.peers.is_empty() {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            return Ok(KvMigrationStart::Completed);
+        }
+        self.migration = Some(InFlightThreadedMigration {
+            local_done,
+            peers_remaining: self.peers.len(),
+            first_error,
+            all_drained,
+            started: Instant::now(),
+        });
+        Ok(KvMigrationStart::Pending)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        if self.migration.is_none() {
+            return Ok(None);
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        // A peer reply error or exit means that peer abandoned its migration; its pages stay
+        // reserved and rank zero is poisoned, as for an expired response deadline. A peer that
+        // fails an undrained copy sends that error before marking itself exited, then drains
+        // its frames before its thread returns, so after observing the exit the error is
+        // collected from the replies rather than reported as a generic disconnect.
+        let peer_failure = match self.drain_peer_replies() {
+            Err(error) => Some(error),
+            Ok(()) if self.ring.peer_exited() => Some(match self.drain_peer_replies() {
+                Err(error) => error,
+                Ok(()) => self
+                    .migration
+                    .as_mut()
+                    .and_then(|state| state.first_error.take())
+                    .unwrap_or_else(|| Self::surface_peer_error(&self.peers)),
+            }),
+            Ok(()) => None,
+        };
+        if let Some(error) = peer_failure {
+            self.poison = Some(error.clone());
+            self.migration = None;
+            return Err(error);
+        }
+        if let Some(state) = self.migration.as_mut()
+            && !state.local_done
+        {
+            match self.local.poll_kv_migration() {
+                Ok(Some(outcome)) => {
+                    state.local_done = true;
+                    state.all_drained &= outcome.drained;
+                    if let Err(error) = outcome.result {
+                        state.first_error.get_or_insert(error);
+                    }
                 }
-                Ok(Ok(_)) => {
-                    first_error.get_or_insert_with(|| {
-                        invalid(format!(
-                            "rank {} sent unexpected reply during KV migration",
-                            index + 1
-                        ))
-                    });
-                }
-                Ok(Err(error)) => {
-                    first_error.get_or_insert(error);
-                }
-                Err(_) => {
-                    first_error.get_or_insert_with(|| {
-                        invalid(format!(
-                            "rank {} KV migration response deadline expired",
-                            index + 1
-                        ))
-                    });
+                Ok(None) => {}
+                Err(error) => {
+                    state.local_done = true;
+                    state.all_drained = false;
+                    state.first_error.get_or_insert(error);
                 }
             }
         }
-        self.watchdog_state.record_progress();
-        if let Some(error) = first_error {
+        let finished = self
+            .migration
+            .as_ref()
+            .is_some_and(|s| s.local_done && s.peers_remaining == 0);
+        if finished {
+            let state = self.migration.take().unwrap();
+            self.watchdog_state.record_progress();
+            if let Some(error) = state.first_error {
+                if !state.all_drained {
+                    self.poison = Some(error.clone());
+                }
+                return Ok(Some(KvMigrationOutcome::err(error, state.all_drained)));
+            }
+            return Ok(Some(KvMigrationOutcome::ok()));
+        }
+        if let Some(state) = self.migration.as_ref()
+            && state.started.elapsed() > self.timeout
+        {
+            let error = invalid("rank KV migration response deadline expired");
             self.poison = Some(error.clone());
+            self.migration = None;
             return Err(error);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Starts a migration and polls it to completion.
+    #[cfg(test)]
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        match self.start_kv_migration(pairs, OffloadPriority::Urgent, Fence(0))? {
+            KvMigrationStart::Completed => Ok(()),
+            KvMigrationStart::Pending => loop {
+                if let Some(outcome) = self.poll_kv_migration()? {
+                    if let Err(error) = outcome.result {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+                std::hint::spin_loop();
+                thread::yield_now();
+            },
+        }
     }
     fn submit(
         &mut self,
@@ -1360,6 +1706,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
+        let kind = descriptor.kind;
         let Some(fence) = self.local.validate_submission_step(
             graph,
             uploads,
@@ -1370,7 +1717,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
-        let dispatched = Instant::now();
+        let watchdog = &self.watchdog_state;
+        let dispatched = watchdog.graph_now();
+        let mut deadline = None;
         let peers = &self.peers;
         let local = &mut self.local;
         // SAFETY: Rank zero is the sole producer. For `next_epoch <= 2`, parity slot
@@ -1399,7 +1748,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                         blocks_following,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| {
+                    // Wall time includes readiness, but the graph budget starts at commit.
+                    let deadline = deadline.insert(GraphDeadline::new(dispatched));
+                    deadline.promote(watchdog.graph_now(), watchdog);
+                    deadline.arm(kind, watchdog);
+                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                },
             )
         };
         match coordinated {
@@ -1408,7 +1763,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     fence: submitted_fence,
                     graph,
                     blocks_following,
-                    dispatched,
+                    deadline: deadline.expect("local submission arms the graph deadline"),
                     queued,
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
@@ -1446,21 +1801,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         wd_guard.keep_busy = !self.pending.is_empty();
         outcome
     }
-    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
-        }
-        if let Some(completion) = self.local.poll()? {
-            protocol::record_local_completion(&mut self.pending, completion)?;
-        }
+    fn drain_peer_replies(&mut self) -> Result<()> {
         for (index, peer) in self.peers.iter_mut().enumerate() {
             loop {
                 let reply = match peer.receiver.try_recv() {
@@ -1472,13 +1813,59 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     Reply::Complete(completion) => {
                         protocol::record_peer_completion(&mut self.pending, index, completion)?;
                     }
+                    Reply::MigratedKv(outcome) => {
+                        let Some(state) = self.migration.as_mut() else {
+                            return Err(invalid(format!(
+                                "rank {} sent unexpected KV migration reply with no migration in flight",
+                                index + 1
+                            )));
+                        };
+                        if state.peers_remaining == 0 {
+                            return Err(invalid(format!(
+                                "rank {} sent duplicate KV migration reply",
+                                index + 1
+                            )));
+                        }
+                        state.peers_remaining -= 1;
+                        state.all_drained &= outcome.drained;
+                        if let Err(error) = outcome.result {
+                            state.first_error.get_or_insert(error);
+                        }
+                    }
                     _ => return Err(invalid("unexpected rank thread reply")),
                 }
             }
         }
+        Ok(())
+    }
+
+    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
+        if let Some(completion) = self.local.poll()? {
+            protocol::record_local_completion(&mut self.pending, completion)?;
+        }
+        self.drain_peer_replies()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            let pending_count = self.pending.len();
+            if let Some(frame) = self.pending.front_mut() {
+                let now = self.watchdog_state.graph_now();
+                if frame
+                    .deadline
+                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)
+                {
+                    return Err(invalid(protocol::format_completion_deadline_error(
+                        frame,
+                        self.local.manifest(),
+                        now.saturating_duration_since(frame.deadline.dispatched),
+                        frame.deadline.stalled(now),
+                        pending_count,
+                    )));
+                }
+            }
             return Ok(None);
         };
+        if let Some(next) = self.pending.front_mut() {
+            next.deadline.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
+        }
         let mut root = frame.completions[0].take().unwrap();
         for index in 0..self.peers.len() {
             let completion = frame.completions[index + 1].take().unwrap();
@@ -1496,7 +1883,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
-        root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        root.timing.wall_ns = self.watchdog_state.graph_now()
+            .saturating_duration_since(frame.deadline.dispatched).as_nanos().min(u64::MAX as u128) as u64;
         Ok(Some(root))
     }
     fn close(&mut self) -> Shutdown {
@@ -1504,9 +1892,21 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return shutdown.clone();
         }
         self.watchdog_state.begin_close();
+        // A drained migration failure leaves the executor serviceable, so close still drains
+        // every rank cleanly but reports the copy error in `Shutdown::error`.
+        let mut migration_error = None;
         let result = (|| {
-            while !self.pending.is_empty() {
-                self.poll()?;
+            while !self.pending.is_empty() || self.migration.is_some() {
+                if !self.pending.is_empty() {
+                    self.poll()?;
+                }
+                if self.migration.is_some()
+                    && let Some(KvMigrationOutcome {
+                        result: Err(error), ..
+                    }) = self.poll_kv_migration()?
+                {
+                    migration_error.get_or_insert(error);
+                }
                 thread::sleep(Duration::from_micros(50));
             }
             self.watchdog_state.record_progress();
@@ -1522,6 +1922,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             )
         })();
         if result.is_err() {
+            if let Some(gd) = &self.local.manifest().grammar_delivery {
+                gd.controller.cancel();
+            }
             self.watchdog_state.record_progress();
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
@@ -1535,7 +1938,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         self.watchdog_state.record_progress();
         let shutdown = match result {
-            Ok(()) => self.local.close(),
+            Ok(()) => {
+                let mut shutdown = self.local.close();
+                if shutdown.error.is_none() {
+                    shutdown.error = migration_error;
+                }
+                shutdown
+            }
             Err(error) => self.local.abandon(error),
         };
         drop(self.watchdog.take());
@@ -1655,7 +2064,8 @@ fn best_effort_drain_peers(
 
 fn drain_rank<E: ThreadedRankEngine>(
     executor: &mut E,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
     timeout: Duration,
     send: &(impl Fn(Reply) -> Result<()> + ?Sized),
 ) -> Result<()> {
@@ -1664,11 +2074,27 @@ fn drain_rank<E: ThreadedRankEngine>(
         |exec| exec.outstanding(),
         |exec| exec.poll(),
         started,
+        watchdog,
         timeout,
         |completion| {
             let _ = send(Reply::Complete(completion));
         },
     )?;
+    let mig_start = Instant::now();
+    while executor.migration_in_flight() {
+        if let Some(outcome) = poll_rank_migration(executor) {
+            let undrained = undrained_migration_error(&outcome);
+            let _ = send(Reply::MigratedKv(outcome));
+            if let Some(error) = undrained {
+                return Err(error);
+            }
+            break;
+        }
+        if mig_start.elapsed() > timeout {
+            return Err(invalid("rank KV migration drain deadline expired"));
+        }
+        thread::sleep(Duration::from_micros(50));
+    }
     let shutdown = executor.close();
     if !shutdown.drained {
         return Err(shutdown
@@ -1682,6 +2108,23 @@ fn drain_rank<E: ThreadedRankEngine>(
     Ok(())
 }
 
+/// Polls this rank's migration. A poll error, such as a migration worker that disconnected
+/// mid-copy, leaves the copy stream's state unknown and is reported as an undrained failure, so
+/// the rank still drains the frames it already submitted.
+fn poll_rank_migration<E: ThreadedRankEngine>(executor: &mut E) -> Option<KvMigrationOutcome> {
+    executor
+        .poll_kv_migration()
+        .unwrap_or_else(|error| Some(KvMigrationOutcome::err(error, false)))
+}
+
+/// Error of a migration whose copy stream could not be drained; the rank must stop serving.
+fn undrained_migration_error(outcome: &KvMigrationOutcome) -> Option<Error> {
+    match &outcome.result {
+        Err(error) if !outcome.drained => Some(error.clone()),
+        _ => None,
+    }
+}
+
 fn run_peer_thread<E: ThreadedRankEngine>(
     peer_index: usize,
     init: impl FnOnce() -> Result<E>,
@@ -1691,7 +2134,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     watchdog: Arc<WatchdogState>,
     timeout: Duration,
 ) -> Shutdown {
-    let _exit_guard = PeerExitGuard {
+    let exit_guard = PeerExitGuard {
         ring: ring.clone(),
         watchdog,
     };
@@ -1707,7 +2150,15 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     };
     flare_eos::prefer_high_capacity_cpus();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rank_loop(peer_index, &mut executor, commands, &replies, &ring, timeout)
+        rank_loop(
+            peer_index,
+            &mut executor,
+            commands,
+            &replies,
+            &ring,
+            &exit_guard.watchdog,
+            timeout,
+        )
     }))
     .unwrap_or_else(|_| Err(invalid("rank execution thread panicked")));
     match result {
@@ -1828,6 +2279,7 @@ fn rank_loop<E: ThreadedRankEngine>(
     commands: mpsc::Receiver<Command>,
     replies: &mpsc::Sender<Result<Reply>>,
     ring: &DispatchRing,
+    watchdog: &WatchdogState,
     timeout: Duration,
 ) -> Result<()> {
     let send = |reply| {
@@ -1843,7 +2295,7 @@ fn rank_loop<E: ThreadedRankEngine>(
         replies,
         |exec, index| exec.run_tuning_graph(index),
         |exec| exec.finish_startup(),
-        |exec, send| drain_rank(exec, &mut started, timeout, send),
+        |exec, send| drain_rank(exec, &mut started, watchdog, timeout, send),
     )? {
         return Ok(());
     }
@@ -1851,7 +2303,7 @@ fn rank_loop<E: ThreadedRankEngine>(
     let mut next_epoch = 1u64;
     let mut next_migration = 1u64;
     loop {
-        let event = if executor.outstanding() == 0 {
+        let event = if executor.outstanding() == 0 && !executor.migration_in_flight() {
             Some(ring.wait_loop_event(next_epoch, next_migration))
         } else {
             ring.poll_loop_event(next_epoch, next_migration)
@@ -1891,6 +2343,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                         |exec| exec.outstanding(),
                         |exec| exec.poll(),
                         &mut started,
+                        watchdog,
                         timeout,
                         |completion| {
                             let _ = send(Reply::Complete(completion));
@@ -1901,6 +2354,8 @@ fn rank_loop<E: ThreadedRankEngine>(
                 ring.mark_peer_ready(peer_index, next_epoch);
                 match ring.wait_decision(next_epoch, timeout)? {
                     DecisionEvent::Commit => {
+                        let mut deadline = GraphDeadline::new(watchdog.graph_now());
+                        deadline.arm(executor.manifest().graphs[graph].kind, watchdog);
                         // SAFETY: Rank zero committed `next_epoch` and will not overwrite
                         // `slots[next_epoch & 1]` until `wait_peer_acks((next_epoch + 1) << 1)`,
                         // which happens strictly after this block drops `&StepSlot`.
@@ -1919,48 +2374,71 @@ fn rank_loop<E: ThreadedRankEngine>(
                             return Err(invalid("rank submission fence differs"));
                         }
                         next_epoch += 1;
-                        started.push_back(Instant::now());
+                        started.push_back(RankFrame::new(fence, graph, deadline));
                     }
                     DecisionEvent::Cancel => {
                         ring.mark_peer_cancelled(peer_index, next_epoch);
                         next_epoch += 1;
                     }
                     DecisionEvent::Drain => {
-                        return drain_rank(executor, &mut started, timeout, &send);
+                        return drain_rank(executor, &mut started, watchdog, timeout, &send);
                     }
                 }
             }
             Some(LoopEvent::MigrateKvPages) => {
-                if executor.outstanding() != 0 {
-                    let error = invalid("rank KV migration arrived with outstanding frames");
-                    let _ = replies.send(Err(error.clone()));
-                    ring.mark_peer_exited();
-                    return Err(error);
-                }
-                let pairs = ring.migration_pairs();
+                let job = ring.migration_job();
                 next_migration += 1;
-                match executor.migrate_kv_pages(&pairs) {
-                    Ok(()) => send(Reply::MigratedKv(Ok(())))?,
+                match executor.start_kv_migration(&job.pairs, job.priority, job.required_fence) {
+                    Ok(KvMigrationStart::Completed) => {
+                        send(Reply::MigratedKv(KvMigrationOutcome::ok()))?;
+                    }
+                    Ok(KvMigrationStart::Pending) => {}
                     Err(error) => {
-                        let _ = replies.send(Ok(Reply::MigratedKv(Err(error.clone()))));
-                        ring.mark_peer_exited();
-                        return Err(error);
+                        send(Reply::MigratedKv(KvMigrationOutcome::err(error, true)))?;
                     }
                 }
             }
             Some(LoopEvent::Drain) => {
-                return drain_rank(executor, &mut started, timeout, &send);
+                return drain_rank(executor, &mut started, watchdog, timeout, &send);
             }
             None => {}
         }
         if let Some(completion) = executor.poll()? {
-            started.pop_front();
+            finish_rank_frame(&mut started, watchdog);
             send(Reply::Complete(completion))?;
+        } else if let Some(message) = rank_deadline_expired(
+            &mut started,
+            watchdog,
+            timeout,
+            "rank graph completion deadline expired",
+        ) {
+            return Err(invalid(message));
         }
-        if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired"));
+        if let Some(outcome) = poll_rank_migration(executor) {
+            let undrained = undrained_migration_error(&outcome);
+            let sent = send(Reply::MigratedKv(outcome));
+            if let Some(error) = undrained {
+                // The copy stream may still be writing pages, so this rank stops serving: it
+                // drains frames already submitted and exits without accepting further steps.
+                ring.mark_peer_exited();
+                let _ = drain_outstanding_frames(
+                    executor,
+                    |exec| exec.outstanding(),
+                    |exec| exec.poll(),
+                    &mut started,
+                    watchdog,
+                    timeout,
+                    |completion| {
+                        let _ = send(Reply::Complete(completion));
+                    },
+                );
+                return Err(error);
+            }
+            sent?;
         }
-        if executor.outstanding() != 0 && !ring.has_step(next_epoch) {
+        if (executor.outstanding() != 0 || executor.migration_in_flight())
+            && !ring.has_step(next_epoch)
+        {
             thread::yield_now();
         }
     }
@@ -1970,6 +2448,13 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     match (&a.engram, &b.engram) {
         // Partitioned tables have independent delivery groups, each numbered from zero.
         (Some(a), Some(b)) if Arc::ptr_eq(&a.shared, &b.shared) && a.rank == b.rank => {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
+    match (&a.grammar_delivery, &b.grammar_delivery) {
+        (Some(a), Some(b)) if !Arc::ptr_eq(&a.controller, &b.controller) || a.rank == b.rank => {
             return false;
         }
         (Some(_), None) | (None, Some(_)) => return false,
@@ -2003,7 +2488,10 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         && a.buffers.len() == b.buffers.len()
         && a.tuning_graphs.len() == b.tuning_graphs.len()
         && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)| {
-            a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
+            a.name == b.name
+                && a.outputs == b.outputs
+                && a.status_buffer == b.status_buffer
+                && a.completed == b.completed
         })
         && a.graphs.len() == b.graphs.len()
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
@@ -2017,6 +2505,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
             a.name == b.name
                 && a.kind == b.kind
                 && a.sampling_mode == b.sampling_mode
+                && a.grammar_delivery == b.grammar_delivery
                 && a.batch_capacity == b.batch_capacity
                 && a.token_capacity == b.token_capacity
                 && a.draft_tokens == b.draft_tokens
@@ -2053,48 +2542,117 @@ mod tests {
     }
 
     #[test]
-    fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
-        let make_binding = || {
-            let controller = crate::grammar_delivery::Controller::new_for_test(
-                crate::grammar_delivery::Descriptor {
-                    mailbox_buffer: "grammar_proposal_mailbox".into(),
-                    row_mask_index_buffer: "grammar_row_mask_index".into(),
-                    masks_buffer: "grammar_masks".into(),
-                    ready_event: "grammar_ready".into(),
-                    max_packed_rows: 8,
-                    mask_words: 4,
-                    commit_token_capacity: 8,
-                    readiness_interval: Some(0),
-                },
-                4,
-                8,
-            )
-            .unwrap();
-            crate::grammar_delivery::Binding {
-                controller,
-                event: 0x1234,
-            }
+    fn threaded_executor_validates_shared_multi_rank_grammar_delivery() {
+        let make_descriptor = || crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let add_gd_buffers = |m: &mut ExecutionManifest| {
+            let mb_words = crate::grammar_delivery::mailbox_words(m.request_capacity(), 8).unwrap();
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_proposal_mailbox".into(),
+                address: 0x40_0000,
+                nbytes: mb_words * 8,
+                dtype: crate::execution::Dtype::Int64,
+                shape: vec![mb_words],
+                strides: vec![1],
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_row_mask_index".into(),
+                address: 0x50_0000,
+                nbytes: 8 * 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![8],
+                strides: vec![1],
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_masks".into(),
+                address: 0x60_0000,
+                nbytes: 8 * 4 * 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![8, 4],
+                strides: vec![4, 1],
+            });
         };
 
-        let base = super::super::tests::manifest();
+        let mut base = super::super::tests::manifest();
+        add_gd_buffers(&mut base);
+        let shared =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 2)
+                .unwrap();
+        let other =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 2)
+                .unwrap();
+        let wrong_world =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 1)
+                .unwrap();
+        let peer_mode =
+            crate::grammar_delivery::Controller::new_peer_for_test(make_descriptor(), 4, 8)
+                .unwrap();
 
-        // Rank 0 declaring grammar_delivery is rejected in multi-rank execution.
-        let mut rank0_replicated = base.clone();
-        rank0_replicated.grammar_delivery = Some(make_binding());
-        let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
-            .err()
-            .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
+        let mut r0 = base.clone();
+        r0.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&shared),
+            rank: 0,
+            event: 0x1234,
+        });
+        let mut r1 = base.clone();
+        r1.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&shared),
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(same_layout(&r0, &r1));
 
-        // Peer ranks declaring grammar_delivery are rejected.
-        let mut peer_with_gd = base.clone();
-        peer_with_gd.grammar_delivery = Some(make_binding());
-        let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
-            .err()
-            .expect("peer grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
+        // Asymmetric presence is rejected.
+        assert!(!same_layout(&r0, &base));
+        assert!(!same_layout(&base, &r1));
+
+        // Unshared controllers or duplicate ranks are rejected.
+        let mut r1_unshared = r1.clone();
+        r1_unshared.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: other,
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(!same_layout(&r0, &r1_unshared));
+        let mut r1_dup_rank = r1.clone();
+        r1_dup_rank.grammar_delivery.as_mut().unwrap().rank = 0;
+        assert!(!same_layout(&r0, &r1_dup_rank));
+
+        // Mismatched graph grammar_delivery flag is rejected.
+        let mut r1_flag = r1.clone();
+        r1_flag.graphs[0].grammar_delivery = true;
+        assert!(!same_layout(&r0, &r1_flag));
+
+        // ThreadedExecutor::new rejects peer-mode and wrong-world controllers before CUDA init.
+        let mut r0_peer = base.clone();
+        r0_peer.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: peer_mode,
+            rank: 0,
+            event: 0x1234,
+        });
+        assert!(unsafe { ThreadedExecutor::new(r0_peer, vec![base.clone()]) }.is_err());
+
+        let mut r0_wrong_world = base.clone();
+        r0_wrong_world.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&wrong_world),
+            rank: 0,
+            event: 0x1234,
+        });
+        let mut r1_wrong_world = base.clone();
+        r1_wrong_world.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: wrong_world,
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(unsafe { ThreadedExecutor::new(r0_wrong_world, vec![r1_wrong_world]) }.is_err());
     }
 
     #[test]
@@ -2912,7 +3470,10 @@ mod tests {
     #[test]
     fn drain_outstanding_frames_completes_in_flight_work_before_close() {
         let mut remaining = VecDeque::from([Fence(1), Fence(2)]);
-        let mut started = VecDeque::from([Instant::now(), Instant::now()]);
+        let mut started = VecDeque::from([
+            RankFrame::new(Fence(1), 0, GraphDeadline::new(Instant::now())),
+            RankFrame::new(Fence(2), 0, GraphDeadline::new(Instant::now())),
+        ]);
         let mut poll_calls = 0usize;
         let mut delivered = Vec::new();
         drain_outstanding_frames(
@@ -2927,6 +3488,7 @@ mod tests {
                 }
             },
             &mut started,
+            &WatchdogState::new(),
             Duration::from_secs(2),
             |fence| delivered.push(fence),
         )
@@ -2936,21 +3498,29 @@ mod tests {
         assert_eq!(delivered, vec![Fence(1), Fence(2)]);
 
         // An expired in-flight frame during drain must still fail cleanly instead of hanging.
-        let mut stuck_started = VecDeque::from([Instant::now() - Duration::from_secs(5)]);
+        let mut stuck_started = VecDeque::from([RankFrame::new(
+            Fence(1),
+            0,
+            GraphDeadline::new(Instant::now() - Duration::from_secs(5)),
+        )]);
         let mut stuck = 1usize;
         let err = drain_outstanding_frames::<usize, Fence>(
             &mut stuck,
             |count| *count,
             |_| Ok(None),
             &mut stuck_started,
+            &WatchdogState::new(),
             Duration::from_millis(10),
             |_| unreachable!(),
         )
         .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "rank graph completion deadline expired during drain"
+        let message = err.to_string();
+        assert!(
+            message.starts_with("rank graph completion deadline expired during drain fence=1 graph=0 "),
+            "{message}"
         );
+        assert!(message.contains("elapsed_ms="), "{message}");
+        assert!(message.contains("stall_ms="), "{message}");
     }
 
     #[test]
@@ -3066,6 +3636,40 @@ mod tests {
         }
     }
 
+    fn assert_full_graph_window(ready_delay: Duration, decision_delay: Duration) {
+        use super::coordinator_tests::{
+            TEST_TIMEOUT, advance_disk, disk_ranks_with_delays, poll_until,
+        };
+
+        let (mut coord, stats, release) =
+            disk_ranks_with_delays(false, TEST_TIMEOUT, ready_delay, decision_delay);
+        // Counting readiness would expire the stall window before the first read
+        // and the five-window ceiling before the last one.
+        let tick = TEST_TIMEOUT / 4;
+        let reads = 19;
+        for _ in 0..reads {
+            advance_disk(&mut coord, &stats[0], tick);
+        }
+        release.store(1, Ordering::Release);
+        let frame = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(frame.fence, Fence(1));
+        let wall = ready_delay + decision_delay + tick * reads;
+        assert_eq!(frame.timing.wall_ns, wall.as_nanos() as u64);
+        assert!(coord.close().drained);
+    }
+
+    #[test]
+    fn delayed_peer_ack_preserves_the_coordinator_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn delayed_commit_preserves_the_peer_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(Duration::ZERO, delay);
+    }
+
     #[test]
     fn coordinate_step_commits_peers_before_blocking_local_collective_launch() {
         // Multi-GPU collective graphs (e.g., 16-GPU prefill) can block rank zero inside
@@ -3138,7 +3742,6 @@ mod tests {
         WaitingCancel = 2,
         Draining = 3,
         LaunchingLocal = 4,
-        Migrating = 5,
     }
 
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -3150,7 +3753,6 @@ mod tests {
         Draining = 4,
         Closed = 5,
         Abandoned = 6,
-        Migrating = 7,
     }
 
     #[derive(Clone)]
@@ -3174,7 +3776,10 @@ mod tests {
         migration_epoch: u64,
         peer_migration: [u64; 2],
         peer_mig_ack: [u64; 2],
+        coord_migration: bool,
         migration_while_active: bool,
+        undrained_migration: bool,
+        step_after_undrained_migration: bool,
     }
 
     impl RingModelState {
@@ -3199,7 +3804,10 @@ mod tests {
                 migration_epoch: 0,
                 peer_migration: [1; 2],
                 peer_mig_ack: [0; 2],
+                coord_migration: false,
                 migration_while_active: false,
+                undrained_migration: false,
+                step_after_undrained_migration: false,
             }
         }
 
@@ -3229,12 +3837,14 @@ mod tests {
             }
         }
 
-        fn projection(&self) -> [usize; 23] {
+        fn projection(&self) -> [usize; 24] {
             let flags = usize::from(self.slot_write_conflict)
                 | (usize::from(self.stranded_on_drain) << 1)
                 | (usize::from(self.abandoned_in_flight) << 2)
                 | (usize::from(self.local_launch_before_commit) << 3)
-                | (usize::from(self.migration_while_active) << 4);
+                | (usize::from(self.migration_while_active) << 4)
+                | (usize::from(self.undrained_migration) << 5)
+                | (usize::from(self.step_after_undrained_migration) << 6);
             [
                 self.prepare_epoch as usize,
                 (self.decision_word >> 1) as usize,
@@ -3259,7 +3869,13 @@ mod tests {
                 self.peer_mig_ack[0] as usize,
                 self.peer_migration[1] as usize,
                 self.peer_mig_ack[1] as usize,
+                usize::from(self.coord_migration),
             ]
+        }
+
+        /// A peer observed a published migration and has not replied to it yet.
+        fn peer_migrating(&self, peer: usize) -> bool {
+            self.peer_mig_ack[peer] + 1 < self.peer_migration[peer]
         }
 
         fn peer_reads_slot(&self, peer: usize, slot: u64) -> bool {
@@ -3272,7 +3888,7 @@ mod tests {
 
     struct LiveRingTrace {
         state: RingModelState,
-        edges: Vec<([usize; 23], [usize; 3], [usize; 23])>,
+        edges: Vec<([usize; 24], [usize; 3], [usize; 24])>,
         actions: HashSet<usize>,
     }
 
@@ -3352,7 +3968,7 @@ mod tests {
     }
 
     fn record_production_coordinate_step_edges(
-        edges: &mut BTreeSet<([usize; 23], [usize; 3], [usize; 23])>,
+        edges: &mut BTreeSet<([usize; 24], [usize; 3], [usize; 24])>,
     ) {
         let mut observed_actions = HashSet::new();
         let data = 1u64.to_le_bytes();
@@ -3414,7 +4030,7 @@ mod tests {
                         });
                     }
                     in_flight.push_back(1u64);
-                    started.push_back(Instant::now());
+                    started.push_back(RankFrame::new(Fence(1), 0, GraphDeadline::new(Instant::now())));
 
                     // Epoch 2: Step -> Ready -> Cancel -> ack cancel.
                     assert_eq!(peer_ring.wait_next(2), DispatchEvent::Step);
@@ -3479,7 +4095,7 @@ mod tests {
                         });
                     }
                     in_flight.push_back(3u64);
-                    started.push_back(Instant::now());
+                    started.push_back(RankFrame::new(Fence(3), 0, GraphDeadline::new(Instant::now())));
 
                     // Epoch 4: Drain observed after post-commit local_submit error; drain in-flight frames.
                     assert_eq!(peer_ring.wait_next(4), DispatchEvent::Drain);
@@ -3495,6 +4111,7 @@ mod tests {
                         |pending| pending.len(),
                         |pending| Ok(pending.pop_front()),
                         &mut started,
+                        &WatchdogState::new(),
                         Duration::from_secs(5),
                         |completed_epoch| {
                             let mut tr = peer_trace.lock().unwrap();
@@ -4039,7 +4656,7 @@ mod tests {
     #[test]
     fn dispatch_ring_matches_model_edges() {
         const MAX_EPOCHS: u64 = 3;
-        const MAX_MIGRATIONS: u64 = 1;
+        const MAX_MIGRATIONS: u64 = 2;
         let mut work = vec![RingModelState::initial()];
         let mut states = HashSet::new();
         let mut edges = BTreeSet::new();
@@ -4047,6 +4664,10 @@ mod tests {
         let mut observed_drain_with_in_flight = false;
         let mut observed_cancel_slot_reuse = false;
         let mut observed_migration = false;
+        let mut observed_migration_with_in_flight = false;
+        let mut observed_drain_with_migration = false;
+        let mut observed_undrained_migration = false;
+        let mut observed_migration_timeout = false;
 
         while let Some(state) = work.pop() {
             let before = state.projection();
@@ -4071,8 +4692,18 @@ mod tests {
             );
             assert!(
                 !state.migration_while_active,
-                "KV migration must not run while frames are in flight"
+                "second KV migration must not overlap an unacknowledged migration"
             );
+            assert!(
+                !state.step_after_undrained_migration,
+                "rank zero must not prepare a step after an undrained peer migration failure"
+            );
+            if !state.coord_migration && !state.drain && !state.peer_exited {
+                assert!(
+                    (0..2).all(|p| state.peer_mig_ack[p] == state.migration_epoch),
+                    "rank zero must not finish a KV migration before every peer replied"
+                );
+            }
             for e in 1..=MAX_EPOCHS {
                 if (state.committed & (1 << (e - 1))) != 0 {
                     for p in 0..2 {
@@ -4106,6 +4737,7 @@ mod tests {
                 if epoch == 3 && (state.pending & 1) != 0 && (state.committed & 2) == 0 {
                     observed_cancel_slot_reuse = true;
                 }
+                after.step_after_undrained_migration |= state.undrained_migration;
                 unsafe { ring.prepare(epoch, Fence(epoch), 0, false, &[]) };
                 after.sync_from_ring(&ring);
                 after.coord_phase = ModelCoordPhase::WaitingReady;
@@ -4195,7 +4827,11 @@ mod tests {
                     }
                 }
                 ModelCoordPhase::Idle => {
-                    if !state.drain && (state.pending == 0 || state.peer_exited) {
+                    // `close` polls an in-flight migration to completion before requesting drain
+                    // unless a peer exit already poisoned rank zero.
+                    if !state.drain
+                        && ((state.pending == 0 && !state.coord_migration) || state.peer_exited)
+                    {
                         // 8. CoordRequestDrain
                         let mut after = state.clone();
                         let ring = after.hydrate_ring();
@@ -4204,39 +4840,65 @@ mod tests {
                         after.coord_phase = ModelCoordPhase::Draining;
                         emit(after, [8, 0, 0]);
                     }
+                    let migration_active =
+                        (0..2).any(|p| state.peer_mig_ack[p] < state.migration_epoch);
                     if !state.drain
                         && !state.peer_exited
-                        && state.pending == 0
+                        && !state.coord_migration
                         && state.migration_epoch < MAX_MIGRATIONS
                     {
-                        // 19. CoordPublishMigration
+                        // 19. CoordPublishMigration (allowed concurrently with in-flight frames)
                         let mut after = state.clone();
                         let ring = after.hydrate_ring();
-                        ring.publish_migration(&[]);
+                        ring.publish_migration(&[], OffloadPriority::Urgent, Fence(0));
                         after.sync_from_ring(&ring);
-                        after.coord_phase = ModelCoordPhase::Migrating;
+                        after.coord_migration = true;
+                        after.migration_while_active |= migration_active;
                         observed_migration = true;
+                        if state.pending != 0 {
+                            observed_migration_with_in_flight = true;
+                        }
                         let mig_epoch = after.migration_epoch as usize;
                         emit(after, [19, mig_epoch, 0]);
                     }
-                }
-                ModelCoordPhase::Migrating => {
-                    if !state.peer_exited
-                        && (0..2).all(|p| state.peer_mig_ack[p] == state.migration_epoch)
+                    let all_replied = (0..2).all(|p| state.peer_mig_ack[p] == state.migration_epoch);
+                    if state.coord_migration
+                        && !state.drain
+                        && !state.peer_exited
+                        && all_replied
                     {
                         // 23. CoordCompleteMigration
                         let mut after = state.clone();
-                        after.coord_phase = ModelCoordPhase::Idle;
+                        after.coord_migration = false;
                         emit(after, [23, state.migration_epoch as usize, 0]);
                     }
-                    if state.peer_exited {
-                        // 24. CoordFailMigration
+                    if state.coord_migration
+                        && !state.drain
+                        && (state.peer_exited || all_replied)
+                    {
+                        // 24. CoordFailMigration (peer exit or undrained failure poisons rank
+                        // zero, whose teardown drains surviving peers)
                         let mut after = state.clone();
                         let ring = after.hydrate_ring();
                         ring.request_drain();
                         after.sync_from_ring(&ring);
+                        after.coord_migration = false;
                         after.coord_phase = ModelCoordPhase::Draining;
                         emit(after, [24, state.migration_epoch as usize, 0]);
+                    }
+                    if state.coord_migration && !state.drain && !state.peer_exited && !all_replied
+                    {
+                        // 25. CoordMigrationTimeout (the response deadline in
+                        // `ThreadedCoordinator::poll_kv_migration` expires before every peer
+                        // replied; poisoned rank zero's teardown drains the peers)
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.request_drain();
+                        after.sync_from_ring(&ring);
+                        after.coord_migration = false;
+                        after.coord_phase = ModelCoordPhase::Draining;
+                        observed_migration_timeout = true;
+                        emit(after, [25, state.migration_epoch as usize, 0]);
                     }
                 }
                 ModelCoordPhase::Draining => {}
@@ -4269,12 +4931,10 @@ mod tests {
                                 emit(after, [2, p, epoch as usize]);
                             }
                             Some(LoopEvent::MigrateKvPages) => {
-                                // 20. PeerObserveMigration
+                                // 20. PeerObserveMigration (starts the copy without blocking
+                                // the peer loop, so in-flight frames and later steps overlap it)
                                 let mut after = state.clone();
-                                if state.peer_in_flight[p] != 0 {
-                                    after.migration_while_active = true;
-                                }
-                                after.peer_phase[p] = ModelPeerPhase::Migrating;
+                                after.peer_migration[p] += 1;
                                 emit(after, [20, p, migration as usize]);
                             }
                             Some(LoopEvent::Drain) => {
@@ -4288,26 +4948,6 @@ mod tests {
                             }
                             None => {}
                         }
-                    }
-                    ModelPeerPhase::Migrating => {
-                        // 21. PeerFinishMigration
-                        let mut after = state.clone();
-                        after.peer_phase[p] = ModelPeerPhase::WaitingStep;
-                        after.peer_migration[p] += 1;
-                        after.peer_mig_ack[p] = state.migration_epoch;
-                        emit(after, [21, p, state.migration_epoch as usize]);
-
-                        // 22. PeerFailMigration
-                        let mut after = state.clone();
-                        let ring = after.hydrate_ring();
-                        ring.mark_peer_exited();
-                        after.sync_from_ring(&ring);
-                        after.peer_phase[p] = if state.peer_in_flight[p] == 0 {
-                            ModelPeerPhase::Abandoned
-                        } else {
-                            ModelPeerPhase::Draining
-                        };
-                        emit(after, [22, p, state.migration_epoch as usize]);
                     }
                     ModelPeerPhase::ReadingPrepare => {
                         // 3. PeerValidateOk
@@ -4374,6 +5014,9 @@ mod tests {
                     ModelPeerPhase::Draining => {
                         if state.peer_in_flight[p] != 0 {
                             observed_drain_with_in_flight = true;
+                        } else if state.peer_migrating(p) {
+                            // `drain_rank` waits for the in-flight migration before closing.
+                            observed_drain_with_migration = true;
                         } else {
                             // 15. PeerFinishDrain (verified via production drain_outstanding_frames)
                             let mut started = VecDeque::new();
@@ -4383,6 +5026,7 @@ mod tests {
                                 |count| *count,
                                 |_| Ok(None),
                                 &mut started,
+                                &WatchdogState::new(),
                                 Duration::from_secs(1),
                                 |_| {},
                             )
@@ -4393,6 +5037,36 @@ mod tests {
                         }
                     }
                     ModelPeerPhase::Closed | ModelPeerPhase::Abandoned => {}
+                }
+
+                // The peer replies to its migration from the serving loop, or from `drain_rank`
+                // after its frames drained.
+                let replies_migration = state.peer_migrating(p)
+                    && (state.peer_phase[p] == ModelPeerPhase::WaitingStep
+                        || (state.peer_phase[p] == ModelPeerPhase::Draining
+                            && state.peer_in_flight[p] == 0));
+                if replies_migration {
+                    let observed = state.peer_migration[p] - 1;
+                    // 21. PeerFinishMigration (success or drained failure; the peer keeps
+                    // serving and rank zero reports the drained error without poisoning)
+                    let mut after = state.clone();
+                    after.peer_mig_ack[p] = observed;
+                    emit(after, [21, p, observed as usize]);
+
+                    // 22. PeerFailMigration (undrained failure: reply, then exit the peer)
+                    let mut after = state.clone();
+                    let ring = after.hydrate_ring();
+                    ring.mark_peer_exited();
+                    after.sync_from_ring(&ring);
+                    after.peer_mig_ack[p] = observed;
+                    after.undrained_migration = true;
+                    after.peer_phase[p] = if state.peer_in_flight[p] == 0 {
+                        ModelPeerPhase::Abandoned
+                    } else {
+                        ModelPeerPhase::Draining
+                    };
+                    observed_undrained_migration = true;
+                    emit(after, [22, p, observed as usize]);
                 }
 
                 // 14. PeerCompleteFrame (FIFO completion on any non-closed/abandoned peer)
@@ -4423,7 +5097,23 @@ mod tests {
         );
         assert!(
             observed_migration,
-            "exploration must exercise idle LoopEvent::MigrateKvPages migration"
+            "exploration must exercise LoopEvent::MigrateKvPages migration"
+        );
+        assert!(
+            observed_migration_with_in_flight,
+            "exploration must publish a KV migration while frames are in flight"
+        );
+        assert!(
+            observed_drain_with_migration,
+            "exploration must exercise a draining peer with a KV migration in flight"
+        );
+        assert!(
+            observed_undrained_migration,
+            "exploration must exercise an undrained peer KV migration failure"
+        );
+        assert!(
+            observed_migration_timeout,
+            "exploration must exercise a KV migration response deadline with a missing reply"
         );
         record_production_coordinate_step_edges(&mut edges);
         println!(
@@ -4837,6 +5527,184 @@ mod tests {
             cv.notify_all();
         }
         let _ = peers[0].thread.take().unwrap().join();
+    }
+
+    #[test]
+    fn spin_wait_until_uses_hot_wait_before_handoff_poll_and_yields_after() {
+        use std::ops::ControlFlow;
+
+        // Advance a synthetic monotonic clock by 7 us per check so the 64 pre-wait spin rounds
+        // complete before HANDOFF_POLL (500 us) and transitions across hot waits, yields, and
+        // timeout do not depend on host scheduler preemption or hypervisor yield_now latency.
+        let step_clock = || {
+            let mut ticks = 0u64;
+            move || {
+                let elapsed = Duration::from_micros(ticks * 7);
+                ticks += 1;
+                elapsed
+            }
+        };
+
+        // 1. Immediate completion incurs zero yields, zero host waits, and zero clock reads.
+        let word = AtomicU64::new(1);
+        let mut yields = 0usize;
+        let mut host_waits = 0usize;
+        let mut clock_starts = 0usize;
+        let got = spin_wait_until_with_clock(
+            Duration::from_secs(1),
+            true,
+            || Some(7usize),
+            || {
+                host_waits += 1;
+                ControlFlow::Continue(Some((&word, 0)))
+            },
+            || yields += 1,
+            || {
+                clock_starts += 1;
+                || Duration::ZERO
+            },
+        );
+        assert_eq!(got, Some(7));
+        assert_eq!(yields, 0);
+        assert_eq!(host_waits, 0);
+        assert_eq!(clock_starts, 0);
+
+        // 2. Waiting past HANDOFF_POLL yields and stops invoking hot wait_or_poll.
+        let signal = AtomicU64::new(0);
+        let yields = std::cell::Cell::new(0usize);
+        let mut host_waits_before_yield = 0usize;
+        let mut host_waits_after_yield = 0usize;
+        let got = spin_wait_until_with_clock(
+            Duration::from_secs(2),
+            true,
+            || (signal.load(Ordering::Acquire) != 0).then_some(()),
+            || {
+                if yields.get() > 0 {
+                    host_waits_after_yield += 1;
+                } else {
+                    host_waits_before_yield += 1;
+                }
+                if signal.load(Ordering::Acquire) != 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(Some((&signal, 0)))
+                }
+            },
+            || {
+                let next = yields.get() + 1;
+                yields.set(next);
+                if next >= 2 {
+                    signal.store(1, Ordering::Release);
+                }
+            },
+            step_clock,
+        );
+        assert_eq!(got, Some(()));
+        assert!(yields.get() > 0, "expected yields after HANDOFF_POLL");
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        assert!(
+            host_waits_before_yield > 0,
+            "expected hot wait_or_poll before HANDOFF_POLL"
+        );
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let _ = host_waits_before_yield;
+        assert_eq!(
+            host_waits_after_yield, 0,
+            "must not fall back to unyielding wait_or_poll after HANDOFF_POLL"
+        );
+
+        // 3. When hardware wait is unavailable (e.g. hypervisor guest / Pause fallback),
+        //    wait_or_poll is never invoked and waits spin then yield past HANDOFF_POLL.
+        let never = AtomicU64::new(0);
+        let mut fallback_waits = 0usize;
+        let mut fallback_yields = 0usize;
+        let expired: Option<()> = spin_wait_until_with_clock(
+            HANDOFF_POLL * 3,
+            false,
+            || None,
+            || {
+                fallback_waits += 1;
+                ControlFlow::Continue(Some((&never, 0)))
+            },
+            || {
+                fallback_yields += 1;
+            },
+            step_clock,
+        );
+        assert!(expired.is_none());
+        assert_eq!(fallback_waits, 0);
+        assert!(fallback_yields > 0, "expected yields before timeout");
+
+        // 4. Unsatisfied wait with hardware wait enabled expires cleanly at timeout after yielding.
+        let timeout_yields = std::cell::Cell::new(0usize);
+        let mut timeout_waits_before_yield = 0usize;
+        let mut timeout_waits_after_yield = 0usize;
+        let expired: Option<()> = spin_wait_until_with_clock(
+            HANDOFF_POLL * 3,
+            true,
+            || None,
+            || {
+                if timeout_yields.get() > 0 {
+                    timeout_waits_after_yield += 1;
+                } else {
+                    timeout_waits_before_yield += 1;
+                }
+                ControlFlow::Continue(Some((&never, 0)))
+            },
+            || {
+                timeout_yields.set(timeout_yields.get() + 1);
+            },
+            step_clock,
+        );
+        assert!(expired.is_none());
+        assert!(timeout_yields.get() > 0, "expected yields before timeout");
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        assert!(
+            timeout_waits_before_yield > 0,
+            "expected hot wait_or_poll before HANDOFF_POLL on timeout path"
+        );
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let _ = timeout_waits_before_yield;
+        assert_eq!(
+            timeout_waits_after_yield, 0,
+            "must not invoke wait_or_poll after HANDOFF_POLL on timeout path"
+        );
+
+        // 5. Real-clock wrapper returns immediately on readiness and expires at zero timeout.
+        assert_eq!(
+            spin_wait_until(
+                Duration::from_secs(1),
+                || Some(9usize),
+                || ControlFlow::Continue(None),
+            ),
+            Some(9)
+        );
+        assert_eq!(
+            spin_wait_until::<()>(Duration::ZERO, || None, || ControlFlow::Continue(None)),
+            None
+        );
+    }
+
+    #[test]
+    fn dispatch_ring_all_five_publications_increment_wake_seq() {
+        let ring = DispatchRing::new(64, 1);
+        assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 0);
+
+        // SAFETY: Test is the sole producer and epoch 1 has no active peer slot borrows.
+        unsafe { ring.prepare_step(1, Fence(1), 0, false, false, &[]) };
+        assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 1);
+
+        ring.commit(1);
+        assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 2);
+
+        ring.cancel(2);
+        assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 3);
+
+        ring.publish_migration(&[], OffloadPriority::Urgent, Fence(0));
+        assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 4);
+
+        ring.request_drain();
+        assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 5);
     }
 }
 

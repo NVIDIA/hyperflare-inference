@@ -76,6 +76,18 @@ fn windows_rejects_multi_host_options_before_loading() {
 }
 
 #[test]
+fn model_search_checks_gpu_indices_against_inherited_visibility() {
+    let output = Command::new(env!("CARGO_BIN_EXE_flare"))
+        .args(["models", "search", "--gpus", "1"])
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--gpus 1 is outside CUDA_VISIBLE_DEVICES=0"), "{error}");
+}
+
+#[test]
 fn help_exits_successfully_before_accessing_files() {
     for arguments in [
         vec!["--help"],
@@ -83,11 +95,21 @@ fn help_exits_successfully_before_accessing_files() {
         vec!["run", "--help"],
         vec!["run", "-h"],
         vec!["help", "run"],
+        vec!["plan", "--help"],
+        vec!["help", "plan"],
         vec!["inspect", "--help"],
         vec!["help", "inspect"],
         vec!["download", "--help"],
         vec!["download", "-h"],
         vec!["help", "download"],
+        vec!["models", "search", "--help"],
+        vec![
+            "models",
+            "discover",
+            "--config",
+            "/nonexistent/config.toml",
+            "--help",
+        ],
         vec![
             "download",
             "owner/model",
@@ -115,14 +137,36 @@ fn help_exits_successfully_before_accessing_files() {
         assert!(output.status.success(), "{arguments:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains("Usage: flare"), "{arguments:?}: {help}");
+        let exe = std::env::consts::EXE_SUFFIX;
+        assert!(
+            help.contains(&format!("Usage: flare{exe}")),
+            "{arguments:?}: {help}"
+        );
+        if arguments.contains(&"plan") {
+            assert!(
+                help.contains(&format!("flare{exe} plan [OPTIONS] <CORE>")),
+                "{help}"
+            );
+            assert!(help.contains("--max-concurrency"), "{help}");
+            assert!(help.contains("--json"), "{help}");
+            assert!(!help.contains("--hosts"), "{help}");
+            assert!(!help.contains("--dangerously-approve-key"), "{help}");
+        }
         if arguments.contains(&"run") {
             assert!(help.contains("--embedding-table-storage"), "{help}");
-            assert!(help.contains("--no-mtp-adaptive-verification"), "{help}");
-            assert!(help.contains("--mtp-adaptive-verification-alpha"), "{help}");
+            assert!(!help.contains("--no-mtp-adaptive-verification"), "{help}");
+            assert!(!help.contains("--mtp-adaptive-verification-alpha"), "{help}");
             assert!(help.contains("--prefix-cache-pool-ca"), "{help}");
+            assert!(help.contains("--prefix-cache-pool-cert"), "{help}");
+            assert!(help.contains("--prefix-cache-pool-key"), "{help}");
+            assert!(help.contains("--prefix-cache-pool-token-file"), "{help}");
             let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(words.contains("ranks in one process send records through a capture buffer"), "{help}");
+            assert!(
+                words.contains(
+                    "ranks in one process send uncompressed records directly to the pool (or through a capture buffer when compression is enabled)"
+                ),
+                "{help}"
+            );
             assert!(words.contains("Across rank processes, a pool without a local tier only restores"), "{help}");
             assert!(words.contains("Drain DRAM to local disk or the pool"), "{help}");
             assert!(help.contains("--host"), "{help}");
@@ -133,9 +177,9 @@ fn help_exits_successfully_before_accessing_files() {
             assert!(!words.contains("[default: 8000]"), "{help}");
             assert!(help.contains("--served-model-name"), "{help}");
             assert!(help.contains("--no-advertise"), "{help}");
-            assert!(help.contains("--scheduler-terminal-value"), "{help}");
-            assert!(help.contains("--scheduler-terminal-age-price"), "{help}");
-            assert!(help.contains("127.0.0.1"), "{help}");
+            assert!(!help.contains("--scheduler-terminal-value"), "{help}");
+            assert!(!help.contains("--scheduler-terminal-age-price"), "{help}");
+            assert!(!help.contains("--plan-memory"), "{help}");
             assert!(!help.contains("--bind"), "{help}");
         }
     }
@@ -464,7 +508,16 @@ fn usage_errors_identify_the_problem_before_accessing_files() {
                 "--embedding-table-storage",
                 "bad",
             ],
-            "possible values: disk, ram, hybrid",
+            "possible values: auto, disk, ram",
+        ),
+        (
+            vec![
+                "run",
+                "/nonexistent/model",
+                "--embedding-table-storage",
+                "hybrid",
+            ],
+            "possible values: auto, disk, ram",
         ),
         (
             vec!["run", "/nonexistent/model", "--max-concurrency", "0"],
@@ -560,6 +613,36 @@ fn prestaged_requires_local_files_before_download_or_rendezvous() {
 }
 
 #[test]
+fn plan_with_no_visible_gpu_leaves_stdout_and_trust_store_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, publisher) = signed_core(temp.path());
+    let profile = temp.path().join("publisher.json");
+    let config = temp.path().join("config.toml");
+    let store = temp.path().join("trust.toml");
+    std::fs::write(&profile, serde_json::to_vec(&[publisher]).unwrap()).unwrap();
+    std::fs::write(&config, "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_flare"))
+        .arg("plan")
+        .arg(core)
+        .args(["--offline", "--json", "--config"])
+        .arg(config)
+        .arg("--publisher-keys")
+        .arg(profile)
+        .arg("--core-cache")
+        .arg(temp.path().join("cache"))
+        .arg("--trust-store")
+        .arg(&store)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("flare inspect"), "{error}");
+    assert!(!store.exists());
+}
+
+#[test]
 fn device_capabilities_subcommand_reports_json_with_host_ram_and_empty_mask() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_flare"))
         .arg("device-capabilities")
@@ -579,4 +662,163 @@ fn device_capabilities_subcommand_reports_json_with_host_ram_and_empty_mask() {
     let free = host_ram["free"].as_u64().unwrap();
     let total = host_ram["total"].as_u64().unwrap();
     assert!(total > 0 && free <= total, "{free} / {total}");
+}
+
+#[cfg(target_os = "linux")]
+fn stamp_elf_publishers(source: &Path, destination: &Path, publishers: &[Publisher]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CAPACITY: usize = 65536;
+    const MAGIC: &[u8] = b"FLARE-PUBLISHERS-V3";
+    let mut magic_padded = [0u8; 32];
+    magic_padded[..MAGIC.len()].copy_from_slice(MAGIC);
+
+    let encoded = serde_json::to_vec(publishers).unwrap();
+    assert!(encoded.len() <= CAPACITY - 36);
+    let mut binary = std::fs::read(source).unwrap();
+    assert_eq!(&binary[..6], b"\x7fELF\x02\x01", "expected ELF64 LE binary");
+    let shoff = u64::from_le_bytes(binary[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(binary[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(binary[60..62].try_into().unwrap()) as usize;
+    let shstrndx = u16::from_le_bytes(binary[62..64].try_into().unwrap()) as usize;
+    assert_eq!(shentsize, 64);
+    assert!(shstrndx > 0 && shstrndx < shnum);
+
+    let section = |index: usize| {
+        let base = shoff + index * shentsize;
+        let name = u32::from_le_bytes(binary[base..base + 4].try_into().unwrap()) as usize;
+        let kind = u32::from_le_bytes(binary[base + 4..base + 8].try_into().unwrap());
+        let flags = u64::from_le_bytes(binary[base + 8..base + 16].try_into().unwrap());
+        let offset = u64::from_le_bytes(binary[base + 24..base + 32].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(binary[base + 32..base + 40].try_into().unwrap()) as usize;
+        (name, kind, flags, offset, size)
+    };
+    let (_, _, _, names_offset, names_size) = section(shstrndx);
+    let names = &binary[names_offset..names_offset + names_size];
+    let slots: Vec<_> = (0..shnum)
+        .map(section)
+        .filter(|(name, ..)| {
+            let tail = &names[*name..];
+            tail.iter()
+                .position(|&b| b == 0)
+                .is_some_and(|end| &tail[..end] == b".flare_publishers")
+        })
+        .collect();
+    assert_eq!(slots.len(), 1, "expected exactly one .flare_publishers section");
+    let (_, kind, flags, offset, size) = slots[0];
+    assert_eq!(kind, 1, "expected SHT_PROGBITS");
+    assert_ne!(flags & 2, 0, "expected SHF_ALLOC");
+    assert_eq!(flags & 4, 0, "expected non-executable .flare_publishers");
+    assert_eq!(size, CAPACITY);
+    assert_eq!(&binary[offset..offset + 32], &magic_padded);
+    assert!(
+        binary[offset + 32..offset + size].iter().all(|&b| b == 0),
+        "expected empty release publisher slot"
+    );
+
+    binary[offset + 32..offset + 36].copy_from_slice(&(encoded.len() as u32).to_le_bytes());
+    binary[offset + 36..offset + 36 + encoded.len()].copy_from_slice(&encoded);
+    std::fs::write(destination, &binary).unwrap();
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stamped_embedded_publisher_verifies_signed_core_without_key_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, publisher) = signed_core(temp.path());
+    let fingerprint = publisher.fingerprint();
+    let trust_store = temp.path().join("trust.toml");
+
+    // Unstamped binary has an empty .flare_publishers slot and rejects the signed core.
+    let unstamped = Command::new(env!("CARGO_BIN_EXE_flare"))
+        .args([
+            "run",
+            core.to_str().unwrap(),
+            "--offline",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--gpus",
+            "0",
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .output()
+        .unwrap();
+    assert!(!unstamped.status.success(), "{unstamped:?}");
+    let unstamped_err = String::from_utf8(unstamped.stderr).unwrap();
+    assert!(
+        unstamped_err.contains("core signer is not a configured publisher"),
+        "{unstamped_err}"
+    );
+    assert!(!trust_store.exists());
+
+    // Stamp the publisher into .flare_publishers and run without --publisher-keys.
+    let stamped_bin = temp.path().join("flare-stamped");
+    stamp_elf_publishers(
+        Path::new(env!("CARGO_BIN_EXE_flare")),
+        &stamped_bin,
+        std::slice::from_ref(&publisher),
+    );
+    let stamped_prompt = Command::new(&stamped_bin)
+        .args([
+            "run",
+            core.to_str().unwrap(),
+            "--offline",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--gpus",
+            "0",
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .output()
+        .unwrap();
+    assert!(!stamped_prompt.status.success(), "{stamped_prompt:?}");
+    let prompt_err = String::from_utf8(stamped_prompt.stderr).unwrap();
+    assert!(
+        prompt_err.contains("Publisher:  CLI fixture (local-development)"),
+        "{prompt_err}"
+    );
+    assert!(prompt_err.contains("Signature:  Valid"), "{prompt_err}");
+    assert!(prompt_err.contains(&fingerprint), "{prompt_err}");
+    assert!(
+        prompt_err.contains(
+            "unattended first use requires --dangerously-approve-key FINGERPRINT --dangerously-accept-publisher NAMESPACE"
+        ),
+        "{prompt_err}"
+    );
+    assert!(!prompt_err.contains("cannot load NVIDIA"), "{prompt_err}");
+    assert!(!trust_store.exists());
+
+    // With unattended approval and a mismatched GPU count, verification passes on CPU
+    // and stops at deployment selection before touching CUDA.
+    let stamped_tp_mismatch = Command::new(&stamped_bin)
+        .args([
+            "run",
+            core.to_str().unwrap(),
+            "--offline",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--gpus",
+            "0,1",
+            "--dangerously-approve-key",
+            &fingerprint,
+            "--dangerously-accept-publisher",
+            &publisher.namespace,
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "0,1")
+        .output()
+        .unwrap();
+    assert!(
+        !stamped_tp_mismatch.status.success(),
+        "{stamped_tp_mismatch:?}"
+    );
+    let mismatch_err = String::from_utf8(stamped_tp_mismatch.stderr).unwrap();
+    assert!(
+        mismatch_err.contains("core has no tensor-parallel size 2 deployment"),
+        "{mismatch_err}"
+    );
+    assert!(
+        !mismatch_err.contains("cannot load NVIDIA"),
+        "{mismatch_err}"
+    );
 }

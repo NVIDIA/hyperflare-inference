@@ -7,7 +7,7 @@
 //! Preparation and assembly of local and pooled checkpoint stores.
 pub mod sharded;
 use crate::{
-    CacheGeometry, HostStore, Layout, Result, composite, disk, disk_store, geometry, input, memory,
+    CacheGeometry, HostStore, Layout, Result, composite, disk_store, geometry, input, memory,
     pool, pool::PoolOptions, record, shard, slab,
 };
 use std::{
@@ -126,6 +126,13 @@ impl PrefixCacheOffload {
         self.pool.is_some() && self.memory_bytes.unwrap_or(0) == 0 && !self.disk_enabled()
     }
 
+    /// True when single-host pool-only mode needs a private registered capture slab
+    /// buffer (compressed records must be encoded before announcing `PackedOffer`
+    /// lengths; uncompressed single-host pool-only uses direct `PutSource::Gpu`).
+    pub fn pool_only_uses_capture_buffer(&self) -> bool {
+        self.pool_only() && self.compression != KvCompression::Off
+    }
+
     /// Local retention uses disk staging with zero warm memory (whether or not a pool is attached).
     pub fn disk_only(&self) -> bool {
         self.memory_bytes.unwrap_or(0) == 0 && self.disk_enabled()
@@ -169,7 +176,7 @@ impl PrefixCacheOffload {
         }
         let memory = self.memory_bytes.unwrap_or(0);
         let disk = self.disk_enabled();
-        let capture = local_pages.filter(|_| self.pool_only());
+        let capture = local_pages.filter(|_| self.pool_only_uses_capture_buffer());
         let intake = if let Some(pages) = capture {
             let chain_pages = inputs
                 .max_sequence_pages
@@ -285,32 +292,72 @@ const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 /// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
-/// Parse a byte count with an optional binary K, M, G, or T suffix, with or
-/// without a trailing `B` or `iB`, as the Ignition configuration does.
+/// Parse an integer byte count with an optional `B` or a binary size in `K`, `M`, `G`, or `T`.
+/// Binary units accept a trailing `B` or `iB` and decimal values, rounded down to whole bytes.
+/// Suffixes ignore ASCII case. Positive sizes below one byte are invalid.
 pub fn parse_size(text: &str) -> std::result::Result<u64, String> {
+    parse_size_inner(text, false)
+}
+
+/// Parse a size as in [`parse_size`], requiring a unit to distinguish sizes from bare fractions.
+pub fn parse_size_with_unit(text: &str) -> std::result::Result<u64, String> {
+    parse_size_inner(text, true)
+}
+
+fn parse_size_inner(text: &str, require_unit: bool) -> std::result::Result<u64, String> {
     let text = text.trim();
-    let digits = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(text.len());
-    let (number, suffix) = text.split_at(digits);
-    let suffix = suffix.trim().to_ascii_uppercase();
-    let shift = match suffix.as_str() {
-        "" => 0,
-        "K" | "KB" | "KIB" => 10,
-        "M" | "MB" | "MIB" => 20,
-        "G" | "GB" | "GIB" => 30,
-        "T" | "TB" | "TIB" => 40,
-        _ => return Err(invalid_size(text)),
+    let (num, suffix) = text.split_at(end);
+    let (int_part, frac_part) = num.split_once('.').unwrap_or((num, ""));
+    if (int_part.is_empty() && frac_part.is_empty()) || frac_part.contains('.') {
+        return Err(invalid_size(text));
+    }
+
+    let shift = if let Some((&unit, tail)) = suffix.trim().as_bytes().split_first() {
+        if !tail.is_empty() && !tail.eq_ignore_ascii_case(b"B") && !tail.eq_ignore_ascii_case(b"iB")
+        {
+            return Err(invalid_size(text));
+        }
+        match unit.to_ascii_uppercase() {
+            b'B' if tail.is_empty() => 0,
+            b'K' => 10,
+            b'M' => 20,
+            b'G' => 30,
+            b'T' => 40,
+            _ => return Err(invalid_size(text)),
+        }
+    } else if require_unit {
+        return Err(invalid_size(text));
+    } else {
+        0
     };
-    if number.is_empty() || number.chars().filter(|c| *c == '.').count() > 1 {
+    if shift == 0 && num.contains('.') {
         return Err(invalid_size(text));
     }
-    let value: f64 = number.parse().map_err(|_| invalid_size(text))?;
-    let bytes = value * (1u64 << shift) as f64;
-    if !bytes.is_finite() || bytes < 0.0 || bytes >= u64::MAX as f64 {
+    let int_val = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse::<u128>().map_err(|_| invalid_size(text))?
+    };
+    if int_val > u128::from(u64::MAX) >> shift {
         return Err(invalid_size(text));
     }
-    Ok(bytes as u64)
+    let int_bytes = int_val << shift;
+
+    // Multiply from right to left. Only the carry reaches the whole-byte column.
+    let scale = 1u64 << shift;
+    let mut carry = 0u64;
+    for b in frac_part.bytes().rev() {
+        let v = u64::from(b - b'0') * scale + carry;
+        carry = v / 10;
+    }
+    let bytes = u64::try_from(int_bytes + u128::from(carry)).map_err(|_| invalid_size(text))?;
+    if bytes == 0 && num.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(invalid_size(text));
+    }
+    Ok(bytes)
 }
 
 /// Parse on, off, or a positive shutdown persistence duration.
@@ -340,7 +387,9 @@ pub fn parse_max_age(text: &str) -> std::result::Result<Duration, String> {
 }
 
 fn invalid_size(text: &str) -> String {
-    format!("size {text:?} must be a number with an optional K, M, G, or T suffix, such as \"16G\"")
+    format!(
+        "size {text:?} must be a number with an optional B, K, M, G, or T suffix, such as \"16G\""
+    )
 }
 
 /// Settings after defaults are applied and the record directory is resolved.
@@ -350,6 +399,7 @@ pub struct Resolved {
     /// The model's record directory, or `None` for no disk store.
     pub directory: Option<PathBuf>,
     pub disk_limit: u64,
+    pub compression: KvCompression,
 }
 
 /// Runtime sizing and topology inputs for [`prepare_with_inputs`].
@@ -381,6 +431,14 @@ pub struct PrepareTimings {
     pub disk_scan: Option<Duration>,
 }
 
+/// Resolved single-process pool-only transport mode decided once during `prepare()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolOnlyMode {
+    None,
+    DirectGpu,
+    CaptureBuffer,
+}
+
 /// Host resources the loader prepares once per process and the model worker
 /// turns into a store: registered pools, the scanned record directory, and
 /// every rank's geometry and CUDA context.
@@ -396,6 +454,7 @@ pub struct Prepared {
     pub contexts: Vec<(usize, i32)>,
     pub memory_pool: Option<slab::SlabPool>,
     pub warm_bytes: u64,
+    pool_only_mode: PoolOnlyMode,
     required_intake: usize,
     sized_concurrency: usize,
     shard_rank: Option<usize>,
@@ -490,6 +549,8 @@ impl Prepared {
         } else {
             let mode = if self.shard_rank.is_some() {
                 "pool only across rank processes: restores only"
+            } else if self.pool.is_some() && self.pool_only_mode == PoolOnlyMode::DirectGpu {
+                "pool only: direct GPU puts"
             } else {
                 "no local prefix cache available: restores only"
             };
@@ -768,7 +829,16 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let input_memory = input_memory_bytes(memory_bytes, input_staging != 0);
     let checkpoint_memory = memory_bytes - input_memory;
     let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
-    let capture = local_pages.is_some() && options.pool_only();
+    let pool_only_mode = if local_pages.is_some() && effective.pool_only() {
+        if effective.pool_only_uses_capture_buffer() {
+            PoolOnlyMode::CaptureBuffer
+        } else {
+            PoolOnlyMode::DirectGpu
+        }
+    } else {
+        PoolOnlyMode::None
+    };
+    let capture = pool_only_mode == PoolOnlyMode::CaptureBuffer;
     let mut timings = PrepareTimings::default();
     let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
         let (_, host) = effective.headroom_inner(
@@ -867,6 +937,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
             memory_bytes,
             directory,
             disk_limit,
+            compression: effective.compression,
         },
         identity,
         fingerprint,
@@ -875,6 +946,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         contexts,
         memory_pool,
         warm_bytes: checkpoint_memory,
+        pool_only_mode,
         required_intake,
         sized_concurrency,
         shard_rank: shard.map(|(rank, _)| rank),
@@ -919,6 +991,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         contexts,
         memory_pool,
         warm_bytes,
+        pool_only_mode,
         required_intake: _,
         sized_concurrency: _,
         shard_rank: _,
@@ -935,7 +1008,10 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         pool.start_copies(&contexts, geometry.clone(), factory)?;
     }
     // Inside a composite the disk index owns the tree; memory nodes are flat.
-    let capture = pool.is_some() && warm_bytes == 0 && directory_lock.is_none();
+    // Uncompressed single-host pool-only mode copies directly from GPU VRAM into
+    // pool windows (`PutSource::Gpu`) without a private capture slab pool.
+    let direct_gpu_put = pool.is_some() && pool_only_mode == PoolOnlyMode::DirectGpu;
+    let capture = pool.is_some() && pool_only_mode == PoolOnlyMode::CaptureBuffer;
     let memory = memory_pool
         .as_ref()
         .filter(|_| warm_bytes != 0 || capture)
@@ -960,11 +1036,11 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
             let transport: Box<dyn disk_store::DiskTransport> = if !shards.is_empty() {
                 shard::transport(memory_pool.clone(), disk_transfers, shards)?
             } else {
-                Box::new(disk_store::Staged::new(
+                Box::new(disk_store::Staged::start(
                     memory_pool.clone(),
                     disk_transfers,
-                    disk::DiskThread::start("flare-offload-disk")?,
-                ))
+                    "flare-offload-disk",
+                )?)
             };
             let mut store = disk_store::DiskStore::new(
                 directory,
@@ -991,8 +1067,10 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         (None, Some(disk)) => Some(Box::new(disk)),
         (None, None) => None,
     };
+    let compression_enabled = resolved.compression != KvCompression::Off;
     match pool {
-        Some(pool) => pool.attach(local, drain_on_shutdown),
+        Some(pool) if direct_gpu_put => pool.attach_direct(drain_on_shutdown),
+        Some(pool) => pool.attach_with_compression(local, drain_on_shutdown, compression_enabled),
         None => {
             let store = local.ok_or("no prefix store tier is configured")?;
             Ok(store)

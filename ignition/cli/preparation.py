@@ -43,7 +43,10 @@ def resolve_model(configuration: Configuration, name: str | None, *, recipes=Non
 
 
 def resolve_parameters(model: ResolvedModel, args, configuration: Configuration | None = None, *,
-                       multi_host: bool = False, lcm_shards: int | None = None) -> RecipeParameters:
+                       multi_host: bool = False, lcm_shards: int | None = None,
+                       tp_sizes: tuple[int, ...] = (),
+                       world_size: int | None = None,
+                       command: str | None = None) -> RecipeParameters:
     """Resolve `model.recipe.parameters` from CLI arguments and static host configuration."""
     from ignition.preparation.core_snapshot import current_lcm_shards
 
@@ -54,19 +57,28 @@ def resolve_parameters(model: ResolvedModel, args, configuration: Configuration 
     )
     if effective_lcm_shards is None:
         effective_lcm_shards = current_lcm_shards()
+    effective_command = getattr(args, "command", None) if command is None else command
     context = ParameterContext(
         recipe=model.recipe,
         checkpoint=model.checkpoint,
         root=model.recipe.parameters,
         defaults=model.recipe.parameters,
+        world_size=world_size,
         lcm_shards=effective_lcm_shards,
+        tp_sizes=tuple(tp_sizes),
         explicit_flags=explicit_flags_from_args(args),
-        command=getattr(args, "command", None),
+        command=effective_command,
     )
-    resolved = model.recipe.parameters.resolve(args, configuration, model.checkpoint.alias, context)
+    if type(model.recipe.parameters).resolve is RecipeParameters.resolve:
+        resolved, effective_explicit = model.recipe.parameters._resolve_with_explicit(
+            args, configuration, model.checkpoint.alias, context,
+        )
+    else:
+        resolved = model.recipe.parameters.resolve(args, configuration, model.checkpoint.alias, context)
+        effective_explicit = context.explicit_flags
     if multi_host != resolved.multi_host:
         resolved = replace(resolved, multi_host=multi_host)
-    resolved.validate(replace(context, root=resolved))
+    resolved.validate(replace(context, root=resolved, explicit_flags=effective_explicit))
     return resolved
 
 
@@ -74,6 +86,7 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
            gpus: str | None = None,
            parameters: RecipeParameters | None = None,
            tuning_gpus: str | None = None,
+           compile_gpus: str | None = None,
            cache_states: int | None = None,
            explicit_flags: frozenset[str] = frozenset(),
            lcm_shards: int | None = None) -> planning.Plan:
@@ -91,7 +104,8 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
         lcm_shards=lcm_shards,
     )
     result = replace(result, hub_cache=configuration.directory("hub_cache"))
-    return tuning_devices(result, host, tuning_gpus)
+    result = tuning_devices(result, host, tuning_gpus)
+    return compile_devices(result, host, compile_gpus)
 
 
 def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> planning.Plan:
@@ -118,6 +132,41 @@ def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> plannin
         if gpu.free_bytes < minimum:
             raise UsageError(f"tuning GPU {gpu.index} needs at least {minimum >> 20} MiB free for a model replica")
     return replace(plan, tuning_gpus=selected if len(selected) > count else ())
+
+
+def compile_devices(plan: planning.Plan, host: Host, flag: str | None) -> planning.Plan:
+    """Validate and bind local helper GPUs for `CompilePool` forward compilation."""
+    if flag is None:
+        return plan
+    indices = planning.parse_gpus(flag, flag="--compile-gpus")
+    available = {gpu.index: gpu for gpu in host.gpus}
+    if any(index not in available for index in indices):
+        raise UsageError("--compile-gpus names a GPU outside the visible device list")
+    selected = tuple(available[index] for index in indices)
+    non_serving_tuning = plan.tuning_gpus[plan.world_size:]
+    tuning_by_index = {gpu.index: gpu for gpu in non_serving_tuning}
+    tuning_by_uuid = {gpu.uuid.strip().lower(): gpu for gpu in non_serving_tuning if gpu.uuid}
+    for gpu in selected:
+        matched = tuning_by_index.get(gpu.index)
+        if matched is None and gpu.uuid:
+            matched = tuning_by_uuid.get(gpu.uuid.strip().lower())
+        if matched is not None:
+            raise UsageError(
+                f"compile GPU {gpu.index} overlaps non-serving --tuning-gpus replica GPU "
+                f"{matched.index}; choose disjoint GPUs or omit --tuning-gpus"
+            )
+        for owner in plan.gpus:
+            if (gpu.name, gpu.capability, gpu.integrated) != (
+                owner.name,
+                owner.capability,
+                owner.integrated,
+            ):
+                raise UsageError(
+                    f"compile GPU {gpu.index} ({gpu.name}, SM{gpu.capability[0]}{gpu.capability[1]}) "
+                    f"does not match serving GPU {owner.index} "
+                    f"({owner.name}, SM{owner.capability[0]}{owner.capability[1]})"
+                )
+    return replace(plan, compile_gpus=selected)
 
 
 def fetch(model: ResolvedModel, hub_cache, *, progress_bars: bool = True) -> str:

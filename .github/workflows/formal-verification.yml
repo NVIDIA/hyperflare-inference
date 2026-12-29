@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - 'pull-request/[0-9]+'
   workflow_dispatch:
 
 concurrency:
@@ -16,6 +15,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
 
 jobs:
   changes:
@@ -35,17 +35,12 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
-            git fetch --no-tags origin main
-            changed="$(git diff --name-only origin/main...HEAD)"
-          else
-            before="${{ github.event.before }}"
-            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-              echo "run=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            changed="$(git diff --name-only "$before" "${{ github.sha }}")"
+          before="${{ github.event.before }}"
+          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           if printf '%s\n' "$changed" | grep -Eq '^(helios|selene|eos|verification/helios-lifecycle|\.github/workflows/formal-verification\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -57,6 +52,11 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-cpu16
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,6 +91,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Languages=none update

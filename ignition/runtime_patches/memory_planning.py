@@ -10,6 +10,10 @@ from . import _replace
 
 # CUDA global-memory / tensor-core alignment requirement (256 B matches Inductor's alignment).
 _ALIGN_BYTES = 256
+# PyTorch CUDACachingAllocator large-pool threshold and block-split alignment.
+_CACHING_ALLOCATOR_SMALL_SIZE = 1 << 20
+_CACHING_ALLOCATOR_BLOCK_ALIGN = 512
+_CREATE_POOL_LINE_CLS = None
 # Below 64 MiB, greedy largest-first 1D packing is already within a few MiB of peak live bytes,
 # so multi-stage compaction is reserved for large prefill/decode intermediate pools (>= 64 MiB).
 _DEFAULT_COMPACT_MIN_BYTES = 64 << 20
@@ -738,6 +742,257 @@ def _flat_allocate_groups(planner, fallback):
     planner.pools.finalize()
 
 
+def _create_pool_line(wrapper, pool):
+    """Build a ``MemoryPlanningLine`` that allocates ``pool`` ahead of transient pools."""
+    global _CREATE_POOL_LINE_CLS
+    if _CREATE_POOL_LINE_CLS is None:
+        from torch._inductor.codegen.memory_planning import MemoryPlanningLine
+
+        class _CreatePoolLine(MemoryPlanningLine):
+            def __init__(self, line_wrapper, line_pool):
+                self.wrapper = line_wrapper
+                self.pool = line_pool
+
+            def codegen(self, code):
+                self.pool.codegen_create(self.wrapper, code)
+
+            def __str__(self):
+                return f"_CreatePoolLine(pool={self.pool.name})"
+
+        _CREATE_POOL_LINE_CLS = _CreatePoolLine
+    return _CREATE_POOL_LINE_CLS(wrapper, pool)
+
+
+def _static_pool_create_ok(pool, size: int) -> bool:
+    """Return True when ``pool.codegen_create`` references only concrete static sizes/strides."""
+    from torch._inductor.codegen.memory_planning import Allocation, AllocationTreeNode
+
+    root = getattr(pool, "root", None)
+    for block in getattr(root, "allocations", ()):
+        if isinstance(block, AllocationTreeNode) and not isinstance(block, Allocation):
+            continue
+        get_sym = getattr(block, "get_symbolic_size", None)
+        if get_sym is None:
+            continue
+        if _int_bound(get_sym()) == size:
+            node = getattr(block, "node", None)
+            if node is None:
+                return False
+            if any(_int_bound(dim) is None for dim in node.get_size()):
+                return False
+            if any(_int_bound(step) is None for step in node.get_stride()):
+                return False
+            return True
+    return True
+
+
+def _hoist_isolated_output_pools(planner, lines, *, graph=None):
+    """Hoist large isolated CUDA output pools ahead of overlapping transient work pools.
+
+    Under ``config.memory_pool == "intermediates"`` (used by carry-producing compiled stages),
+    Inductor puts each stage output in its own ``AllocationPool`` and transient intermediates
+    in separate pool(s), but ``mark_first_last_usage`` still creates each pool at its first
+    statement in execution order. Creating the transient work pool first and a persistent
+    carry output pool second pins the carry behind the transient work pool in a shared
+    ``graph_pool`` segment, preventing contiguous coalescing once the transient pool is freed.
+
+    Hoisting large (``> 1 MiB``) output pool creations that occur before the last transient
+    pool deallocation to just before the first transient allocation (and any preceding
+    same-scope unplanned allocation) keeps ``[prefix, W)`` contiguously free after the stage
+    returns. When a single transient pool covers the stage (the standard ``"intermediates"``
+    layout), both pools already coexisted so stage peak memory is unchanged; when multiple
+    transient pools exist, ``_composite_single_segment_bytes()`` remains a valid upper bound
+    across all large pools of the stage. Returns ``(updated_lines, carry_prefix_bytes)``
+    where ``carry_prefix_bytes`` is the 512-byte-aligned sum of large CUDA output pools when
+    all soundness invariants hold, or ``None`` to fall back conservatively.
+    """
+    from torch._inductor import config
+    from torch._inductor.codegen import wrapper as wrapper_mod
+    from torch._inductor.codegen.memory_planning import AllocFromPoolLine, DeallocFromPoolLine
+    from torch._inductor.virtualized import V
+
+    if config.memory_pool != "intermediates" or not planner.buffer_groups:
+        return lines, None
+    if graph is None:
+        graph = V.graph
+
+    cuda_pools = [
+        pool
+        for device, pools in planner.pools.device_to_pools.items()
+        if getattr(device, "type", None) == "cuda"
+        for pool in pools
+    ]
+    if not cuda_pools:
+        return lines, 0
+
+    pool_sizes: dict[int, int] = {}
+    pool_by_id: dict[int, object] = {}
+    for pool in cuda_pools:
+        size = _int_bound(pool.root.get_symbolic_size())
+        if size is None or size < 0:
+            return lines, None
+        pid = id(pool)
+        pool_sizes[pid] = size
+        pool_by_id[pid] = pool
+
+    output_pool_ids = set()
+    pooled_names = set()
+    for group in planner.buffer_groups:
+        pooled_names.update(group.names)
+        alloc = getattr(group, "allocation", None)
+        pool = getattr(alloc, "pool", None)
+        if group.is_output and id(pool) in pool_sizes:
+            output_pool_ids.add(id(pool))
+    transient_pool_ids = [id(pool) for pool in cuda_pools if id(pool) not in output_pool_ids]
+
+    # Refuse to tighten if any graph output is an unplanned CUDA allocation outside MemoryPlanner.
+    known_external = set(getattr(graph, "graph_inputs", {}).keys()) | set(getattr(graph, "constants", {}).keys())
+    for out_name in graph.get_output_names():
+        if out_name in pooled_names or out_name in known_external:
+            continue
+        try_get = getattr(graph, "try_get_buffer", None)
+        buf = try_get(out_name) if try_get is not None else None
+        if buf is None:
+            return lines, None
+        buf_dev = buf.get_device()
+        if getattr(buf_dev, "type", None) != "cuda":
+            continue
+        buf_size = _int_bound(buf.get_numel())
+        if buf_size != 0:
+            return lines, None
+
+    scope_types = tuple(
+        cls
+        for name in (
+            "EnterCudaMemPoolContextLine",
+            "ExitCudaMemPoolContextLine",
+            "EnterCudaStreamContextLine",
+            "ExitCudaStreamContextLine",
+            "EnterDeviceContextManagerLine",
+            "ExitDeviceContextManagerLine",
+            "EnterDeviceContextManagerWithStreamInfoLine",
+            "ExitDeviceContextManagerWithStreamInfoLine",
+            "EnterSubgraphLine",
+            "ExitSubgraphLine",
+            "SwitchLine",
+        )
+        if (cls := getattr(wrapper_mod, name, None)) is not None
+    )
+    unplanned_alloc_types = tuple(
+        cls
+        for name in ("AllocateLine", "ExternKernelAllocLine", "ExternKernelMultiOutLine")
+        if (cls := getattr(wrapper_mod, name, None)) is not None
+    )
+
+    first_create_idx: dict[int, int] = {}
+    last_dealloc_idx: dict[int, int] = {}
+    for idx, line in enumerate(lines):
+        if isinstance(line, AllocFromPoolLine) and line.is_first_pool_usage:
+            pid = id(line.group.allocation.pool)
+            if pid in pool_sizes and pid not in first_create_idx:
+                first_create_idx[pid] = idx
+        elif isinstance(line, DeallocFromPoolLine) and line.is_last_pool_usage:
+            pid = id(line.group.allocation.pool)
+            if pid in pool_sizes:
+                last_dealloc_idx[pid] = idx
+
+    # Every transient CUDA pool must be explicitly freed before the stage returns.
+    for pid in transient_pool_ids:
+        if (
+            pid not in first_create_idx
+            or pid not in last_dealloc_idx
+            or last_dealloc_idx[pid] < first_create_idx[pid]
+        ):
+            return lines, None
+
+    large_output_ids = [pid for pid in output_pool_ids if pool_sizes[pid] > _CACHING_ALLOCATOR_SMALL_SIZE]
+    for pid in large_output_ids:
+        if pid not in first_create_idx:
+            return lines, None
+
+    first_unplanned = (
+        next((k for k, line in enumerate(lines) if isinstance(line, unplanned_alloc_types)), None)
+        if unplanned_alloc_types
+        else None
+    )
+
+    hoist_plan: list[tuple[int, list[int]]] = []
+    by_device: dict[object, tuple[list[int], list[int]]] = {}
+    for pid in transient_pool_ids:
+        by_device.setdefault(pool_by_id[pid].device, ([], []))[0].append(pid)
+    for pid in large_output_ids:
+        by_device.setdefault(pool_by_id[pid].device, ([], []))[1].append(pid)
+
+    for dev_transients, dev_large_outputs in by_device.values():
+        if not dev_large_outputs:
+            continue
+        if not dev_transients:
+            last_out_idx = max(first_create_idx[pid] for pid in dev_large_outputs)
+            if first_unplanned is not None and first_unplanned < last_out_idx:
+                return lines, None
+            continue
+        first_t = min(first_create_idx[pid] for pid in dev_transients)
+        last_t_free = max(last_dealloc_idx[pid] for pid in dev_transients)
+
+        # Also precede any unplanned allocation in the same scope before the first transient pool.
+        hoist_target = first_t
+        for scan in range(first_t - 1, -1, -1):
+            if scope_types and isinstance(lines[scan], scope_types):
+                break
+            if unplanned_alloc_types and isinstance(lines[scan], unplanned_alloc_types):
+                hoist_target = scan
+
+        to_hoist: list[int] = []
+        for pid in sorted(dev_large_outputs, key=lambda p: first_create_idx[p]):
+            oi = first_create_idx[pid]
+            if oi < hoist_target or oi > last_t_free:
+                if first_unplanned is not None and first_unplanned < oi:
+                    return lines, None
+                continue
+            if first_unplanned is not None and first_unplanned < hoist_target:
+                return lines, None
+            if scope_types and any(isinstance(lines[k], scope_types) for k in range(hoist_target, oi)):
+                return lines, None
+            if not _static_pool_create_ok(pool_by_id[pid], pool_sizes[pid]):
+                return lines, None
+            to_hoist.append(pid)
+        if to_hoist:
+            hoist_plan.append((hoist_target, to_hoist))
+
+    if hoist_plan:
+        for _, to_hoist in hoist_plan:
+            for pid in to_hoist:
+                lines[first_create_idx[pid]].is_first_pool_usage = False
+        updated = list(lines)
+        for _, (hoist_target, to_hoist) in sorted(
+            enumerate(hoist_plan), key=lambda pair: (pair[1][0], pair[0]), reverse=True
+        ):
+            hoisted_lines = [_create_pool_line(planner.wrapper, pool_by_id[pid]) for pid in to_hoist]
+            updated[hoist_target:hoist_target] = hoisted_lines
+        lines = updated
+
+    carry_prefix = sum(
+        ((pool_sizes[pid] + _CACHING_ALLOCATOR_BLOCK_ALIGN - 1) // _CACHING_ALLOCATOR_BLOCK_ALIGN)
+        * _CACHING_ALLOCATOR_BLOCK_ALIGN
+        for pid in large_output_ids
+    )
+    return lines, carry_prefix
+
+
+def _plan_with_pool_metadata(planner, lines, orig_plan):
+    from torch._inductor.virtualized import V
+
+    planned = orig_plan(planner, lines)
+    V.graph._flare_pool_sizes = tuple(
+        (device.type, pool.root.get_symbolic_size())
+        for device, pools in planner.pools.device_to_pools.items()
+        for pool in pools
+    )
+    planned, carry_prefix = _hoist_isolated_output_pools(planner, planned, graph=V.graph)
+    V.graph._flare_carry_prefix_bytes = carry_prefix
+    return planned
+
+
 def replacements():
     from torch._inductor import memory
     from torch._inductor.codegen.memory_planning import MemoryPlanner
@@ -750,20 +1005,18 @@ def replacements():
 
     allocate_groups._flare_orig = orig_allocate_groups
 
-    plan = _replace(MemoryPlanner.plan, ((
-        "    self.allocate_groups()\n    self.mark_first_last_usage(lines)\n",
-        "    self.allocate_groups()\n"
-        "    V.graph._flare_pool_sizes = tuple(\n"
-        "        (device.type, pool.root.get_symbolic_size())\n"
-        "        for device, pools in self.pools.device_to_pools.items()\n"
-        "        for pool in pools\n"
-        "    )\n"
-        "    self.mark_first_last_usage(lines)\n",
-    ),), allow_applied=True)
+    orig_plan = getattr(MemoryPlanner.plan, "_flare_orig", MemoryPlanner.plan)
+
+    def plan(self, lines):
+        return _plan_with_pool_metadata(self, lines, orig_plan)
+
+    plan._flare_orig = orig_plan
+
     compiled_graph = _replace(CompiledFxGraph.__init__, ((
         "    self.metrics_deltas = metrics_deltas\n    self.counter_deltas = counter_deltas\n",
         "    self.metrics_deltas = metrics_deltas\n"
         "    self._flare_pool_sizes = getattr(graph, '_flare_pool_sizes', ())\n"
+        "    self._flare_carry_prefix_bytes = getattr(graph, '_flare_carry_prefix_bytes', None)\n"
         "    self.counter_deltas = counter_deltas\n",
     ),), allow_applied=True)
 

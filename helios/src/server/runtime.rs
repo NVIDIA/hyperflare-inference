@@ -21,7 +21,7 @@ mod cost_cache;
 
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
-    cache::ConditioningEvent,
+    cache::{ConditioningEvent, PrefixCacheWritePolicy},
     execution::{ExecutionManifest, GraphKind, RankExecutor, SamplingMode},
     model::{ModelConfig, SamplingParameters},
     scheduler::{
@@ -51,12 +51,103 @@ pub struct Prompt {
     pub ignore_eos: bool,
     /// Optional namespace key isolating prefix-cache reuse between requests, as vLLM's `cache_salt`.
     pub cache_salt: Option<String>,
+    /// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`.
+    pub cache_write_policy: PrefixCacheWritePolicy,
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
+    /// Prefill the prompt and publish a prompt-end `Anchor` checkpoint without
+    /// generating output tokens (`max_new_tokens == 0`, zero age price).
+    pub prefill_only: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
+    /// split overhead exceeds the newly added prefix's marginal prefill duration.
+    pub defer_uneconomical_anchor: bool,
+    /// Disaggregated prefill handoff options for a `prefill_only` request on a Prefill server.
+    pub handoff_put: Option<HandoffPut>,
+    /// Verified disaggregated prefix handoff descriptor attached by a Decode server.
+    pub prefix_handoff: Option<PrefixHandoff>,
+    /// Pre-derived cache salt supplied verbatim across the internal `PrefillService`
+    /// boundary so Prefill computes the exact `PrefixHistory` prepared by Decode without
+    /// double-escaping reserved namespace prefixes.
+    pub(crate) prederived_cache_salt: Option<String>,
+}
+
+/// Disaggregated prefill handoff publication options attached to a `prefill_only`
+/// prompt executed on a Prefill server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffPut {
+    pub lease_ms: u32,
+    pub ephemeral: bool,
+}
+
+/// Verified disaggregated prefix handoff descriptor attached by a Decode server
+/// after a Prefill server confirmed Selene durability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixHandoff {
+    pub key: crate::cache::PrefixKey,
+    pub scope_id: [u8; 32],
+    pub ephemeral: bool,
+    /// Per-request random 128-bit salt minted for `Cache-Control: no-store`
+    /// handoffs so transient GPU checkpoints on Prefill and Decode cannot collide
+    /// with unrelated requests while active.
+    pub ephemeral_salt: Option<String>,
+    /// False (`fallback`): fall back to local prefill on Selene miss or failure.
+    /// True (`strict`): fail closed with `AdmissionError::Unavailable` (HTTP 503).
+    pub strict: bool,
+}
+
+/// Result returned by [`ModelRuntime::prefill_handoff`] once the prompt-end
+/// checkpoint is durable in the shared Selene pool under a handoff lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffStored {
+    pub key: crate::cache::PrefixKey,
+    pub scope_id: [u8; 32],
+    pub reused_prompt_tokens: u64,
+    pub stored_bytes: u64,
+}
+
+/// Static offload metadata captured when the runtime opens a host prefix store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffloadScopeMeta {
+    pub offload_identity: [u8; 32],
+    pub layout_fingerprint: [u8; 16],
+    pub compression: crate::offload::KvCompression,
+}
+
+/// Point-in-time Selene pool and model scope state exposed to `PrefillService`
+/// and `GET /v1/model/info`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolScopeInfo {
+    pub model_identity: [u8; 32],
+    pub offload_identity: Option<[u8; 32]>,
+    pub layout_fingerprint: Option<[u8; 16]>,
+    pub selene_attached: bool,
+    pub selene_ready: bool,
+    pub selene_scope_id: Option<[u8; 32]>,
+    pub compression: crate::offload::KvCompression,
+    pub is_sleeping: bool,
+}
+
+/// Async waiter returned by [`ModelRuntime::prefill_handoff`]. Dropping it
+/// cancels the in-flight prefill or pending handoff put.
+pub struct HandoffWaiter {
+    reply: oneshot::Receiver<Result<HandoffStored>>,
+    _generation: Generation,
+}
+
+impl HandoffWaiter {
+    pub async fn wait(self) -> Result<HandoffStored> {
+        match self.reply.await {
+            Ok(result) => result,
+            Err(_) => Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prefill handoff aborted before Selene confirmation",
+            )),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -70,8 +161,13 @@ pub struct ReasoningCut {
     pub output: Option<crate::output::OutputConfig>,
 }
 
-fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
+const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
+const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
+pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
+
+fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
+    let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.tokens.hash(&mut hasher);
     prompt.conditioning.len().hash(&mut hasher);
@@ -89,23 +185,144 @@ fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
         };
         bits.hash(&mut hasher);
     }
-    prompt.cache_salt().hash(&mut hasher);
+    incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
+}
+
+/// Escapes a caller-supplied prefix-cache salt when it collides with a reserved
+/// internal namespace prefix, matching `Prompt::derive_cache_salt` for text prompts.
+pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    let salt = salt.filter(|s| !s.is_empty())?;
+    if salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
+        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+        || salt.starts_with(EPHEMERAL_HANDOFF_SALT_PREFIX)
+    {
+        Some(std::borrow::Cow::Owned(format!(
+            "{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"
+        )))
+    } else {
+        Some(std::borrow::Cow::Borrowed(salt))
+    }
 }
 
 impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
     }
-    fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
+
+    /// Precomputes an owned, namespace-separated cache salt when speech
+    /// conditioning fields are set or when a raw caller `cache_salt` collides
+    /// with a reserved namespace prefix. Returns `None` for ordinary non-speech
+    /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
+    /// without allocating.
+    pub(crate) fn derive_cache_salt(&self) -> Option<String> {
+        if let Some(salt) = self
+            .prederived_cache_salt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return Some(salt.to_owned());
+        }
+        if let Some(salt) = self
+            .prefix_handoff
+            .as_ref()
+            .and_then(|handoff| handoff.ephemeral_salt.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(salt.to_owned());
+        }
+        if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
+            return match escape_raw_cache_salt(self.cache_salt()) {
+                Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
+                _ => None,
+            };
+        }
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"flare.speech.prefix.v1\0");
+        match self.cache_salt() {
+            Some(salt) => {
+                hasher.update([1u8]);
+                hasher.update((salt.len() as u64).to_le_bytes());
+                hasher.update(salt.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match self.data.language_index {
+            Some(lang) => {
+                hasher.update([1u8]);
+                hasher.update(lang.to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match &self.data.audio_reference {
+            Some(audio) => {
+                hasher.update([1u8]);
+                hasher.update(audio.sample_rate.to_le_bytes());
+                hasher.update([audio.channels]);
+                hasher.update((audio.samples_per_channel as u64).to_le_bytes());
+                hasher.update((audio.planar.len() as u64).to_le_bytes());
+                let mut chunk = [0u8; 4096];
+                for samples in audio.planar.chunks(chunk.len() / 4) {
+                    let mut offset = 0usize;
+                    for &sample in samples {
+                        let bits = if sample == 0.0 {
+                            0.0f32.to_bits()
+                        } else if sample.is_nan() {
+                            f32::NAN.to_bits()
+                        } else {
+                            sample.to_bits()
+                        };
+                        chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                        offset += 4;
+                    }
+                    hasher.update(&chunk[..offset]);
+                }
+            }
+            None => hasher.update([0u8]),
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
+        out.push_str(SPEECH_CACHE_SALT_PREFIX);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
+    }
+
+    pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.derive_cache_salt() {
+            Some(derived) => Some(std::borrow::Cow::Owned(derived)),
+            None => self.cache_salt().map(std::borrow::Cow::Borrowed),
+        }
+    }
+
+    fn output_event_capacity(
+        &self,
+        minimum: usize,
+        observed: bool,
+        audio_output: bool,
+    ) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
+        // Autoregressive audio cores can additionally emit one `AudioChunk` per
+        // audio-producing step (including terminal prefill / resume and every
+        // generated token step).
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
-        let events = usize::try_from(tokens)
-            .ok()
+        let token_count = usize::try_from(tokens).ok();
+        let audio_events = if audio_output {
+            token_count
+                .and_then(|t| t.checked_add(self.tokens.len()))
+                .and_then(|t| t.checked_add(1))
+        } else {
+            Some(0)
+        };
+        let events = token_count
             .and_then(|tokens| tokens.checked_mul(if observed { 2 } else { 1 }))
+            .and_then(|events| audio_events.and_then(|audio| events.checked_add(audio)))
             .and_then(|events| {
                 events.checked_add(if self.prompt_logprobs { self.tokens.len() } else { 0 })
             })
@@ -134,6 +351,11 @@ pub enum GenerationEvent {
     Token(u32),
     LogprobToken(crate::execution::TokenLogprobs),
     Protocol(Vec<crate::output::Piece>),
+    AudioChunk {
+        sample_rate: u32,
+        channels: u8,
+        planar: Vec<f32>,
+    },
     PromptLogprobs { start: usize, tokens: Vec<u32>, values: Vec<Option<crate::execution::PromptLogprobs>> },
     ObservedToken {
         token: u32,
@@ -158,9 +380,18 @@ const OUTCOME_COMPLETED: u8 = 3;
 const OUTCOME_CANCELLED: u8 = 4;
 const OUTCOME_FAILED: u8 = 5;
 
+struct StagedCompletion {
+    arrival_ns: u64,
+    record: super::metrics::RequestRecord,
+    completed: super::metrics::CompletedRequest,
+}
+
 struct DeliveryState {
     outcome: AtomicU8,
     completion: OnceLock<(RequestTimings, FinishReason)>,
+    /// Completion histogram payload staged until the single CAS transition that
+    /// increments `metrics.completed`, and dropped on failure or cancellation.
+    staged: Mutex<Option<StagedCompletion>>,
 }
 
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
@@ -182,13 +413,17 @@ impl RequestOutcome {
             state: Arc::new(DeliveryState {
                 outcome: AtomicU8::new(OUTCOME_PENDING),
                 completion: OnceLock::new(),
+                staged: Mutex::new(None),
             }),
             metrics,
             defer_completion,
         }
     }
 
-    fn transition(&self, next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>) {
+    fn transition(
+        &self,
+        next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>,
+    ) -> Option<u8> {
         let mut current = self.state.outcome.load(Ordering::Acquire);
         while let Some((target, reason)) = next(current) {
             match self.state.outcome.compare_exchange_weak(
@@ -201,58 +436,130 @@ impl RequestOutcome {
                     if let Some(reason) = reason {
                         self.metrics.finish_request(reason);
                     }
-                    return;
+                    return Some(target);
                 }
                 Err(actual) => current = actual,
             }
         }
+        None
     }
 
+    fn flush_staged(&self) {
+        if !self.defer_completion {
+            return;
+        }
+        if let Some(staged) = self
+            .state
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.metrics
+                .request_completed(staged.arrival_ns, &staged.record, staged.completed);
+        }
+    }
+
+    fn drop_staged(&self) {
+        if !self.defer_completion {
+            return;
+        }
+        self.state
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    #[cfg(test)]
     fn record_generated(&self, reason: FinishReason) {
-        self.transition(|current| match current {
+        self.record_generated_with(reason, None);
+    }
+
+    fn record_generated_with(&self, reason: FinishReason, mut completion: Option<StagedCompletion>) {
+        if self.defer_completion {
+            *self
+                .state
+                .staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = completion.take();
+        }
+        match self.transition(|current| match current {
             OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
             OUTCOME_READER_DROPPED if self.defer_completion => {
                 Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
             }
             OUTCOME_PENDING | OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        });
+        }) {
+            Some(OUTCOME_COMPLETED) => {
+                if let Some(staged) = completion {
+                    self.metrics.request_completed(
+                        staged.arrival_ns,
+                        &staged.record,
+                        staged.completed,
+                    );
+                }
+            }
+            Some(OUTCOME_GENERATED) => {}
+            _ => {
+                if self.defer_completion {
+                    self.drop_staged();
+                }
+            }
+        }
     }
 
     fn record_completed(&self, reason: FinishReason) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_GENERATED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        });
+        }) == Some(OUTCOME_COMPLETED)
+        {
+            self.flush_staged();
+        }
     }
 
     fn record_cancelled(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn record_failed(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_FAILED, Some(FinishReason::Error)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_FAILED, Some(FinishReason::Error)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn on_reader_drop(&self) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
             // Deferred consumers confirm validated delivery explicitly;
             // dropping in `OUTCOME_GENERATED` means the response was
             // aborted or disconnected before validation.
             OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(FinishReason::Abort))),
             _ => None,
-        });
+        }) == Some(OUTCOME_CANCELLED)
+        {
+            self.drop_staged();
+        }
     }
 }
 
@@ -261,6 +568,7 @@ pub struct Generation {
     // Finished responses still consume host admission capacity until their reader
     // releases them. GPU request slots and cache pages have a separate lifetime.
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    _handoff_pipeline: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     admission: oneshot::Receiver<Result<()>>,
     admission_resolved: bool,
     /// Completes before stop matching or decoding can hide the first token,
@@ -315,6 +623,13 @@ pub(super) async fn await_admission(generations: &mut [Generation]) -> Result<()
 }
 
 impl Generation {
+    pub(super) fn attach_handoff_pipeline(
+        &mut self,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        self._handoff_pipeline = Some(permit);
+    }
+
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -448,6 +763,9 @@ struct Incoming {
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
+    /// Precomputed speech or namespace-escaped prefix-cache salt derived off the
+    /// worker thread in `enqueue_many`. `None` falls back to `prompt.cache_salt()`.
+    derived_cache_salt: Option<String>,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
@@ -458,6 +776,8 @@ struct Incoming {
     observation: Option<bool>,
     // The worker owns these counters across requeues. Publish only the final snapshot.
     timings: std::cell::Cell<RequestTimings>,
+    /// Values for the completion histograms; preserved when a preempted request is parked.
+    record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
@@ -486,32 +806,57 @@ struct Incoming {
     /// Non-empty when this request is the prefill leader for an intra-batch
     /// shared-prompt fan-out group. Cleared once its prompt-end state is ready.
     fanout_leader: Option<u64>,
+    /// Completion channel resolved once a `prefill_handoff` request's prompt-end
+    /// checkpoint is durable in Selene (or fails/cancels before durability).
+    handoff_reply: Mutex<Option<oneshot::Sender<Result<HandoffStored>>>>,
+    /// Ephemeral branch salt registered with `Worker::ephemeral_branches` on enqueue,
+    /// consumed once when this request exits so transient `no-store` GPU checkpoints
+    /// are evicted immediately after the final choice sharing the salt completes.
+    ephemeral_branch_salt: Option<String>,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize)),
+    Capacity((crate::cache::Fence, usize, usize, usize, usize, usize)),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
     /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
     /// and publish its prompt-end checkpoint before admitting into `Restore`.
     GroupLeader(u64),
+    /// Waiting on an asynchronous two-tier VMM KV migration ticket; wakes when the copy event completes.
+    KvMigration,
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound | Self::GroupLeader(_) => true,
+            Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
         }
     }
 
     fn is_resource_pressure(self) -> bool {
-        matches!(self, Self::Capacity(_) | Self::StoreInbound)
+        matches!(self, Self::Capacity(_) | Self::StoreInbound | Self::KvMigration)
     }
+}
+
+enum AsyncKvMigrationStep {
+    Proceed { moved: bool },
+    Deferred { moved: bool },
+}
+
+enum InFlightKvMigration {
+    Demotion {
+        batch: crate::scheduler::KvPageMigrationBatch,
+        priority: crate::offload::OffloadPriority,
+    },
+    Promotion {
+        batch: crate::scheduler::KvPageMigrationBatch,
+        hit_leaf: crate::cache::CheckpointId,
+    },
 }
 
 enum HostAdmission {
@@ -671,6 +1016,12 @@ impl Incoming {
         self.timings.set(timings);
     }
 
+    fn effective_cache_salt(&self) -> Option<&str> {
+        self.derived_cache_salt
+            .as_deref()
+            .or_else(|| self.prompt.cache_salt())
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -687,9 +1038,15 @@ impl Incoming {
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
+            prefill_only: self.prompt.prefill_only,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
+            cache_write_policy: self.prompt.cache_write_policy,
         }
+    }
+
+    fn allows_host_lookup(&self) -> bool {
+        self.host_lookup && self.prompt.cache_write_policy.allows_gpu_checkpoints()
     }
 
     fn clear_pool_lookup(&mut self) {
@@ -736,6 +1093,17 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        if let Some(reply) = self
+            .handoff_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prefill handoff cancelled",
+            )));
+        }
         let _ = self
             .outcome
             .state
@@ -769,9 +1137,40 @@ impl Incoming {
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
     fn record_cancelled(&self) {
+        if let Some(reply) = self
+            .handoff_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prefill handoff cancelled",
+            )));
+        }
         self.outcome.record_cancelled();
     }
+    #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
+        self.emit_finished_inner(event, None);
+    }
+    fn emit_finished_with(
+        &mut self,
+        event: GenerationEvent,
+        completed: super::metrics::CompletedRequest,
+    ) {
+        let staged = StagedCompletion {
+            arrival_ns: self.arrival_ns,
+            record: std::mem::take(&mut self.record),
+            completed,
+        };
+        self.emit_finished_inner(event, Some(staged));
+    }
+    fn emit_finished_inner(
+        &self,
+        event: GenerationEvent,
+        staged: Option<StagedCompletion>,
+    ) {
         if self
             .failure
             .lock()
@@ -794,14 +1193,14 @@ impl Incoming {
                     .state
                     .completion
                     .set((self.timings.get(), reason));
-                self.outcome.record_generated(reason);
+                self.outcome.record_generated_with(reason, staged);
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
-                self.outcome.record_generated(reason);
+                self.outcome.record_generated_with(reason, staged);
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
                 self.event_budget_exceeded();
@@ -825,6 +1224,14 @@ impl Incoming {
         *failure = Some(error.clone());
         self.outcome.record_failed();
         self.notify_admission(Err(error.clone()));
+        if let Some(reply) = self
+            .handoff_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err(error.clone()));
+        }
         if let Some(sender) = self.first_token.take() {
             let _ = sender.send(Err(error.clone()));
         }
@@ -1001,7 +1408,7 @@ fn trim_incomplete_utf8_tail(
 
 /// Output state retained across readmission, including non-preemptive continuations.
 struct Parked<'a> {
-    swapped: Option<super::metrics::SwappedRequest<'a>>,
+    parked: Option<super::metrics::GaugeGuard<'a>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
@@ -1032,6 +1439,7 @@ impl Active<'_> {
         self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
+        self.incoming.record.forced_tokens += 1;
         self.emit_output(close, eos, None)
     }
 
@@ -1091,12 +1499,22 @@ pub struct WakeReport {
 
 enum AdminCommand {
     CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
+    EvictPrefixBranch {
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+        reply: Option<mpsc::SyncSender<Result<crate::execution::CacheEvictionReport>>>,
+    },
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
         reply: mpsc::SyncSender<Result<SleepReport>>,
     },
     Wake(mpsc::SyncSender<Result<WakeReport>>),
+    HasReadyPrefix {
+        key: crate::cache::PrefixKey,
+        reply: mpsc::SyncSender<Result<bool>>,
+    },
+    PoolScopeInfo(mpsc::SyncSender<Result<PoolScopeInfo>>),
 }
 
 enum WorkerMessage {
@@ -1142,18 +1560,26 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
-    fn is_multi_host(&self) -> bool {
-        false
-    }
     fn set_offload_background_urgent(&self, urgent: bool);
     fn supports_kv_page_migration(&self) -> bool {
         false
     }
-    fn migrate_kv_pages(
+    /// Called only when `supports_kv_page_migration` is true.
+    fn start_kv_migration(
         &mut self,
         _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
-        Ok(())
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        Err(crate::Error::execution(
+            crate::ExecutionError::State,
+            "executor does not support KV page migration",
+        ))
+    }
+    fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        Ok(None)
     }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
@@ -1180,6 +1606,12 @@ pub(crate) trait RuntimeExecutor: 'static {
         _timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
+    fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
     }
     fn close(&mut self) -> Shutdown;
 }
@@ -1220,20 +1652,24 @@ impl RuntimeExecutor for RankExecutor {
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
     }
-    fn is_multi_host(&self) -> bool {
-        RankExecutor::is_multi_host(self)
-    }
     fn set_offload_background_urgent(&self, urgent: bool) {
         RankExecutor::set_offload_background_urgent(self, urgent)
     }
     fn supports_kv_page_migration(&self) -> bool {
         RankExecutor::supports_kv_page_migration(self)
     }
-    fn migrate_kv_pages(
+    fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
-        RankExecutor::migrate_kv_pages(self, pairs)
+        priority: crate::offload::OffloadPriority,
+        required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        RankExecutor::start_kv_migration(self, pairs, priority, required_fence)
+    }
+    fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        RankExecutor::poll_kv_migration(self)
     }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
@@ -1261,6 +1697,12 @@ impl RuntimeExecutor for RankExecutor {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
     }
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
+    }
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
+    }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
     }
@@ -1280,6 +1722,7 @@ pub struct ModelRuntime {
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
     input_store: Option<flare_selene::input::InputStore>,
+    has_grammar_delivery: bool,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
@@ -1295,24 +1738,11 @@ fn collect_engram_stats(
     manifest: &ExecutionManifest,
     peers: Option<&crate::execution::RankPeers>,
 ) -> Vec<Arc<crate::engram::Stats>> {
-    let mut stats: Vec<Arc<crate::engram::Stats>> = Vec::new();
-    let mut push_unique = |binding: &crate::engram::Binding| {
-        let store = binding.shared.stats();
-        if !stats.iter().any(|existing| Arc::ptr_eq(existing, &store)) {
-            stats.push(store);
-        }
+    let local = match peers {
+        Some(crate::execution::RankPeers::Threads(ranks)) => ranks.as_slice(),
+        _ => &[],
     };
-    if let Some(binding) = &manifest.engram {
-        push_unique(binding);
-    }
-    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
-        for peer in peer_manifests {
-            if let Some(binding) = &peer.engram {
-                push_unique(binding);
-            }
-        }
-    }
-    stats
+    crate::engram::local_stats(std::iter::once(manifest).chain(local))
 }
 
 fn collect_async_transfer_health(
@@ -1331,6 +1761,18 @@ fn collect_async_transfer_health(
         }
     }
     checks
+}
+
+pub(super) fn apply_image_preparation_shutdown(
+    shutdown: &mut Shutdown,
+    image_shutdown: Shutdown,
+) {
+    if !image_shutdown.drained {
+        shutdown.drained = false;
+    }
+    if shutdown.error.is_none() {
+        shutdown.error = image_shutdown.error;
+    }
 }
 
 pub(super) fn apply_sleep_undrained_shutdown(
@@ -1536,7 +1978,7 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
-                let store = manifest
+                let (store, offload_meta) = match manifest
                     .offload
                     .as_ref()
                     .and_then(|binding| {
@@ -1546,7 +1988,13 @@ impl ModelRuntime {
                             .take()
                             .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
+                {
+                    Some((prepared, gpu_cubins, copy_gate, gpu_codecs)) => {
+                        let meta = OffloadScopeMeta {
+                            offload_identity: prepared.identity,
+                            layout_fingerprint: prepared.fingerprint,
+                            compression: prepared.resolved.compression,
+                        };
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1555,14 +2003,16 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open_with_shared_gpu_codecs(
+                        let store = crate::offload::open_with_shared_gpu_codecs(
                             prepared,
                             gpu_cubins,
                             copy_gate,
                             gpu_codecs,
-                        )
-                    })
-                    .transpose()?;
+                        )?;
+                        (Some(store), Some(meta))
+                    }
+                    None => (None, None),
+                };
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
@@ -1577,7 +2027,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
-                Ok((executor, store))
+                Ok((executor, store, offload_meta))
             },
         )
     }
@@ -1612,7 +2062,49 @@ impl ModelRuntime {
             None,
             false,
             None,
-            move |manifest, _| Ok((make_executor(manifest)?, None)),
+            move |manifest, _| Ok((make_executor(manifest)?, None, None)),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_executor_and_store<E, F>(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        make_executor: F,
+    ) -> std::result::Result<Self, super::StartFailure>
+    where
+        E: RuntimeExecutor,
+        F: FnOnce(
+                ExecutionManifest,
+            ) -> Result<(
+                E,
+                Option<Box<dyn flare_selene::HostStore>>,
+                Option<OffloadScopeMeta>,
+            )>
+            + Send
+            + 'static,
+    {
+        Self::start_with_runtime_executor(
+            manifest,
+            config,
+            queue_capacity,
+            event_capacity,
+            frontend,
+            policy,
+            diffusion_policy,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            None,
+            move |manifest, _| make_executor(manifest),
         )
     }
 
@@ -1638,7 +2130,11 @@ impl ModelRuntime {
         F: FnOnce(
                 ExecutionManifest,
                 &super::metrics::Metrics,
-            ) -> Result<(E, Option<Box<dyn flare_selene::HostStore>>)>
+            ) -> Result<(
+                E,
+                Option<Box<dyn flare_selene::HostStore>>,
+                Option<OffloadScopeMeta>,
+            )>
             + Send
             + 'static,
     {
@@ -1660,6 +2156,16 @@ impl ModelRuntime {
         } else {
             None
         };
+        // Report in-graph grammar delivery only when the manifest satisfies full standard async
+        // grammar coverage and—for speculative cores—covers at least one multi-token speculative
+        // or mixed graph so enabling strict grammars does not disable speculative decoding.
+        let has_grammar_delivery = async_grammar_coverage(&manifest).0
+            && (config.speculative_widths.is_empty()
+                || manifest.graphs.iter().any(|g| {
+                    matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed)
+                        && g.token_capacity > 1
+                        && g.grammar_delivery
+                }));
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -1667,7 +2173,7 @@ impl ModelRuntime {
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
-        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
@@ -1694,14 +2200,17 @@ impl ModelRuntime {
         metrics.engram = engram;
         metrics.async_transfer_health = async_transfer_health;
         metrics.persistent_worker = persistent_worker;
-        metrics.copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
+        metrics.copy_gate = manifest
+            .copy_gate
+            .clone()
+            .or_else(|| manifest.offload.as_ref().and_then(|b| b.copy_gate()));
         let metrics = Arc::new(metrics);
         metrics.scheduler_trace.configure(&manifest.graphs);
         let worker_metrics = metrics.clone();
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
+                let (mut executor, store, offload_meta) = match make_executor(manifest, &worker_metrics) {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
@@ -1723,6 +2232,16 @@ impl ModelRuntime {
                     )?;
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
+                    }
+                    let audio_slots = worker_config
+                        .contract
+                        .audio_input
+                        .effective_feature_slots(worker_config.limits.max_active);
+                    if audio_slots > 0 {
+                        scheduler.set_audio_input_slots(audio_slots);
+                    }
+                    if executor.manifest().shared_host_kv.is_some() {
+                        scheduler.set_shared_host_kv(true);
                     }
                     if let Some(catalog) = &worker_diffusion_catalog {
                         scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
@@ -1890,6 +2409,7 @@ impl ModelRuntime {
                     worker.attach_cost_cache(cache);
                 }
                 worker.attach_store(store);
+                worker.offload_meta = offload_meta;
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
@@ -1918,7 +2438,15 @@ impl ModelRuntime {
                     Error::execution(ExecutionError::Closed, "model runtime stopped")
                 });
                 worker.fail_all(&final_error);
+                let mut image_shutdown = Shutdown {
+                    drained: true,
+                    error: None,
+                };
+                if let Some(mut image_preparation) = worker.image_preparation.take() {
+                    image_preparation.close(&mut image_shutdown);
+                }
                 let mut shutdown = executor.close();
+                apply_image_preparation_shutdown(&mut shutdown, image_shutdown);
                 apply_sleep_undrained_shutdown(
                     &mut shutdown,
                     worker
@@ -1930,18 +2458,13 @@ impl ModelRuntime {
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                    if error.is_none() && shutdown.error.is_none() {
-                        if let Some(cache) = worker.take_cost_cache() {
-                            match cache.save(&worker.scheduler) {
-                                Ok(n) if n > 0 && log_to_stderr => {
-                                    eprintln!("Scheduler graph costs saved: {n}")
-                                }
-                                Err(error) if log_to_stderr => {
-                                    eprintln!("warning: scheduler graph cost cache: {error}")
-                                }
-                                _ => {}
-                            }
-                        }
+                    if error.is_none()
+                        && shutdown.error.is_none()
+                        && let Some(cache) = worker.take_cost_cache()
+                        && let Err(error) = cache.save(&worker.scheduler)
+                        && log_to_stderr
+                    {
+                        eprintln!("warning: scheduler graph cost cache: {error}");
                     }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker.update_metrics();
@@ -1970,6 +2493,7 @@ impl ModelRuntime {
                 diffusion_catalog,
                 event_capacity,
                 input_store,
+                has_grammar_delivery,
                 capacity,
                 thread: Mutex::new(Some(thread)),
                 shutdown: Mutex::new(None),
@@ -2074,6 +2598,10 @@ impl ModelRuntime {
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
+    }
+
+    pub fn has_grammar_delivery(&self) -> bool {
+        self.has_grammar_delivery
     }
 
     pub(super) fn sleep_or_transitioning(&self) -> bool {
@@ -2201,6 +2729,34 @@ impl ModelRuntime {
     pub fn reset_cache(&self) -> Result<crate::execution::CacheResetReport> {
         self.admin_request(AdminCommand::CacheReset)
     }
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es) matching
+    /// `histories` strictly beyond `retain_up_to_tokens` and notify any attached host store.
+    pub fn evict_prefix_branch(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheEvictionReport> {
+        self.admin_request(|reply| AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: Some(reply),
+        })
+    }
+    /// Fire-and-forget variant of [`Self::evict_prefix_branch`] used by abort/cancel cleanup paths.
+    pub fn evict_prefix_branch_detached(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) {
+        if !self.healthy() || histories.is_empty() {
+            return;
+        }
+        let _ = self.admin_tx.send(AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: None,
+        });
+    }
     /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
     pub fn sleep(
         &self,
@@ -2217,6 +2773,50 @@ impl ModelRuntime {
     pub fn wake_up(&self) -> Result<WakeReport> {
         self.admin_request(AdminCommand::Wake)
     }
+    /// Read-only check whether `prompt` already has its exact full prefix resident
+    /// in this runtime's local GPU cache. Hashes `PrefixHistory` on the caller
+    /// thread so the synchronous `Worker` loop performs an O(1) key lookup.
+    pub fn has_ready_prefix(&self, prompt: &Prompt) -> bool {
+        if !self.healthy() || self.sleep_status().is_sleeping || prompt.tokens.is_empty() {
+            return false;
+        }
+        let parameters = &self.config.contract.core_parameters;
+        if prompt.core_parameters.len() != parameters.len()
+            || parameters
+                .iter()
+                .any(|parameter| !prompt.core_parameters.contains_key(parameter.name.as_str()))
+        {
+            return false;
+        }
+        let cache_salt = prompt.effective_cache_salt();
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                prompt.core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+            self.config.identity,
+            parameter_values,
+            cache_salt.as_deref(),
+        );
+        if history
+            .append(&prompt.tokens, &prompt.conditioning)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(key) = history.key_at(prompt.tokens.len() as u64) else {
+            return false;
+        };
+        self.admin_request(|reply| AdminCommand::HasReadyPrefix { key, reply })
+            .unwrap_or(false)
+    }
+    /// Returns the runtime's model identity, offload identity, and shared Selene
+    /// pool scope status.
+    pub fn pool_scope_info(&self) -> Result<PoolScopeInfo> {
+        self.admin_request(AdminCommand::PoolScopeInfo)
+    }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
@@ -2227,6 +2827,52 @@ impl ModelRuntime {
     }
     pub fn generate(&self, prompt: Prompt) -> Result<Generation> {
         self.enqueue(prompt, None)
+    }
+
+    /// Prefill `prompt` without decoding tokens (`max_new_tokens = 0`, `prefill_only = true`,
+    /// `preserve_message_anchor = true`) so Helios publishes a prompt-end `Anchor` checkpoint.
+    pub fn prefill_anchor(&self, mut prompt: Prompt) -> Result<Generation> {
+        prompt.max_new_tokens = 0;
+        prompt.prefill_only = true;
+        prompt.preserve_message_anchor = true;
+        prompt.reasoning_cut = None;
+        prompt.grammar = None;
+        prompt.tml_guard = None;
+        prompt.stop_sequences.clear();
+        prompt.stop_strings.clear();
+        prompt.logprobs = false;
+        prompt.logprob_token_ids.clear();
+        prompt.prompt_logprobs = false;
+        prompt.handoff_put = None;
+        prompt.prefix_handoff = None;
+        self.generate(prompt)
+    }
+
+    /// Prefill `prompt` without decoding tokens, push the prompt-end checkpoint to
+    /// the shared Selene pool under `handoff`, and resolve once Selene confirms
+    /// `Stored` or `Present`.
+    pub fn prefill_handoff(&self, mut prompt: Prompt, handoff: HandoffPut) -> Result<HandoffWaiter> {
+        prompt.max_new_tokens = 0;
+        prompt.prefill_only = true;
+        prompt.preserve_message_anchor = true;
+        prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+        prompt.reasoning_cut = None;
+        prompt.grammar = None;
+        prompt.tml_guard = None;
+        prompt.stop_sequences.clear();
+        prompt.stop_strings.clear();
+        prompt.logprobs = false;
+        prompt.logprob_token_ids.clear();
+        prompt.prompt_logprobs = false;
+        prompt.handoff_put = Some(handoff);
+        prompt.prefix_handoff = None;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut group =
+            self.enqueue_many_with_handoff(vec![prompt], None, false, Some(reply_tx))?;
+        Ok(HandoffWaiter {
+            reply: reply_rx,
+            _generation: group.remove(0),
+        })
     }
 
     #[cfg(test)]
@@ -2257,6 +2903,16 @@ impl ModelRuntime {
         observation: Option<bool>,
         defer_completion: bool,
     ) -> Result<Vec<Generation>> {
+        self.enqueue_many_with_handoff(prompts, observation, defer_completion, None)
+    }
+
+    fn enqueue_many_with_handoff(
+        &self,
+        prompts: Vec<Prompt>,
+        observation: Option<bool>,
+        defer_completion: bool,
+        mut handoff_reply: Option<oneshot::Sender<Result<HandoffStored>>>,
+    ) -> Result<Vec<Generation>> {
         if !self.healthy() {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
@@ -2278,6 +2934,8 @@ impl ModelRuntime {
                 .clone()
                 .try_acquire_many_owned(count)
                 .map_err(|_| {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::GenerationCapacity);
                     Error::admission(
                         AdmissionError::Capacity,
                         "native generation capacity is full",
@@ -2286,6 +2944,12 @@ impl ModelRuntime {
         );
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
+        let has_audio_output = self
+            .config
+            .contract
+            .graphs
+            .iter()
+            .any(crate::model::contract::GraphContract::has_standalone_ar_audio_output);
         for prompt in prompts {
             prompt
                 .sampling
@@ -2302,14 +2966,19 @@ impl ModelRuntime {
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
             // Tokio allocates queue blocks as events arrive, not at this capacity.
-            let event_capacity =
-                prompt.output_event_capacity(self.event_capacity, observation.is_some())?;
+            let event_capacity = prompt.output_event_capacity(
+                self.event_capacity,
+                observation.is_some(),
+                has_audio_output,
+            )?;
             let (events, receiver) = async_mpsc::channel(event_capacity);
             let (admission, admitted) = oneshot::channel();
             let (first_token, first_token_ready) = oneshot::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
+            let derived_cache_salt = prompt.derive_cache_salt();
+            let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -2317,6 +2986,7 @@ impl ModelRuntime {
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
                 prompt_scored: 0,
                 prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -2326,7 +2996,8 @@ impl ModelRuntime {
                 metrics: self.metrics.clone(),
                 observation,
                 timings: Default::default(),
-                host_lookup: true,
+                record: Default::default(),
+                host_lookup,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -2337,6 +3008,8 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                handoff_reply: Mutex::new(handoff_reply.take()),
+                ephemeral_branch_salt: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -2345,6 +3018,7 @@ impl ModelRuntime {
             generations.push(Generation {
                 events: receiver,
                 _capacity: Some(capacity.clone()),
+                _handoff_pipeline: None,
                 admission: admitted,
                 admission_resolved: false,
                 first_token: Some(first_token_ready),
@@ -2358,6 +3032,8 @@ impl ModelRuntime {
             .try_send(WorkerMessage::Text(incoming_group))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::RequestQueue);
                     Error::admission(AdmissionError::Capacity, "native request queue is full")
                 }
                 mpsc::TrySendError::Disconnected(_) => Error::admission(
@@ -2407,6 +3083,19 @@ impl Drop for ModelRuntime {
     }
 }
 
+pub(super) fn classify_image_preparation_error(error: Error) -> Error {
+    match error {
+        Error::Admission(_) => error,
+        Error::Execution(ExecutionError::Drain(_)) => {
+            error.admission_context(AdmissionError::Unavailable)
+        }
+        Error::Frontend(crate::FrontendError::ImageDecode(_)) => {
+            error.admission_context(AdmissionError::Image)
+        }
+        other => other,
+    }
+}
+
 pub(super) type ImagePreparationJob = (
     RequestHandle,
     crate::frontend::images::PreparedImageInput,
@@ -2421,6 +3110,7 @@ pub(super) struct ImagePreparation {
     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
     receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
+    undrained: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -2429,7 +3119,9 @@ impl ImagePreparation {
         let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (results, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let undrained = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_undrained = undrained.clone();
         let thread = thread::spawn(move || {
             while let Ok((handle, image, cancelled)) = jobs.recv() {
                 if worker_stop.load(Ordering::Acquire) {
@@ -2448,6 +3140,9 @@ impl ImagePreparation {
                         )),
                     }
                 };
+                if matches!(prepared, Err(Error::Execution(ExecutionError::Drain(_)))) {
+                    worker_undrained.store(true, Ordering::Release);
+                }
                 if results.send((handle, prepared)).is_err() {
                     break;
                 }
@@ -2457,6 +3152,7 @@ impl ImagePreparation {
             sender: Some(sender),
             receiver: Some(receiver),
             stop,
+            undrained,
             thread: Some(thread),
         }
     }
@@ -2473,6 +3169,43 @@ impl ImagePreparation {
     ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
         self.receiver.as_ref().unwrap().try_recv()
     }
+
+    pub(super) fn has_undrained_work(&self) -> bool {
+        self.undrained.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_drain_error(&self, error: &Error) {
+        if matches!(error, Error::Execution(ExecutionError::Drain(_))) {
+            self.undrained.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn close(&mut self, shutdown: &mut Shutdown) {
+        self.stop.store(true, Ordering::Release);
+        self.sender.take();
+        self.receiver.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Worker,
+                    "image preparation thread panicked during shutdown",
+                ));
+            }
+        }
+        if self.undrained.load(Ordering::Acquire) {
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Drain,
+                    "image preparation left a CUDA stream undrained",
+                ));
+            }
+        }
+    }
 }
 
 impl Drop for ImagePreparation {
@@ -2480,8 +3213,10 @@ impl Drop for ImagePreparation {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
         self.receiver.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
         }
     }
 }
@@ -2537,6 +3272,35 @@ impl CopyoutResources {
     }
 }
 
+struct PendingHandoffPut {
+    checkpoint: crate::cache::CheckpointId,
+    key: crate::cache::PrefixKey,
+    options: flare_selene::HandoffPutOptions,
+    history: crate::cache::PrefixHistory,
+    retained_parent_tokens: u64,
+    reused_prompt_tokens: u64,
+    reply: oneshot::Sender<Result<HandoffStored>>,
+    started: std::time::Instant,
+    cancelled: Arc<AtomicBool>,
+    retry_reason: Option<flare_selene::StoreReason>,
+    retry_at: Option<std::time::Instant>,
+    retry_backoff: std::time::Duration,
+}
+
+const HANDOFF_RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
+const HANDOFF_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl PendingHandoffPut {
+    fn schedule_retry(&mut self, reason: flare_selene::StoreReason, now: std::time::Instant) {
+        self.retry_reason = Some(reason);
+        self.retry_at = Some(now + self.retry_backoff);
+        self.retry_backoff = self
+            .retry_backoff
+            .saturating_mul(2)
+            .min(HANDOFF_RETRY_MAX_BACKOFF);
+    }
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -2558,10 +3322,18 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    audio_outputs: Vec<crate::model::AudioOutputVariant>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    offload_meta: Option<OffloadScopeMeta>,
     store_pooled: bool,
     store_in_flight: bool,
+    pending_handoff_puts: VecDeque<PendingHandoffPut>,
+    active_handoff_puts: HashMap<crate::cache::CheckpointId, PendingHandoffPut>,
+    /// Reference-counted ephemeral salts (`Cache-Control: no-store` handoffs) so
+    /// transient GPU checkpoints are evicted immediately when the last choice
+    /// sharing a salt finishes or cancels.
+    ephemeral_branches: HashMap<String, (usize, Option<crate::cache::PrefixHistory>)>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
@@ -2598,6 +3370,14 @@ struct Worker<'a> {
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     cost_cache_backoff: std::time::Duration,
     next_fanout_group: u64,
+    kv_migration: Option<InFlightKvMigration>,
+    /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
+    /// pinned, in use, or excluded, or no unaliased free host page and no strictly colder
+    /// host leaf to evict). Pins, completed fences, free pages, and published checkpoints
+    /// change only through worker-loop progress, admin commands, or sleep transitions, which
+    /// clear it; while it stays set, the spin-wait on in-flight frames skips rescanning the
+    /// prefix tree.
+    proactive_demotion_exhausted: bool,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -2724,8 +3504,12 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
+            offload_meta: None,
             store_pooled: false,
             store_in_flight: false,
+            pending_handoff_puts: VecDeque::new(),
+            active_handoff_puts: HashMap::new(),
+            ephemeral_branches: HashMap::new(),
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
@@ -2740,6 +3524,7 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            audio_outputs: Vec::new(),
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
@@ -2763,6 +3548,8 @@ impl<'a> Worker<'a> {
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             cost_cache_backoff: std::time::Duration::from_secs(10),
             next_fanout_group: 0,
+            kv_migration: None,
+            proactive_demotion_exhausted: false,
         }
     }
 
@@ -2774,10 +3561,26 @@ impl<'a> Worker<'a> {
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
-        if !executor.has_copy_gate() || self.store.is_none() {
+        // Without a host store or migration in flight nothing can sustain urgency, but a latched
+        // urgent gate still has to be released below.
+        if !executor.has_copy_gate()
+            || (self.store.is_none()
+                && self.kv_migration.is_none()
+                && !self.offload_background_urgent)
+        {
             return;
         }
-        let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
+        let bg_kv_mig_active = matches!(
+            self.kv_migration,
+            Some(InFlightKvMigration::Demotion {
+                priority: crate::offload::OffloadPriority::Background,
+                ..
+            })
+        );
+        let outbound_active = self.store_outbound_in_flight > 0
+            || !self.exports.is_empty()
+            || !self.active_handoff_puts.is_empty()
+            || bg_kv_mig_active;
         let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
             matches!(
                 reason,
@@ -2785,6 +3588,8 @@ impl<'a> Worker<'a> {
             )
         });
         let trigger = !self.exports.is_empty()
+            || !self.active_handoff_puts.is_empty()
+            || !self.pending_handoff_puts.is_empty()
             || store_backpressure
             || !self.deferred_copyouts.is_empty()
             || self.scheduler.has_pinned_eviction_pressure()
@@ -2832,6 +3637,11 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.audio_outputs = crate::model::CoreCapabilities::from_contract(
+            &self.config.contract,
+            executor.manifest(),
+        )?
+        .audio_outputs;
         self.grammar_delivery = executor
             .manifest()
             .grammar_delivery
@@ -2842,6 +3652,7 @@ impl<'a> Worker<'a> {
         self.async_grammar_covers_scored = covers_scored;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
+                self.proactive_demotion_exhausted = false;
                 if self.sleep_step(executor)?.is_break() {
                     return Ok(());
                 }
@@ -2849,6 +3660,7 @@ impl<'a> Worker<'a> {
             }
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
+                self.proactive_demotion_exhausted = false;
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
@@ -2863,14 +3675,21 @@ impl<'a> Worker<'a> {
                 }
                 progress = true;
             }
+            progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
             if self.store.is_some() && !defer_store {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            if progress {
+                self.proactive_demotion_exhausted = false;
+            }
+            progress |= self.maybe_start_proactive_demotion(executor)?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
+            // Planning can evict host-resident checkpoints, freeing host destination pages.
+            let mut changed_after_demotion_attempt = planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
             }
@@ -2884,6 +3703,10 @@ impl<'a> Worker<'a> {
                     }
                 };
                 progress |= submitted;
+                changed_after_demotion_attempt |= submitted;
+            }
+            if changed_after_demotion_attempt {
+                self.proactive_demotion_exhausted = false;
             }
             if defer_store {
                 progress |= self.service_store()?;
@@ -2919,16 +3742,22 @@ impl<'a> Worker<'a> {
                     self.idle_since = None;
                 }
             } else {
-                if executor.outstanding() > 0 {
+                if executor.outstanding() > 0 || self.kv_migration.is_some() {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                     {
                         self.idle_since = None;
                     }
-                    // A park already yielded to the kernel or hardware wait; only fall back to
-                    // cooperative spin-yield when the executor did not park.
-                    if !executor.park() {
-                        std::hint::spin_loop();
-                        thread::yield_now();
+                    if executor.outstanding() > 0 {
+                        // A park already yielded to the kernel or hardware wait; only fall back to
+                        // cooperative spin-yield when the executor did not park.
+                        if !executor.park() {
+                            std::hint::spin_loop();
+                            thread::yield_now();
+                        }
+                    } else {
+                        // Only a KV migration is in flight; its worker sleeps on a blocking-sync
+                        // event, so back off briefly instead of spinning a core on its poll.
+                        thread::sleep(std::time::Duration::from_micros(50));
                     }
                 } else {
                     self.scheduler.assert_idle()?;
@@ -2995,6 +3824,36 @@ impl<'a> Worker<'a> {
                 let _ = reply.send(result);
                 Ok(())
             }
+            AdminCommand::EvictPrefixBranch {
+                histories,
+                retain_up_to_tokens,
+                reply,
+            } => {
+                if self.sleeping_level().is_some() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                // Reap any recently dropped cancellation flags so cancelled branch
+                // requests unpin their checkpoints before branch eviction runs.
+                if self.drain_and_reap()?.is_break() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                let _ = self.poll_kv_migration(executor)?;
+                let result = self
+                    .scheduler
+                    .evict_prefix_branch(&histories, retain_up_to_tokens);
+                self.flush_store_evictions();
+                self.update_metrics();
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
+                Ok(())
+            }
             AdminCommand::Sleep {
                 level,
                 timeout,
@@ -3033,7 +3892,41 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::HasReadyPrefix { key, reply } => {
+                let ready = if self.sleeping_level().is_some() {
+                    false
+                } else {
+                    self.scheduler.has_ready_prefix_key(&key)
+                };
+                let _ = reply.send(Ok(ready));
+                Ok(())
+            }
+            AdminCommand::PoolScopeInfo(reply) => {
+                let info = PoolScopeInfo {
+                    model_identity: self.config.identity,
+                    offload_identity: self.offload_meta.map(|meta| meta.offload_identity),
+                    layout_fingerprint: self.offload_meta.map(|meta| meta.layout_fingerprint),
+                    selene_attached: self.store.as_ref().is_some_and(|store| store.pooled()),
+                    selene_ready: self.store.as_ref().is_some_and(|store| store.pool_ready()),
+                    selene_scope_id: self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.pool_scope_id()),
+                    compression: self
+                        .offload_meta
+                        .map_or(crate::offload::KvCompression::Off, |meta| meta.compression),
+                    is_sleeping: self.sleeping_level().is_some(),
+                };
+                let _ = reply.send(Ok(info));
+                Ok(())
+            }
         }
+    }
+
+    fn has_undrained_image_preparation(&self) -> bool {
+        self.image_preparation
+            .as_ref()
+            .is_some_and(ImagePreparation::has_undrained_work)
     }
 
     fn handle_sleep<E: RuntimeExecutor>(
@@ -3066,12 +3959,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3093,6 +3980,18 @@ impl<'a> Worker<'a> {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if self.has_undrained_image_preparation() {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+                ));
+            }
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
             let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
@@ -3137,6 +4036,12 @@ impl<'a> Worker<'a> {
                 evicted_pages: 0,
             });
         }
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         controller.validate(level)?;
         let started = std::time::Instant::now();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
@@ -3148,7 +4053,9 @@ impl<'a> Worker<'a> {
             })
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
+            || self.preparing_image.is_some()
             || executor.outstanding() > 0
+            || self.kv_migration.is_some()
         {
             if self.stop.load(Ordering::Acquire) {
                 return Err(Error::admission(
@@ -3177,6 +4084,7 @@ impl<'a> Worker<'a> {
                 }
                 progress = true;
             }
+            progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             progress |= self.service_store()?;
             // Skip tier migration while draining requests right before unmapping the KV cache.
@@ -3205,13 +4113,70 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        if self.has_undrained_image_preparation() {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+            ));
+        }
         // Validate peer ranks once idle BEFORE draining Selene / evicting GPU KV cache or
         // unmapping any memory.
         executor.validate_peers_sleep(level)?;
         // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
+            // Flush pending scheduler publications, deferred stores/copyouts, and in-flight
+            // outbound transfers before entering sleep drain so recently published durable
+            // continuations persist to Selene disk prior to VMM physical unmapping.
+            let flush_deadline = started + timeout.mul_f64(0.75);
+            loop {
+                let progress = self.service_store()?;
+                let stats = self.store.as_ref().unwrap().stats();
+                let has_pending = self.scheduler.has_pending_publications()
+                    || !self.deferred_stores.is_empty()
+                    || !self.deferred_copyouts.is_empty()
+                    || !self.pending_handoff_puts.is_empty()
+                    || !self.active_handoff_puts.is_empty()
+                    || stats.outbound_in_flight > 0;
+                if !has_pending {
+                    break;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                if std::time::Instant::now() >= flush_deadline {
+                    break;
+                }
+                if !progress
+                    && stats.outbound_in_flight == 0
+                    && !self.scheduler.has_pending_publications()
+                    && self.pending_handoff_puts.is_empty()
+                    && self.active_handoff_puts.is_empty()
+                    && !stats.disk_write_backoff
+                {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.draining_for_sleep = true;
+            // Fail and unpin any still-pending handoff puts before draining so
+            // `reset_prefix_cache` does not observe lingering handoff pins.
+            while let Some(entry) = self.pending_handoff_puts.pop_front() {
+                let _ = self.scheduler.unpin_checkpoint(entry.checkpoint);
+                self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                let _ = entry.reply.send(Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "server is entering sleep before handoff put completed",
+                )));
+                if entry.options.ephemeral {
+                    let _ = self
+                        .scheduler
+                        .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                }
+            }
             // Discard pending/deferred outbound publications before draining so in-flight
             // completions never trigger new outbound store submissions during sleep drain.
             let _ = self.scheduler.take_publications();
@@ -3267,18 +4232,29 @@ impl<'a> Worker<'a> {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
-                // wake peers back up so the cluster returns cleanly to awake.
-                if peer.is_some()
-                    && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
+                // wake peers back up so the cluster returns cleanly to awake. On multi-host
+                // `Execution.async_transfers` cores, peers already unmapped their reloadable
+                // `DEVICE_POOL` slabs while rank 0 stayed awake, so fail closed rather than waking
+                // peers without a full-cluster tuning replay.
+                if peer.is_some() && matches!(err, Error::Admission(_)) {
+                    if executor.manifest().async_transfers.is_some() {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
+                            ),
+                        ));
+                    }
+                    if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
-                {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                        ),
-                    ));
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(err);
             }
@@ -3325,7 +4301,14 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep controller missing during wake",
                 )
             })?;
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         let wake_timeout = std::time::Duration::from_secs(600);
+        let wake_started = std::time::Instant::now();
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
@@ -3347,6 +4330,12 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
+        // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
+        // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
+        // budget before marking the server awake.
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
@@ -3411,6 +4400,7 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || !self.active_handoff_puts.is_empty()
             || self.preparing_image.is_some()
             || self.scheduler.stats().inbound_waiting > 0
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
@@ -3420,6 +4410,18 @@ impl<'a> Worker<'a> {
             return std::time::Duration::from_micros(50);
         }
         let now = std::time::Instant::now();
+        if !self.pending_handoff_puts.is_empty() {
+            let next_retry = self
+                .pending_handoff_puts
+                .iter()
+                .map(|w| w.retry_at.unwrap_or(now))
+                .min()
+                .unwrap_or(now);
+            return next_retry.saturating_duration_since(now).clamp(
+                std::time::Duration::from_micros(50),
+                std::time::Duration::from_millis(1),
+            );
+        }
         if self
             .pending
             .iter()
@@ -3480,6 +4482,8 @@ impl<'a> Worker<'a> {
         self.store.is_some()
             && (self.store_pooled
                 || self.store_in_flight
+                || !self.pending_handoff_puts.is_empty()
+                || !self.active_handoff_puts.is_empty()
                 || !self.exports.is_empty()
                 || !self.deferred_stores.is_empty()
                 || !self.deferred_copyouts.is_empty()
@@ -3555,9 +4559,140 @@ impl<'a> Worker<'a> {
     /// their first live request when the scheduler has snapshot capacity, and
     /// starting pool lookups for eligible entries.
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
+        for incoming in &mut requests {
+            if let Some(salt) = incoming
+                .prompt
+                .prefix_handoff
+                .as_ref()
+                .and_then(|handoff| handoff.ephemeral_salt.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                incoming.ephemeral_branch_salt = Some(salt.to_owned());
+                self.ephemeral_branches
+                    .entry(salt.to_owned())
+                    .or_default()
+                    .0 += 1;
+            }
+        }
         self.group_fanout_batch(&mut requests);
         self.begin_pool_lookups(&mut requests);
         self.pending.extend(requests);
+    }
+
+    fn release_ephemeral_branch(&mut self, salt: Option<String>) {
+        let Some(salt) = salt else {
+            return;
+        };
+        let remove = if let Some((count, _)) = self.ephemeral_branches.get_mut(&salt) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove
+            && let Some((_, Some(history))) = self.ephemeral_branches.remove(&salt)
+        {
+            let _ = self.scheduler.evict_prefix_branch(&[history], 0);
+            self.flush_store_evictions();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_handoff_put(
+        &mut self,
+        published_checkpoint: Option<crate::cache::CheckpointId>,
+        put: HandoffPut,
+        history: crate::cache::PrefixHistory,
+        retained_parent_tokens: u64,
+        reused_prompt_tokens: u64,
+        prompt_tokens: usize,
+        reply: oneshot::Sender<Result<HandoffStored>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let reject = |this: &mut Self,
+                      reply: oneshot::Sender<Result<HandoffStored>>,
+                      history: crate::cache::PrefixHistory,
+                      error: Error| {
+            this.metrics.handoff_prefill(false, put.ephemeral);
+            let _ = reply.send(Err(error));
+            if put.ephemeral {
+                let _ = this
+                    .scheduler
+                    .evict_prefix_branch(&[history], retained_parent_tokens);
+                this.flush_store_evictions();
+            }
+        };
+        if self.store.as_ref().is_none_or(|store| !store.pooled()) {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "shared Selene pool is not attached for prefill handoff",
+                ),
+            );
+            return Ok(());
+        }
+        let Some(checkpoint) = published_checkpoint else {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prefill handoff did not publish a prompt-end checkpoint",
+                ),
+            );
+            return Ok(());
+        };
+        let Ok(node) = self.scheduler.cache().checkpoint(checkpoint) else {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    "prefill handoff prompt-end checkpoint is no longer resident",
+                ),
+            );
+            return Ok(());
+        };
+        let key = node.prefix();
+        if key.consumed_tokens != prompt_tokens as u64 {
+            reject(
+                self,
+                reply,
+                history,
+                Error::admission(
+                    AdmissionError::Unavailable,
+                    format!(
+                        "prefill handoff checkpoint depth {} did not match prompt length {prompt_tokens}",
+                        key.consumed_tokens
+                    ),
+                ),
+            );
+            return Ok(());
+        }
+        self.scheduler.pin_checkpoint(checkpoint)?;
+        self.pending_handoff_puts.push_back(PendingHandoffPut {
+            checkpoint,
+            key,
+            options: flare_selene::HandoffPutOptions {
+                lease_ms: put.lease_ms,
+                ephemeral: put.ephemeral,
+            },
+            history,
+            retained_parent_tokens,
+            reused_prompt_tokens,
+            reply,
+            started: std::time::Instant::now(),
+            cancelled,
+            retry_reason: None,
+            retry_at: None,
+            retry_backoff: HANDOFF_RETRY_INITIAL_BACKOFF,
+        });
+        Ok(())
     }
 
     /// Groups identical multi-token prompts arriving in the same batch so one leader
@@ -3574,7 +4709,7 @@ impl<'a> Worker<'a> {
             if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
                 continue;
             }
-            let hash = fanout_prompt_hash(&requests[i].prompt);
+            let hash = fanout_prompt_hash(&requests[i]);
             let bucket = leaders.entry(hash).or_default();
             if !requests[i].prompt.prompt_logprobs
                 && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
@@ -3582,7 +4717,14 @@ impl<'a> Worker<'a> {
                     leader.prompt.tokens == requests[i].prompt.tokens
                         && leader.prompt.conditioning == requests[i].prompt.conditioning
                         && leader.prompt.core_parameters == requests[i].prompt.core_parameters
-                        && leader.prompt.cache_salt() == requests[i].prompt.cache_salt()
+                        && leader.effective_cache_salt() == requests[i].effective_cache_salt()
+                        && leader.prompt.data.language_index
+                            == requests[i].prompt.data.language_index
+                        && leader.prompt.data.audio_reference.as_ref().map(|a| {
+                            (a.sample_rate, a.channels, a.samples_per_channel, a.planar.len())
+                        }) == requests[i].prompt.data.audio_reference.as_ref().map(|a| {
+                            (a.sample_rate, a.channels, a.samples_per_channel, a.planar.len())
+                        })
                 })
             {
                 let group = *entry.1.get_or_insert_with(|| {
@@ -3593,7 +4735,11 @@ impl<'a> Worker<'a> {
                 requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
                 continue;
             }
-            bucket.push((i, None));
+            if requests[i].prompt.cache_write_policy.allows_gpu_checkpoints()
+                || requests[i].prompt.prefix_handoff.is_some()
+            {
+                bucket.push((i, None));
+            }
         }
     }
 
@@ -3698,6 +4844,9 @@ impl<'a> Worker<'a> {
                 }
             };
             let (handle, prepared) = result;
+            if let Err(ref error) = prepared {
+                worker.note_drain_error(error);
+            }
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -3716,8 +4865,11 @@ impl<'a> Worker<'a> {
                     Err(error) => {
                         self.preparing_image = None;
                         self.scheduler.cancel(handle)?;
-                        let active = self.clear_active_slot(slot).unwrap();
-                        active.incoming.fail(error);
+                        let mut active = self.clear_active_slot(slot).unwrap();
+                        self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
+                        active
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                     }
                 }
             } else if let Some(active_diff) = self
@@ -3740,13 +4892,16 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(error);
+                        removed
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
+                    progress = true;
                 }
                 continue;
             }
@@ -3759,10 +4914,14 @@ impl<'a> Worker<'a> {
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
         let mut progress = self.complete_image_preparation()?;
-        self.pending.retain(|request| {
+        let mut released_salts = Vec::new();
+        self.pending.retain_mut(|request| {
             let cancelled = request.cancelled.load(Ordering::Acquire);
             if cancelled {
                 request.record_cancelled();
+                if let Some(salt) = request.ephemeral_branch_salt.take() {
+                    released_salts.push(salt);
+                }
                 progress = true;
             }
             !cancelled
@@ -3780,29 +4939,44 @@ impl<'a> Worker<'a> {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    for salt in released_salts {
+                        self.release_ephemeral_branch(Some(salt));
+                    }
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
             }
         }
-        self.parked.retain(|(incoming, parked)| {
+        self.parked.retain_mut(|(incoming, parked)| {
             let cancelled = incoming.cancelled.load(Ordering::Acquire);
             if cancelled {
                 incoming.finish_cancelled(parked.carried);
+                if let Some(salt) = incoming.ephemeral_branch_salt.take() {
+                    released_salts.push(salt);
+                }
                 progress = true;
             }
             !cancelled
         });
+        for salt in released_salts {
+            self.release_ephemeral_branch(Some(salt));
+        }
         for slot in 0..self.active.len() {
             if self.active[slot]
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                let active = self.clear_active_slot(slot).unwrap();
+                let mut active = self.clear_active_slot(slot).unwrap();
                 let live = self.scheduler.request(active.request)?;
                 let generated = active
                     .pending_one_shot_park
                     .as_ref()
                     .map_or(live.generated_tokens, |park| park.emitted);
+                let handoff_ephemeral = active
+                    .incoming
+                    .prompt
+                    .handoff_put
+                    .filter(|put| put.ephemeral)
+                    .map(|_| (live.history().clone(), live.reused_prompt_tokens()));
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
                     generated_tokens: active.carried.generated_tokens + generated,
@@ -3815,8 +4989,33 @@ impl<'a> Worker<'a> {
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
+                self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
+                if let Some((history, retained_parent)) = handoff_ephemeral {
+                    let _ = self
+                        .scheduler
+                        .evict_prefix_branch(&[history], retained_parent);
+                    self.flush_store_evictions();
+                }
                 progress = true;
             }
+        }
+        if !self.pending_handoff_puts.is_empty() {
+            let mut kept = VecDeque::with_capacity(self.pending_handoff_puts.len());
+            while let Some(entry) = self.pending_handoff_puts.pop_front() {
+                if entry.cancelled.load(Ordering::Acquire) || entry.reply.is_closed() {
+                    let _ = self.scheduler.unpin_checkpoint(entry.checkpoint);
+                    if entry.options.ephemeral {
+                        let _ = self
+                            .scheduler
+                            .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                        self.flush_store_evictions();
+                    }
+                    progress = true;
+                } else {
+                    kept.push_back(entry);
+                }
+            }
+            self.pending_handoff_puts = kept;
         }
         if let Some(omni) = self.omni.as_mut() {
             progress |= super::diffusion_runtime::reap_cancelled_diffusion(
@@ -3828,6 +5027,271 @@ impl<'a> Worker<'a> {
             );
         }
         Ok(std::ops::ControlFlow::Continue(progress))
+    }
+
+    fn clear_kv_migration_blocks(&mut self) {
+        for incoming in &mut self.pending {
+            if matches!(incoming.blocked, Some(AdmissionBlock::KvMigration)) {
+                incoming.blocked = None;
+            }
+        }
+        for (incoming, _) in &mut self.parked {
+            if matches!(incoming.blocked, Some(AdmissionBlock::KvMigration)) {
+                incoming.blocked = None;
+            }
+        }
+    }
+
+    /// Non-blockingly poll completion of an in-flight asynchronous KV page migration and
+    /// commit or abort its pinned checkpoints without draining the model execution stream.
+    fn poll_kv_migration<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        if self.kv_migration.is_none() {
+            return Ok(false);
+        }
+        let outcome = match executor.poll_kv_migration() {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                if let Some(in_flight) = self.kv_migration.take() {
+                    self.clear_kv_migration_blocks();
+                    let (InFlightKvMigration::Demotion { batch, .. }
+                    | InFlightKvMigration::Promotion { batch, .. }) = in_flight;
+                    let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                }
+                return Err(error);
+            }
+        };
+        let in_flight = self.kv_migration.take().unwrap();
+        self.clear_kv_migration_blocks();
+        match outcome.result {
+            Ok(()) => {
+                match in_flight {
+                    InFlightKvMigration::Demotion { batch, .. } => {
+                        let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                    }
+                    InFlightKvMigration::Promotion { batch, .. } => {
+                        let _ = self.scheduler.commit_device_promotion_lenient(batch)?;
+                    }
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                let (InFlightKvMigration::Demotion { batch, .. }
+                | InFlightKvMigration::Promotion { batch, .. }) = in_flight;
+                let _ = self
+                    .scheduler
+                    .abort_kv_migration_batch(batch, outcome.drained);
+                Err(error)
+            }
+        }
+    }
+
+    /// Start a proactive low-watermark background demotion when free device VRAM dips below
+    /// 10% on a two-tier host-VMM pool while no other migration is in flight. After an attempt
+    /// finds no batch, later calls return without scanning until `run` observes progress.
+    fn maybe_start_proactive_demotion<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<bool> {
+        if self.kv_migration.is_some()
+            || self.proactive_demotion_exhausted
+            || self.draining_for_sleep
+            || !executor.supports_kv_page_migration()
+        {
+            return Ok(false);
+        }
+        let need = self.scheduler.proactive_demotion_pages();
+        if need == 0 {
+            return Ok(false);
+        }
+        let Some(batch) = self.scheduler.begin_device_demotion_batch_excluding(need, None)? else {
+            self.proactive_demotion_exhausted = true;
+            return Ok(false);
+        };
+        match executor.start_kv_migration(
+            &batch.pairs,
+            crate::offload::OffloadPriority::Background,
+            batch.required_fence,
+        ) {
+            Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                self.kv_migration = Some(InFlightKvMigration::Demotion {
+                    batch,
+                    priority: crate::offload::OffloadPriority::Background,
+                });
+                Ok(true)
+            }
+            Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                Ok(true)
+            }
+            Err(error) => {
+                // `start_kv_migration` may have dispatched to a peer or local worker before
+                // returning an error; keep destination pages withheld until drain is confirmed.
+                let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Drive non-blocking urgent demotion and prefix-hit promotion for a feasible candidate
+    /// admission without draining active decode frames.
+    fn prepare_async_kv_migration_for_admission<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        spec: &RequestSpec,
+        incoming: &Incoming,
+    ) -> Result<AsyncKvMigrationStep> {
+        const PROMOTE_BATCH_PAGES: usize = 256;
+        let mut moved_any = false;
+        loop {
+            let Ok(plan) = self
+                .scheduler
+                .plan_admission_with_core_parameters_and_salt(
+                    spec,
+                    &incoming.prompt.core_parameters,
+                    incoming.effective_cache_salt(),
+                )
+            else {
+                return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+            };
+            // Peek candidate Selene inbound restore so `inbound.pages` is budgeted into
+            // `demote_need` before `admit_with_host_store` allocates writable pages.
+            let inbound_probe = if (incoming.allows_host_lookup()
+                || incoming.prompt.prefix_handoff.is_some())
+                && !spec.prompt_logprobs
+                && plan.resident_tokens() < plan.history().token_count()
+                && let Some(store) = self.store.as_mut()
+            {
+                peek_inbound_for_migration(
+                    &self.scheduler,
+                    store.as_mut(),
+                    spec,
+                    &plan,
+                    incoming,
+                    self.prefill_rate,
+                    &self.row_restore_latency,
+                )
+            } else {
+                None
+            };
+            let Some(demand) = self
+                .scheduler
+                .device_admission_demand_for_plan(spec, &plan, inbound_probe.as_ref())
+            else {
+                return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+            };
+            // Promotion fills only device pages beyond the request's writable reserve, so
+            // demotion makes room for the reserve and the promotable prefix together.
+            let device_capacity = self.scheduler.device_page_capacity() as usize;
+            let promote_goal = demand
+                .promotable_host_pages
+                .min(device_capacity.saturating_sub(demand.reserve_pages));
+            let target_device = if promote_goal == 0 {
+                demand.tail_pages
+            } else {
+                demand.reserve_pages.saturating_add(promote_goal)
+            }
+            .min(device_capacity);
+            let demote_need = target_device.saturating_sub(self.scheduler.free_device_page_count());
+            let promote_possible = promote_goal > 0
+                && demand.hit_checkpoint.is_some()
+                && self.scheduler.free_device_page_count() > demand.reserve_pages;
+
+            if let Some(in_flight) = &self.kv_migration {
+                let wait_for_inflight = match in_flight {
+                    InFlightKvMigration::Demotion { .. } => demote_need > 0,
+                    InFlightKvMigration::Promotion { batch, hit_leaf } => {
+                        // Promotion plans lie on one ancestor chain ordered root first, so a
+                        // checkpoint descends from some plan exactly when it descends from
+                        // the first.
+                        debug_assert!(batch.plans.windows(2).all(|pair| {
+                            self.scheduler
+                                .checkpoint_has_ancestor(pair[1].checkpoint, pair[0].checkpoint)
+                        }));
+                        demote_need > 0
+                            || demand.hit_checkpoint.is_some_and(|leaf| {
+                                leaf == *hit_leaf
+                                    || batch.plans.first().is_some_and(|root| {
+                                        self.scheduler
+                                            .checkpoint_has_ancestor(leaf, root.checkpoint)
+                                    })
+                            })
+                    }
+                };
+                return Ok(if wait_for_inflight {
+                    AsyncKvMigrationStep::Deferred { moved: moved_any }
+                } else {
+                    AsyncKvMigrationStep::Proceed { moved: moved_any }
+                });
+            }
+
+            if demote_need > 0
+                && let Some(batch) = self
+                    .scheduler
+                    .begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
+            {
+                match executor.start_kv_migration(
+                    &batch.pairs,
+                    crate::offload::OffloadPriority::Urgent,
+                    batch.required_fence,
+                ) {
+                    Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                        self.kv_migration = Some(InFlightKvMigration::Demotion {
+                            batch,
+                            priority: crate::offload::OffloadPriority::Urgent,
+                        });
+                        return Ok(AsyncKvMigrationStep::Deferred { moved: true });
+                    }
+                    Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                        let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                        moved_any = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                        return Err(error);
+                    }
+                }
+            }
+
+            if promote_possible && let Some(hit_leaf) = demand.hit_checkpoint {
+                let budget = self
+                    .scheduler
+                    .free_device_page_count()
+                    .saturating_sub(demand.reserve_pages)
+                    .min(promote_goal)
+                    .min(PROMOTE_BATCH_PAGES);
+                if budget > 0
+                    && let Some(batch) = self.scheduler.begin_device_promotion(hit_leaf, budget)?
+                {
+                    match executor.start_kv_migration(
+                        &batch.pairs,
+                        crate::offload::OffloadPriority::Urgent,
+                        batch.required_fence,
+                    ) {
+                        Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                            self.kv_migration =
+                                Some(InFlightKvMigration::Promotion { batch, hit_leaf });
+                            return Ok(AsyncKvMigrationStep::Deferred { moved: true });
+                        }
+                        Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                            let moved = self.scheduler.commit_device_promotion_lenient(batch)?;
+                            if moved == 0 {
+                                return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+                            }
+                            moved_any = true;
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+
+            return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+        }
     }
 
     fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
@@ -3921,8 +5385,10 @@ impl<'a> Worker<'a> {
             let resources = (
                 self.scheduler.completed(),
                 self.scheduler.free_page_count(),
+                self.scheduler.free_writable_page_count(),
                 self.scheduler.free_snapshot_count(),
                 self.scheduler.free_slot_count(),
+                self.scheduler.free_audio_slot_count(),
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
@@ -3953,13 +5419,25 @@ impl<'a> Worker<'a> {
                 } else {
                     incoming.record_cancelled();
                 }
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
                 incoming.reject_admission("logprobs are not available in this model core".into());
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 continue;
             }
-            let plan_refreshed = if let Some(store) =
+            if incoming.prompt.data.audio_reference.is_some()
+                && !self.scheduler.has_available_audio_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                continue;
+            }
+            let mut plan_refreshed = if let Some(store) =
                 self.store.as_mut().filter(|store| store.pooled())
             {
                 begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming)
@@ -3990,34 +5468,44 @@ impl<'a> Worker<'a> {
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
-            let mut migration_error: Option<Error> = None;
-            let moved_ref = &mut moved_any;
-            let err_ref = &mut migration_error;
-            let mut migrate_cb = executor
+            if let Some(exec) = executor
                 .as_deref_mut()
-                .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
-                .map(|exec| {
-                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
-                        match exec.migrate_kv_pages(pairs) {
-                            Ok(()) => {
-                                *moved_ref = true;
-                                Ok(())
-                            }
-                            Err(error) => {
-                                *err_ref = Some(error.clone());
-                                Err(error)
-                            }
+                .filter(|e| e.supports_kv_page_migration())
+                && self.scheduler.has_host_kv_tier()
+            {
+                match self.prepare_async_kv_migration_for_admission(
+                    exec,
+                    &spec,
+                    &incoming,
+                )? {
+                    AsyncKvMigrationStep::Proceed { moved } => {
+                        moved_any |= moved;
+                        if moved {
+                            // An inline migration completion may have replaced checkpoint page IDs
+                            // and freed prior host pages; force `admit_with_host_store` to refresh
+                            // any cached `incoming.pool_plan`.
+                            plan_refreshed = false;
                         }
                     }
-                });
-            let migrate: Option<
-                &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
-            > = migrate_cb.as_mut().map(|cb| {
-                cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
-            });
-            let admission = if let Some(store) =
-                self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
-            {
+                    AsyncKvMigrationStep::Deferred { moved } => {
+                        progress |= moved;
+                        incoming.blocked = Some(AdmissionBlock::KvMigration);
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                        continue;
+                    }
+                }
+            }
+            let effective_cache_salt = incoming
+                .derived_cache_salt
+                .as_deref()
+                .or_else(|| incoming.prompt.cache_salt());
+            let wants_host =
+                (incoming.allows_host_lookup() || incoming.prompt.prefix_handoff.is_some())
+                    && !spec.prompt_logprobs;
+            let admission = if let Some(store) = self.store.as_mut().filter(|_| wants_host) {
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
@@ -4026,33 +5514,51 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
-                        cache_salt: incoming.prompt.cache_salt(),
+                        cache_salt: effective_cache_salt,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
                         accounting: checkpoint_accounting,
+                        prefix_handoff: incoming.prompt.prefix_handoff.as_ref(),
                     },
                     self.prefill_rate,
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
-                    migrate,
                 )
+            } else if let Some(handoff) = incoming.prompt.prefix_handoff.as_ref() {
+                if handoff.strict {
+                    self.metrics
+                        .handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "shared Selene pool is not attached for strict prefill handoff",
+                    ))
+                } else {
+                    self.metrics
+                        .handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                    self.metrics
+                        .handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                    admit_with_checkpoint_accounting(
+                        &mut self.scheduler,
+                        spec,
+                        &incoming.prompt.core_parameters,
+                        effective_cache_salt,
+                        checkpoint_accounting,
+                    )
+                    .map(|handle| HostAdmission::Admitted(handle, None))
+                }
             } else {
                 admit_with_checkpoint_accounting(
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
-                    incoming.prompt.cache_salt(),
+                    effective_cache_salt,
                     checkpoint_accounting,
-                    migrate,
                 )
                 .map(|handle| HostAdmission::Admitted(handle, None))
             };
             progress |= moved_any;
-            if let Some(error) = migration_error {
-                return Err(error);
-            }
             let handle = match admission {
                 Ok(HostAdmission::Admitted(handle, outcome)) => {
                     if outcome.is_some() {
@@ -4079,15 +5585,27 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => {
                     incoming.reject_admission(error);
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     continue;
                 }
             };
             incoming.blocked = None;
+            if let Some(salt) = incoming.ephemeral_branch_salt.as_deref()
+                && let Some((_, history_slot)) = self.ephemeral_branches.get_mut(salt)
+                && history_slot.is_none()
+            {
+                *history_slot = Some(self.scheduler.request(handle)?.history().clone());
+            }
             if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
                 self.store_in_flight = true;
             }
-            if incoming.fanout_leader.is_some() {
+            if incoming.fanout_leader.is_some()
+                && incoming.prompt.cache_write_policy.allows_gpu_checkpoints()
+            {
                 self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
+            }
+            if incoming.prompt.defer_uneconomical_anchor {
+                self.scheduler.set_defer_uneconomical_anchor(handle)?;
             }
             self.scheduler.set_arrival(
                 handle,
@@ -4100,8 +5618,25 @@ impl<'a> Worker<'a> {
                 .set_prefill_spans(handle, &incoming.prompt.data.spans)
             {
                 self.scheduler.cancel(handle)?;
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 incoming.fail(error);
                 continue;
+            }
+            if incoming.prompt.data.audio_reference.is_some() {
+                if let Err(error) = self.scheduler.assign_audio_input(handle) {
+                    self.scheduler.cancel(handle)?;
+                    if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                    } else {
+                        self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
+                        incoming.fail(error);
+                    }
+                    continue;
+                }
             }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
             for image in incoming
@@ -4129,6 +5664,7 @@ impl<'a> Worker<'a> {
                         None => self.pending.insert(position, incoming),
                     }
                 } else {
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     incoming.fail(error);
                 }
                 continue;
@@ -4149,6 +5685,7 @@ impl<'a> Worker<'a> {
                 Ok(admission) => admission,
                 Err(error) => {
                     self.scheduler.cancel(handle)?;
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     incoming.fail(error);
                     progress = true;
                     continue;
@@ -4164,6 +5701,7 @@ impl<'a> Worker<'a> {
                         Ok(stops) => stops,
                         Err(error) => {
                             self.scheduler.cancel(handle)?;
+                            self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                             incoming.fail(error);
                             progress = true;
                             continue;
@@ -4184,6 +5722,7 @@ impl<'a> Worker<'a> {
                             }
                             Err(error) => {
                                 self.scheduler.cancel(handle)?;
+                                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                                 incoming.fail(error);
                                 progress = true;
                                 continue;
@@ -4191,7 +5730,7 @@ impl<'a> Worker<'a> {
                         }
                     };
                     Parked {
-                        swapped: None,
+                        parked: None,
                         stops,
                         text_stops,
                         last_token: None,
@@ -4212,6 +5751,7 @@ impl<'a> Worker<'a> {
             if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
                 self.admissions[slot] = None;
                 self.scheduler.cancel(handle)?;
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 incoming.fail(error);
                 progress = true;
                 continue;
@@ -4225,13 +5765,20 @@ impl<'a> Worker<'a> {
                 {
                     self.admissions[slot] = None;
                     self.scheduler.cancel(handle)?;
+                    self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                     incoming.fail(error);
                     progress = true;
                     continue;
                 }
             }
+            let request = self.scheduler.request(handle)?;
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                if let Some(tokens) = request.admission_gpu_prefix_tokens() {
+                    self.metrics.admission_gpu_prefix(tokens);
+                }
+                incoming.record.max_tokens = incoming.prompt.max_new_tokens
+                    .saturating_add(incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
             }
             if !pending_pool_answer {
                 incoming.clear_pool_lookup();
@@ -4248,7 +5795,7 @@ impl<'a> Worker<'a> {
                 selected_images,
                 prepared_image: None,
                 carried: parked.carried,
-                checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+                checkpoint_accounting: request.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
@@ -4387,6 +5934,87 @@ impl<'a> Worker<'a> {
                 )?;
             }
         }
+        // Validate completion word 7 and AUDIO_PCM_F32 readback presence/bounds
+        // before committing scheduler state so a malformed completion never
+        // leaves the scheduler half-committed.
+        let audio_variant = self
+            .audio_outputs
+            .iter()
+            .find(|v| v.graph_index == completion.graph_index)
+            .cloned();
+        let mut pending_audio_chunks: Vec<(usize, RequestHandle, usize, usize)> = Vec::new();
+        if let Some(ref variant) = audio_variant {
+            let mut active_audio_mask = 0u64;
+            let channels = variant.channels as usize;
+            let max_samples = variant.max_samples_per_step;
+            let lane_elems = channels
+                .checked_mul(max_samples)
+                .ok_or("audio output geometry overflow")?;
+            let readback = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == variant.buffer);
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                if !matches!(record.status, 1 | 2) {
+                    continue;
+                }
+                debug_assert!(slot < crate::execution::REQUEST_LANES);
+                active_audio_mask |= 1u64 << slot;
+                let count = record.validate_audio_output_samples(max_samples)?;
+                if count == 0 {
+                    continue;
+                }
+                let rb = readback.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Completion,
+                        format!(
+                            "missing AUDIO_PCM_F32 readback buffer {:?}",
+                            variant.buffer
+                        ),
+                    )
+                })?;
+                let lane_base = row
+                    .checked_mul(lane_elems)
+                    .ok_or("audio output lane offset overflow")?;
+                let count_bytes = count
+                    .checked_mul(4)
+                    .ok_or("audio output byte count overflow")?;
+                for ch in 0..channels {
+                    let ch_base = ch
+                        .checked_mul(max_samples)
+                        .and_then(|offset| lane_base.checked_add(offset))
+                        .and_then(|elems| elems.checked_mul(4))
+                        .ok_or("audio output channel offset overflow")?;
+                    let ch_end = ch_base
+                        .checked_add(count_bytes)
+                        .ok_or("audio output channel end overflow")?;
+                    if ch_end > rb.bytes.len() {
+                        return Err(Error::execution(
+                            ExecutionError::Completion,
+                            "AUDIO_PCM_F32 readback shorter than declared geometry",
+                        ));
+                    }
+                }
+                pending_audio_chunks.push((slot, lane.request, row, count));
+            }
+            debug_assert!(completion.records.len() <= crate::execution::REQUEST_LANES);
+            for (slot, record) in completion.records.iter().enumerate() {
+                let is_active_audio = (active_audio_mask & (1u64 << slot)) != 0;
+                if !is_active_audio && record.reserved != 0 {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "inactive or error completion record reserved field must be zero",
+                    ));
+                }
+            }
+        } else if completion.records.iter().any(|record| record.reserved != 0) {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "non-audio completion record reserved field must be zero",
+            ));
+        }
         let mut prefill = 0;
         let mut accepted = 0;
         let mut draft_rounds = 0;
@@ -4446,9 +6074,47 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        if let Some(audio_variant) = audio_variant
+            && !pending_audio_chunks.is_empty()
+        {
+            let rb = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == audio_variant.buffer)
+                .expect("validated AUDIO_PCM_F32 readback buffer");
+            let channels = audio_variant.channels as usize;
+            let max_samples = audio_variant.max_samples_per_step;
+            let lane_elems = channels * max_samples;
+            for (slot, request, row, count) in pending_audio_chunks {
+                let lane_base = row * lane_elems;
+                let mut planar = Vec::with_capacity(channels * count);
+                for ch in 0..channels {
+                    let ch_base = (lane_base + ch * max_samples) * 4;
+                    let ch_end = ch_base + count * 4;
+                    for chunk in rb.bytes[ch_base..ch_end].chunks_exact(4) {
+                        planar.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+                if let Some(active) = self
+                    .active
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .filter(|a| a.request == request)
+                {
+                    active.incoming.emit(GenerationEvent::AudioChunk {
+                        sample_rate: audio_variant.sample_rate,
+                        channels: audio_variant.channels,
+                        planar,
+                    });
+                }
+            }
+        }
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
+        if kind.samples() {
+            self.metrics.model_step(prefill + generated.len() as u64);
+        }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
@@ -4563,17 +6229,27 @@ impl<'a> Worker<'a> {
             } else {
                 (default_reason, default_termination)
             };
-            request.incoming.emit_finished(GenerationEvent::Finished {
-                prompt_tokens: request.carried.prompt_tokens.unwrap_or(prompt_tokens),
-                generated_tokens: request.carried.generated_tokens + emitted,
-                reused_prompt_tokens: request.carried.reused_prompt_tokens.unwrap_or(reused),
-                reason,
-                termination,
-                stop_sequence: request
-                    .text_stops
-                    .as_ref()
-                    .and_then(|s| s.matched().map(str::to_owned)),
-            });
+            let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + emitted;
+            let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
+            request.incoming.emit_finished_with(
+                GenerationEvent::Finished {
+                    prompt_tokens,
+                    generated_tokens,
+                    reused_prompt_tokens,
+                    reason,
+                    termination,
+                    stop_sequence: request
+                        .text_stops
+                        .as_ref()
+                        .and_then(|s| s.matched().map(str::to_owned)),
+                },
+                super::metrics::CompletedRequest {
+                    prompt_tokens,
+                    reused_prompt_tokens,
+                    generated_tokens,
+                },
+            );
         };
         let mut stopped = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, OneShotPark)> = Vec::new();
@@ -4652,6 +6328,9 @@ impl<'a> Worker<'a> {
                                 if let Some(guard) = &mut request.incoming.prompt.tml_guard {
                                     guard.advance_injected(injected);
                                 }
+                                if position == 0 {
+                                    request.incoming.record.tokens_committed(completed_at_ns);
+                                }
                                 request.incoming.observe_token(
                                     injected,
                                     request.carried.reused_prompt_tokens.unwrap_or(reused),
@@ -4685,25 +6364,34 @@ impl<'a> Worker<'a> {
                                         .published_output(token.request, completion.fence)?;
                                 }
                                 if stop {
-                                    request.incoming.emit_finished(GenerationEvent::Finished {
-                                        prompt_tokens: request
-                                            .carried
-                                            .prompt_tokens
-                                            .unwrap_or(prompt_tokens),
-                                        generated_tokens: request.carried.generated_tokens
-                                            + emitted
-                                            + 1,
-                                        reused_prompt_tokens: request
-                                            .carried
-                                            .reused_prompt_tokens
-                                            .unwrap_or(reused),
-                                        reason: "stop",
-                                        termination: crate::output::Termination::UserStop,
-                                        stop_sequence: request
-                                            .text_stops
-                                            .as_ref()
-                                            .and_then(|s| s.matched().map(str::to_owned)),
-                                    });
+                                    let prompt_tokens = request
+                                        .carried
+                                        .prompt_tokens
+                                        .unwrap_or(prompt_tokens);
+                                    let generated_tokens =
+                                        request.carried.generated_tokens + emitted + 1;
+                                    let reused_prompt_tokens = request
+                                        .carried
+                                        .reused_prompt_tokens
+                                        .unwrap_or(reused);
+                                    request.incoming.emit_finished_with(
+                                        GenerationEvent::Finished {
+                                            prompt_tokens,
+                                            generated_tokens,
+                                            reused_prompt_tokens,
+                                            reason: "stop",
+                                            termination: crate::output::Termination::UserStop,
+                                            stop_sequence: request
+                                                .text_stops
+                                                .as_ref()
+                                                .and_then(|s| s.matched().map(str::to_owned)),
+                                        },
+                                        super::metrics::CompletedRequest {
+                                            prompt_tokens,
+                                            reused_prompt_tokens,
+                                            generated_tokens,
+                                        },
+                                    );
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
@@ -4786,6 +6474,11 @@ impl<'a> Worker<'a> {
                             continue;
                         }
                     }
+                }
+                // A step that commits several tokens for one request, such as a
+                // speculative round, adds one inter-token interval.
+                if position == 0 {
+                    request.incoming.record.tokens_committed(completed_at_ns);
                 }
                 request.incoming.observe_token_with(token.token, || {
                     Ok(match request.carried.reused_prompt_tokens {
@@ -4907,26 +6600,32 @@ impl<'a> Worker<'a> {
                 if stop {
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
-                    request
-                        .incoming
-                        .emit_finished(GenerationEvent::Finished {
-                            prompt_tokens: request
-                                .carried
-                                .prompt_tokens
-                                .unwrap_or(live.prompt_tokens),
-                            generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens.saturating_sub(skipped),
-                            reused_prompt_tokens: request
-                                .carried
-                                .reused_prompt_tokens
-                                .unwrap_or(live.reused_prompt_tokens()),
+                    let prompt_tokens =
+                        request.carried.prompt_tokens.unwrap_or(live.prompt_tokens);
+                    let generated_tokens = request.carried.generated_tokens
+                        + live.generated_tokens.saturating_sub(skipped);
+                    let reused_prompt_tokens = request
+                        .carried
+                        .reused_prompt_tokens
+                        .unwrap_or(live.reused_prompt_tokens());
+                    request.incoming.emit_finished_with(
+                        GenerationEvent::Finished {
+                            prompt_tokens,
+                            generated_tokens,
+                            reused_prompt_tokens,
                             reason: "stop",
                             termination: crate::output::Termination::UserStop,
                             stop_sequence: request
                                 .text_stops
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
-                        });
+                        },
+                        super::metrics::CompletedRequest {
+                            prompt_tokens,
+                            reused_prompt_tokens,
+                            generated_tokens,
+                        },
+                    );
                     stopped.push(token.request);
                 }
             }
@@ -5009,7 +6708,11 @@ impl<'a> Worker<'a> {
                             active.async_grammar = false;
                             active.incoming.fail(error);
                             self.scheduler.cancel(next_handle)?;
-                            self.clear_active_slot(slot);
+                            if let Some(mut removed) = self.clear_active_slot(slot) {
+                                self.release_ephemeral_branch(
+                                    removed.incoming.ephemeral_branch_salt.take(),
+                                );
+                            }
                             progress = true;
                             continue;
                         }
@@ -5029,7 +6732,11 @@ impl<'a> Worker<'a> {
                             .incoming
                             .fail(ExecutionError::Device { code: error }.into());
                         self.scheduler.finish(handle)?;
-                        self.clear_active_slot(slot);
+                        if let Some(mut removed) = self.clear_active_slot(slot) {
+                            self.release_ephemeral_branch(
+                                removed.incoming.ephemeral_branch_salt.take(),
+                            );
+                        }
                     } else {
                         let tokens = live.tokens()[..park.exact_len].to_vec();
                         self.park_with_tokens(
@@ -5087,7 +6794,11 @@ impl<'a> Worker<'a> {
                                         let handle = request.request;
                                         request.incoming.fail(error);
                                         self.scheduler.cancel(handle)?;
-                                        self.clear_active_slot(slot);
+                                        if let Some(mut removed) = self.clear_active_slot(slot) {
+                                            self.release_ephemeral_branch(
+                                                removed.incoming.ephemeral_branch_salt.take(),
+                                            );
+                                        }
                                         progress = true;
                                         continue;
                                     }
@@ -5106,7 +6817,11 @@ impl<'a> Worker<'a> {
                                         .into(),
                                     );
                                     self.scheduler.cancel(handle)?;
-                                    self.clear_active_slot(slot);
+                                    if let Some(mut removed) = self.clear_active_slot(slot) {
+                                        self.release_ephemeral_branch(
+                                            removed.incoming.ephemeral_branch_salt.take(),
+                                        );
+                                    }
                                     progress = true;
                                     continue;
                                 }
@@ -5172,7 +6887,11 @@ impl<'a> Worker<'a> {
                             if abandon {
                                 let handle = request.request;
                                 self.scheduler.cancel(handle)?;
-                                self.clear_active_slot(slot);
+                                if let Some(mut removed) = self.clear_active_slot(slot) {
+                                    self.release_ephemeral_branch(
+                                        removed.incoming.ephemeral_branch_salt.take(),
+                                    );
+                                }
                                 progress = true;
                                 continue;
                             }
@@ -5199,7 +6918,11 @@ impl<'a> Worker<'a> {
                                     let handle = request.request;
                                     request.incoming.fail(error);
                                     self.scheduler.cancel(handle)?;
-                                    self.clear_active_slot(slot);
+                                    if let Some(mut removed) = self.clear_active_slot(slot) {
+                                        self.release_ephemeral_branch(
+                                            removed.incoming.ephemeral_branch_salt.take(),
+                                        );
+                                    }
                                     progress = true;
                                     continue;
                                 }
@@ -5207,6 +6930,21 @@ impl<'a> Worker<'a> {
                         } else {
                             false
                         } || budget_stop;
+                        let prompt_tokens =
+                            request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+                        let generated_tokens = request.carried.generated_tokens + generated;
+                        let reused_prompt_tokens =
+                            request.carried.reused_prompt_tokens.unwrap_or(reused);
+                        let eos = !request.incoming.prompt.ignore_eos
+                            && request
+                                .last_token
+                                .is_some_and(|token| self.config.eos_token_ids.contains(&token));
+                        let prefill_only = request.incoming.prompt.prefill_only;
+                        let reason = if prefill_only || user_stop || eos {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -5215,23 +6953,11 @@ impl<'a> Worker<'a> {
                                     None => GenerationEvent::Token(token),
                                 });
                         }
-                        let eos = !request.incoming.prompt.ignore_eos
-                            && request
-                                .last_token
-                                .is_some_and(|token| self.config.eos_token_ids.contains(&token));
-                        let reason = if user_stop || eos { "stop" } else { "length" };
-                        request
-                            .incoming
-                            .emit_finished(GenerationEvent::Finished {
-                                prompt_tokens: request
-                                    .carried
-                                    .prompt_tokens
-                                    .unwrap_or(prompt_tokens),
-                                generated_tokens: request.carried.generated_tokens + generated,
-                                reused_prompt_tokens: request
-                                    .carried
-                                    .reused_prompt_tokens
-                                    .unwrap_or(reused),
+                        request.incoming.emit_finished_with(
+                            GenerationEvent::Finished {
+                                prompt_tokens,
+                                generated_tokens,
+                                reused_prompt_tokens,
                                 reason,
                                 stop_sequence: request
                                     .text_stops
@@ -5244,18 +6970,93 @@ impl<'a> Worker<'a> {
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
-                            });
+                            },
+                            super::metrics::CompletedRequest {
+                                prompt_tokens,
+                                reused_prompt_tokens,
+                                generated_tokens,
+                            },
+                        );
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
-                            self.clear_active_slot(slot);
+                            if let Some(mut removed) = self.clear_active_slot(slot) {
+                                self.release_ephemeral_branch(
+                                    removed.incoming.ephemeral_branch_salt.take(),
+                                );
+                            }
                             progress = true;
                             continue;
                         }
                     }
                     let handle = request.request;
-                    self.scheduler.finish(handle)?;
-                    self.clear_active_slot(slot);
+                    let (
+                        handoff_put,
+                        handoff_history,
+                        handoff_retained_parent,
+                        handoff_reused,
+                        handoff_prompt_tokens,
+                        had_error,
+                    ) = {
+                        let live = self.scheduler.request(handle)?;
+                        let had_error = live.error_code.is_some();
+                        if let Some(put) = request.incoming.prompt.handoff_put {
+                            (
+                                Some(put),
+                                Some(live.history().clone()),
+                                live.reused_prompt_tokens(),
+                                request
+                                    .carried
+                                    .reused_prompt_tokens
+                                    .unwrap_or_else(|| live.reused_prompt_tokens()),
+                                live.prompt_tokens,
+                                had_error,
+                            )
+                        } else {
+                            (None, None, 0, 0, 0, had_error)
+                        }
+                    };
+                    let published_checkpoint = self.scheduler.finish(handle)?;
+                    let removed = self.clear_active_slot(slot);
+                    if let Some(mut removed) = removed {
+                        self.release_ephemeral_branch(
+                            removed.incoming.ephemeral_branch_salt.take(),
+                        );
+                        if let Some(put) = handoff_put {
+                            let history = handoff_history.expect("handoff history captured");
+                            let reply = removed
+                                .incoming
+                                .handoff_reply
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if had_error {
+                                if put.ephemeral {
+                                    let _ = self.scheduler.evict_prefix_branch(
+                                        &[history],
+                                        handoff_retained_parent,
+                                    );
+                                    self.flush_store_evictions();
+                                }
+                            } else if let Some(reply) = reply {
+                                self.enqueue_handoff_put(
+                                    published_checkpoint,
+                                    put,
+                                    history,
+                                    handoff_retained_parent,
+                                    handoff_reused,
+                                    handoff_prompt_tokens,
+                                    reply,
+                                    removed.incoming.cancelled.clone(),
+                                )?;
+                            } else if put.ephemeral {
+                                let _ = self
+                                    .scheduler
+                                    .evict_prefix_branch(&[history], handoff_retained_parent);
+                                self.flush_store_evictions();
+                            }
+                        }
+                    }
                     progress = true;
                 }
             }
@@ -5282,13 +7083,9 @@ impl<'a> Worker<'a> {
         {
             return Ok(false);
         }
-        let remaining = self.active[slot]
-            .as_ref()
-            .unwrap()
-            .incoming
-            .prompt
-            .max_new_tokens
-            - live.generated_tokens;
+        let active = self.active[slot].as_mut().unwrap();
+        let remaining = active.incoming.prompt.max_new_tokens - live.generated_tokens;
+        active.incoming.record.preemptions += 1;
         self.park(slot, &[], remaining)?;
         Ok(true)
     }
@@ -5348,7 +7145,8 @@ impl<'a> Worker<'a> {
             ) {
                 Ok(grammar) => reclaimed_grammar = Some(grammar),
                 Err(error) => {
-                    let active = self.clear_active_slot(slot).unwrap();
+                    let mut active = self.clear_active_slot(slot).unwrap();
+                    self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
                     active.incoming.fail(error);
                     return Ok(());
                 }
@@ -5367,8 +7165,18 @@ impl<'a> Worker<'a> {
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
+        // Once a request has already restored its initial prompt from Selene and
+        // is parked for preemption or a one-shot grammar mask, clear the one-shot
+        // handoff descriptor so re-admission does not re-claim a consumed/expired
+        // Selene key (preserving `ephemeral_branch_salt` for final cleanup).
+        incoming.prompt.prefix_handoff = None;
         incoming.one_shot_mask = one_shot_mask;
         incoming.readmitted = true;
+        // A request parked before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         incoming.blocked = None;
         incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
@@ -5377,8 +7185,9 @@ impl<'a> Worker<'a> {
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
         incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
+        // A KV-page preemption marks the parked request in the swapped subset.
         let parked = Parked {
-            swapped: preempted.then(|| self.metrics.swap_request()),
+            parked: Some(self.metrics.park_request(preempted)),
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
@@ -5411,13 +7220,17 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        cancel_stopped(
+        let released_salts = cancel_stopped(
             stopped,
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
-        )
+        )?;
+        for salt in released_salts {
+            self.release_ephemeral_branch(salt);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -5515,6 +7328,24 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if step.kind == GraphKind::AudioEncode {
+            let slot = step.lanes[0].request.slot as usize;
+            let request = self.active[slot]
+                .as_ref()
+                .ok_or("missing active audio_encode request")?;
+            let audio_slot = self
+                .scheduler
+                .request(request.request)?
+                .audio_slot
+                .ok_or("audio_encode request lacks an audio feature slot")?;
+            let audio = request
+                .incoming
+                .prompt
+                .data
+                .audio_reference
+                .as_ref()
+                .ok_or("audio_encode request lacks reference audio")?;
+            inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -5523,6 +7354,23 @@ impl<'a> Worker<'a> {
                 step,
                 &self.admissions,
             )?;
+        }
+        // Stamp after packing so the instant marks a step whose inputs were accepted,
+        // including requests driven through reserve_and_pack directly. A failed pack
+        // leaves first_scheduled_ns unset.
+        let scheduled_ns = super::observation::monotonic_ns();
+        for lane in &step.lanes {
+            if let Some(active) = self.active[lane.request.slot as usize]
+                .as_mut()
+                .filter(|a| a.request == lane.request)
+            {
+                active
+                    .incoming
+                    .record
+                    .times
+                    .first_scheduled_ns
+                    .get_or_insert(scheduled_ns);
+            }
         }
         Ok(())
     }
@@ -5647,7 +7495,9 @@ impl<'a> Worker<'a> {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
-        if step.kind.is_text_forward() || step.kind == GraphKind::Vision {
+        if step.kind.is_text_forward()
+            || matches!(step.kind, GraphKind::Vision | GraphKind::AudioEncode)
+        {
             for lane in &step.lanes {
                 if let Some(active) = self.active(lane.request) {
                     active.incoming.record_submission(submitted_ns);
@@ -5712,10 +7562,12 @@ impl<'a> Worker<'a> {
                             );
                         }
                         Err(error) => {
-                            eprintln!(
-                                "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
-                                checkpoint.value()
-                            );
+                            if !super::dashboard::is_visible() {
+                                eprintln!(
+                                    "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                    checkpoint.value()
+                                );
+                            }
                         }
                     }
                     self.metrics.host_retry_abandoned[5]
@@ -5736,14 +7588,151 @@ impl<'a> Worker<'a> {
                         self.deferred_stores.push((checkpoint, reason));
                     }
                 }
+                StoreEvent::HandoffStored {
+                    checkpoint, result, ..
+                } => {
+                    let handoff_waiter = self.active_handoff_puts.remove(&checkpoint);
+                    let is_ephemeral = handoff_waiter
+                        .as_ref()
+                        .is_some_and(|w| w.options.ephemeral);
+                    match &result {
+                        Ok(bytes) => {
+                            if !is_ephemeral {
+                                self.scheduler.mark_checkpoint_host_resident(
+                                    checkpoint,
+                                    Some(estimate_restore_ns(*bytes)),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            if !super::dashboard::is_visible() {
+                                eprintln!(
+                                    "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                    checkpoint.value()
+                                );
+                            }
+                        }
+                    }
+                    self.metrics.host_retry_abandoned[5]
+                        .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
+                    self.scheduler.unpin_checkpoint(checkpoint)?;
+                    released = true;
+                    if let Some(waiter) = handoff_waiter {
+                        let scope_id = store.pool_scope_id();
+                        if result.is_ok() && !waiter.options.ephemeral {
+                            self.scheduler.mark_offered_publication(checkpoint);
+                        }
+                        self.metrics.handoff_store_wait(waiter.started.elapsed());
+                        match (&result, scope_id) {
+                            (Ok(bytes), Some(scope_id)) => {
+                                self.metrics.handoff_prefill(true, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Ok(HandoffStored {
+                                    key: waiter.key,
+                                    scope_id,
+                                    reused_prompt_tokens: waiter.reused_prompt_tokens,
+                                    stored_bytes: *bytes,
+                                }));
+                            }
+                            (Ok(_), None) => {
+                                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Err(Error::admission(
+                                    AdmissionError::Unavailable,
+                                    "shared Selene pool scope_id unavailable",
+                                )));
+                            }
+                            (Err(error), _) => {
+                                self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                                let _ = waiter.reply.send(Err(Error::admission(
+                                    AdmissionError::Unavailable,
+                                    format!("Selene handoff store failed: {error}"),
+                                )));
+                            }
+                        }
+                        if waiter.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[waiter.history],
+                                waiter.retained_parent_tokens,
+                            );
+                        }
+                    }
+                }
+                StoreEvent::HandoffDeferred { checkpoint, reason } => {
+                    self.scheduler.unpin_checkpoint(checkpoint)?;
+                    released = true;
+                    if let Some(mut waiter) = self.active_handoff_puts.remove(&checkpoint) {
+                        if !self.draining_for_sleep
+                            && !waiter.cancelled.load(Ordering::Acquire)
+                            && !waiter.reply.is_closed()
+                            && self.scheduler.pin_checkpoint(waiter.checkpoint).is_ok()
+                        {
+                            waiter.schedule_retry(reason, std::time::Instant::now());
+                            self.pending_handoff_puts.push_back(waiter);
+                        } else {
+                            self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+                            let msg = if self.draining_for_sleep {
+                                "server is entering sleep before handoff put completed"
+                            } else {
+                                "prefill handoff deferred and checkpoint evicted"
+                            };
+                            let _ = waiter
+                                .reply
+                                .send(Err(Error::admission(AdmissionError::Unavailable, msg)));
+                            if waiter.options.ephemeral {
+                                let _ = self.scheduler.evict_prefix_branch(
+                                    &[waiter.history],
+                                    waiter.retained_parent_tokens,
+                                );
+                            }
+                        }
+                    }
+                }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+                    let split_fetch = self.scheduler.is_split_inbound(&key);
+                    let was_ephemeral = self.scheduler.is_ephemeral_inbound(&key);
+                    let handoff_waiter_count = if result.is_ok() {
+                        self.active
+                            .iter()
+                            .flatten()
+                            .filter(|active| {
+                                active
+                                    .incoming
+                                    .prompt
+                                    .prefix_handoff
+                                    .as_ref()
+                                    .is_some_and(|handoff| handoff.key == key)
+                                    && self
+                                        .scheduler
+                                        .request(active.request)
+                                        .is_ok_and(|live| live.phase == RequestPhase::Inbound)
+                            })
+                            .count()
+                    } else {
+                        0
+                    };
+                    let requeued_here = self.scheduler.finish_inbound(key, result.is_ok())?;
+                    if result.is_ok() && requeued_here.is_empty() {
+                        for _ in 0..handoff_waiter_count {
+                            self.metrics
+                                .handoff_restore(super::metrics::HandoffRestoreOutcome::Hit);
+                        }
+                    }
+                    requeued.extend(requeued_here);
                     if let Ok(bytes) = result
+                        && !was_ephemeral
                         && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+                        && (!split_fetch
+                            || self
+                                .scheduler
+                                .cache()
+                                .checkpoint(id)
+                                .is_ok_and(|cp| cp.tail_pages().is_empty()))
                     {
                         self.scheduler
                             .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                        if handoff_waiter_count > 0 && store.stats().slots_total == 0 {
+                            self.scheduler.suppress_pending_publication(id);
+                        }
                     }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -5805,7 +7794,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    Some(AdmissionBlock::GroupLeader(_)) | None => false,
+                    Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => false,
                 };
                 if clear {
                     incoming.blocked = None;
@@ -5868,6 +7857,181 @@ impl<'a> Worker<'a> {
                 self.requeue(handle, false);
             }
             return Ok(progress);
+        }
+        // Pump interactive disaggregated prefill handoff puts ahead of background
+        // publications so they receive priority for Selene's open-put slots.
+        if !self.pending_handoff_puts.is_empty() {
+            const HANDOFF_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+            let now = std::time::Instant::now();
+            let mut remaining = VecDeque::new();
+            while let Some(mut entry) = self.pending_handoff_puts.pop_front() {
+                if entry.cancelled.load(Ordering::Acquire) || entry.reply.is_closed() {
+                    self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                    if entry.options.ephemeral {
+                        let _ = self
+                            .scheduler
+                            .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                    }
+                    progress = true;
+                    continue;
+                }
+                if self.active_handoff_puts.contains_key(&entry.checkpoint) {
+                    // Serialize handoff puts per checkpoint so each consumer issues its own
+                    // `PutBegin` (hitting `Present` with zero D2H copy) and increments
+                    // Selene's handoff lease reference count.
+                    remaining.push_back(entry);
+                    continue;
+                }
+                let backoff_due = entry.retry_at.is_some_and(|at| now >= at);
+                // `Budget` refusals advance `store_progress` on our own rejected put;
+                // respect exponential backoff rather than spinning against the 80% cap.
+                let retry_on_progress =
+                    retry && entry.retry_reason != Some(flare_selene::StoreReason::Budget);
+                if entry.retry_reason.is_some() && !retry_on_progress && !backoff_due {
+                    if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                        let _ = entry.reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "timed out waiting for Selene handoff put capacity",
+                        )));
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    } else {
+                        remaining.push_back(entry);
+                    }
+                    continue;
+                }
+                let Some(mut publication) = self.scheduler.publication(entry.checkpoint) else {
+                    self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                    self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                    let _ = entry.reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "prefill handoff checkpoint unavailable for publication",
+                    )));
+                    if entry.options.ephemeral {
+                        let _ = self
+                            .scheduler
+                            .evict_prefix_branch(&[entry.history], entry.retained_parent_tokens);
+                    }
+                    progress = true;
+                    continue;
+                };
+                let c = publication.key.consumed_tokens;
+                publication.prefill_saved_ns = estimated_prefill_saved_ns(
+                    &self.scheduler,
+                    c as usize,
+                    0,
+                    c,
+                    false,
+                    &[],
+                    &[],
+                    self.prefill_rate,
+                );
+                for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                    store.compacted(evicted, publication.key);
+                }
+                // `entry` already holds one checkpoint pin from `enqueue_handoff_put`.
+                match store.store_handoff(&publication, entry.options) {
+                    Ok(StoreOutcome::Queued) => {
+                        self.active_handoff_puts.insert(entry.checkpoint, entry);
+                        self.store_outbound_in_flight += 1;
+                        progress = true;
+                    }
+                    Ok(StoreOutcome::Present) => {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        if !entry.options.ephemeral {
+                            self.scheduler.mark_offered_publication(entry.checkpoint);
+                        }
+                        self.metrics.handoff_store_wait(entry.started.elapsed());
+                        if let Some(scope_id) = store.pool_scope_id() {
+                            self.metrics.handoff_prefill(true, entry.options.ephemeral);
+                            let _ = entry.reply.send(Ok(HandoffStored {
+                                key: entry.key,
+                                scope_id,
+                                reused_prompt_tokens: entry.reused_prompt_tokens,
+                                stored_bytes: 0,
+                            }));
+                        } else {
+                            self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                            let _ = entry.reply.send(Err(Error::admission(
+                                AdmissionError::Unavailable,
+                                "shared Selene pool scope_id unavailable",
+                            )));
+                        }
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    }
+                    Ok(StoreOutcome::Retry(reason)) => {
+                        if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
+                            self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                            self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                            let _ = entry.reply.send(Err(Error::admission(
+                                AdmissionError::Unavailable,
+                                "timed out retrying Selene handoff put",
+                            )));
+                            if entry.options.ephemeral {
+                                let _ = self.scheduler.evict_prefix_branch(
+                                    &[entry.history],
+                                    entry.retained_parent_tokens,
+                                );
+                            }
+                            progress = true;
+                        } else {
+                            entry.schedule_retry(reason, now);
+                            remaining.push_back(entry);
+                        }
+                    }
+                    Ok(StoreOutcome::Oversize | StoreOutcome::Unprofitable) => {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                        let _ = entry.reply.send(Err(Error::admission(
+                            AdmissionError::Capacity,
+                            "Selene pool rejected handoff checkpoint as oversize or unprofitable",
+                        )));
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    }
+                    Err(error) => {
+                        self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        self.metrics.handoff_prefill(false, entry.options.ephemeral);
+                        let _ = entry.reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            format!("Selene handoff put failed: {error}"),
+                        )));
+                        if entry.options.ephemeral {
+                            let _ = self.scheduler.evict_prefix_branch(
+                                &[entry.history],
+                                entry.retained_parent_tokens,
+                            );
+                        }
+                        progress = true;
+                    }
+                }
+            }
+            self.pending_handoff_puts = remaining;
+        }
+        // Flush any GPU evictions produced by ephemeral handoff cleanup above.
+        for evicted in self.scheduler.take_evictions() {
+            store.evicted(evicted.key, evicted.heir.as_ref());
+        }
+        if self.scheduler.take_evictions_lost() {
+            store.evictions_lost();
         }
         let mut pending = Pending::new();
         for publication in self.scheduler.take_publications() {
@@ -6124,7 +8288,9 @@ impl<'a> Worker<'a> {
             if !matches!(outcome, Ok(StoreOutcome::Queued)) {
                 self.scheduler.unpin_checkpoint(publication.id)?;
             }
-            if let Err(error) = &outcome {
+            if let Err(error) = &outcome
+                && !super::dashboard::is_visible()
+            {
                 eprintln!(
                     "HOST_CACHE_STORE_SUBMIT_ERROR checkpoint={} error={error}",
                     publication.id.value()
@@ -6288,7 +8454,8 @@ impl<'a> Worker<'a> {
             ) {
                 Ok(grammar) => reclaimed_grammar = Some(grammar),
                 Err(error) => {
-                    let active = self.clear_active_slot(slot).unwrap();
+                    let mut active = self.clear_active_slot(slot).unwrap();
+                    self.release_ephemeral_branch(active.incoming.ephemeral_branch_salt.take());
                     active.incoming.fail(error);
                     return;
                 }
@@ -6299,16 +8466,42 @@ impl<'a> Worker<'a> {
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
-        incoming.host_lookup = host_lookup;
-        if !host_lookup {
+        if !host_lookup
+            && let Some(handoff) = incoming.prompt.prefix_handoff.take()
+        {
+            if handoff.strict {
+                self.metrics
+                    .handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
+                incoming.fail(Error::admission(
+                    AdmissionError::Unavailable,
+                    "prefill handoff restore from Selene failed under strict policy",
+                ));
+                return;
+            }
+            self.metrics
+                .handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+            self.metrics
+                .handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+            self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
+            incoming.derived_cache_salt = incoming.prompt.derive_cache_salt();
+        }
+        incoming.host_lookup = host_lookup && incoming.prompt.cache_write_policy.allows_gpu_checkpoints();
+        if !incoming.host_lookup {
             incoming.clear_pool_lookup();
         }
         incoming.clear_pre_token_submission();
         incoming.readmitted = true;
+        // A request requeued before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time. Once
+        // a token has been committed, preserve the original first_scheduled_ns.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         self.parked.push_front((
             incoming,
             Parked {
-                swapped: None,
+                parked: Some(self.metrics.park_request(false)),
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
@@ -6350,12 +8543,21 @@ impl<'a> Worker<'a> {
             request.incoming.fail(error.clone());
         }
         for (request, parked) in &mut self.parked {
-            parked.swapped = None;
+            parked.parked = None;
             request.fail(error.clone());
         }
         for request in &self.pending {
             request.fail(error.clone());
         }
+        while let Some(entry) = self.pending_handoff_puts.pop_front() {
+            self.metrics.handoff_prefill(false, entry.options.ephemeral);
+            let _ = entry.reply.send(Err(error.clone()));
+        }
+        for (_, waiter) in self.active_handoff_puts.drain() {
+            self.metrics.handoff_prefill(false, waiter.options.ephemeral);
+            let _ = waiter.reply.send(Err(error.clone()));
+        }
+        self.ephemeral_branches.clear();
         if let Some(omni) = self.omni.as_mut() {
             super::diffusion_runtime::fail_diffusion_queues(
                 &mut omni.waiting,
@@ -6394,8 +8596,10 @@ fn next_admission(
     let resources = (
         scheduler.completed(),
         scheduler.free_page_count(),
+        scheduler.free_writable_page_count(),
         scheduler.free_snapshot_count(),
         scheduler.free_slot_count(),
+        scheduler.free_audio_slot_count(),
     );
     parked
         .iter()
@@ -6469,7 +8673,17 @@ fn begin_pool_lookup(
     store: &mut dyn flare_selene::HostStore,
     incoming: &mut Incoming,
 ) -> bool {
-    if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
+    if incoming.prompt.prefix_handoff.is_some()
+        || !incoming.allows_host_lookup()
+        || incoming.prompt_scored < incoming.prompt_score_end
+        || (incoming
+            .prompt
+            .handoff_put
+            .is_some_and(|put| put.ephemeral)
+            && incoming
+                .effective_cache_salt()
+                .is_some_and(|salt| salt.starts_with(EPHEMERAL_HANDOFF_SALT_PREFIX)))
+    {
         return false;
     }
     let retry = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
@@ -6522,10 +8736,11 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
+        let cache_salt = incoming.effective_cache_salt();
         let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
             &incoming.spec(),
             &incoming.prompt.core_parameters,
-            incoming.prompt.cache_salt(),
+            cache_salt,
         ) else {
             return false;
         };
@@ -6538,109 +8753,21 @@ fn begin_pool_lookup(
     true
 }
 
-type KvMigrateFn<'a, 'm> =
-    &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
-
-/// Prepares device VRAM for a validated, feasible admission plan on an idle two-tier KV pool:
-/// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
-/// back into device VRAM for decode-bound requests (while reserving VRAM for `demand.tail_pages`),
-/// and refreshes `plan` in place if any prefix pages were remapped.
-fn prepare_device_kv_for_planned_admission<'m>(
-    scheduler: &mut RequestScheduler,
-    spec: &RequestSpec,
-    plan: &mut crate::scheduler::AdmissionPlan,
-    inbound: Option<&crate::scheduler::InboundRequest>,
-    migrate: KvMigrateFn<'_, 'm>,
-) -> Result<()> {
-    const BATCH_PAGES: usize = 256;
-    let Some(demand) = scheduler.device_admission_demand_for_plan(spec, plan, inbound) else {
-        return Ok(());
-    };
-    let target_device = demand
-        .tail_pages
-        .saturating_add(demand.promotable_host_pages)
-        .min(scheduler.device_page_capacity() as usize);
-    let demote_need = target_device.saturating_sub(scheduler.free_device_page_count());
-    if demote_need > 0
-        && let Some(batch) =
-            scheduler.begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
-    {
-        match migrate(&batch.pairs) {
-            Ok(()) => {
-                scheduler.commit_device_demotion_batch(batch)?;
-            }
-            Err(error) => {
-                let _ = scheduler.abort_kv_migration_batch(batch, false);
-                return Err(error);
-            }
-        }
-    }
-    let mut promoted_any = false;
-    if demand.promotable_host_pages > 0
-        && let Some(hit_leaf) = demand.hit_checkpoint
-    {
-        let mut promote_budget = scheduler
-            .free_device_page_count()
-            .saturating_sub(demand.tail_pages)
-            .min(demand.promotable_host_pages);
-        while promote_budget > 0 {
-            let batch = promote_budget.min(BATCH_PAGES);
-            let Some(migration) = scheduler.begin_device_promotion(hit_leaf, batch)? else {
-                break;
-            };
-            match migrate(&migration.pairs) {
-                Ok(()) => {
-                    let moved = scheduler.commit_device_promotion(migration)?;
-                    promote_budget = promote_budget.saturating_sub(moved);
-                    promoted_any = true;
-                }
-                Err(error) => {
-                    let _ = scheduler.abort_kv_migration(migration, false);
-                    return Err(error);
-                }
-            }
-        }
-    }
-    if promoted_any {
-        scheduler.refresh_admission_plan_in_place(plan)?;
-    }
-    Ok(())
-}
-
-fn admit_planned_with_device_tiering<'m>(
-    scheduler: &mut RequestScheduler,
-    spec: RequestSpec,
-    mut plan: crate::scheduler::AdmissionPlan,
-    inbound: Option<crate::scheduler::InboundRequest>,
-    accounting: Option<crate::scheduler::CheckpointAccounting>,
-    migrate: Option<KvMigrateFn<'_, 'm>>,
-) -> Result<crate::scheduler::Admitted> {
-    if let Some(migrate) = migrate {
-        prepare_device_kv_for_planned_admission(
-            scheduler,
-            &spec,
-            &mut plan,
-            inbound.as_ref(),
-            migrate,
-        )?;
-    }
-    scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting)
-}
-
-fn admit_with_checkpoint_accounting<'m>(
+fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
-    migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<RequestHandle> {
     let plan = scheduler.plan_admission_with_core_parameters_and_salt(
         &spec,
         core_parameters,
         cache_salt,
     )?;
-    Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
+    Ok(scheduler
+        .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?
+        .handle)
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
@@ -6715,12 +8842,122 @@ struct HostAdmissionProbe<'a> {
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
+    prefix_handoff: Option<&'a PrefixHandoff>,
+}
+
+struct HostCandidate {
+    hit: flare_selene::HostHit,
+    split_child: Option<crate::cache::CheckpointId>,
+}
+
+/// Returns the deepest host-store candidate above `resident_tokens` and below
+/// `before`, preferring a zero-copy GPU cache split (`pages == 0`, row-only
+/// restore onto a compacted ancestor's resident GPU pages) whenever one matches
+/// at or above the deepest ordinary host chain.
+fn next_host_candidate(
+    scheduler: &RequestScheduler,
+    store: &mut dyn flare_selene::HostStore,
+    pool_lookup: Option<&flare_selene::pool::LookupTicket>,
+    history: &crate::cache::PrefixHistory,
+    resident_tokens: u64,
+    before: u64,
+) -> Option<HostCandidate> {
+    let normal = store.lookup_for(pool_lookup, history, resident_tokens, before);
+    let min_split = normal
+        .as_ref()
+        .map_or(resident_tokens, |hit| hit.consumed_tokens.saturating_sub(1))
+        .max(resident_tokens);
+    if let Ok(Some(candidate)) =
+        scheduler.find_compacted_ancestor(history, min_split, before, |compacted| {
+            store
+                .lookup_row_for(pool_lookup, history, compacted.key)
+                .map(|hit| HostCandidate {
+                    hit,
+                    split_child: Some(compacted.child),
+                })
+        })
+    {
+        return Some(candidate);
+    }
+    normal.map(|hit| HostCandidate {
+        hit,
+        split_child: None,
+    })
+}
+
+/// Read-only probe returning the first worth-restore `InboundRequest` for `plan`, so
+/// two-tier VMM migration budgets `inbound.pages` into `demote_need` before admission.
+fn peek_inbound_for_migration(
+    scheduler: &RequestScheduler,
+    store: &mut dyn flare_selene::HostStore,
+    spec: &RequestSpec,
+    plan: &crate::scheduler::AdmissionPlan,
+    incoming: &Incoming,
+    prefill_rate: f64,
+    row_restore_latency: &RowRestoreLatency,
+) -> Option<crate::scheduler::InboundRequest> {
+    if let Some(handoff) = incoming.prompt.prefix_handoff.as_ref() {
+        if plan.resident_tokens() >= handoff.key.consumed_tokens {
+            return None;
+        }
+        let hit = store.direct_manager_hit(
+            Arc::new(plan.history().clone()),
+            handoff.key,
+            plan.resident_tokens(),
+            handoff.ephemeral,
+        )?;
+        return Some(crate::scheduler::InboundRequest {
+            key: hit.key,
+            consumed_tokens: hit.consumed_tokens,
+            pages: hit.pages,
+            split_child: None,
+            ephemeral: handoff.ephemeral || !spec.cache_write_policy.allows_gpu_checkpoints(),
+        });
+    }
+    let conditioned_inputs =
+        conditioned_inputs_from_images(&incoming.prompt.conditioned_inputs);
+    let mut before = u64::MAX;
+    while let Some(HostCandidate { hit, split_child }) = next_host_candidate(
+        scheduler,
+        store,
+        incoming.pool_lookup.as_ref(),
+        plan.history(),
+        plan.resident_tokens(),
+        before,
+    ) {
+        let prefill_saved_seconds = estimated_prefill_saved_seconds(
+            scheduler,
+            spec,
+            &incoming.prompt.data.spans,
+            &conditioned_inputs,
+            plan.resident_tokens(),
+            hit.consumed_tokens,
+            prefill_rate,
+        );
+        let source = row_restore_source(&hit);
+        let transfer_seconds = if hit.pages == 0 {
+            hit.estimated_seconds
+                .max(row_restore_latency.estimate_seconds(source))
+        } else {
+            hit.estimated_seconds
+        };
+        if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
+            return Some(crate::scheduler::InboundRequest {
+                key: hit.key,
+                consumed_tokens: hit.consumed_tokens,
+                pages: hit.pages,
+                split_child,
+                ephemeral: false,
+            });
+        }
+        before = hit.consumed_tokens;
+    }
+    None
 }
 
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
-#[allow(clippy::too_many_arguments)]
-fn admit_with_host_store<'m>(
+fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
@@ -6728,7 +8965,6 @@ fn admit_with_host_store<'m>(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
-    mut migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -6740,6 +8976,7 @@ fn admit_with_host_store<'m>(
         queued_plan,
         plan_refreshed,
         accounting,
+        prefix_handoff,
     } = probe;
     let plan = match (queued_plan, plan_refreshed) {
         (Some(plan), true) => plan.clone(),
@@ -6759,15 +8996,144 @@ fn admit_with_host_store<'m>(
         .flatten();
     let result = (|| {
         use crate::offload::LookupOutcome;
+        if let Some(handoff) = prefix_handoff {
+            if plan.resident_tokens() >= handoff.key.consumed_tokens {
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::GpuResident);
+                return Ok(HostAdmission::Admitted(handle, None));
+            }
+            let scope_ok = store.pool_scope_id() == Some(handoff.scope_id)
+                && plan.history().key_at(handoff.key.consumed_tokens) == Some(handoff.key);
+            if !scope_ok {
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "prefill handoff scope or prefix key does not match Decode runtime",
+                    ));
+                }
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ScopeMismatch);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                return Ok(HostAdmission::Admitted(handle, None));
+            }
+            let Some(hit) = store.direct_manager_hit(
+                Arc::new(plan.history().clone()),
+                handoff.key,
+                plan.resident_tokens(),
+                handoff.ephemeral,
+            ) else {
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "shared Selene pool is unavailable for strict prefill handoff",
+                    ));
+                }
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                return Ok(HostAdmission::Admitted(handle, None));
+            };
+            if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
+                if store.inbound_in_flight() > 0 {
+                    return Ok(HostAdmission::DeferredStoreInbound);
+                }
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "shared Selene pool cannot fetch strict prefill handoff",
+                    ));
+                }
+                let handle = scheduler
+                    .admit_planned_with_checkpoint_accounting(
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                    )?
+                    .handle;
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                return Ok(HostAdmission::Admitted(handle, None));
+            }
+            let inbound = crate::scheduler::InboundRequest {
+                key: hit.key,
+                consumed_tokens: hit.consumed_tokens,
+                pages: hit.pages,
+                split_child: None,
+                ephemeral: handoff.ephemeral || !spec.cache_write_policy.allows_gpu_checkpoints(),
+            };
+            let admitted = scheduler.admit_planned_with_checkpoint_accounting(
+                spec.clone(),
+                plan,
+                Some(inbound),
+                accounting.clone(),
+            )?;
+            let Some(ticket) = admitted.ticket else {
+                return Ok(HostAdmission::Admitted(
+                    admitted.handle,
+                    Some(LookupOutcome::Admitted),
+                ));
+            };
+            let key = ticket.key;
+            let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+            if store.fetch(hit, ticket).is_err() {
+                scheduler.finish_inbound(key, false)?;
+                if handoff.strict {
+                    metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "Selene fetch enqueue failed for strict prefill handoff",
+                    ));
+                }
+                metrics.handoff_fallback(super::metrics::HandoffFallbackReason::ClaimFailed);
+                metrics.handoff_restore(super::metrics::HandoffRestoreOutcome::Fallback);
+                return admit_with_checkpoint_accounting(
+                    scheduler,
+                    spec,
+                    core_parameters,
+                    cache_salt,
+                    Some(admitted_accounting),
+                )
+                .map(|handle| {
+                    HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected))
+                });
+            }
+            return Ok(HostAdmission::Admitted(
+                admitted.handle,
+                Some(LookupOutcome::Admitted),
+            ));
+        }
         if plan.resident_tokens() == plan.history().token_count() {
             return Ok(HostAdmission::Admitted(
-                admit_planned_with_device_tiering(
-                    scheduler,
+                scheduler.admit_planned_with_checkpoint_accounting(
                     spec,
                     plan,
                     None,
                     accounting.clone(),
-                    migrate.as_deref_mut(),
                 )?
                 .handle,
                 None,
@@ -6778,9 +9144,14 @@ fn admit_with_host_store<'m>(
         let mut before = u64::MAX;
         let mut cost_samples = Vec::new();
         let selected = loop {
-            let Some(hit) =
-                store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
-            else {
+            let Some(HostCandidate { hit, split_child }) = next_host_candidate(
+                scheduler,
+                store,
+                pool_lookup,
+                plan.history(),
+                plan.resident_tokens(),
+                before,
+            ) else {
                 break None;
             };
             let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
@@ -6802,37 +9173,42 @@ fn admit_with_host_store<'m>(
             };
             cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
             if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
-                break Some((hit, source, transfer_seconds, prefill_saved_seconds));
+                break Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds));
             }
             // A slow pooled row-only source can be ranked ahead of an affordable local copy
             // at the same endpoint. Check the local store before shrinking `before` past it.
-            if hit.pooled
-                && hit.pages == 0
-                && let Some(local_hit) =
-                    store.lookup(plan.history(), plan.resident_tokens(), before)
-                && !local_hit.pooled
-                && local_hit.consumed_tokens == hit.consumed_tokens
-            {
-                let local_source = row_restore_source(&local_hit);
-                let local_transfer_seconds = if local_hit.pages == 0 {
-                    local_hit
-                        .estimated_seconds
-                        .max(row_restore_latency.estimate_seconds(local_source))
+            if hit.pooled && hit.pages == 0 {
+                let local_hit = if split_child.is_some() {
+                    store.lookup_row(plan.history(), hit.key)
                 } else {
-                    local_hit.estimated_seconds
+                    store.lookup(plan.history(), plan.resident_tokens(), before)
                 };
-                cost_samples.push((
-                    missing_tokens,
-                    local_transfer_seconds,
-                    prefill_saved_seconds,
-                ));
-                if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
-                    break Some((
-                        local_hit,
-                        local_source,
+                if let Some(local_hit) = local_hit
+                    && !local_hit.pooled
+                    && local_hit.consumed_tokens == hit.consumed_tokens
+                {
+                    let local_source = row_restore_source(&local_hit);
+                    let local_transfer_seconds = if local_hit.pages == 0 {
+                        local_hit
+                            .estimated_seconds
+                            .max(row_restore_latency.estimate_seconds(local_source))
+                    } else {
+                        local_hit.estimated_seconds
+                    };
+                    cost_samples.push((
+                        missing_tokens,
                         local_transfer_seconds,
                         prefill_saved_seconds,
                     ));
+                    if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
+                        break Some((
+                            local_hit,
+                            split_child,
+                            local_source,
+                            local_transfer_seconds,
+                            prefill_saved_seconds,
+                        ));
+                    }
                 }
             }
             outcome = LookupOutcome::CostRejected;
@@ -6843,17 +9219,16 @@ fn admit_with_host_store<'m>(
                 metrics.host_lookup_cost(missing, transfer, saved);
             }
         };
-        let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
+        let Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds)) = selected
+        else {
+            let handle = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-                migrate.as_deref_mut(),
             )?
             .handle;
-            // Lookups and cost histograms count once per admitted request, not per waiting probe.
+            // A scheduler assignment can still roll back during input setup.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(handle, Some(outcome)));
@@ -6865,13 +9240,11 @@ fn admit_with_host_store<'m>(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
+            let handle = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-                migrate.as_deref_mut(),
             )?
             .handle;
             record_cost_samples(&cost_samples);
@@ -6885,14 +9258,14 @@ fn admit_with_host_store<'m>(
             key: hit.key,
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
+            split_child,
+            ephemeral: false,
         };
-        let admitted = match admit_planned_with_device_tiering(
-            scheduler,
+        let admitted = match scheduler.admit_planned_with_checkpoint_accounting(
             spec.clone(),
             plan,
             Some(inbound),
             accounting.clone(),
-            migrate.as_deref_mut(),
         ) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
@@ -6910,7 +9283,6 @@ fn admit_with_host_store<'m>(
                     core_parameters,
                     cache_salt,
                     accounting.clone(),
-                    migrate.as_deref_mut(),
                 )?;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
@@ -6948,7 +9320,6 @@ fn admit_with_host_store<'m>(
                 core_parameters,
                 cache_salt,
                 Some(admitted_accounting),
-                migrate,
             )
             .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
         }
@@ -6987,16 +9358,24 @@ fn cancel_stopped(
     active: &mut [Option<Active<'_>>],
     admissions: &mut [Option<crate::model::Admission>],
     preparing_image: &mut Option<RequestHandle>,
-) -> Result<()> {
+) -> Result<Vec<Option<String>>> {
+    let mut released_salts = Vec::new();
     for (index, &handle) in stopped.iter().enumerate() {
         // Several tokens from one completion can encounter the same poisoned grammar.
         if stopped[..index].contains(&handle) {
             continue;
         }
         scheduler.cancel(handle)?;
-        clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
+        if let Some(mut removed) =
+            clear_active_entry(active, admissions, preparing_image, handle.slot as usize)
+        {
+            let salt = removed.incoming.ephemeral_branch_salt.take();
+            if salt.is_some() {
+                released_salts.push(salt);
+            }
+        }
     }
-    Ok(())
+    Ok(released_salts)
 }
 
 fn validate_sampling_admissions(
@@ -7084,6 +9463,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             })
         });
         let lane = |slot: usize| ScheduledLane {
@@ -7245,8 +9625,10 @@ mod tests {
             max_new_tokens: 20,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -7331,12 +9713,19 @@ mod tests {
                 logprobs: false,
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
+                prefill_only: false,
                 ignore_eos: false,
                 cache_salt: None,
                 grammar: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
+                defer_uneconomical_anchor: false,
+                cache_write_policy: Default::default(),
+                handoff_put: None,
+                prefix_handoff: None,
+                prederived_cache_salt: None,
             },
+            derived_cache_salt: None,
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
@@ -7346,6 +9735,7 @@ mod tests {
             metrics,
             observation: None,
             timings: Default::default(),
+            record: Default::default(),
             host_lookup: true,
             readmitted: false,
             prompt_score_end: 0,
@@ -7359,12 +9749,15 @@ mod tests {
             restore_wait: RestoreWait::default(),
             one_shot_mask: None,
             fanout_leader: None,
+            handoff_reply: Mutex::new(None),
+            ephemeral_branch_salt: None,
         };
         (
             incoming,
             Generation {
                 events: receiver,
                 _capacity: None,
+                _handoff_pipeline: None,
                 admission: admitted,
                 admission_resolved: false,
                 first_token: Some(first_token_ready),
@@ -7381,19 +9774,20 @@ mod tests {
         let (mut incoming, _generation) = stream(2);
         let prompt = &mut incoming.prompt;
         prompt.max_new_tokens = 1_000_000;
-        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
-        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 1_000_003);
+        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false, true).unwrap(), 2_000_005);
         prompt.reasoning_cut = Some(ReasoningCut {
             close: vec![8],
             after: 20,
             output: None,
         });
         prompt.prompt_logprobs = true;
-        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
+        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;
         prompt.reasoning_cut = None;
-        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 128);
-        assert!(prompt.output_event_capacity(usize::MAX, true).is_err());
+        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 128);
+        assert!(prompt.output_event_capacity(usize::MAX, true, false).is_err());
     }
 
     #[test]
@@ -7528,8 +9922,10 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -7671,6 +10067,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             });
         }
         let mut stopped = Vec::new();
@@ -7957,6 +10354,67 @@ mod tests {
     }
 
     #[test]
+    fn deferred_completion_histograms_follow_request_outcome_transitions() {
+        let finished_event = || GenerationEvent::Finished {
+            prompt_tokens: 12,
+            generated_tokens: 4,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        };
+        let completed_req = || super::super::metrics::CompletedRequest {
+            prompt_tokens: 12,
+            reused_prompt_tokens: 0,
+            generated_tokens: 4,
+        };
+        let make_deferred = |budget: usize| {
+            let (mut incoming, mut generation) = stream(budget);
+            let outcome = RequestOutcome::new(incoming.metrics.clone(), true);
+            incoming.outcome = outcome.clone();
+            generation.outcome = outcome;
+            incoming.record.max_tokens = 4;
+            (incoming, generation)
+        };
+
+        // 1. Output validation failure after emit_finished_with must not record histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        generation.fail_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 2. Dropping generation after emit_finished_with cancels without recording histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        drop(generation);
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_cancelled_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 3. Terminal event-budget overflow fails without recording histograms.
+        let (mut incoming, _generation) = make_deferred(1);
+        incoming.emit_token(1);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 4. Confirmed complete_output() flushes both completed counter and histograms once.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        assert!(incoming.metrics.render().contains("\nflare_request_prompt_tokens_count 0\n"));
+        generation.complete_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 1\n"));
+    }
+
+    #[test]
     fn observation_timestamps_are_monotonic_and_count_toward_the_event_budget() {
         let (mut incoming, mut generation) = stream(2);
         incoming.observation = Some(true);
@@ -8231,8 +10689,10 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();
@@ -8340,10 +10800,7 @@ mod tests {
         //    accepted for exact peer count after join_rank_zero, rejected for mismatched count.
         let mut manager = selene_manager::testing::Manager::new();
         manager.run();
-        let pool_opts = PoolOptions {
-            address: manager.address(),
-            ca: None,
-        };
+        let pool_opts = PoolOptions::new(manager.address());
         let fp = flare_selene::geometry::fingerprint(std::slice::from_ref(&geo));
         let offer0 = PoolOffer {
             enabled: true,
@@ -8363,7 +10820,7 @@ mod tests {
             world: 2,
             gpu_uuid: [2; 16],
         };
-        let records = vec![offer0.encode(), offer1.encode()];
+        let records = vec![offer0.encode().unwrap(), offer1.encode().unwrap()];
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let peer_records = records.clone();
         let peer_peers_handle = std::thread::spawn(move || {
@@ -8512,7 +10969,7 @@ mod tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: 1,
             completion_token_capacity: 64,
             context: device as usize + 1,
@@ -8523,7 +10980,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

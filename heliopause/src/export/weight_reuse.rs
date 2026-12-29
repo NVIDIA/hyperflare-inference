@@ -78,12 +78,27 @@ mod envelope_base64 {
 #[pyclass(module = "flare_heliopause")]
 pub(crate) struct NativeWeightSource {
     pub(crate) source: Source,
+    catalog: protection::VerifiedCore,
     // The entry's hardlinks retain all payloads without one open file per weight.
     _entry: cache::Entry,
 }
 
 #[pymethods]
 impl NativeWeightSource {
+    fn validate_preparation(
+        &self,
+        manifest: &str,
+        world_size: usize,
+        architecture: Vec<i32>,
+    ) -> PyResult<()> {
+        let check = || -> Result<()> {
+            let expected = parse_preparation(&serde_json::from_str(manifest)?)?;
+            Source::select_deployment(&self.catalog, &expected, world_size, &architecture)?;
+            Ok(())
+        };
+        check().map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     fn metadata(&self) -> PyResult<String> {
         serde_json::to_string(&self.source)
             .map_err(|error| PyValueError::new_err(error.to_string()))
@@ -205,6 +220,7 @@ pub(crate) fn open_source(
         });
     }
     Ok(NativeWeightSource {
+        catalog,
         source: Source {
             envelope: metadata.envelope,
             external_bodies,
@@ -258,18 +274,19 @@ pub(crate) fn numeric_ranges(
     Ok(super::reachability::merge_ranges(ranges))
 }
 
+fn parse_preparation(value: &serde_json::Value) -> Result<super::wire::PreparationManifest> {
+    let manifest = super::binding::message("PreparationManifest", value)?;
+    helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
+    Ok(manifest)
+}
+
 #[allow(deprecated)]
 fn expected_preparation(source: &Source) -> Result<super::wire::PreparationManifest> {
     match (&source.preparation_manifest, &source.rebuild_manifest) {
         (Some(_), Some(_)) => Err(invalid(
             "--reuse-weights cannot specify both preparation_manifest and deprecated rebuild_manifest",
         )),
-        (Some(value), None) => {
-            let manifest: super::wire::PreparationManifest =
-                super::binding::message("PreparationManifest", value)?;
-            helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
-            Ok(manifest)
-        }
+        (Some(value), None) => parse_preparation(value),
         (None, Some(value)) => {
             let legacy: super::wire::RebuildManifest =
                 super::binding::message("RebuildManifest", value)?;
@@ -347,7 +364,6 @@ impl Source {
         )))
     }
 
-    #[allow(deprecated)]
     fn deployment(
         &self,
         request: &CaptureRequest,
@@ -361,12 +377,35 @@ impl Source {
             &self.publishers,
             protection::Selection::Catalog,
         )?;
+        let deployment = Self::select_deployment(
+            &shared,
+            &expected,
+            request.world_size,
+            &output.index.ranks[0].architecture,
+        )?;
+        Ok(protection::verify_with_bodies(
+            &self.envelope,
+            bodies,
+            &self.publishers,
+            protection::Selection::Deployment {
+                deployment,
+                rank: Some(request.rank as u32),
+            },
+        )?)
+    }
+
+    // Preflight and publication must accept the same signed deployment metadata.
+    #[allow(deprecated)]
+    fn select_deployment(
+        shared: &protection::VerifiedCore,
+        expected: &super::wire::PreparationManifest,
+        world_size: usize,
+        architecture: &[i32],
+    ) -> Result<usize> {
         let mut incompatible = false;
         for deployment in 0..shared.deployment_count() {
             let body = shared.deployment_body(deployment)?;
-            if body.tensor_parallel as usize != request.world_size
-                || body.architecture != output.index.ranks[0].architecture
-            {
+            if body.tensor_parallel as usize != world_size || body.architecture != architecture {
                 continue;
             }
             let Some(previous) = helios_core::runtime_core::resolve_preparation(
@@ -377,24 +416,16 @@ impl Source {
                 incompatible = true;
                 continue;
             };
-            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected)
+            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), expected)
             {
                 incompatible = true;
                 continue;
             }
-            return Ok(protection::verify_with_bodies(
-                &self.envelope,
-                bodies,
-                &self.publishers,
-                protection::Selection::Deployment {
-                    deployment,
-                    rank: Some(request.rank as u32),
-                },
-            )?);
+            return Ok(deployment);
         }
         if incompatible {
             return Err(invalid(
-                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
+                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings (including requested draft weights)",
             ));
         }
         Err(invalid(
@@ -632,141 +663,6 @@ fn index_cached_initializers<'a>(
         non_weights,
         strided,
     })
-}
-
-fn ranges_overlap(sorted_ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
-    if start >= end {
-        return false;
-    }
-    let idx = sorted_ranges.partition_point(|&(_, stop)| stop <= start);
-    idx < sorted_ranges.len() && sorted_ranges[idx].0 < end
-}
-
-fn periodic_run_overlaps(
-    base: u64,
-    count: u64,
-    stride: u64,
-    width: u64,
-    run_start: u64,
-    run_end: u64,
-) -> Result<bool> {
-    if count == 0 || width == 0 || run_start >= run_end {
-        return Ok(false);
-    }
-    let first_end = base
-        .checked_add(width)
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    if count == 1 {
-        return Ok(run_start < first_end && base < run_end);
-    }
-    if stride < width {
-        return Err(invalid(
-            "cached strided initializer stride is smaller than field width",
-        ));
-    }
-    let last_start = (count - 1)
-        .checked_mul(stride)
-        .and_then(|span| base.checked_add(span))
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    let last_end = last_start
-        .checked_add(width)
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    if run_end <= base || run_start >= last_end {
-        return Ok(false);
-    }
-    if run_start <= base {
-        return Ok(true);
-    }
-    let rel = run_start - base;
-    let idx = (rel / stride).min(count - 1);
-    for candidate in [Some(idx), idx.checked_add(1).filter(|&n| n < count)]
-        .into_iter()
-        .flatten()
-    {
-        let rec_start = base + candidate * stride;
-        let rec_end = rec_start + width;
-        if run_start < rec_end && rec_start < run_end {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn strided_field_overlaps(
-    field: &pwire::StridedField,
-    record_count: u64,
-    run_start: u64,
-    run_end: u64,
-) -> Result<bool> {
-    if record_count == 0 || field.nbytes == 0 || run_start >= run_end {
-        return Ok(false);
-    }
-    let (inner_count, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
-        field.nbytes,
-        field.inner_count,
-        field.inner_source_stride,
-        field.inner_destination_stride,
-    )
-    .ok_or_else(|| invalid("cached strided initializer has invalid inner geometry"))?;
-    let inner_span = if inner_count == 1 {
-        field.nbytes
-    } else {
-        (inner_count - 1)
-            .checked_mul(inner_dst_stride)
-            .and_then(|span| span.checked_add(field.nbytes))
-            .ok_or_else(|| invalid("cached strided initializer inner extent overflow"))?
-    };
-    if record_count == 1 {
-        return periodic_run_overlaps(
-            field.destination_offset,
-            inner_count,
-            inner_dst_stride,
-            field.nbytes,
-            run_start,
-            run_end,
-        );
-    }
-    if field.destination_stride < inner_span {
-        return Err(invalid(
-            "cached strided initializer outer stride is smaller than inner span",
-        ));
-    }
-    let last_start = (record_count - 1)
-        .checked_mul(field.destination_stride)
-        .and_then(|span| field.destination_offset.checked_add(span))
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    let last_end = last_start
-        .checked_add(inner_span)
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    if run_end <= field.destination_offset || run_start >= last_end {
-        return Ok(false);
-    }
-    let idx = if run_start <= field.destination_offset {
-        0
-    } else {
-        ((run_start - field.destination_offset) / field.destination_stride).min(record_count - 1)
-    };
-    for candidate in [Some(idx), idx.checked_add(1).filter(|&n| n < record_count)]
-        .into_iter()
-        .flatten()
-    {
-        let outer_start = field.destination_offset + candidate * field.destination_stride;
-        let outer_end = outer_start + inner_span;
-        if run_start < outer_end
-            && outer_start < run_end
-            && periodic_run_overlaps(
-                outer_start,
-                inner_count,
-                inner_dst_stride,
-                field.nbytes,
-                run_start,
-                run_end,
-            )?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 struct CoverageSpan<'a> {
@@ -1164,14 +1060,24 @@ fn map_groups(
                 .checked_add(rel_end)
                 .ok_or_else(|| invalid("reused weight offset overflow"))?;
 
-            if ranges_overlap(old_non_weights, old_run_start, old_run_end) {
+            if weight_payload::sorted_ranges_overlap(
+                old_non_weights,
+                0,
+                old_run_start,
+                old_run_end,
+            ) {
                 return Err(invalid(format!(
                     "cached weight view {} overlaps non-weight initial state; export without --reuse-weights",
                     view.name
                 )));
             }
             for &(field, record_count) in old_strided {
-                if strided_field_overlaps(field, record_count, old_run_start, old_run_end)? {
+                if weight_payload::strided_field_overlaps_range(
+                    field,
+                    record_count,
+                    old_run_start,
+                    old_run_end,
+                )? {
                     return Err(invalid(format!(
                         "cached weight view {} overlaps a strided initializer; export without --reuse-weights",
                         view.name
@@ -3434,6 +3340,22 @@ mod tests {
                 {"key": "online_mxfp8_scope", "scope": "PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT", "value": {"string_value": "all"}}
             ]
         });
+
+        let mut expected = super::parse_preparation(&metadata["preparation_manifest"])?;
+        let select = |manifest: &wire::PreparationManifest, size, arch: &[i32]| {
+            super::Source::select_deployment(&source.catalog, manifest, size, arch)
+        };
+        select(&expected, 1, &[12, 0])?;
+        assert!(select(&expected, 2, &[12, 0]).is_err());
+        assert!(select(&expected, 1, &[9, 0]).is_err());
+        expected.parameters.push(wire::PreparationParameter {
+            key: "speculation.method".into(),
+            scope: wire::PreparationParameterScope::DraftWeight as i32,
+            value: Some(wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::StringValue("dfly2".into())),
+            }),
+        });
+        assert!(select(&expected, 1, &[12, 0]).is_err());
 
         let second_bundle = make_bundle(
             vec![

@@ -79,8 +79,9 @@ pub(crate) struct State {
     next_claim: u64,
     restores: HashMap<u64, Restore>,
     claims: HashMap<u64, Claim>,
-    /// Restores that wait for one of the manager's claim slots, oldest first.
-    waiting: VecDeque<(PoolFetch, Instant)>,
+    /// Restores that wait for one of the manager's claim slots, oldest first:
+    /// `(fetch, queued_at, deadline)`.
+    waiting: VecDeque<(PoolFetch, Instant, Instant)>,
 }
 
 impl State {
@@ -118,11 +119,14 @@ const CLAIM_RETRY: Duration = Duration::from_millis(250);
 
 struct Restore {
     fetch: FetchPart,
+    page_tokens: u64,
     expected: Vec<ExpectedRecord>,
     claim: Option<u64>,
     deadline: Instant,
     failure: Option<FetchFailure>,
     bytes: u64,
+    /// Time spent waiting locally for a free claim slot before sending `Claim`.
+    queue_wait: Duration,
     /// A claim refused for temporary capacity, and when to retry (set
     /// by the next tick, which knows the time).
     retry: Option<Option<Instant>>,
@@ -207,6 +211,10 @@ struct Claim {
     wants_row: bool,
     pages: Vec<PageId>,
     slot: Option<StateSlotId>,
+    direct_history: Option<std::sync::Arc<dyn crate::History + Send + Sync>>,
+    begin_tokens: u64,
+    endpoint: PrefixKey,
+    page_tokens: u64,
     granted: bool,
     released: bool,
     terminal: Option<wire::ClaimTerminal>,
@@ -319,12 +327,12 @@ impl Engine {
                     .requester
                     .waiting
                     .back()
-                    .map(|(_, deadline)| *deadline)
+                    .map(|(_, _, deadline)| *deadline)
                     .or_else(|| self.requester.restores.values().map(|r| r.deadline).max())
                     .unwrap_or(now)
                     .max(now);
                 let deadline = ahead + transfer_timeout(RESTORE_DEADLINE, restore.bytes);
-                self.requester.waiting.push_back((fetch, deadline));
+                self.requester.waiting.push_back((fetch, now, deadline));
             }
             Ok(restore) => {
                 self.requester.restores.insert(id, restore);
@@ -349,7 +357,7 @@ impl Engine {
             .as_ref()
             .map_or(0, |s| s.limits.max_claims_in_flight);
         let slots = match (self.st.claim_slots, granted) {
-            (0, _) => return true,
+            (0, _) => return false,
             (own, 0) => own,
             (own, granted) => own.min(granted),
         } as usize;
@@ -359,17 +367,20 @@ impl Engine {
     /// Start the waiting restores that now fit, in order, and give up on those that waited
     /// longer than a restore may take.
     pub(crate) fn admit_waiting(&mut self, now: Instant) {
-        while let Some((_, deadline)) = self.requester.waiting.front() {
+        while let Some((_, _, deadline)) = self.requester.waiting.front() {
             let expired = now >= *deadline;
             if !expired && !self.claim_room() {
                 break;
             }
-            let (fetch, _) = self.requester.waiting.pop_front().expect("front");
+            let (fetch, queued_at, _) = self.requester.waiting.pop_front().expect("front");
             let id = fetch.id;
             let built = if expired {
                 Err(Error::new("the restore waited too long for a claim slot"))
             } else {
-                self.build_restore(now, &fetch)
+                self.build_restore(now, &fetch).map(|mut restore| {
+                    restore.queue_wait = now.saturating_duration_since(queued_at);
+                    restore
+                })
             };
             match built {
                 Ok(restore) => {
@@ -393,14 +404,34 @@ impl Engine {
         if !self.ready() || self.closing || self.quarantined() {
             return Err(Error::new("the pool is not ready"));
         }
+        if self.st.claim_slots == 0 {
+            return Err(Error::new("this session has no claim slots"));
+        }
         if self.memory().is_none() {
             return Err(Error::new(
                 "this session has neither shared memory nor a data channel to copy through",
             ));
         }
         let part = &fetch.part;
-        let expected = expected_records(fetch.page_tokens, &part.part, &part.candidate.plan.nodes)
-            .ok_or_else(|| Error::new("a part's chain does not match its pages"))?;
+        let expected = if part.direct_history.is_some() {
+            if fetch.page_tokens == 0
+                || part.part.end.consumed_tokens == 0
+                || part.part.begin_tokens > part.part.end.consumed_tokens
+            {
+                return Err(Error::new("invalid direct manager restore range"));
+            }
+            let expected_pages = (part.part.end.consumed_tokens / fetch.page_tokens)
+                .saturating_sub(part.part.begin_tokens / fetch.page_tokens);
+            if part.part.pages as u64 != expected_pages {
+                return Err(Error::new(
+                    "direct manager restore page count does not match token range",
+                ));
+            }
+            Vec::new()
+        } else {
+            expected_records(fetch.page_tokens, &part.part, &part.candidate.plan.nodes)
+                .ok_or_else(|| Error::new("a part's chain does not match its pages"))?
+        };
         if part.pages.len() != part.part.pages || part.part.row != part.slot.is_some() {
             return Err(Error::new("a part's destination does not match its plan"));
         }
@@ -412,11 +443,13 @@ impl Engine {
             };
         Ok(Restore {
             fetch: part.clone(),
+            page_tokens: fetch.page_tokens,
             expected,
             claim: None,
             deadline: now + transfer_timeout(RESTORE_DEADLINE, bytes),
             failure: None,
             bytes,
+            queue_wait: Duration::ZERO,
             retry: None,
         })
     }
@@ -446,9 +479,19 @@ impl Engine {
                 wire::CopyMode::SharedWindows
             } as i32,
             deadline_ms: CLAIM_DEADLINE_MS,
+            consume_ephemeral: fetch.consume_ephemeral,
         };
         let expected = part.expected.clone();
-        let total_pages = expected.iter().map(|r| u64::from(r.pages)).sum::<u64>();
+        let direct_history = fetch
+            .direct_history
+            .as_ref()
+            .map(|h| std::sync::Arc::clone(&h.0));
+        let total_pages = if direct_history.is_some() {
+            p.pages as u64
+        } else {
+            expected.iter().map(|r| u64::from(r.pages)).sum::<u64>()
+        };
+        let page_tokens = part.page_tokens;
         self.requester.claims.insert(
             id,
             Claim {
@@ -459,6 +502,10 @@ impl Engine {
                 wants_row: p.row,
                 pages: fetch.pages.clone(),
                 slot: fetch.slot,
+                direct_history,
+                begin_tokens: p.begin_tokens,
+                endpoint: p.end,
+                page_tokens,
                 granted: false,
                 released: false,
                 terminal: None,
@@ -500,26 +547,46 @@ impl Engine {
             } else {
                 "the grant names a data channel, which this session does not use"
             })
-        } else if !records_match(&claim.coverage.expected, &granted.records)
-            || granted.total_pages != claim.total_pages
-            || granted.row != claim.wants_row
-        {
+        } else if granted.total_pages != claim.total_pages || granted.row != claim.wants_row {
             Err("the granted records do not match the plan")
         } else {
-            claim.coverage.channel_rank = (via_channel && self.ranks.is_some()).then_some(0);
-            let geometry = &self.st.scope.geometry;
-            claim
-                .coverage
-                .select_packed(&granted.records, caps, geometry.page_tokens, || {
-                    geometry
-                        .ranks
-                        .iter()
-                        .map(|r| crate::record::RankSizes {
-                            planes: r.plane_bytes.clone(),
-                            row_bytes: r.row_bytes,
-                        })
-                        .collect()
+            let direct_check = if let Some(history) = claim.direct_history.as_ref() {
+                validate_direct_grant(
+                    history.as_ref(),
+                    claim.endpoint,
+                    claim.begin_tokens,
+                    claim.page_tokens,
+                    claim.total_pages,
+                    claim.wants_row,
+                    &granted.records,
+                )
+                .map(|expected| {
+                    claim.coverage = Coverage::new(expected);
                 })
+            } else if records_match(&claim.coverage.expected, &granted.records) {
+                Ok(())
+            } else {
+                Err("the granted records do not match the plan")
+            };
+            direct_check.and_then(|()| {
+                claim.coverage.channel_rank = (via_channel && self.ranks.is_some()).then_some(0);
+                let geometry = &self.st.scope.geometry;
+                claim.coverage.select_packed(
+                    &granted.records,
+                    caps,
+                    geometry.page_tokens,
+                    || {
+                        geometry
+                            .ranks
+                            .iter()
+                            .map(|r| crate::record::RankSizes {
+                                planes: r.plane_bytes.clone(),
+                                row_bytes: r.row_bytes,
+                            })
+                            .collect()
+                    },
+                )
+            })
         };
         match verdict {
             Err(why) => {
@@ -1142,11 +1209,17 @@ impl Engine {
         let id = terminal.claim_id;
         let Some(claim) = self.requester.claims.get_mut(&id) else {
             // Unknown here (released, restarted, never heard of): there is
-            // nothing of ours to drain.
+            // nothing of ours to drain unless this engine is quarantined, in
+            // which case forgotten claims may still have copies running.
             if terminal.fence_required {
+                let outcome = if self.quarantined() {
+                    wire::FenceOutcome::Quarantined
+                } else {
+                    wire::FenceOutcome::Drained
+                };
                 self.emit(Out::FenceAck(wire::FenceAck {
                     subject: Some(wire::fence_ack::Subject::ClaimId(id)),
-                    outcome: wire::FenceOutcome::Drained as i32,
+                    outcome: outcome as i32,
                 }));
             }
             return;
@@ -1159,12 +1232,21 @@ impl Engine {
         if let Some(channel) = &claim.channel {
             channel.stop();
         }
-        let (restore, verdict_ok) = (claim.restore, claim.verdict_sent && claim.bad.is_none());
+        let (restore, verdict_ok, is_direct_handoff) = (
+            claim.restore,
+            claim.verdict_sent && claim.bad.is_none(),
+            claim.direct_history.is_some(),
+        );
         let retry = !claim.granted
-            && matches!(
-                wire::ClaimReason::try_from(terminal.reason),
-                Ok(wire::ClaimReason::RegionsHeld | wire::ClaimReason::SourceLimit)
-            );
+            && match wire::ClaimReason::try_from(terminal.reason) {
+                Ok(wire::ClaimReason::RegionsHeld | wire::ClaimReason::SourceLimit) => true,
+                Ok(
+                    wire::ClaimReason::NoWindows
+                    | wire::ClaimReason::ClaimLimit
+                    | wire::ClaimReason::NoHeadroom,
+                ) => is_direct_handoff,
+                _ => false,
+            };
         if retry && let Some(run) = self.requester.restores.get_mut(&restore) {
             // Wait for capacity without extending this restore's deadline.
             run.claim = None;
@@ -1285,7 +1367,12 @@ impl Engine {
                             .is_some_and(|t| t.state == wire::ClaimState::Copied as i32)
                 })
         {
-            (Ok(restore.bytes), claim.collective_excluded_wait())
+            (
+                Ok(restore.bytes),
+                restore
+                    .queue_wait
+                    .saturating_add(claim.collective_excluded_wait()),
+            )
         } else {
             return;
         };
@@ -1317,7 +1404,6 @@ impl Engine {
                 restore.fetch.candidate.tier,
             )
         });
-        eprintln!("warning: restore {id} failed: {error}");
         restore.failure.get_or_insert(FetchFailure {
             error,
             source,
@@ -1489,21 +1575,25 @@ impl Engine {
         }
     }
 
-    /// The session is gone: every restore fails; claims are treated as ended by
-    /// the requester's loss, and each is fenced once its copies drain (the
-    /// acknowledgment is owed to the next session).
-    pub(crate) fn requester_lost(&mut self) {
-        for (fetch, _) in std::mem::take(&mut self.requester.waiting) {
+    fn fail_waiting(&mut self, message: &'static str) {
+        for (fetch, _, _) in std::mem::take(&mut self.requester.waiting) {
             self.event(PoolEvent::Fetched {
                 id: fetch.id,
                 result: Err(FetchFailure {
-                    error: Error::new("the pool session was lost"),
+                    error: Error::new(message),
                     source: None,
                     no_headroom: false,
                 }),
                 excluded_wait: Duration::ZERO,
             });
         }
+    }
+
+    /// The session is gone: every restore fails; claims are treated as ended by
+    /// the requester's loss, and each is fenced once its copies drain (the
+    /// acknowledgment is owed to the next session).
+    pub(crate) fn requester_lost(&mut self) {
+        self.fail_waiting("the pool session was lost");
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
         let granted: Vec<u64> = self.requester.claims.keys().copied().collect();
         for id in granted {
@@ -1534,6 +1624,7 @@ impl Engine {
     }
 
     pub(crate) fn requester_close(&mut self) {
+        self.fail_waiting("the pool client is closing");
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
         for id in ids {
             self.fail_restore(
@@ -1553,6 +1644,8 @@ impl Engine {
                 outcome: wire::FenceOutcome::Quarantined as i32,
             }));
         }
+        // Queued restores never started a copy; fail them rather than stranding callers.
+        self.fail_waiting("a copy could not be drained; memory is quarantined");
         // Their copies may still run: nothing is freed, nothing is reported.
         std::mem::forget(std::mem::take(&mut self.requester.claims));
         std::mem::forget(std::mem::take(&mut self.requester.restores));
@@ -1567,6 +1660,69 @@ fn records_match(expected: &[ExpectedRecord], granted: &[wire::Record]) -> bool 
                 && got.pages == want.pages
                 && got.row == want.row
         })
+}
+
+fn validate_direct_grant(
+    history: &dyn crate::History,
+    endpoint: PrefixKey,
+    begin_tokens: u64,
+    page_tokens: u64,
+    total_pages: u64,
+    wants_row: bool,
+    granted: &[wire::Record],
+) -> Result<Vec<ExpectedRecord>, &'static str> {
+    if granted.is_empty()
+        || granted.len() > crate::shared::MAX_CHAIN_NODES as usize
+        || page_tokens == 0
+    {
+        return Err("the direct grant record chain is empty or oversized");
+    }
+    let mut cursor_page = begin_tokens / page_tokens;
+    let end_page = endpoint.consumed_tokens / page_tokens;
+    let mut sum_pages = 0u64;
+    let mut expected = Vec::with_capacity(granted.len());
+    for (idx, rec) in granted.iter().enumerate() {
+        let last = idx + 1 == granted.len();
+        let Some(rec_key) = rec.key.as_ref().and_then(codec::key_from) else {
+            return Err("direct grant contains malformed record key");
+        };
+        if history.key_at(rec_key.consumed_tokens) != Some(rec_key) {
+            return Err("direct grant record key does not match prefix history");
+        }
+        if last {
+            if rec_key != endpoint || rec.row != wants_row {
+                return Err("direct grant endpoint key or row disagrees with request");
+            }
+        } else if rec.row || rec.pages == 0 || rec_key.consumed_tokens >= endpoint.consumed_tokens {
+            return Err("direct grant non-terminal record is invalid");
+        }
+        if idx > 0 && rec.first_page != 0 {
+            return Err("direct grant non-initial record has nonzero first_page");
+        }
+        let rec_end_page = rec_key.consumed_tokens / page_tokens;
+        let Some(next_cursor) = cursor_page.checked_add(u64::from(rec.pages)) else {
+            return Err("direct grant page arithmetic overflow");
+        };
+        let Some(rec_total_pages) = u64::from(rec.first_page).checked_add(u64::from(rec.pages))
+        else {
+            return Err("direct grant record page arithmetic overflow");
+        };
+        if next_cursor != rec_end_page || rec_total_pages > rec_end_page {
+            return Err("direct grant records do not contiguously cover requested pages");
+        }
+        cursor_page = next_cursor;
+        sum_pages = sum_pages.saturating_add(u64::from(rec.pages));
+        expected.push(ExpectedRecord {
+            key: rec_key,
+            first_page: rec.first_page,
+            pages: rec.pages,
+            row: rec.row,
+        });
+    }
+    if sum_pages != total_pages || cursor_page != end_page {
+        return Err("direct grant page total disagrees with request");
+    }
+    Ok(expected)
 }
 
 #[cfg(test)]
@@ -1705,6 +1861,10 @@ mod tests {
             wants_row: false,
             pages: Vec::new(),
             slot: None,
+            direct_history: None,
+            begin_tokens: 0,
+            endpoint: PrefixKey::default(),
+            page_tokens: 64,
             granted: true,
             released: false,
             terminal: None,
@@ -1997,5 +2157,195 @@ mod tests {
             ],
         );
         assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+    }
+
+    #[test]
+    fn direct_grant_validates_history_keys_delta_and_zero_page_rows() {
+        use crate::History as _;
+        use crate::testing::TestHistory;
+
+        let mut history = TestHistory::new([5; 32]);
+        history
+            .append(&(1..=300u32).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let k_short = history.key_at(12).unwrap();
+        let k1 = history.key_at(128).unwrap();
+        let k2 = history.key_at(256).unwrap();
+
+        // 0-page row-only grant succeeds.
+        let got = validate_direct_grant(
+            &history,
+            k_short,
+            0,
+            64,
+            0,
+            true,
+            &[wire::Record {
+                key: Some(codec::key_to(k_short)),
+                first_page: 0,
+                pages: 0,
+                row: true,
+                packed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].pages, 0);
+        assert!(got[0].row);
+
+        // Multi-record chain starting mid-record (begin = 64 -> skip 1 page of k1) succeeds.
+        let got = validate_direct_grant(
+            &history,
+            k2,
+            64,
+            64,
+            3,
+            true,
+            &[
+                wire::Record {
+                    key: Some(codec::key_to(k1)),
+                    first_page: 1,
+                    pages: 1,
+                    row: false,
+                    packed: None,
+                },
+                wire::Record {
+                    key: Some(codec::key_to(k2)),
+                    first_page: 0,
+                    pages: 2,
+                    row: true,
+                    packed: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 2);
+
+        // Forged ancestor digest is rejected before any copy.
+        let forged = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0xaa; 16],
+        };
+        assert!(
+            validate_direct_grant(
+                &history,
+                k2,
+                0,
+                64,
+                4,
+                true,
+                &[
+                    wire::Record {
+                        key: Some(codec::key_to(forged)),
+                        first_page: 0,
+                        pages: 2,
+                        row: false,
+                        packed: None,
+                    },
+                    wire::Record {
+                        key: Some(codec::key_to(k2)),
+                        first_page: 0,
+                        pages: 2,
+                        row: true,
+                        packed: None,
+                    },
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn zero_claim_slots_disables_admission_and_fails_fetch_immediately() {
+        use super::super::super::shared::Command;
+
+        let mut rig = Rig::new();
+        rig.open();
+        let mut st = (*rig.engine.st).clone();
+        st.claim_slots = 0;
+        rig.engine.st = std::sync::Arc::new(st);
+
+        assert!(!rig.engine.claim_room());
+        let out = rig.command(Command::Fetch(single_part()));
+        assert!(out.is_empty());
+        assert!(rig.engine.requester.waiting.is_empty());
+        assert!(rig.engine.requester.restores.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.as_ref().unwrap_err().contains("no claim slots"));
+    }
+
+    #[test]
+    fn waiting_restores_fail_immediately_on_close_and_quarantine() {
+        use super::super::super::shared::Command;
+
+        // 1. begin_close fails queued waiting restores immediately.
+        let mut rig = Rig::new();
+        rig.open();
+        for id in 1..=3u64 {
+            let mut fetch = single_part();
+            fetch.id = id;
+            let _ = rig.command(Command::Fetch(fetch));
+        }
+        assert_eq!(rig.engine.requester.waiting.len(), 1);
+        rig.engine.begin_close(rig.now);
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        let waiting_errs: Vec<_> = events.iter().filter(|(id, _)| *id == 3).collect();
+        assert_eq!(waiting_errs.len(), 1);
+        assert!(waiting_errs[0].1.as_ref().unwrap_err().contains("closing"));
+
+        // 2. quarantine fails queued waiting restores (which started no copies) while leaving
+        //    in-flight restores unreported.
+        let mut rig = Rig::new();
+        rig.open();
+        for id in 1..=3u64 {
+            let mut fetch = single_part();
+            fetch.id = id;
+            let _ = rig.command(Command::Fetch(fetch));
+        }
+        assert_eq!(rig.engine.requester.waiting.len(), 1);
+        rig.engine.quarantine();
+        assert!(rig.engine.requester.waiting.is_empty());
+        let events = fetched(&rig.events());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 3);
+        assert!(events[0].1.as_ref().unwrap_err().contains("quarantined"));
+    }
+
+    #[test]
+    fn unknown_claim_terminal_answers_quarantined_when_quarantined() {
+        for (quarantined, claim_id, expected) in [
+            (false, 998, wire::FenceOutcome::Drained),
+            (true, 999, wire::FenceOutcome::Quarantined),
+        ] {
+            let mut rig = Rig::new();
+            rig.open();
+            if quarantined {
+                rig.engine.quarantine();
+                let _ = rig.engine.take_out();
+            }
+            rig.engine.on_claim_terminal(wire::ClaimTerminal {
+                claim_id,
+                state: wire::ClaimState::Failed as i32,
+                reason: wire::ClaimReason::Deadline as i32,
+                fence_required: true,
+            });
+            let acks: Vec<_> = rig
+                .engine
+                .take_out()
+                .into_iter()
+                .filter_map(|m| match m.m {
+                    Some(Out::FenceAck(a)) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(acks.len(), 1);
+            assert_eq!(
+                acks[0].subject,
+                Some(wire::fence_ack::Subject::ClaimId(claim_id))
+            );
+            assert_eq!(acks[0].outcome, expected as i32);
+        }
     }
 }

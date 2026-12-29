@@ -64,10 +64,7 @@ fn test_directory() -> PathBuf {
 }
 
 fn pool(address: &str) -> PoolOptions {
-    PoolOptions {
-        address: address.into(),
-        ca: None,
-    }
+    PoolOptions::new(address)
 }
 
 #[test]
@@ -352,14 +349,61 @@ fn zero_disk_limit_does_not_lock_or_scan_existing_records() {
 
 #[test]
 fn sizes_parse_binary_suffixes_like_the_ignition_configuration() {
-    assert_eq!(parse_size("16G").unwrap(), 16 << 30);
-    assert_eq!(parse_size("1.5 GiB").unwrap(), 3 << 29);
-    assert_eq!(parse_size("512m").unwrap(), 512 << 20);
-    assert_eq!(parse_size("2TB").unwrap(), 2 << 40);
-    assert_eq!(parse_size("4096").unwrap(), 4096);
-    assert_eq!(parse_size("0").unwrap(), 0);
-    for text in ["", "G", "16X", "1.2.3G", "-1G", "16 GB extra"] {
+    for (text, expected) in [
+        ("0", 0),
+        ("4096", 4096),
+        ("9007199254740993", (1 << 53) + 1),
+        ("18446744073709551615", u64::MAX),
+    ] {
+        assert_eq!(parse_size(text), Ok(expected), "{text:?}");
+        assert!(parse_size_with_unit(text).is_err(), "{text:?}");
+    }
+    for (text, expected) in [
+        ("0B", 0),
+        ("0G", 0),
+        ("0.0G", 0),
+        ("1B", 1),
+        ("1073741827B", (1 << 30) + 3),
+        ("18446744073709551615B", u64::MAX),
+        ("16G", 16 << 30),
+        ("12 GiB", 12 << 30),
+        ("1.5 GiB", 3 << 29),
+        ("512m", 512 << 20),
+        ("2TB", 2 << 40),
+        (".5kB", 512),
+        ("1.mIb", 1 << 20),
+        ("0.99999999999999999999TiB", (1 << 40) - 1),
+        ("17179869183.99999999GiB", u64::MAX - 10),
+    ] {
+        assert_eq!(parse_size(text), Ok(expected), "{text:?}");
+        assert_eq!(parse_size_with_unit(text), Ok(expected), "{text:?}");
+    }
+    for text in [
+        "",
+        "G",
+        "B",
+        "16X",
+        "1BiB",
+        "1.2.3G",
+        "-1G",
+        "16 GB extra",
+        "\u{0661}G",
+        "1\u{212a}B",
+        "0.0001K",
+        "0.9",
+        "1.5",
+        "0.0",
+        "0.5B",
+        "1.0B",
+        "1.5B",
+        ".",
+        ".G",
+        "18446744073709551616",
+        "18446744073709551616B",
+        "17179869184GiB",
+    ] {
         assert!(parse_size(text).is_err(), "{text:?}");
+        assert!(parse_size_with_unit(text).is_err(), "{text:?}");
     }
 }
 
@@ -524,7 +568,43 @@ fn intake_warning_reports_shrinkage_and_the_required_memory() {
 
 #[test]
 fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
+    // Uncompressed pool-only uses direct GPU puts (`PutSource::Gpu`) with zero
+    // private capture slab pool and zero host slab headroom.
+    let direct_options = PrefixCacheOffload {
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    {
+        let mut ranks = vec![crate::testing::geometry(64, &[("kv", 4096)], 8192); 2];
+        ranks[0].page_capacity = 8;
+        ranks[1].page_capacity = 512;
+        let registrar = crate::testing::TrackingRegistrar::default();
+        let Preparation::Store(prepared) = super::prepare_with_inputs(
+            &direct_options,
+            [0; 32],
+            ranks,
+            vec![(0, 0), (1, 1)],
+            inputs(4),
+            &registrar,
+        )
+        .unwrap() else {
+            panic!("missing direct pool-only store");
+        };
+        assert!(prepared.memory_pool.is_none());
+        assert!(registrar.calls.lock().unwrap().is_empty());
+        assert_eq!(prepared.warm_bytes, 0);
+        assert_eq!(
+            direct_options
+                .headroom_with_inputs(2, &prepared.layout, inputs(4), Some(512))
+                .unwrap(),
+            (STORE_DEVICE_MARGIN_BYTES, 0)
+        );
+    }
+
+    // Compressed pool-only still allocates a registered capture slab buffer so
+    // records are encoded before announcing `PackedOffer` lengths to the manager.
     let options = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
@@ -830,10 +910,11 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
     }
     std::fs::remove_dir_all(directory).unwrap();
 
-    // Pool-only capture honors the pre-planned host budget without failing post-KV-alloc.
+    // Compressed pool-only capture honors the pre-planned host budget without failing post-KV-alloc.
     let mut ranked = g;
     ranked.page_capacity = 256;
     let capture_opts = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
@@ -1107,12 +1188,23 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         (0, 0)
     );
 
-    let pool_only = PrefixCacheOffload {
+    let pool_only_direct = PrefixCacheOffload {
         memory_bytes: Some(0),
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
     let pages = 32u64;
+    let (_, direct_host) = pool_only_direct
+        .headroom_with_inputs(1, &layout, integrated_inputs, Some(pages))
+        .unwrap();
+    assert_eq!(direct_host, 0);
+
+    let pool_only = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
+        memory_bytes: Some(0),
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
     let (_, pool_host) = pool_only
         .headroom_with_inputs(1, &layout, integrated_inputs, Some(pages))
         .unwrap();
