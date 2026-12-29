@@ -65,6 +65,7 @@ def test_runtime_core_sizing_pin_in_device_protobuf_default_and_roundtrip():
 
 
 def test_device_allocate_sets_pin_in_device_and_runtime_core_serializes_sizing(monkeypatch, tmp_path):
+    from contextlib import nullcontext
     import json
     import sys
     from types import SimpleNamespace
@@ -95,6 +96,7 @@ def test_device_allocate_sets_pin_in_device_and_runtime_core_serializes_sizing(m
 
     monkeypatch.setattr(cs_mod, "DeviceRegion", FakeDeviceRegion)
     monkeypatch.setattr(vs_mod, "DeviceRegion", FakeDeviceRegion)
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
     monkeypatch.setattr(
         persistent_mod,
         "tensor_from_pointer",
