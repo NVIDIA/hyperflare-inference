@@ -1288,8 +1288,12 @@ def test_host_rendezvous_rebuild_forwards_worker_sm_count(monkeypatch):
         rendezvous.identity = "id-sha"
         rendezvous._key = b"k" * 32
         rendezvous.stopping = threading.Event()
-        rendezvous.peers = {1: SimpleNamespace(control=object())}
+        rendezvous.peers = {
+            1: SimpleNamespace(control=SimpleNamespace(settimeout=lambda _timeout: None), executor=None)
+        }
         rendezvous.store = None
+        rendezvous._export_stage_lock = threading.Lock()
+        rendezvous._active_export_stage = [None]
 
         monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **k: None)
         monkeypatch.setattr(host_ranks, "_use_interface", lambda *a, **k: None)

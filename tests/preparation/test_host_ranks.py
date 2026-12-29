@@ -3513,3 +3513,339 @@ def test_rendezvous_prepare_accepts_case_variant_40_hex_snapshot(tmp_path, monke
 
     with pytest.raises(_StopAfterValidation, match="reached"):
         rendezvous.prepare(snap, config=None, prepare=lambda *a, **kw: None, checkpoint=checkpoint)
+
+
+def _rebuild_rendezvous_fixture(monkeypatch, *, fabric=None, reader_cls=None, watch_capture=None):
+    import os
+    import socket
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_fabric, prepared_source
+
+    root_ctrl, peer_ctrl = socket.socketpair()
+    root_exec, peer_exec = socket.socketpair()
+    peer_ctrl.settimeout(2.0)
+
+    class _DefaultReader:
+        rank = 1
+
+        def __init__(self, *_a, **_kw):
+            self.thread = SimpleNamespace(start=lambda: None, join=lambda timeout=None: None, is_alive=lambda: False)
+
+        def wait_ready(self):
+            pass
+
+        def join(self):
+            pass
+
+    class _ExitCalled(BaseException):
+        def __init__(self, code):
+            self.code = code
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.address = ("127.0.0.1", 0)
+    rendezvous.identity = "id"
+    rendezvous.stopping = threading.Event()
+    rendezvous._key = b"k" * 32
+    rendezvous.checkpoint_fabric = None if fabric is None else {"streams": 1}
+    rendezvous.peers = {1: host_ranks._Peer(rank=1, topology={}, control=root_ctrl, executor=root_exec)}
+    rendezvous.store = None
+    rendezvous._export_stage_lock = threading.Lock()
+    rendezvous._active_export_stage = [None]
+
+    def _capture_watch(*args, **kwargs):
+        if watch_capture is not None:
+            watch_capture["args"] = args
+            watch_capture["kwargs"] = kwargs
+
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", _capture_watch)
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda _addr: None)
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(host_ranks, "send_assignment", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(prepared_source, "PreparedSourceServer", reader_cls or _DefaultReader)
+    if fabric is not None:
+        monkeypatch.setattr(checkpoint_fabric, "FabricSource", lambda *_a, **_kw: fabric)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: SimpleNamespace(port=29500))
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
+
+    importer = SimpleNamespace(
+        tensor_parallel=2,
+        _metadata={"ranks": [{"rank": 0}, {"rank": 1}]},
+        engram_manifest=lambda: None,
+    )
+    return rendezvous, importer, (root_ctrl, peer_ctrl, root_exec, peer_exec), _ExitCalled
+
+
+def test_host_rendezvous_rebuild_failure_aborts_peers_closes_fabric_and_registers_stage_cleanup(tmp_path, monkeypatch):
+    """HostRendezvous.rebuild() wires export-stage cleanup, aborts peers before closing fabric, and exits."""
+    from types import SimpleNamespace
+
+    events = []
+    watch_capture = {}
+
+    class _FakeFabric:
+        streams = 1
+
+        def __init__(self):
+            self.transport = SimpleNamespace(
+                endpoint="127.0.0.1:0",
+                configure=lambda _endpoints: events.append("fabric_configure"),
+            )
+            self.thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
+            self.readers = {}
+
+        def close(self):
+            # Peer abort must happen before fabric teardown.
+            assert peer_ctrl.recv(1) == b""
+            events.append("peer_eof_before_fabric_close")
+            events.append("fabric_close")
+
+    fabric = _FakeFabric()
+    rendezvous, importer, socks, exit_exc = _rebuild_rendezvous_fixture(
+        monkeypatch, fabric=fabric, watch_capture=watch_capture,
+    )
+    _root_ctrl, peer_ctrl, _root_exec, _peer_exec = socks
+    replies = iter([{"endpoint": "127.0.0.1:1"}, {"fabric_ready": True}])
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: next(replies))
+
+    def failing_rebuild(*_a, **_kw):
+        events.append("rebuild_called")
+        raise RuntimeError("boom during rebuild")
+
+    try:
+        with pytest.raises(exit_exc) as exc_info:
+            rendezvous.rebuild(importer, SimpleNamespace(), failing_rebuild)
+        assert exc_info.value.code == 1
+        assert events == [
+            "fabric_configure",
+            "rebuild_called",
+            "peer_eof_before_fabric_close",
+            "fabric_close",
+        ]
+        assert rendezvous.stopping.is_set()
+
+        # Watchdog cleanup registered by rebuild() must reclaim active export staging.
+        cleanup = watch_capture["kwargs"].get("cleanup")
+        assert callable(cleanup)
+        stage_dir = tmp_path / ".flare-export-rebuild"
+        stage_dir.mkdir()
+        (stage_dir / "payload.bin").write_bytes(b"data")
+        closed = []
+        rendezvous._active_export_stage[0] = SimpleNamespace(
+            path=str(stage_dir),
+            close=lambda: closed.append(True),
+        )
+        cleanup()
+        assert closed == [True]
+        assert not stage_dir.exists()
+        assert rendezvous._active_export_stage[0] is None
+    finally:
+        for sock in socks:
+            sock.close()
+
+
+def test_host_rendezvous_rebuild_failure_aborts_peers_even_when_fabric_close_raises(monkeypatch):
+    """A failing fabric.close() during HostRendezvous.rebuild() error teardown still reaches os._exit(1)."""
+    from types import SimpleNamespace
+
+    events = []
+
+    class _FailingCloseFabric:
+        streams = 1
+
+        def __init__(self):
+            self.transport = SimpleNamespace(
+                endpoint="127.0.0.1:0",
+                configure=lambda _endpoints: events.append("fabric_configure"),
+            )
+            self.thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
+            self.readers = {}
+
+        def close(self):
+            events.append("fabric_close_raise")
+            raise RuntimeError("fabric transport close failed")
+
+    rendezvous, importer, socks, exit_exc = _rebuild_rendezvous_fixture(
+        monkeypatch, fabric=_FailingCloseFabric(),
+    )
+    _root_ctrl, peer_ctrl, _root_exec, _peer_exec = socks
+    replies = iter([{"endpoint": "127.0.0.1:1"}, {"fabric_ready": True}])
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: next(replies))
+
+    try:
+        with pytest.raises(exit_exc) as exc_info:
+            rendezvous.rebuild(
+                importer,
+                SimpleNamespace(),
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("rebuild boom")),
+            )
+        assert exc_info.value.code == 1
+        assert events == ["fabric_configure", "fabric_close_raise"]
+        assert rendezvous.stopping.is_set()
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        for sock in socks:
+            sock.close()
+
+
+def test_host_rendezvous_rebuild_times_out_on_silent_peer_report(monkeypatch):
+    """HostRendezvous.rebuild() bounds post-rebuild peer report reception instead of hanging."""
+    import time
+    from types import SimpleNamespace
+
+    class _FakeModel:
+        memory_report = {"rank": 0}
+
+        def manifest(self):
+            pass
+
+    rendezvous, importer, socks, exit_exc = _rebuild_rendezvous_fixture(monkeypatch)
+    _root_ctrl, peer_ctrl, _root_exec, _peer_exec = socks
+    monkeypatch.setattr(host_ranks, "_PREPARE_REPORT_TIMEOUT", 0.2)
+
+    try:
+        started = time.monotonic()
+        with pytest.raises(exit_exc) as exc_info:
+            rendezvous.rebuild(importer, SimpleNamespace(), lambda *_a, **_kw: _FakeModel())
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code == 1
+        assert elapsed < 3.0
+        assert rendezvous.stopping.is_set()
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        for sock in socks:
+            sock.close()
+
+
+def test_host_rendezvous_rebuild_times_out_on_stalled_reader_thread(monkeypatch):
+    """HostRendezvous.rebuild() bounds post-rebuild reader thread joins instead of hanging."""
+    import time
+    from types import SimpleNamespace
+
+    release = threading.Event()
+
+    class _StalledReader:
+        rank = 1
+
+        def __init__(self, *_a, **_kw):
+            self.thread = threading.Thread(target=release.wait, daemon=True)
+
+        def wait_ready(self):
+            pass
+
+        def join(self):
+            self.thread.join()
+
+    class _FakeModel:
+        memory_report = {"rank": 0}
+
+        def manifest(self):
+            pass
+
+    rendezvous, importer, socks, exit_exc = _rebuild_rendezvous_fixture(
+        monkeypatch, reader_cls=_StalledReader,
+    )
+    _root_ctrl, peer_ctrl, _root_exec, _peer_exec = socks
+    monkeypatch.setattr(host_ranks, "_PREPARE_REPORT_TIMEOUT", 0.2)
+
+    try:
+        started = time.monotonic()
+        with pytest.raises(exit_exc) as exc_info:
+            rendezvous.rebuild(importer, SimpleNamespace(), lambda *_a, **_kw: _FakeModel())
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code == 1
+        assert elapsed < 3.0
+        assert rendezvous.stopping.is_set()
+        assert peer_ctrl.recv(1) == b""
+    finally:
+        release.set()
+        for sock in socks:
+            sock.close()
+
+
+def test_serve_peer_session_disconnect_before_spawn_skips_popen_and_stops_polling(monkeypatch):
+    """Peer session watch_disconnect exits on POLLHUP without spinning and blocks Popen after disconnect."""
+    import select
+    import socket
+    import subprocess
+
+    root_sock, peer_sock = socket.socketpair()
+    poll_calls = []
+    disconnect_observed = threading.Event()
+    real_poll = select.poll
+
+    class _CountingPoller:
+        def __init__(self):
+            self._inner = real_poll()
+
+        def register(self, fd, eventmask):
+            self._inner.register(fd, eventmask)
+
+        def poll(self, timeout=None):
+            events = self._inner.poll(timeout)
+            poll_calls.append(events)
+            if events:
+                disconnect_observed.set()
+            return events
+
+    popen_calls = []
+    monkeypatch.setattr(select, "poll", _CountingPoller)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *a, **kw: (popen_calls.append((a, kw)), (_ for _ in ()).throw(AssertionError("Popen should not run")))[1],
+    )
+
+    def _gate_child_cmd(argv):
+        # Close rank zero's end before spawn so watch_disconnect receives POLLHUP ahead of Popen.
+        root_sock.shutdown(socket.SHUT_RDWR)
+        root_sock.close()
+        assert disconnect_observed.wait(timeout=2.0)
+        # Allow watch_disconnect to acquire proc_lock and return.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not any(t.name == "flare-peer-session-watch" and t.is_alive() for t in threading.enumerate()):
+                break
+            time.sleep(0.01)
+        return argv
+
+    import time
+
+    monkeypatch.setattr(host_ranks, "ignition_child_command", _gate_child_cmd)
+    host_ranks.send_json(root_sock, {
+        "cmd": "run_child",
+        "rendezvous": "127.0.0.1:39000",
+        "world": 2,
+        "label": "tp2",
+    })
+    try:
+        rc = host_ranks.serve_peer_session(peer_sock, rank=1, gpu=0, world=2)
+    finally:
+        for sock in (root_sock, peer_sock):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    assert rc == 1
+    assert popen_calls == []
+    assert len(poll_calls) <= 5
+
+
+def test_serve_peer_session_reads_buffered_finish_after_immediate_peer_close():
+    """Closing rank zero's socket right after sending finish still lets serve_peer_session return 0."""
+    import socket
+
+    root_sock, peer_sock = socket.socketpair()
+    host_ranks.send_json(root_sock, {"cmd": "finish"})
+    root_sock.close()
+    try:
+        rc = host_ranks.serve_peer_session(peer_sock, rank=1, gpu=0, world=2, runner=lambda *a, **kw: 0)
+    finally:
+        peer_sock.close()
+    assert rc == 0
