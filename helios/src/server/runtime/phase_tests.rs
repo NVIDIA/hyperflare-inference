@@ -198,7 +198,9 @@ impl Fixture {
         ).unwrap();
         let mut graphs = manifest.graphs.clone();
         for graph in &mut graphs {
-            graph.estimated_duration_ns = 1000;
+            if graph.estimated_duration_ns == 0 {
+                graph.estimated_duration_ns = 1000;
+            }
         }
         scheduler
             .advance_to(super::super::observation::monotonic_ns())
