@@ -100,26 +100,54 @@ class BenchmarkExecutor:
             raise
         self.device, self.stream = self.local.runner.device, self.local.runner.stream
         self.closed = False
+        self._transport_failed = False
 
-    def _exchange(self, command):
-        for peer in self.peers:
-            send_structured(peer, command)
-        results, failures = [], []
-        try:
-            results.append(self.local.execute(command))
-        except Exception as error:
-            failures.append((0, f"{type(error).__name__}: {error}"))
+    def _drain_replies(self, failures, results=None):
         for rank, peer in enumerate(self.peers, 1):
             try:
                 reply = receive_json(peer)
                 if "error" in reply:
                     failures.append((rank, reply["error"]))
-                else:
+                elif results is not None:
                     results.append(reply)
-            except ConnectionError as error:
-                failures.append((rank, str(error)))
+            except (OSError, ValueError) as error:
+                self._transport_failed = True
+                failures.append((rank, f"{type(error).__name__}: {error}"))
+            except BaseException:
+                self._transport_failed = True
+                raise
+
+    def _exchange(self, command):
+        operation = command["operation"]
+        if self._transport_failed:
+            raise RuntimeError(
+                f"benchmark rank operation {operation!r} aborted after prior peer transport failure"
+            )
+        failures = []
+        for rank, peer in enumerate(self.peers, 1):
+            try:
+                send_structured(peer, command)
+            except OSError as error:
+                self._transport_failed = True
+                failures.append((rank, f"{type(error).__name__}: {error}"))
+                break
+            except BaseException:
+                self._transport_failed = True
+                raise
         if failures:
-            raise RuntimeError(f"benchmark rank operation {command['operation']!r} failed: {failures}")
+            raise RuntimeError(f"benchmark rank operation {operation!r} failed: {failures}")
+        results = []
+        try:
+            results.append(self.local.execute(command))
+        except Exception as error:
+            failures.append((0, f"{type(error).__name__}: {error}"))
+        except BaseException:
+            if self.peers:
+                self._transport_failed = True
+            raise
+        self._drain_replies(failures, results)
+        if failures:
+            raise RuntimeError(f"benchmark rank operation {operation!r} failed: {failures}")
         return results
 
     def run(self, step):
@@ -145,9 +173,48 @@ class BenchmarkExecutor:
         self._exchange(dict(operation="release"))
 
     def close(self):
-        if not self.closed:
-            self.closed = True
-            self._exchange(dict(operation="close"))
+        if self.closed:
+            return
+        self.closed = True
+        command = dict(operation="close")
+        failures = []
+        interrupt = None
+        prior_transport_failed = self._transport_failed
+        send_failed = False
+        for rank, peer in enumerate(self.peers, 1):
+            try:
+                send_structured(peer, command)
+            except BaseException as error:
+                send_failed = True
+                self._transport_failed = True
+                if isinstance(error, Exception):
+                    failures.append((rank, f"{type(error).__name__}: {error}"))
+                elif interrupt is None:
+                    interrupt = error
+                else:
+                    interrupt.add_note(
+                        f"rank {rank} close send failed: {type(error).__name__}: {error}"
+                    )
+        if prior_transport_failed or send_failed:
+            # Skip unbounded local CUDA sync and peer reply waits after peer transport
+            # failure so teardown unwinds promptly to PreparedRankGroup.close()'s watchdog
+            # instead of deadlocking on a stranded collective.
+            if interrupt is not None:
+                if failures:
+                    interrupt.add_note(f"benchmark rank operation 'close' failed: {failures}")
+                raise interrupt
+            if failures:
+                raise RuntimeError(f"benchmark rank operation 'close' failed: {failures}")
+            raise RuntimeError(
+                "benchmark rank operation 'close' aborted after prior peer transport failure"
+            )
+        try:
+            self.local.execute(command)
+        except Exception as error:
+            failures.append((0, f"{type(error).__name__}: {error}"))
+        self._drain_replies(failures)
+        if failures:
+            raise RuntimeError(f"benchmark rank operation 'close' failed: {failures}")
 
 
 def serve_peer(model, connection):
@@ -160,5 +227,5 @@ def serve_peer(model, connection):
         except Exception as error:
             reply = {"error": f"{type(error).__name__}: {error}"}
         send_json(connection, reply)
-        if command["operation"] == "close":
+        if isinstance(command, dict) and command.get("operation") == "close":
             return

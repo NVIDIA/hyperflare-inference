@@ -177,8 +177,9 @@ def run_study(prepared, tokenizer, *, scenarios, warmup, repetitions, seeds, pro
                     sample["useful_tokens_per_gpu_second"] = emitted * 1000 / statistics.median(sample["times_ms"])
         return value
 
-    generation = int(model.benchmark_requests.generation.max().item())
+    primary = None
     try:
+        generation = int(model.benchmark_requests.generation.max().item())
         for context in dict.fromkeys(case.context_tokens for case in cases):
             selected = [(case, samples) for case, samples in zip(cases, measurements)
                         if case.context_tokens == context]
@@ -239,9 +240,20 @@ def run_study(prepared, tokenizer, *, scenarios, warmup, repetitions, seeds, pro
                 runner.stream.synchronize()
                 del snapshot
     except BaseException as error:
+        primary = error
         if progress is not None:
-            progress(result("incomplete", f"{type(error).__name__}: {error}"))
+            try:
+                progress(result("incomplete", f"{type(error).__name__}: {error}"))
+            except Exception as output_error:
+                error.add_note(f"could not save incomplete benchmark measurements: {output_error}")
         raise
     finally:
-        runner.close()
+        try:
+            runner.close()
+        except BaseException as close_error:
+            if primary is None:
+                raise
+            primary.add_note(
+                f"benchmark study runner teardown failed: {type(close_error).__name__}: {close_error}"
+            )
     return result("complete")
