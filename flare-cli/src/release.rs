@@ -228,7 +228,7 @@ pub(crate) fn parse_pax_record_updates(
 /// `path` and `size` overrides when present. Fails closed on malformed records and empty
 /// `path=` / `size=` deletion records (callers supporting POSIX deletion semantics use
 /// [`parse_pax_record_updates`]).
-#[cfg(any(unix, test))]
+#[cfg(test)]
 pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
     let (path, size) = parse_pax_record_updates(data)?;
     let path_val = match path {
@@ -244,7 +244,7 @@ pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u
     Ok((path_val, size_val))
 }
 
-fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         match reader.read(buf) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
