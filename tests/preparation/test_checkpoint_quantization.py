@@ -65,6 +65,54 @@ def test_indexed_checkpoint_rejects_invalid_or_undersized_total_size(tmp_path, d
         inspect_indexed_checkpoint(tmp_path)
 
 
+def _write_two_shards(directory, *, active_first=False, total_size=12, extra=None, base_name="beta"):
+    base, overlay = ("b.safetensors", "a.safetensors") if active_first else ("a.safetensors", "b.safetensors")
+    header = json.dumps({
+        "alpha": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+        base_name: {"dtype": "U8", "shape": [8], "data_offsets": [4, 12]},
+    }).encode()
+    (directory / base).write_bytes(struct.pack("<Q", len(header)) + header + bytes(12))
+    header = json.dumps({
+        "beta": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]},
+    }).encode()
+    (directory / overlay).write_bytes(struct.pack("<Q", len(header)) + header + bytes(range(8)))
+    weight_map = {"alpha": base, "beta": overlay}
+    if extra:
+        weight_map[extra] = overlay
+    (directory / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": total_size}, "weight_map": weight_map,
+    }))
+    return overlay, 8 + len(header)
+
+
+@pytest.mark.parametrize("active_first", [False, True])
+def test_indexed_checkpoint_selects_only_mapped_copy_of_shadowed_tensor(tmp_path, active_first):
+    overlay, offset = _write_two_shards(tmp_path, active_first=active_first)
+    manifest = inspect_indexed_checkpoint(tmp_path)
+    assert set(manifest.tensors) == {"alpha", "beta"}
+    beta = manifest.tensors["beta"]
+    assert (beta.shard, beta.offset, beta.nbytes) == (overlay, offset, 8)
+
+
+@pytest.mark.parametrize("declared", [-1, 0, 11])
+def test_indexed_checkpoint_checks_total_size_with_shadowed_tensor(tmp_path, declared):
+    _write_two_shards(tmp_path, total_size=declared)
+    with pytest.raises(CheckpointError, match="index total_size is invalid"):
+        inspect_indexed_checkpoint(tmp_path)
+
+
+def test_indexed_checkpoint_rejects_missing_tensor_with_shadowed_copy(tmp_path):
+    _write_two_shards(tmp_path, extra="missing")
+    with pytest.raises(CheckpointError, match="indexed tensor missing from shards: missing"):
+        inspect_indexed_checkpoint(tmp_path)
+
+
+def test_indexed_checkpoint_rejects_unmapped_header_tensor(tmp_path):
+    _write_two_shards(tmp_path, base_name="stray")
+    with pytest.raises(CheckpointError, match="index/shard mismatch for stray"):
+        inspect_indexed_checkpoint(tmp_path)
+
+
 def _sample_plain_recipe():
     from types import MappingProxyType
 

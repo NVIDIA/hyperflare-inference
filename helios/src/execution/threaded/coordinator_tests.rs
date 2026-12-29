@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct TimedBarrier {
     parties: usize,
@@ -139,6 +139,7 @@ struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
     poll_completions_sent: AtomicUsize,
+    completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
 }
@@ -149,6 +150,7 @@ impl EngineTrace {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
+            completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
         })
@@ -161,7 +163,7 @@ type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + S
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
 
-struct FakeRankEngine {
+pub(super) struct FakeRankEngine {
     manifest: ExecutionManifest,
     next_fence: u64,
     in_flight: VecDeque<(Fence, usize, bool)>,
@@ -418,6 +420,12 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        // `rank_loop` invokes `poll_rank_migration` strictly after `send(Reply::Complete)` returns,
+        // so publishing `poll_completions_sent` here establishes a post-send happens-before edge.
+        self.trace.completions_sent.store(
+            self.trace.poll_completions_sent.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         if let Some(gate) = &self.async_migrate_gate
             && self.pending_async_migrate.is_some()
             && gate.load(Ordering::Acquire)
@@ -470,7 +478,9 @@ fn spawn_coordinator(
         local.manifest.input_frame_bytes.max(64),
         16,
     ));
-    let watchdog_state = Arc::new(WatchdogState::new());
+    let watchdog_state = Arc::new(WatchdogState::for_ranks(
+        std::iter::once(&local.manifest).chain(peer_engines.iter().map(|peer| &peer.manifest)),
+    ));
     let mut peers = Vec::with_capacity(peer_engines.len());
     for (index, engine) in peer_engines.into_iter().enumerate() {
         let (sender, commands) = mpsc::channel();
@@ -515,7 +525,7 @@ fn spawn_coordinator(
     }
 }
 
-fn poll_until(
+pub(super) fn poll_until(
     coord: &mut ThreadedCoordinator<FakeRankEngine>,
     deadline: Duration,
 ) -> Result<FrameCompletion> {
@@ -538,6 +548,197 @@ fn assert_err_contains<T: std::fmt::Debug>(result: Result<T>, needle: &str) {
         err.to_string().contains(needle),
         "expected error containing {needle:?}, got: {err}"
     );
+}
+
+fn disk_ranks(
+    partitioned: bool,
+    timeout: Duration,
+) -> (ThreadedCoordinator<FakeRankEngine>, [Arc<crate::engram::Stats>; 2], Arc<AtomicU64>) {
+    disk_ranks_with_delays(partitioned, timeout, Duration::ZERO, Duration::ZERO)
+}
+
+pub(super) fn disk_ranks_with_delays(
+    partitioned: bool,
+    timeout: Duration,
+    ready_delay: Duration,
+    decision_delay: Duration,
+) -> (ThreadedCoordinator<FakeRankEngine>, [Arc<crate::engram::Stats>; 2], Arc<AtomicU64>) {
+    use crate::engram::{Binding, Index, Shared};
+
+    let release = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(TimedBarrier::new(2));
+    let group = || Shared::layout_fixture(Index { tables: vec![] }, if partitioned { 1 } else { 2 });
+    let root = group();
+    let other = if partitioned { group() } else { root.clone() };
+    let stats = [root.stats(), other.stats()];
+    let rank = |shared, rank| {
+        let mut manifest = test_manifest();
+        let mut init = manifest.graphs[0].clone();
+        init.kind = GraphKind::Init;
+        init.name = "init".into();
+        manifest.graphs.push(init);
+        manifest.engram = Some(Binding { shared, rank, events: vec![] });
+        let (mut engine, _) = FakeRankEngine::new(manifest, release.clone());
+        let barrier = barrier.clone();
+        engine.on_submit = Some(Box::new(move |_, fence, _, _| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        engine
+    };
+    let mut local = rank(root, 0);
+    let mut peer = rank(other, usize::from(!partitioned));
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    // The peer validates before acknowledging readiness. Rank zero revalidates
+    // after all peers acknowledge and before publishing the decision.
+    for (engine, call, delay) in [(&mut peer, 1, ready_delay), (&mut local, 2, decision_delay)] {
+        if !delay.is_zero() {
+            let clock = clock.clone();
+            engine.on_validate = Some(Box::new(move |index, _, fence, _| {
+                if index == call {
+                    *clock.lock().unwrap() += delay;
+                }
+                Ok(Some(fence))
+            }));
+        }
+    }
+    let mut coord = spawn_coordinator(local, vec![peer], timeout);
+    coord.watchdog_state.graph_clock.set(clock).unwrap();
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    (coord, stats, release)
+}
+
+pub(super) fn advance_disk(
+    coord: &mut ThreadedCoordinator<FakeRankEngine>,
+    reader: &crate::engram::Stats,
+    step: Duration,
+) {
+    let watchdog = coord.watchdog_state.clone();
+    let before = watchdog.activity.0.load(Ordering::Acquire);
+    *watchdog.graph_clock.get().unwrap().lock().unwrap() += step;
+    reader.record_disk_progress(1);
+    let limit = Instant::now() + TEST_TIMEOUT;
+    // Both observers must consume this sample before advancing the clock again.
+    while watchdog.activity.0.load(Ordering::Acquire) < before + 2 {
+        assert!(coord.poll().unwrap().is_none());
+        assert!(Instant::now() < limit, "rank missed a disk completion");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn threaded_disk_progress_reaches_every_rank_for_shared_and_partitioned_readers() {
+    let timeout = Duration::from_millis(200);
+    for (partitioned, source) in [(false, 0), (true, 0), (true, 1)] {
+        let (mut coord, stats, release) = disk_ranks(partitioned, timeout);
+        for _ in 0..6 {
+            advance_disk(&mut coord, &stats[source], timeout / 4);
+        }
+        if partitioned {
+            assert_eq!(stats[1 - source].disk_progress(), 0);
+        }
+        release.store(1, Ordering::Release);
+        let completion = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(completion.fence, Fence(1));
+        assert!(completion.timing.wall_ns >= timeout.as_nanos() as u64);
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    }
+}
+
+#[test]
+fn threaded_disk_progress_keeps_a_queued_init_alive_until_promotion() {
+    let timeout = Duration::from_millis(200);
+    let (mut coord, stats, release) = disk_ranks(true, timeout);
+    let init = coord.local.manifest.graphs.len() - 1;
+    assert_eq!(coord.submit_step(init, &[], false, true).unwrap(), Some(Fence(2)));
+    for _ in 0..6 {
+        advance_disk(&mut coord, &stats[1], timeout / 4);
+    }
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    *coord.watchdog_state.graph_clock.get().unwrap().lock().unwrap() += timeout / 2;
+    assert!(coord.poll().unwrap().is_none());
+    release.store(2, Ordering::Release);
+    let tail = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+    assert_eq!(tail.fence, Fence(2));
+    assert_eq!(tail.timing.wall_ns, (timeout * 2).as_nanos() as u64);
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_poll_retires_queued_completions_before_checking_expiry() {
+    let release = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(TimedBarrier::new(2));
+    let rank = || {
+        let (mut engine, trace) = FakeRankEngine::new(test_manifest(), release.clone());
+        let barrier = barrier.clone();
+        engine.on_submit = Some(Box::new(move |_, fence, _, _| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        (engine, trace)
+    };
+    let (local, _) = rank();
+    let (peer, trace) = rank();
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+    for fence in [Fence(1), Fence(2)] {
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(fence));
+    }
+    release.store(2, Ordering::Release);
+    // The peer can poll frame 2 only after sending the reply for frame 1.
+    let limit = Instant::now() + TEST_TIMEOUT;
+    while trace.poll_completions_sent.load(Ordering::Acquire) < 2 {
+        assert!(Instant::now() < limit, "peer did not complete both frames");
+        thread::yield_now();
+    }
+    *clock.lock().unwrap() += TEST_TIMEOUT * 2;
+    assert_eq!(coord.poll().unwrap().unwrap().fence, Fence(1));
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_disk_stall_expires_without_further_completions() {
+    let (mut coord, stats, release) = disk_ranks(true, TEST_TIMEOUT);
+    coord.timeout = Duration::from_millis(100);
+    advance_disk(&mut coord, &stats[1], Duration::from_millis(25));
+    let clock = coord.watchdog_state.graph_clock.get().unwrap().clone();
+    *clock.lock().unwrap() += Duration::from_millis(99);
+    assert!(coord.poll().unwrap().is_none());
+    *clock.lock().unwrap() += Duration::from_millis(1);
+    assert_err_contains(coord.poll(), "graph completion deadline expired");
+    assert!(coord.poison.is_some());
+    release.store(1, Ordering::Release);
+    assert!(!coord.close().drained);
+}
+
+#[test]
+fn continuous_disk_reads_cannot_extend_either_threaded_dispatch_ceiling() {
+    let timeout = Duration::from_millis(150);
+    for peer_expires in [false, true] {
+        let peer_timeout = if peer_expires { timeout } else { TEST_TIMEOUT };
+        let (mut coord, stats, release) = disk_ranks(true, peer_timeout);
+        coord.timeout = if peer_expires { TEST_TIMEOUT } else { timeout };
+        for _ in 1..20 {
+            advance_disk(&mut coord, &stats[0], timeout / 4);
+        }
+        *coord.watchdog_state.graph_clock.get().unwrap().lock().unwrap() += timeout / 4;
+        let error = poll_until(&mut coord, TEST_TIMEOUT).unwrap_err().to_string();
+        let expected = if peer_expires {
+            "rank graph completion deadline expired"
+        } else {
+            "tensor-parallel graph completion deadline expired"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("fence="), "{error}");
+        assert!(error.contains("stall_ms="), "{error}");
+        assert!(coord.poison.is_some());
+        release.store(1, Ordering::Release);
+        assert!(!coord.close().drained);
+    }
 }
 
 #[test]
@@ -1058,11 +1259,8 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
         assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
         coord.timeout = Duration::from_millis(20);
-        if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
-            coord.pending[0].dispatched = past;
-        } else {
-            thread::sleep(Duration::from_millis(30));
-        }
+        let now = Instant::now() + Duration::from_millis(50);
+        coord.watchdog_state.graph_clock.set(Arc::new(Mutex::new(now))).unwrap();
         let err = coord
             .poll()
             .expect_err("expected completion deadline error");
@@ -2251,5 +2449,67 @@ fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_rank
     for trace in [&local_trace, &peer1_trace, &peer2_trace] {
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn poll_ranks_harvests_already_completed_frames_after_host_pause_past_timeout() {
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let commit_barrier = Arc::new(TimedBarrier::new(2));
+
+    let (mut local, _local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b0 = Arc::clone(&commit_barrier);
+    local.on_submit = Some(Box::new(move |_, fence, _, _| {
+        b0.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+    let (mut peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b1 = Arc::clone(&commit_barrier);
+    peer1.on_submit = Some(Box::new(move |_, fence, _, _| {
+        b1.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+
+    // Complete both frames on rank 0 and peer 1 and wait until the peer thread has
+    // returned from `send(Reply::Complete)` for both before simulating a host pause.
+    release.store(2, Ordering::Release);
+    let wait_start = Instant::now();
+    while peer1_trace.completions_sent.load(Ordering::Acquire) < 2 {
+        assert!(
+            wait_start.elapsed() < TEST_TIMEOUT,
+            "peer did not publish both Reply::Complete messages"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    coord.timeout = Duration::from_millis(20);
+    if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
+        for frame in &mut coord.pending {
+            frame.deadline.dispatched = past;
+            frame.deadline.active_since = past;
+        }
+    } else {
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // Both already-completed frames must be harvested instead of triggering a false deadline error.
+    let first = coord
+        .poll()
+        .expect("already-completed front frame must not time out")
+        .expect("front frame completion must be returned");
+    assert_eq!(first.fence, Fence(1));
+    let second = coord
+        .poll()
+        .expect("second already-completed frame must not time out")
+        .expect("second frame completion must be returned");
+    assert_eq!(second.fence, Fence(2));
+    assert_eq!(coord.outstanding(), 0);
+
+    coord.timeout = TEST_TIMEOUT;
     assert!(coord.close().drained);
 }

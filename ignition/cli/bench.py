@@ -183,9 +183,12 @@ def run(args):
             parameters,
             vision=replace(parameters.vision, language_model_only=True, image_concurrency=None),
         )
+    compile_gpus_arg = getattr(args, "compile_gpus", None)
     plan = derive(
         configuration, model, Host.discover(), gpus=args.gpus, parameters=parameters,
-        tuning_gpus=args.tuning_gpus, explicit_flags=explicit,
+        tuning_gpus=args.tuning_gpus,
+        **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
+        explicit_flags=explicit,
     )
     plan = replace(plan, benchmark_selection=BenchmarkSelection(
         batches=settings.batches, contexts=settings.contexts, width=settings.width,
@@ -285,7 +288,10 @@ def _measure(model, plan, configuration, settings, progress, *, compile_forwards
             print(f"Measured {counts}", file=sys.stderr, flush=True)
 
     torch.cuda.set_device(0)
-    storage = CoreStorage(world=plan.world_size)
+    storage = CoreStorage(
+        world=plan.world_size,
+        worker_sm_count=getattr(plan, "worker_sm_count", 0),
+    )
     try:
         with storage:
             prepared = prepare_recipe(model.recipe.prepare, snapshot, plan, compile_forwards=compile_forwards,

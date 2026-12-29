@@ -9,10 +9,6 @@ publish = false
 [lib]
 name = "selene_manager"
 
-[[bin]]
-name = "selene"
-path = "src/main.rs"
-
 [features]
 default = []
 test-support = ["dep:rcgen", "flare-selene/test-support"]

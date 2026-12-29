@@ -29,6 +29,8 @@ def test_target_arch_formatting():
     assert _target_arch((12, 1)) == "sm_121a"
     assert _target_arch((9, 0)) == "sm_90a"
     assert _target_arch((8, 9)) == "sm_89"
+    assert _target_arch((8, 6)) == "sm_86"
+    assert _target_arch((8, 0)) == "sm_80"
 
 
 def test_codec_layout_proto_gpu_module_optional():
@@ -51,6 +53,18 @@ def test_gpu_codec_source_packaged():
     from ignition.preparation import kv_codec
 
     assert kv_codec._SOURCE.is_file(), f"missing packaged CUDA source: {kv_codec._SOURCE}"
+
+
+def test_queued_upload_ptx_source_packaged():
+    from ignition.preparation import runtime_core
+
+    assert runtime_core._QUEUED_UPLOAD_SOURCE.is_file(), (
+        f"missing packaged PTX source: {runtime_core._QUEUED_UPLOAD_SOURCE}"
+    )
+    assert runtime_core.QUEUED_UPLOAD_CAPABILITIES == ((8, 0), (8, 6), (8, 9))
+    assert runtime_core.queued_upload_module_name((8, 9)) == "queued_upload_sm89"
+    assert runtime_core.queued_upload_module_name((8, 6)) == "queued_upload"
+    assert runtime_core.queued_upload_module_name((8, 0)) == "queued_upload"
 
 
 def test_compiled_gpu_codec_cubin_declares_no_elf_globals(tmp_path):
@@ -118,6 +132,25 @@ def test_compute_codec_sm_partition_budget_matches_helios_plan_sm_split():
     assert sm103_worker.remaining_compute_sms == 132
     assert sm103_worker.split_by_count_compute_sms == 128
     assert sm103_worker.feasible
+
+    # 82-SM RTX 3090 (SM86) and 108-SM A100 (SM80): alignment=2, min_partition=2.
+    sm86 = compute_codec_sm_partition_budget(
+        82, min_sm_partition_size=2, sm_coscheduled_alignment=2, structured_split=False
+    )
+    assert sm86.codec_sms == 2
+    assert sm86.remaining_compute_sms == 80
+    assert sm86.split_by_count_compute_sms == 80
+    assert sm86.target_compute_sms == 80
+    assert sm86.feasible
+
+    sm80 = compute_codec_sm_partition_budget(
+        108, min_sm_partition_size=2, sm_coscheduled_alignment=2, structured_split=False
+    )
+    assert sm80.codec_sms == 2
+    assert sm80.remaining_compute_sms == 106
+    assert sm80.split_by_count_compute_sms == 106
+    assert sm80.target_compute_sms == 106
+    assert sm80.feasible
 
     # Too few SMs to leave min_partition_size for compute -> infeasible.
     tiny = compute_codec_sm_partition_budget(

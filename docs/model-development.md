@@ -45,11 +45,12 @@ checkpoint (or a pinned HF source via `downloaded_template_asset` in
 `ignition/preparation/frontend.py`). Bundled `assets/*.patch.json` files hold
 only message-mark insertion offsets, pinned source metadata, and exact
 source/result SHA-256 digests—never upstream template text.
-`annotated_template_asset` verifies both digests, rejects changed source bytes,
-and passes annotated text to native export without modifying the checkpoint.
-Project-code templates mirror test fixtures under
-`helios/tests/fixtures/templates/`; programmatic Rust encoders have no template
-asset.
+`annotated_template_asset` applies those patches only during offline Ignition
+preparation, verifies both digests, rejects changed source bytes, and passes
+annotated text to native export without modifying the checkpoint; Helios
+performs no load-time template patching. Project-code templates mirror test
+fixtures under `helios/tests/fixtures/templates/`; programmatic Rust encoders
+have no template asset.
 
 Frontend tests fetch pinned templates externally (no weights downloaded):
 
@@ -134,8 +135,7 @@ does not establish frontend correctness. Follow
   tokenizes to that token, and a control built from request fields (such as
   `'<|' + role + '|>'`) counts as request text.
 - Load templates through the shared compiler without bypassing
-  missing-annotation errors; compatibility substitutions apply only to exact
-  template bytes of an existing supported core.
+  missing-annotation errors.
 
 ### Programmatic encoder integration
 

@@ -296,11 +296,32 @@ fn prepare_inference_inner(
         object.insert("max_tokens".into(), limit.into());
     }
     let object = &object;
-    let structured = opts.constraint.is_some();
+    // Compaction runs unconstrained by task output grammars, so output parsing
+    // must stay in ordinary (non-structured) mode to strip reasoning tags.
+    let structured = opts.constraint.is_some() && !opts.compaction;
     if let super::inference::Input::Conversation(messages) = &request.input {
         validate_media_parts(messages, processor)?;
     }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let effective_continue = options
+        .get("continue_final_message")
+        .or_else(|| frontend.template_default("continue_final_message"));
+    let continuation = requests_continuation(effective_continue);
+    if opts.compaction {
+        let disallowed_continue = effective_continue.is_some_and(|v| {
+            !matches!(v, Value::Null | Value::Bool(false))
+                && !matches!(v, Value::String(s) if s.is_empty())
+        });
+        let effective_generation_prompt = options
+            .get("add_generation_prompt")
+            .or_else(|| frontend.template_default("add_generation_prompt"));
+        if continuation
+            || disallowed_continue
+            || effective_generation_prompt != Some(&Value::Bool(true))
+        {
+            return Err("compaction_trigger requires a new assistant generation turn".into());
+        }
+    }
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -368,30 +389,114 @@ fn prepare_inference_inner(
         .tools
         .as_ref()
         .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
+    let has_deferred_tools = request.tools.iter().any(|tool| tool.defer_loading);
+    let activated_deferred = if has_deferred_tools {
+        request.activated_deferred_tools()
+    } else {
+        std::collections::HashSet::new()
+    };
     let allows_any_tools = match &request.tool_choice {
         ToolChoice::None => false,
         ToolChoice::Allowed { tools, .. } => !tools.is_empty(),
         ToolChoice::Auto | ToolChoice::Required | ToolChoice::Named(_) => true,
     };
-    let selected_tool = |tool: &super::inference::Tool| match &request.tool_choice {
-        ToolChoice::Named(name) => tool.native_name() == *name,
-        ToolChoice::Allowed { tools, .. } => {
-            let native = tool.native_name();
-            tools.iter().any(|allowed| allowed == &native)
+    let selected_tool = |tool: &super::inference::Tool| {
+        if !has_deferred_tools {
+            return match &request.tool_choice {
+                ToolChoice::Named(name) => tool.native_name() == *name,
+                ToolChoice::Allowed { tools, .. } => {
+                    let native = tool.native_name();
+                    tools.iter().any(|allowed| allowed == &native)
+                }
+                ToolChoice::None => false,
+                ToolChoice::Auto | ToolChoice::Required => true,
+            };
         }
-        ToolChoice::None => false,
-        ToolChoice::Auto | ToolChoice::Required => true,
+        let native = tool.native_name();
+        let active = !tool.defer_loading
+            || activated_deferred.contains(native.as_str())
+            || matches!(&request.tool_choice, ToolChoice::Named(name) if name == &native);
+        if !active {
+            return false;
+        }
+        match &request.tool_choice {
+            ToolChoice::Named(name) => native == *name,
+            ToolChoice::Allowed { tools, .. } => tools.iter().any(|allowed| allowed == &native),
+            ToolChoice::None => false,
+            ToolChoice::Auto | ToolChoice::Required => true,
+        }
     };
-    if let Some(out) = output.as_mut()
-        && let ToolChoice::Allowed { tools, .. } = &request.tool_choice
-    {
-        out.content.tools.retain(|entry| {
-            entry
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
-        });
+    let unique_bare_aliases: std::collections::HashMap<String, (&str, &str)> =
+        if request.tools.iter().any(|t| t.namespace.is_some()) {
+            let mut exact_native_names =
+                std::collections::HashSet::with_capacity(request.tools.len());
+            let mut bare_ns_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for tool in &request.tools {
+                exact_native_names.insert(tool.native_name());
+                if tool.namespace.is_some() {
+                    *bare_ns_counts.entry(tool.name.as_str()).or_insert(0) += 1;
+                }
+            }
+            request
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    let ns = tool.namespace.as_deref()?;
+                    let bare = tool.name.as_str();
+                    if !exact_native_names.contains(bare)
+                        && bare_ns_counts.get(bare).copied() == Some(1)
+                    {
+                        Some((tool.native_name(), (ns, bare)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    if let Some(out) = output.as_mut() {
+        if has_deferred_tools && request.tool_choice != ToolChoice::None {
+            out.content.tools = request
+                .tools
+                .iter()
+                .filter(|tool| selected_tool(tool))
+                .map(|tool| tool_definition_value(tool, frontend.prompt_encoder(), false))
+                .collect();
+        } else if let ToolChoice::Allowed { tools, .. } = &request.tool_choice {
+            out.content.tools.retain(|entry| {
+                entry
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
+            });
+        }
+        if !unique_bare_aliases.is_empty() {
+            for entry in &mut out.content.tools {
+                if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut)
+                    && let Some(native_name) = function.get("name").and_then(Value::as_str)
+                    && let Some(&(ns, _)) = unique_bare_aliases.get(native_name)
+                {
+                    function.insert("namespace".into(), Value::String(ns.to_owned()));
+                }
+            }
+        }
+        // JSON answers (and Lark answers without active tools or on other syntaxes) are terminal
+        // once answer text begins, so `structured` locks the parser into verbatim mode. On
+        // `DELIMITED_ARGS_JSON` with active tools, a Lark answer grammar may precede tool calls,
+        // so keep `structured` true (preserving reasoning tags verbatim once prose starts) while
+        // allowing registered `[TOOL_CALLS]` tokens to open tool parsing after prose.
+        if matches!(opts.constraint, Some(Constraint::Lark(_)))
+            && allows_any_tools
+            && !out.content.tools.is_empty()
+            && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+                *kind == crate::model::contract::ToolParserKind::DelimitedArgsJson
+            })
+        {
+            out.structured_allows_tools = true;
+        }
     }
     let has_active_strict_tool = allows_any_tools
         && request
@@ -407,17 +512,29 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
     let require_call = matches!(
         request.tool_choice,
         ToolChoice::Required
             | ToolChoice::Named(_)
             | ToolChoice::Allowed { required: true, .. }
     );
-    let continuation = requests_continuation(
-        options
-            .get("continue_final_message")
-            .or_else(|| frontend.template_default("continue_final_message")),
-    );
+    let dsml_choice_ready = frontend.prompt_encoder().renders_tool_choice()
+        && dsml_token.is_some()
+        && request
+            .tools
+            .iter()
+            .filter(|tool| selected_tool(tool))
+            .all(|tool| crate::grammar::strict::valid_wire_ident(&tool.native_name()));
     // A call requirement constrains the wire format, not the argument schema. Keep
     // completion-time validation alone when the request cannot use a tool grammar.
     let constrain_choice = require_call
@@ -426,11 +543,12 @@ fn prepare_inference_inner(
         && !opts.ignore_eos
         && !continuation
         && tool_syntax.as_ref().is_some_and(|syntax| {
-            crate::grammar::strict::compiles_forced_tool_choice(
-                syntax.0,
-                matches!(opts.constraint, Some(Constraint::Lark(_))),
-                output.as_ref().map(|out| out.content.start),
-            )
+            (syntax.0 != crate::model::contract::ToolParserKind::Dsml || dsml_choice_ready)
+                && crate::grammar::strict::compiles_forced_tool_choice(
+                    syntax.0,
+                    matches!(opts.constraint, Some(Constraint::Lark(_))),
+                    output.as_ref().map(|out| out.content.start),
+                )
         });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
         if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
@@ -438,18 +556,25 @@ fn prepare_inference_inner(
                 .tools
                 .iter()
                 .filter(|tool| selected_tool(tool))
-                .map(|tool| crate::grammar::strict::StrictToolSpec {
-                    name: tool.native_name(),
-                    constraint: if tool.strict {
-                        crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
-                    } else if let Some(grammar) = &tool.grammar {
-                        crate::grammar::strict::ToolConstraint::CustomGrammar {
-                            syntax: &grammar.syntax,
-                            source: &grammar.source,
-                        }
-                    } else {
-                        crate::grammar::strict::ToolConstraint::Free
-                    },
+                .map(|tool| {
+                    let name = tool.native_name();
+                    let bare_alias = unique_bare_aliases
+                        .get(&name)
+                        .map(|&(_, bare)| bare.to_owned());
+                    crate::grammar::strict::StrictToolSpec {
+                        name,
+                        bare_alias,
+                        constraint: if tool.strict {
+                            crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
+                        } else if let Some(grammar) = &tool.grammar {
+                            crate::grammar::strict::ToolConstraint::CustomGrammar {
+                                syntax: &grammar.syntax,
+                                source: &grammar.source,
+                            }
+                        } else {
+                            crate::grammar::strict::ToolConstraint::Free
+                        },
+                    }
                 })
                 .collect()
         } else {
@@ -458,22 +583,12 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
-    let envelope = output
-        .as_ref()
-        .and_then(crate::output::OutputPipeline::grammar_envelope);
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
             Constraint::JsonObject => AnswerConstraint::JsonObject,
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
-        });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
         });
         let plan = ToolGrammarPlan {
             tools: active_tools,
@@ -483,7 +598,16 @@ fn prepare_inference_inner(
             require_call,
             single_call: !request.parallel_tool_calls,
         };
-        Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
+        Some(compiler.compile_presented_strict_tools(
+            answer_constraint,
+            envelope.as_ref(),
+            &plan,
+            if opts.compaction {
+                None
+            } else {
+                output.as_mut().map(|o| &mut o.content)
+            },
+        )?)
     } else {
         match &opts.constraint {
             Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
@@ -560,12 +684,20 @@ fn prepare_inference_inner(
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
     super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
+    let ignore_eos = opts.ignore_eos;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
     if grammar.is_some() && continuation {
         return Err("structured output cannot continue an existing assistant message".into());
     }
+    if ignore_eos && grammar.is_some() {
+        return Err("structured output cannot ignore end-of-sequence tokens".into());
+    }
+    // Compaction requests keep request controls during prompt rendering and admission
+    // validation so the prefix cache hits, while generating the handoff summary
+    // unconstrained by task output schemas or forced tool grammars.
+    let grammar = if opts.compaction { None } else { grammar };
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
     let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
     let mut max_new_tokens = if no_output {
@@ -628,10 +760,6 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let ignore_eos = opts.ignore_eos;
-    if ignore_eos && grammar.is_some() {
-        return Err("structured output cannot ignore end-of-sequence tokens".into());
-    }
     let tml_guard = if grammar.is_none() && raw.is_none() {
         output
             .as_ref()
@@ -642,7 +770,7 @@ fn prepare_inference_inner(
                     .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
             })
             .and_then(|out| {
-                let allow_tools = !request.tools.is_empty() && allows_any_tools;
+                let allow_tools = !opts.compaction && !request.tools.is_empty() && allows_any_tools;
                 let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
                 let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
                 crate::output::tml::TmlFrameGuard::new(
@@ -725,6 +853,9 @@ fn prepare_inference_inner(
             prefill_only: false,
             preserve_message_anchor,
             defer_uneconomical_anchor: trailing_message_mutated,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         },
         output,
         rendered_prompt: rendered.text,
@@ -732,6 +863,176 @@ fn prepare_inference_inner(
         prefix,
         sampling_clamps,
     })
+}
+
+fn tool_definition_value(
+    tool: &super::inference::Tool,
+    encoder: crate::frontend::PromptEncoder,
+    include_defer_loading: bool,
+) -> Value {
+    let base = match tool
+        .namespace_description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(prefix) => format!("{prefix}\n{}", tool.description),
+        None => tool.description.clone(),
+    };
+    let description = if let Some(grammar) = &tool.grammar {
+        format!(
+            "{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+            grammar.syntax, grammar.source
+        )
+    } else {
+        base
+    };
+    let mut function = serde_json::json!({
+        "name": tool.native_name(),
+        "description": description,
+        "parameters": tool.parameters,
+    });
+    // TMLv0 distinguishes absent parameters from an empty object schema.
+    if !tool.declared_parameters && encoder == crate::frontend::PromptEncoder::TmlV0 {
+        function.as_object_mut().unwrap().remove("parameters");
+    }
+    if include_defer_loading {
+        function["defer_loading"] = Value::Bool(true);
+    }
+    serde_json::json!({"type": "function", "function": function})
+}
+
+fn format_updated_tool_schemas(tools: &[Value]) -> String {
+    let schemas = tools
+        .iter()
+        .map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            serde_json::to_string(function).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("### Updated Tool Schemas\n\n{schemas}")
+}
+
+fn append_message_text(message: &mut Value, section: &str) -> Result<()> {
+    match &mut message["content"] {
+        Value::String(text) => {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(section);
+        }
+        Value::Array(parts) => {
+            parts.push(serde_json::json!({"type": "text", "text": section}));
+        }
+        Value::Null => {
+            message["content"] = Value::String(section.to_owned());
+        }
+        _ => return Err("system message content must be text".into()),
+    }
+    Ok(())
+}
+
+fn message_text_content(content: &Value) -> Result<String> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => Ok(parts
+            .iter()
+            .map(|part| {
+                if part["type"] != "text" {
+                    return Err("system message content must be text".into());
+                }
+                part["text"]
+                    .as_str()
+                    .ok_or_else(|| "system message content must be text".into())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("\n\n")),
+        _ => Err("system message content must be text".into()),
+    }
+}
+
+fn lower_tool_additions(
+    normalized: &mut Vec<Value>,
+    request: &super::inference::Request,
+    encoder: crate::frontend::PromptEncoder,
+) -> Result<()> {
+    use crate::frontend::ToolAdditionFormat;
+    if !normalized
+        .iter()
+        .any(|message| message.get("_tool_additions").is_some())
+    {
+        return Ok(());
+    }
+    let emit_additions = !matches!(request.tool_choice, ToolChoice::None | ToolChoice::Named(_));
+    let tools_by_name: std::collections::HashMap<String, &super::inference::Tool> =
+        if emit_additions {
+            request
+                .tools
+                .iter()
+                .filter(|tool| tool.defer_loading)
+                .map(|tool| (tool.native_name(), tool))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    let mut seen = std::collections::HashSet::<&str>::new();
+    let mut index = 0usize;
+    while index < normalized.len() {
+        let Some(names) = normalized[index]
+            .as_object_mut()
+            .and_then(|object| object.remove("_tool_additions"))
+        else {
+            index += 1;
+            continue;
+        };
+        let names = names
+            .as_array()
+            .ok_or("internal _tool_additions must be an array")?;
+        let selected: Vec<Value> = if !emit_additions {
+            Vec::new()
+        } else {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|name| tools_by_name.get_key_value(name))
+                .filter(|(canonical, _)| seen.insert(canonical.as_str()))
+                .map(|(_, tool)| tool_definition_value(tool, encoder, false))
+                .collect()
+        };
+        if selected.is_empty() {
+            let empty_content = normalized[index]["content"] == ""
+                || normalized[index]["content"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty);
+            if empty_content {
+                normalized.remove(index);
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        match encoder.tool_addition_format() {
+            ToolAdditionFormat::SystemTools => {
+                normalized[index]["tools"] = Value::Array(selected);
+            }
+            ToolAdditionFormat::SystemReminder => {
+                let section = format_updated_tool_schemas(&selected);
+                append_message_text(&mut normalized[index], &section)?;
+                if index > 0 {
+                    let body = message_text_content(&normalized[index]["content"])?;
+                    normalized[index]["role"] = Value::String("user".into());
+                    normalized[index]["content"] =
+                        Value::String(format!("<system-reminder>\n{body}\n</system-reminder>"));
+                }
+            }
+            ToolAdditionFormat::InlineSystemText => {
+                let section = format_updated_tool_schemas(&selected);
+                append_message_text(&mut normalized[index], &section)?;
+            }
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 /// Lowers a request into the normalized messages and options its prompt encoder
@@ -763,6 +1064,8 @@ pub(super) fn template_inputs<'a>(
         ),
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
+    let encoder = frontend.prompt_encoder();
+    lower_tool_additions(&mut normalized, request, encoder)?;
     frontend.normalize_inline_system_messages(&mut normalized)?;
     let mut options = opts.template.clone();
     let mut system_schema = None;
@@ -771,6 +1074,16 @@ pub(super) fn template_inputs<'a>(
             Some(Constraint::Json(schema)) => {
                 if frontend.renders_json_schema() {
                     options.insert("json_schema".into(), schema.clone());
+                } else if schema.is_object() && frontend.renders_response_format_json_schema() {
+                    options.insert(
+                        "response_format".into(),
+                        serde_json::json!({
+                            "type": "json_schema",
+                            "json_schema": {
+                                "schema": schema,
+                            },
+                        }),
+                    );
                 } else {
                     system_schema = Some(schema.clone());
                 }
@@ -825,32 +1138,26 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
-            match &request.tool_choice {
-                ToolChoice::Named(name) => tool.native_name() == *name,
-                _ => true,
-            }
-        }).map(|tool| {
-            let base = match tool
-                .namespace_description
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                Some(prefix) => format!("{prefix}\n{}", tool.description),
-                None => tool.description.clone(),
-            };
-            let description = if let Some(grammar) = &tool.grammar {
-                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
-            } else {
-                base
-            };
-            let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
-            // TMLv0 distinguishes absent parameters from an empty object schema.
-            if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
-                function.as_object_mut().unwrap().remove("parameters");
-            }
-            serde_json::json!({"type":"function", "function":function})
-        }).collect()));
+        let native_defer = encoder.renders_deferred_tool_flag();
+        options.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .filter(|tool| match &request.tool_choice {
+                        ToolChoice::Named(name) => tool.native_name() == *name,
+                        _ => native_defer || !tool.defer_loading,
+                    })
+                    .map(|tool| {
+                        let include_defer = native_defer
+                            && tool.defer_loading
+                            && !matches!(&request.tool_choice, ToolChoice::Named(_));
+                        tool_definition_value(tool, encoder, include_defer)
+                    })
+                    .collect(),
+            ),
+        );
     }
     if !options.contains_key("add_generation_prompt")
         && requests_continuation(options.get("continue_final_message"))
@@ -1200,6 +1507,7 @@ mod tests {
             parameters,
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: true,
             custom: false,
             grammar: None,
@@ -1311,7 +1619,7 @@ mod tests {
         let message = error.to_string();
         assert!(
             message.contains(&format!(
-                "request needs {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
+                "first 5 of 5 images need {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
                 5 * page.tokens,
                 5 * page.patches,
                 budget * 9
@@ -1323,7 +1631,8 @@ mod tests {
             "{message}"
         );
 
-        // The total is the request's, whatever the image order; only the named image moves.
+        // The loop short-circuits at the first crossing image, reporting the sum observed
+        // through that image without decoding any remaining images.
         let crossing = |costs: &[usize]| {
             let mut sum = 0;
             costs.iter().position(|cost| { sum += cost; sum > budget }).unwrap() + 1
@@ -1332,20 +1641,32 @@ mod tests {
         mixed.extend(five.iter().cloned());
         let mut costs = vec![small.tokens; 10];
         costs.extend([page.tokens; 5]);
-        let total = 10 * small.patches + 5 * page.patches;
+        let mut patch_costs = vec![small.patches; 10];
+        patch_costs.extend([page.patches; 5]);
         let forward = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
         let forward_crossing = crossing(&costs);
+        let forward_patches: usize = patch_costs[..forward_crossing].iter().sum();
         mixed.reverse();
         costs.reverse();
+        patch_costs.reverse();
         let reverse = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
         let reverse_crossing = crossing(&costs);
+        let reverse_patches: usize = patch_costs[..reverse_crossing].iter().sum();
         assert_ne!(forward_crossing, reverse_crossing);
-        for message in [&forward, &reverse] {
-            assert!(
-                message.contains(&format!("request needs {} image tokens ({total} patches)", processor.limits().tokens(total))),
-                "{message}"
-            );
-        }
+        assert!(
+            forward.contains(&format!(
+                "first {forward_crossing} of 15 images need {} image tokens ({forward_patches} patches)",
+                processor.limits().tokens(forward_patches)
+            )),
+            "{forward}"
+        );
+        assert!(
+            reverse.contains(&format!(
+                "first {reverse_crossing} of 15 images need {} image tokens ({reverse_patches} patches)",
+                processor.limits().tokens(reverse_patches)
+            )),
+            "{reverse}"
+        );
         assert!(forward.contains(&format!("image {forward_crossing} of 15 (1075x1521 px")), "{forward}");
         assert!(reverse.contains(&format!("image {reverse_crossing} of 15 (1075x1521 px")), "{reverse}");
 
@@ -1421,6 +1742,71 @@ mod tests {
         ).unwrap();
         let error = describe_images(&[source], Some(&restricted), Some(&store)).unwrap_err();
         assert!(error.to_string().contains("max_image_pixels is 1000"), "{error}");
+    }
+
+    #[test]
+    fn describe_images_short_circuits_on_overrun_without_caching_rejected_images() {
+        use crate::frontend::images::{ImageEncoding, ImageLimits, ImageSettings};
+        use flare_selene::input::{DiskBudget, InputStore};
+
+        let base = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let small = base.geometry(200, 200).unwrap();
+        let page = base.geometry(1075, 1521).unwrap();
+        let budget_patches = small.patches + page.patches - 1;
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_total_patches: budget_patches,
+                max_patches_per_image: page.patches,
+                patches_per_feature: 9,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+
+        let small_url = png_data_url(200, 200);
+        let page_url = png_data_url(1075, 1521);
+        let trailing_invalid = "data:image/png;base64,not-valid-base64!!!".to_owned();
+        let error = describe_images(
+            &[small_url.clone(), page_url.clone(), trailing_invalid],
+            Some(&processor),
+            Some(&store),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("image 2 of 3"), "{error}");
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
+
+        // The overrun image is never cached in input_store; trailing images are never decoded.
+        let overrun_encoded = base64::engine::general_purpose::STANDARD
+            .decode(page_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let overrun_key = processor.source_identity(ImageEncoding::Png, &overrun_encoded);
+        assert!(store.get_blocking(overrun_key, false).is_none());
+
+        // Concurrent multi-image requests coalesce decoding under InputStore::source_guard.
+        let coalesce_processor =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let coalesce_store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let img_a = png_data_url(160, 120);
+        let img_b = png_data_url(180, 140);
+        let batch = vec![img_a, img_b];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let batch = &batch;
+                let processor = &coalesce_processor;
+                let store = &coalesce_store;
+                handles.push(scope.spawn(move || {
+                    describe_images(batch, Some(processor), Some(store)).unwrap()
+                }));
+            }
+            for handle in handles {
+                assert_eq!(handle.join().unwrap().len(), 2);
+            }
+        });
+        assert_eq!(coalesce_processor.preparation_counts().decoded_images, 2);
     }
 
     #[test]
@@ -1763,7 +2149,9 @@ mod tests {
                 _bytes: &[u8],
                 video: &VideoConfig,
                 _limits: ImageLimits,
+                timestamp_mode: crate::frontend::images::video::ChunkTimestampMode,
             ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, crate::frontend::images::video::ChunkTimestampMode::Midpoint);
                 let chunks = self.frames.div_ceil(video.chunk_frames);
                 Ok(VideoTrackProbe {
                     width: self.width,
@@ -2143,6 +2531,9 @@ mod tests {
                 prefill_only: false,
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
+                handoff_put: None,
+                prefix_handoff: None,
+                prederived_cache_salt: None,
             },
             output: None,
             rendered_prompt: String::new(),
@@ -2169,6 +2560,249 @@ mod tests {
         assert_eq!(base_clips[0], base_clips[1]);
         assert_eq!(cloned_clips[0], cloned_clips[1]);
         assert_ne!(base_clips[0], cloned_clips[0]);
+    }
+
+    #[test]
+    fn glm_video_end_to_end_admission_expansion_chunk_splitting_and_packing() {
+        use crate::frontend::images::video::{
+            ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings,
+            VideoSeekPlan, VideoTrackProbe, chunk_timestamps_ms_for_mode,
+        };
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings, RgbImage};
+        use crate::frontend::{Asset, Frontend, FrontendAssets};
+        use crate::model::contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout};
+        use crate::server::inference::{Message, Part, Role};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        struct GlmEndToEndDecoder {
+            decode_calls: AtomicUsize,
+        }
+        impl VideoDecoder for GlmEndToEndDecoder {
+            fn probe_mp4(
+                &self,
+                _bytes: &[u8],
+                cfg: &VideoConfig,
+                _limits: ImageLimits,
+                timestamp_mode: ChunkTimestampMode,
+            ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, ChunkTimestampMode::ChunkStart);
+                Ok(VideoTrackProbe {
+                    width: 120,
+                    height: 120,
+                    seek_plan: VideoSeekPlan {
+                        sample_count: 4,
+                        keep_indices: vec![0, 1, 2, 3],
+                        closed_gop_keyframes: vec![0],
+                    },
+                    chunk_timestamps_ms: chunk_timestamps_ms_for_mode(
+                        &[0.0, 0.5, 1.0, 1.5],
+                        cfg.chunk_frames,
+                        timestamp_mode,
+                    ),
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _bytes: &[u8],
+                _cfg: &VideoConfig,
+                _limits: ImageLimits,
+                _seek_plan: &VideoSeekPlan,
+                _expected_src_width: usize,
+                _expected_src_height: usize,
+                target_width: usize,
+                target_height: usize,
+                start_frame: usize,
+                _min_needed: usize,
+                max_keep: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                let end = (start_frame + max_keep).min(4);
+                let mut frames = Vec::with_capacity(end - start_frame);
+                for idx in start_frame..end {
+                    frames.push(Arc::new(
+                        RgbImage::new(
+                            target_width,
+                            target_height,
+                            vec![(idx as u8 + 1) * 40; target_width * target_height * 3],
+                        )
+                        .unwrap(),
+                    ));
+                }
+                Ok(frames)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("flare-req-glm-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(model);
+        tok.add_special_tokens(
+            [
+                "<|begin_of_image|>",
+                "<|end_of_image|>",
+                "<|begin_of_video|>",
+                "<|end_of_video|>",
+                "<|image|>",
+                "<|video|>",
+            ]
+            .map(|text| tokenizers::AddedToken::from(text, true)),
+        )
+        .unwrap();
+        let img_id = tok.token_to_id("<|image|>").unwrap();
+        let vid_id = tok.token_to_id("<|video|>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let template = b"{% for m in messages %}{% mark %}{% if m.content is iterable and m.content is not string %}{% for p in m.content %}{% if p.type == 'image' %}<|begin_of_image|><|image|><|end_of_image|>{% elif p.type == 'video' %}<|begin_of_video|><|video|><|end_of_video|>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}";
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template)),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels: 16 * 2 * 28 * 28,
+            max_pixels: 240_000 * 2 * 28 * 28,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let stub = Arc::new(GlmEndToEndDecoder {
+            decode_calls: AtomicUsize::new(0),
+        });
+        let processor = ImageProcessor::load(
+            ImageSettings::Glm {},
+            ImageLimits {
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap()
+        .with_video_decoder(stub.clone());
+
+        let video_url = format!("data:video/mp4;base64,{}", STANDARD.encode(b"fake-glm-mp4"));
+        let messages = vec![
+            Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Video(video_url.clone()),
+                    Part::Text("describe".into()),
+                ],
+                phase: None,
+            },
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::Text("ok".into())],
+                phase: None,
+            },
+        ];
+        validate_media_parts(&messages, Some(&processor)).unwrap();
+        let described = describe_images(&[video_url], Some(&processor), None).unwrap();
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].description.geometry.grid_thw, [2, 10, 10]);
+        assert_eq!(described[0].description.video_chunk_timestamps_ms, vec![0, 1000]);
+
+        let raw_messages = vec![
+            json!({"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "v"}},
+                {"type": "text", "text": "describe"},
+            ]}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        let rendered = frontend.render_chat(&raw_messages, &serde_json::Map::new()).unwrap();
+        let mut config = crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.limits.max_sequence_tokens = 2048;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1000;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: img_id,
+            video_feature_token: Some(vid_id),
+            span: None,
+        });
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 0,
+        };
+
+        let prepared = crate::model::prepare_image_inputs(
+            &config,
+            &frontend,
+            Some(&processor),
+            &rendered,
+            described,
+        )
+        .unwrap();
+        // Split into 2 independent VideoChunk PreparedImageInputs with ChunkStart labels!
+        assert_eq!(prepared.conditioned_inputs.len(), 2);
+        let ts0 = frontend.encode("0.0 seconds", false).unwrap();
+        let ts1 = frontend.encode("1.0 seconds", false).unwrap();
+        assert!(prepared.tokens.windows(ts0.len()).any(|w| w == ts0.as_slice()));
+        assert!(prepared.tokens.windows(ts1.len()).any(|w| w == ts1.as_slice()));
+        assert_eq!(prepared.conditioning.len(), 2);
+        assert_eq!(prepared.data.positions.len(), prepared.tokens.len());
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
+
+        let handle = crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        for (idx, chunk) in prepared.conditioned_inputs.iter().enumerate() {
+            assert_eq!(chunk.geometry.grid_thw, [1, 10, 10]);
+            assert_eq!(chunk.geometry.patches, 100);
+            assert_eq!(chunk.geometry.tokens, 25);
+            assert_eq!(chunk.feature_range, (idx * 25)..((idx + 1) * 25));
+            let processed = chunk.materialize().unwrap();
+            assert_eq!(processed.pixel_values.len(), 100 * 1176);
+            let batch = crate::frontend::images::packing::prepare(
+                &config,
+                handle,
+                &processed,
+                0,
+                chunk.feature_range.start,
+            )
+            .unwrap();
+            assert!(!batch.uploads().is_empty());
+        }
+        // Sliding window decoded all 4 frames in 1 window call!
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -2365,23 +2999,26 @@ fn describe_images(
     use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
 
-    // Every image and video is described and costed before the budget verdict, so a rejection
-    // reports the request's complete visual-token total and the item that crossed the budget.
-    // Items past the overrun are costed but not retained.
-    let mut images = Vec::new();
-    let mut image_patches = 0usize;
-    let mut overrun = None;
-    for (index, url) in sources.iter().enumerate() {
-        let processor = processor.ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Feature,
-                "prepared model does not support image inputs",
-            )
-        })?;
-        processor
-            .check_batch(index + 1, 0)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let processor = processor.ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support image inputs",
+        )
+    })?;
+    processor
+        .check_batch(sources.len(), 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
 
+    // Short-circuit immediately on the first visual item that crosses max_total_patches so
+    // the crossing item is never cached and trailing items are never base64-decoded,
+    // decompressed, hashed, or cached. Valid pre-overrun metadata records are published
+    // while holding `source_guard` so concurrent multi-image requests coalesce decodes.
+    let mut images = Vec::with_capacity(sources.len());
+    let mut image_patches = 0usize;
+    for (index, url) in sources.iter().enumerate() {
         if let Some(video_b64) = parse_video_data_url(url) {
             let processor = require_video_processor(Some(processor))?;
             let bytes = decode_bounded_base64(video_b64, processor.max_encoded_bytes(), "video")?;
@@ -2394,17 +3031,19 @@ fn describe_images(
                 .ok_or_else(|| {
                     Error::admission(AdmissionError::Image, "image patch count overflow")
                 })?;
-            if overrun.is_none() && image_patches > processor.limits().max_total_patches {
-                overrun = Some(crate::frontend::images::ImageOverrun {
+            if image_patches > processor.limits().max_total_patches {
+                let overrun = crate::frontend::images::ImageOverrun {
                     ordinal: index + 1,
                     width: input.description.width,
                     height: input.description.height,
                     tokens: geometry.tokens,
-                });
+                };
+                return Err(processor
+                    .check_budget(sources.len(), image_patches, Some(overrun))
+                    .unwrap_err()
+                    .admission_context(AdmissionError::Image));
             }
-            if overrun.is_none() {
-                images.push(input);
-            }
+            images.push(input);
             continue;
         }
 
@@ -2417,31 +3056,36 @@ fn describe_images(
         let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
         let source_key = processor.source_identity(encoding, &bytes);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
-        let description = input_store.and_then(|store| {
+        let cached_description = input_store.and_then(|store| {
             let record = store.get_blocking(source_key, false)?;
-            let description = ImageDescription::decode(&record.metadata).ok().filter(|description| {
-                processor.geometry(description.width, description.height).ok()
-                    == Some(description.geometry)
-            });
+            let description = ImageDescription::decode(&record.metadata)
+                .ok()
+                .filter(|description| {
+                    processor.geometry(description.width, description.height).ok()
+                        == Some(description.geometry)
+                });
             if description.is_none() {
                 store.invalidate(source_key);
             }
             description
         });
-        let (description, decoded) = match description {
-            Some(description) => (description, None),
+        let (description, decoded, fresh_record) = match cached_description {
+            Some(description) => (description, None, None),
             None => {
-                let image = processor.decode_encoded(encoding, &bytes)
+                let image = processor
+                    .decode_encoded(encoding, &bytes)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                let description = processor.describe_image(&image)
+                let description = processor
+                    .describe_image(&image)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                if let Some(store) = input_store {
-                    store.insert(source_key, Arc::new(flare_selene::input::PreparedInputRecord {
+                let record = match input_store {
+                    Some(_) => Some(Arc::new(flare_selene::input::PreparedInputRecord {
                         metadata: description.encode()?.into(),
                         payload: None,
-                    }));
-                }
-                (description, Some(image))
+                    })),
+                    None => None,
+                };
+                (description, Some(image), record)
             }
         };
         let geometry = processor
@@ -2450,26 +3094,29 @@ fn describe_images(
         image_patches = image_patches
             .checked_add(geometry.patches)
             .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
-        if overrun.is_none() && image_patches > processor.limits().max_total_patches {
-            overrun = Some(crate::frontend::images::ImageOverrun {
+        if image_patches > processor.limits().max_total_patches {
+            let overrun = crate::frontend::images::ImageOverrun {
                 ordinal: index + 1,
                 width: description.width,
                 height: description.height,
                 tokens: geometry.tokens,
-            });
+            };
+            return Err(processor
+                .check_budget(sources.len(), image_patches, Some(overrun))
+                .unwrap_err()
+                .admission_context(AdmissionError::Image));
         }
-        if overrun.is_none() {
-            images.push(ImageInput {
-                description,
-                source: processor.encoded_source(encoding, bytes.into(), decoded),
-            });
+        if let (Some(store), Some(record)) = (input_store, fresh_record) {
+            store.insert(source_key, record);
         }
+        images.push(ImageInput {
+            description,
+            source: processor.encoded_source(encoding, bytes.into(), decoded),
+        });
     }
-    if let Some(processor) = processor.filter(|_| !sources.is_empty()) {
-        processor
-            .check_budget(sources.len(), image_patches, overrun)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
-    }
+    processor
+        .check_budget(sources.len(), image_patches, None)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
     Ok(images)
 }
 

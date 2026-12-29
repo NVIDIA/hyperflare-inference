@@ -1795,6 +1795,7 @@ impl RequestScheduler {
         if !request.cache_write_policy.allows_gpu_checkpoints() {
             return Ok(());
         }
+        let allow_host_offload = request.cache_write_policy.allows_host_offload();
         let Some(anchor) = self.request_anchor_endpoint(request) else {
             return Ok(());
         };
@@ -1817,12 +1818,16 @@ impl RequestScheduler {
             self.request_mut(handle)?.checkpoints.budgeted_anchor = Some(target);
         }
         if let Some(id) = key.and_then(|key| self.cache.ready_by_prefix(&key)) {
-            let promoted = self.cache.checkpoint(id)?.retention_rank().role < RetentionRole::Anchor;
+            let node = self.cache.checkpoint(id)?;
+            if !allow_host_offload && node.offloadable() {
+                return Ok(());
+            }
+            let promoted = node.retention_rank().role < RetentionRole::Anchor;
             self.cache.promote(id, RetentionRole::Anchor, epoch)?;
             if preserve_boundary {
                 self.cache.preserve_boundary(id)?;
             }
-            if promoted {
+            if promoted && allow_host_offload {
                 self.reoffer_publication(id);
             }
         }
@@ -4826,6 +4831,8 @@ mod tests {
                     key: key_in,
                     consumed_tokens: 1024,
                     pages: (1024 - 128) / 64,
+                    split_child: None,
+                    ephemeral: false,
                 }),
             )
             .unwrap();
@@ -7625,6 +7632,8 @@ mod tests {
                         key,
                         consumed_tokens: 512,
                         pages: 8,
+                        split_child: None,
+                        ephemeral: false,
                     }),
                 )
                 .unwrap();

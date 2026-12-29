@@ -34,7 +34,8 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -90,6 +91,40 @@ const PROACTIVE_DEMOTION_LOW_WATERMARK_DEN: usize = 10;
 const PROACTIVE_DEMOTION_TARGET_DEN: usize = 5;
 /// Maximum pages scheduled per proactive background demotion ticket.
 pub const PROACTIVE_DEMOTION_MAX_PAGES: usize = 256;
+/// Maximum host-tier compactions and leaf evictions performed during one demotion call so
+/// synchronous admission and background demotion never stall the worker loop over thousands of
+/// small entries.
+const MAX_DEMOTION_HOST_EVICTIONS: usize = 64;
+
+type HostEvictionHeap = BinaryHeap<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>;
+
+struct HostReclaimState {
+    evictions_remaining: usize,
+    filter_initial_leaves: bool,
+    compact_heap: Option<HostEvictionHeap>,
+    host_heap: Option<HostEvictionHeap>,
+    deferred_compactions_aliased: Vec<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+    deferred_aliased: Vec<Reverse<(crate::cache::HostEvictionKey, CheckpointId)>>,
+}
+
+impl HostReclaimState {
+    fn new(filter_initial_leaves: bool) -> Self {
+        Self {
+            evictions_remaining: MAX_DEMOTION_HOST_EVICTIONS,
+            filter_initial_leaves,
+            compact_heap: None,
+            host_heap: None,
+            deferred_compactions_aliased: Vec::new(),
+            deferred_aliased: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DemotionBatchRerank {
+    evicted_ancestors: HashMap<CheckpointId, (u64, bool)>,
+    force_rerank: bool,
+}
 
 /// Minimum expected decode tokens before promoting host VMM prefix pages back into device
 /// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
@@ -192,7 +227,7 @@ pub struct SchedulerCapabilities {
 pub struct SchedulerStats {
     pub cache_lookups: u64,
     pub cache_hits: u64,
-    /// Prompt tokens of admitted requests offered to GPU prefix lookups.
+    /// Prompt tokens offered to GPU prefix lookups at scheduler slot assignment.
     pub cache_lookup_tokens: u64,
     pub reused_tokens: u64,
     pub snapshot_publications: u64,
@@ -226,6 +261,7 @@ pub struct SchedulerStats {
     /// draft writes (not yet held by a request and not in `cached_pages`).
     pub reserved_kv_pages: usize,
     pub host_lookups: u64,
+    pub host_lookup_tokens: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
     /// Requests waiting in `Inbound` for a host restore; they count as active.
@@ -492,6 +528,15 @@ impl LiveRequest {
     }
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
+    }
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn history(&self) -> &PrefixHistory {
+        &self.history
+    }
+    /// GPU match before a host restore. Prompt scoring skips the lookup.
+    #[cfg(feature = "server")]
+    pub(crate) fn admission_gpu_prefix_tokens(&self) -> Option<u64> {
+        (!self.prompt_logprobs).then_some(self.admission_reused_tokens - self.inbound_reused_tokens)
     }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
@@ -877,8 +922,19 @@ pub struct InboundRequest {
     pub key: PrefixKey,
     pub consumed_tokens: u64,
     /// Complete pages at `consumed_tokens` minus complete pages at the plan's
-    /// resident count.
+    /// resident count, or `0` when `split_child` supplies all complete pages
+    /// from a compacted GPU ancestor.
     pub pages: usize,
+    /// Ready GPU checkpoint whose `tail_pages` already hold `key`'s complete KV
+    /// pages after compaction. When `Some`, the inbound transfer restores only
+    /// `key`'s continuation row (`pages == 0`) and `finish_inbound` splits
+    /// `split_child` in place without copying KV pages.
+    pub split_child: Option<CheckpointId>,
+    /// True for consume-once disaggregated handoff restores (`Cache-Control: no-store`
+    /// or `ephemeral_prefix_cache = true`): permits `NoStore` admission while
+    /// publishing the restored GPU checkpoint with `offloadable = false` and
+    /// suppressing background host-store publication.
+    pub ephemeral: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -890,9 +946,11 @@ pub struct Admitted {
 }
 
 /// Scheduler-owned destination of one host-to-GPU restore. Its pages, snapshot,
-/// and pin on the GPU ancestor outlive the requests waiting for it.
+/// and pin on the GPU ancestor (or split child) outlive the requests waiting
+/// for it.
 struct Ticket {
     parent: Option<CheckpointId>,
+    split_child: Option<CheckpointId>,
     pages: Vec<PageId>,
     snapshot: SnapshotId,
     history: PrefixHistory,
@@ -900,6 +958,13 @@ struct Ticket {
     demand_epoch: u64,
     role: RetentionRole,
     preserve_boundary: bool,
+    ephemeral: bool,
+}
+
+impl Ticket {
+    fn pinned_checkpoint(&self) -> Option<CheckpointId> {
+        self.split_child.or(self.parent)
+    }
 }
 
 pub struct RequestScheduler {
@@ -929,6 +994,8 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    /// Writable pages held by at least two reserved snapshots, including retiring ones.
+    shared_writable_snapshot_pages: usize,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
@@ -1050,6 +1117,7 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
@@ -1598,12 +1666,32 @@ impl RequestScheduler {
     /// fence has already completed, and queue eviction notices for any attached host store.
     pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
         let report = self.cache.evict_all_unpinned();
+        self.finish_eviction(report)
+    }
+
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es)
+    /// matching `histories` strictly deeper than `retain_up_to_tokens`, reclaim
+    /// storage whose last-use fence has already completed, and queue eviction
+    /// notices for any attached host store.
+    pub fn evict_prefix_branch(
+        &mut self,
+        histories: &[PrefixHistory],
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheEvictionReport> {
+        let report = self.cache.evict_branch(histories, retain_up_to_tokens)?;
+        self.finish_eviction(report)
+    }
+
+    fn finish_eviction(
+        &mut self,
+        report: EvictionReport,
+    ) -> Result<crate::execution::CacheEvictionReport> {
         self.record_evictions(&report);
         self.stats.snapshot_evictions += report.retired.len() as u64;
         let update = self.cache.advance_completed(self.completed)?;
         self.apply_completion(update);
         let stats = self.cache.stats();
-        Ok(crate::execution::CacheResetReport {
+        Ok(crate::execution::CacheEvictionReport {
             evicted_checkpoints: report.retired.len(),
             evicted_pages: report.pages_scheduled,
             evicted_snapshots: report.snapshots_scheduled,
@@ -1850,10 +1938,10 @@ impl RequestScheduler {
             if ticket.waiters.is_empty() {
                 continue;
             }
-            if let Some(parent) = ticket.parent {
+            if let Some(pinned) = ticket.pinned_checkpoint() {
                 match first_prefix {
-                    None => first_prefix = Some((parent, None)),
-                    Some((first_id, _)) if first_id != parent => multi_prefix = true,
+                    None => first_prefix = Some((pinned, None)),
+                    Some((first_id, _)) if first_id != pinned => multi_prefix = true,
                     Some(_) => {}
                 }
             }
@@ -1885,9 +1973,9 @@ impl RequestScheduler {
                 }
                 for ticket in self.tickets.values() {
                     if !ticket.waiters.is_empty()
-                        && let Some(parent) = ticket.parent
+                        && let Some(pinned) = ticket.pinned_checkpoint()
                     {
-                        add_chain(parent);
+                        add_chain(pinned);
                     }
                 }
                 total
@@ -1935,8 +2023,8 @@ impl RequestScheduler {
             for ticket in self.tickets.values() {
                 if !ticket.waiters.is_empty() {
                     exact_held.extend(ticket.pages.iter().copied());
-                    if let Some(parent) = ticket.parent {
-                        for page in self.cache.page_chain(parent).unwrap() {
+                    if let Some(pinned) = ticket.pinned_checkpoint() {
+                        for page in self.cache.page_chain(pinned).unwrap() {
                             exact_shared.insert(page);
                             exact_held.insert(page);
                         }
@@ -2012,7 +2100,9 @@ impl RequestScheduler {
     /// first via `BTreeSet::pop_first`, so device VRAM pages are consumed first and host VMM
     /// pages absorb overflow and parked snapshot aliases.
     pub fn set_device_pages(&mut self, device_pages: u32) {
+        let previous_limit = self.writable_page_limit();
         self.device_pages = device_pages.min(self.limits.pages);
+        self.refresh_shared_pages(previous_limit);
         self.free_device_pages = if self.device_pages >= self.limits.pages {
             self.free_pages.len()
         } else {
@@ -2052,7 +2142,21 @@ impl RequestScheduler {
     /// allocations to `0..device_pages` so peer ranks never execute GPU writes into `PROT_READ`
     /// shared physical host-VMM mappings.
     pub fn set_shared_host_kv(&mut self, enabled: bool) {
+        let previous_limit = self.writable_page_limit();
         self.shared_host_kv = enabled;
+        self.refresh_shared_pages(previous_limit);
+    }
+
+    fn refresh_shared_pages(&mut self, previous_limit: usize) {
+        let limit = self.writable_page_limit();
+        if limit != previous_limit {
+            self.shared_writable_snapshot_pages = self
+                .page_snapshot_refs
+                .iter()
+                .take(limit)
+                .filter(|&&count| count > 1)
+                .count();
+        }
     }
 
     pub fn has_shared_host_kv(&self) -> bool {
@@ -2103,14 +2207,7 @@ impl RequestScheduler {
 
     /// Returns true when `ancestor` is `leaf` itself or any parent in `leaf`'s prefix chain.
     pub fn checkpoint_has_ancestor(&self, leaf: CheckpointId, ancestor: CheckpointId) -> bool {
-        let mut cur = Some(leaf);
-        while let Some(id) = cur {
-            if id == ancestor {
-                return true;
-            }
-            cur = self.cache.checkpoint(id).ok().and_then(|cp| cp.parent());
-        }
-        false
+        self.cache.has_ancestor(leaf, ancestor)
     }
     fn release_unaliased_destinations(&mut self, pairs: &[(PageId, PageId)]) {
         for &(_, dst) in pairs {
@@ -2119,6 +2216,26 @@ impl RequestScheduler {
             }
         }
     }
+    fn inbound_pages_valid(
+        &self,
+        inbound: &InboundRequest,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        consumed: u64,
+    ) -> bool {
+        let page_tokens = self.capabilities.page_tokens as u64;
+        match inbound.split_child {
+            Some(child_id) => {
+                inbound.pages == 0
+                    && self
+                        .cache
+                        .can_split_compacted_ancestor(child_id, history, consumed)
+                        .is_ok()
+            }
+            None => inbound.pages as u64 == consumed / page_tokens - resident_tokens / page_tokens,
+        }
+    }
+
     /// Read-only feasibility check matching `admit_planned_with_checkpoint_accounting` so
     /// inter-tier KV migration never mutates device VRAM for an admission that will fail
     /// validation or capacity checks.
@@ -2130,12 +2247,19 @@ impl RequestScheduler {
     ) -> bool {
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = inbound {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() && !inbound.ephemeral {
+                return false;
+            }
             let consumed = inbound.consumed_tokens;
             if inbound.key.consumed_tokens != consumed
                 || consumed <= plan.lookup.consumed_tokens
                 || plan.history.key_at(consumed) != Some(inbound.key)
-                || inbound.pages as u64
-                    != consumed / page_tokens - plan.lookup.consumed_tokens / page_tokens
+                || !self.inbound_pages_valid(
+                    inbound,
+                    &plan.history,
+                    plan.lookup.consumed_tokens,
+                    consumed,
+                )
             {
                 return false;
             }
@@ -2173,7 +2297,9 @@ impl RequestScheduler {
             return false;
         }
         let pinned = if inbound.is_none() || creating {
-            plan.lookup.checkpoint
+            inbound
+                .and_then(|i| i.split_child)
+                .or(plan.lookup.checkpoint)
         } else {
             None
         };
@@ -2219,7 +2345,10 @@ impl RequestScheduler {
         } else {
             tail_pages
         };
-        let promotable_host_pages = if !spec.prompt_logprobs
+        let split_child = inbound.and_then(|i| i.split_child);
+        let hit_checkpoint = split_child.or(plan.lookup.checkpoint);
+        let promotable_host_pages = if split_child.is_none()
+            && !spec.prompt_logprobs
             && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
         {
             plan.lookup
@@ -2230,7 +2359,7 @@ impl RequestScheduler {
             0
         };
         Some(DeviceAdmissionDemand {
-            hit_checkpoint: plan.lookup.checkpoint,
+            hit_checkpoint,
             tail_pages,
             reserve_pages,
             promotable_host_pages,
@@ -2242,21 +2371,21 @@ impl RequestScheduler {
         self.begin_device_demotion_excluding(max_pages, None)
     }
     /// Same as [`Self::begin_device_demotion`], excluding `exclude_leaf` and its ancestors so an
-    /// imminent prefix-hit admission does not evict its own hot device VRAM pages.
+    /// imminent prefix-hit admission does not evict its own hot device VRAM pages. When host VMM
+    /// lacks unaliased free destination pages, evicts strictly colder unpinned GPU-quiescent host
+    /// leaf checkpoints (outside `exclude_leaf`'s chain) to create destination slots.
     pub fn begin_device_demotion_excluding(
         &mut self,
         max_pages: usize,
         exclude_leaf: Option<CheckpointId>,
     ) -> Result<Option<KvPageMigrationPlan>> {
-        if max_pages == 0
-            || self.device_pages >= self.limits.pages
-            || !self.has_unaliased_free_host_page()
-        {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
             return Ok(None);
         }
-        let Some(checkpoint) = self
+        let excluded = self.cache.demotion_excluded_set(exclude_leaf)?;
+        let Some((checkpoint, demotion_heat)) = self
             .cache
-            .demotable_device_checkpoint_excluding(self.device_pages, exclude_leaf)
+            .demotable_device_checkpoint_with_heat_excluding(self.device_pages, &excluded)
         else {
             return Ok(None);
         };
@@ -2272,13 +2401,15 @@ impl RequestScheduler {
         if sources.is_empty() {
             return Ok(None);
         }
-        let destinations: Vec<PageId> = self
-            .free_pages
-            .range(PageId(self.device_pages)..)
-            .copied()
-            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
-            .take(sources.len())
-            .collect();
+        let mut reclaim = HostReclaimState::new(true);
+        let destinations = self.collect_or_reclaim_host_destinations(
+            sources.len(),
+            checkpoint,
+            demotion_heat,
+            &excluded,
+            &mut reclaim,
+            None,
+        )?;
         if destinations.is_empty() {
             return Ok(None);
         }
@@ -2327,14 +2458,49 @@ impl RequestScheduler {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let destinations: Vec<PageId> = self
+        let mut dst_iter = self
             .free_pages
             .range(..PageId(self.device_pages))
             .copied()
             .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
             .take(max_pages)
-            .collect();
-        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Promote)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut remaining = dst_iter.len();
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let device_pages = self.device_pages;
+        let mut plans = Vec::new();
+        let mut all_pairs = Vec::new();
+        for checkpoint in candidates {
+            if remaining == 0 {
+                break;
+            }
+            let sources: Vec<PageId> = self
+                .cache
+                .checkpoint(checkpoint)?
+                .tail_pages()
+                .iter()
+                .rev()
+                .copied()
+                .filter(|p| p.0 >= device_pages)
+                .take(remaining)
+                .collect();
+            if sources.is_empty() {
+                continue;
+            }
+            let destinations: Vec<PageId> = dst_iter.by_ref().take(sources.len()).collect();
+            let count = self.append_kv_migration_plan(
+                &mut plans,
+                &mut all_pairs,
+                checkpoint,
+                &sources,
+                destinations,
+            )?;
+            remaining -= count;
+        }
+        Ok(Self::finish_kv_migration_batch(plans, all_pairs))
     }
     /// Completes an asynchronous promotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
@@ -2390,116 +2556,476 @@ impl RequestScheduler {
         }
         Ok(moved)
     }
-    /// Whether some free host-VMM page that no snapshot aliases can receive a demoted page.
-    fn has_unaliased_free_host_page(&self) -> bool {
+    fn collect_unaliased_free_host_pages(&self, limit: usize) -> Vec<PageId> {
         self.free_pages
             .range(PageId(self.device_pages)..)
-            .any(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(limit)
+            .collect()
     }
+
+    fn collect_or_reclaim_host_destinations(
+        &mut self,
+        limit: usize,
+        candidate: CheckpointId,
+        candidate_heat: crate::cache::DemotionHeat,
+        excluded: &HashSet<CheckpointId>,
+        reclaim: &mut HostReclaimState,
+        batch_rerank: Option<&mut DemotionBatchRerank>,
+    ) -> Result<Vec<PageId>> {
+        let destinations = self.collect_unaliased_free_host_pages(limit);
+        if destinations.len() >= limit || reclaim.evictions_remaining == 0 {
+            return Ok(destinations);
+        }
+        self.reclaim_colder_host_pages_for_demotion(
+            limit - destinations.len(),
+            candidate,
+            candidate_heat,
+            excluded,
+            reclaim,
+            batch_rerank,
+        )?;
+        Ok(self.collect_unaliased_free_host_pages(limit))
+    }
+
+    fn record_evicted_ancestors(
+        &self,
+        mut cur: Option<CheckpointId>,
+        accessed: u64,
+        protected: bool,
+        evicted_ancestors: &mut HashMap<CheckpointId, (u64, bool)>,
+    ) {
+        while let Some(ancestor_id) = cur {
+            let entry = evicted_ancestors.entry(ancestor_id).or_insert((0, false));
+            entry.0 = entry.0.max(accessed);
+            entry.1 |= protected;
+            cur = self
+                .cache
+                .checkpoint(ancestor_id)
+                .ok()
+                .and_then(|cp| cp.parent());
+        }
+    }
+
+    fn complete_demotion_host_eviction(
+        &mut self,
+        retired: crate::cache::RetiredResources,
+    ) -> Result<(usize, bool)> {
+        let mut report = EvictionReport::default();
+        report.pages_scheduled += retired.pages.len();
+        report.snapshots_scheduled += 1;
+        report.retired.push(retired);
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += 1;
+        let completed = self.completed.max(self.cache.completed());
+        let update = self.cache.advance_completed(completed)?;
+        Ok(self.apply_completion_counting_freed_host(update))
+    }
+
+    /// Reclaims unaliased host VMM pages for demotion up to `need_pages` or
+    /// `reclaim.evictions_remaining`.
+    ///
+    /// On snapshot-aliased cores (`!self.snapshot_pages.is_empty()`), first compacts ready,
+    /// unpinned, GPU-quiescent, role-preserving single-child ancestors whose snapshot frees host
+    /// VMM pages (preserving all KV history while releasing aliased snapshot pages), skipping
+    /// `candidate` and its direct parent so `candidate`'s source pages stay intact. If a
+    /// compaction removes a descendant under `candidate` that could lower `candidate_heat`,
+    /// `candidate_heat` is recomputed before destructive leaf eviction so `candidate` never
+    /// cannibalizes its remaining hottest descendant or evicts a strictly warmer host leaf.
+    ///
+    /// Once no lossless compaction remains, evicts strictly colder unpinned GPU-quiescent
+    /// host-tier leaf checkpoints (outside `excluded`) from `reclaim.host_heap`. Entries whose
+    /// `(is_protected, accessed)` key is at or above `candidate_heat` remain in the heap
+    /// untouched for later warmer candidates in the same batch. Entries rejected only by
+    /// `candidate`'s descendant guard are returned to the heap before exit; snapshot-aliased
+    /// ancestors or leaves that currently free zero unaliased host pages are stashed in
+    /// `reclaim.deferred_compactions_aliased` / `reclaim.deferred_aliased` and restored only if a
+    /// subsequent eviction releases a host-range snapshot alias. When `batch_rerank` is provided,
+    /// each ancestor of a compacted ancestor or evicted leaf records the maximum accessed epoch
+    /// and protection bit of its removed descendants so batch demotion re-ranks whenever a
+    /// remaining candidate's subtree heat, `child_count > 0`, or device-page ownership could have
+    /// changed.
+    fn reclaim_colder_host_pages_for_demotion(
+        &mut self,
+        need_pages: usize,
+        candidate: CheckpointId,
+        mut candidate_heat: crate::cache::DemotionHeat,
+        excluded: &HashSet<CheckpointId>,
+        reclaim: &mut HostReclaimState,
+        mut batch_rerank: Option<&mut DemotionBatchRerank>,
+    ) -> Result<usize> {
+        if need_pages == 0 || reclaim.evictions_remaining == 0 {
+            return Ok(0);
+        }
+        let mut reclaimed = 0usize;
+        let mut candidate_heat_stale = false;
+        if !self.snapshot_pages.is_empty() {
+            let compact_heap = reclaim.compact_heap.get_or_insert_with(|| {
+                self.cache
+                    .compactable_host_snapshot_ancestors(
+                        self.device_pages,
+                        &self.snapshot_pages,
+                        excluded,
+                    )
+                    .into_iter()
+                    .map(Reverse)
+                    .collect()
+            });
+            let mut deferred_compactions = Vec::new();
+            while reclaimed < need_pages && reclaim.evictions_remaining > 0 {
+                let Some(Reverse((key, ancestor))) = compact_heap.pop() else {
+                    break;
+                };
+                let Ok(node) = self.cache.checkpoint(ancestor) else {
+                    continue;
+                };
+                if !self
+                    .cache
+                    .is_compactable_host_snapshot_ancestor(node, excluded)
+                {
+                    continue;
+                }
+                if ancestor == candidate || node.only_child() == Some(candidate) {
+                    deferred_compactions.push(Reverse((key, ancestor)));
+                    continue;
+                }
+                if !PrefixCheckpointCache::snapshot_frees_unaliased_host_page(
+                    node,
+                    self.device_pages,
+                    &self.page_snapshot_refs,
+                    &self.snapshot_pages,
+                ) {
+                    if PrefixCheckpointCache::snapshot_has_host_pages(
+                        node,
+                        self.device_pages,
+                        &self.snapshot_pages,
+                    ) {
+                        reclaim.deferred_compactions_aliased.push(Reverse((key, ancestor)));
+                    }
+                    continue;
+                }
+                let (ancestor_protected, ancestor_accessed, _, _) = key;
+                let ancestor_parent = node.parent();
+                let had_device_pages = node.tail_pages().iter().any(|p| p.0 < self.device_pages);
+                let under_candidate = self.cache.has_ancestor(ancestor, candidate);
+                let retired = self.cache.evict_checkpoint(ancestor)?;
+                reclaim.evictions_remaining -= 1;
+                if under_candidate
+                    && (ancestor_accessed >= candidate_heat.subtree_accessed
+                        || (ancestor_protected && !candidate_heat.self_protected))
+                {
+                    candidate_heat_stale = true;
+                }
+                if let Some(rerank) = batch_rerank.as_deref_mut() {
+                    if had_device_pages {
+                        rerank.force_rerank = true;
+                    }
+                    self.record_evicted_ancestors(
+                        ancestor_parent,
+                        ancestor_accessed,
+                        ancestor_protected,
+                        &mut rerank.evicted_ancestors,
+                    );
+                }
+                let (freed, freed_host_snapshot_ref) =
+                    self.complete_demotion_host_eviction(retired)?;
+                debug_assert!(
+                    freed > 0,
+                    "compactable host-snapshot ancestor must immediately free at least one unaliased host page"
+                );
+                if freed == 0 {
+                    break;
+                }
+                reclaimed += freed;
+                if freed_host_snapshot_ref {
+                    if !reclaim.deferred_compactions_aliased.is_empty() {
+                        compact_heap.extend(reclaim.deferred_compactions_aliased.drain(..));
+                    }
+                    if !reclaim.deferred_aliased.is_empty()
+                        && let Some(heap) = reclaim.host_heap.as_mut()
+                    {
+                        heap.extend(reclaim.deferred_aliased.drain(..));
+                    }
+                }
+            }
+            compact_heap.extend(deferred_compactions);
+        }
+        if reclaimed >= need_pages || reclaim.evictions_remaining == 0 {
+            return Ok(reclaimed);
+        }
+        if candidate_heat_stale
+            && let Some(refreshed) = self.cache.demotion_heat_for(candidate)
+        {
+            candidate_heat = refreshed;
+        }
+        let colder_than = reclaim
+            .filter_initial_leaves
+            .then_some((candidate, candidate_heat));
+        let heap = reclaim.host_heap.get_or_insert_with(|| {
+            self.cache
+                .host_leaf_eviction_candidates(self.device_pages, colder_than, excluded)
+                .into_iter()
+                .map(Reverse)
+                .collect()
+        });
+        let mut deferred_descendants = Vec::new();
+        while reclaimed < need_pages && reclaim.evictions_remaining > 0 {
+            let Some(&Reverse(((victim_protected, victim_accessed, _, _), _))) = heap.peek() else {
+                break;
+            };
+            if (victim_protected, victim_accessed)
+                >= (
+                    candidate_heat.subtree_protected,
+                    candidate_heat.subtree_accessed,
+                )
+            {
+                break;
+            }
+            let Reverse((key, victim)) = heap.pop().unwrap();
+            let Ok(node) = self.cache.checkpoint(victim) else {
+                continue;
+            };
+            if !self
+                .cache
+                .is_evictable_host_leaf(node, self.device_pages, excluded)
+            {
+                continue;
+            }
+            if !self
+                .cache
+                .is_strictly_colder_host_victim(node, candidate, candidate_heat)
+            {
+                deferred_descendants.push(Reverse((key, victim)));
+                continue;
+            }
+            if !PrefixCheckpointCache::host_leaf_frees_unaliased_page(
+                node,
+                self.device_pages,
+                &self.page_snapshot_refs,
+                &self.snapshot_pages,
+            ) {
+                if !self.snapshot_pages.is_empty() {
+                    reclaim.deferred_aliased.push(Reverse((key, victim)));
+                }
+                continue;
+            }
+            let parent = node.parent();
+            let retired = self.cache.evict_checkpoint(victim)?;
+            reclaim.evictions_remaining -= 1;
+            if let Some(rerank) = batch_rerank.as_deref_mut() {
+                self.record_evicted_ancestors(
+                    parent,
+                    victim_accessed,
+                    victim_protected,
+                    &mut rerank.evicted_ancestors,
+                );
+            }
+            let (freed, freed_host_snapshot_ref) =
+                self.complete_demotion_host_eviction(retired)?;
+            debug_assert!(
+                freed > 0,
+                "host_leaf_eviction_candidates victim must immediately free at least one unaliased host page"
+            );
+            if freed == 0 {
+                break;
+            }
+            reclaimed += freed;
+            if freed_host_snapshot_ref {
+                if !reclaim.deferred_aliased.is_empty() {
+                    heap.extend(reclaim.deferred_aliased.drain(..));
+                }
+                if !reclaim.deferred_compactions_aliased.is_empty()
+                    && let Some(compact_heap) = reclaim.compact_heap.as_mut()
+                {
+                    compact_heap.extend(reclaim.deferred_compactions_aliased.drain(..));
+                }
+            }
+            if let Some(parent_id) = parent
+                && let Ok(parent_node) = self.cache.checkpoint(parent_id)
+            {
+                if self
+                    .cache
+                    .is_evictable_host_leaf(parent_node, self.device_pages, excluded)
+                {
+                    heap.push(Reverse((
+                        self.cache.host_eviction_key(parent_node),
+                        parent_id,
+                    )));
+                } else if !self.snapshot_pages.is_empty()
+                    && self
+                        .cache
+                        .is_compactable_host_snapshot_ancestor(parent_node, excluded)
+                    && PrefixCheckpointCache::snapshot_has_host_pages(
+                        parent_node,
+                        self.device_pages,
+                        &self.snapshot_pages,
+                    )
+                    && let Some(compact_heap) = reclaim.compact_heap.as_mut()
+                {
+                    compact_heap.push(Reverse((
+                        self.cache.compact_ancestor_key(parent_node),
+                        parent_id,
+                    )));
+                }
+            }
+        }
+        heap.extend(deferred_descendants);
+        Ok(reclaimed)
+    }
+
     /// Coalesces up to `max_pages` device-VRAM pages across one or more cold idle checkpoints
-    /// (excluding `exclude_leaf` and its ancestors) into a single GPU copy batch. Without an
-    /// unaliased free host page it returns before ranking the prefix tree.
+    /// (excluding `exclude_leaf` and its ancestors) into a single GPU copy batch. When host VMM
+    /// lacks unaliased free destination pages, compacts lossless role-preserving host-snapshot
+    /// ancestors and evicts a bounded number of strictly colder unpinned GPU-quiescent host leaf
+    /// checkpoints (outside `exclude_leaf`'s chain) using lazily built min-heaps shared across the
+    /// batch before ranking stops.
     pub fn begin_device_demotion_batch_excluding(
         &mut self,
         max_pages: usize,
         exclude_leaf: Option<CheckpointId>,
     ) -> Result<Option<KvPageMigrationBatch>> {
-        if max_pages == 0
-            || self.device_pages >= self.limits.pages
-            || !self.has_unaliased_free_host_page()
-        {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
             return Ok(None);
         }
-        let candidates = self
-            .cache
-            .demotable_device_checkpoints_excluding(self.device_pages, exclude_leaf);
+        let excluded = self.cache.demotion_excluded_set(exclude_leaf)?;
+        let mut candidates = VecDeque::from(
+            self.cache
+                .demotable_device_checkpoints_with_heat_excluding(self.device_pages, &excluded),
+        );
         if candidates.is_empty() {
             return Ok(None);
         }
-        let destinations: Vec<PageId> = self
-            .free_pages
-            .range(PageId(self.device_pages)..)
-            .copied()
-            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
-            .take(max_pages)
-            .collect();
-        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Demote)
-    }
-    /// Pins each checkpoint in `candidates` (in order) that holds source-tier pages and pairs
-    /// its source pages with `destinations` until they run out, removing every assigned
-    /// destination from `free_pages`. On a pin failure every prior reservation is rolled back.
-    fn reserve_kv_migration_batch(
-        &mut self,
-        candidates: Vec<CheckpointId>,
-        destinations: Vec<PageId>,
-        direction: KvMigrationDirection,
-    ) -> Result<Option<KvPageMigrationBatch>> {
-        if destinations.is_empty() {
-            return Ok(None);
-        }
         let device_pages = self.device_pages;
-        let mut dst_iter = destinations.into_iter();
-        let mut remaining = dst_iter.len();
-        let mut plans: Vec<KvPageMigrationPlan> = Vec::new();
+        let mut remaining = max_pages;
+        let mut reclaim = HostReclaimState::new(false);
+        let mut batch_rerank = DemotionBatchRerank::default();
+        let mut plans = Vec::new();
         let mut all_pairs = Vec::new();
-        for checkpoint in candidates {
-            if remaining == 0 {
-                break;
+        while remaining > 0 {
+            if batch_rerank.force_rerank || !batch_rerank.evicted_ancestors.is_empty() {
+                let needs_rerank = batch_rerank.force_rerank
+                    || candidates.iter().any(|&(id, heat)| {
+                        let Some(&(max_evicted_accessed, any_evicted_protected)) =
+                            batch_rerank.evicted_ancestors.get(&id)
+                        else {
+                            return false;
+                        };
+                        max_evicted_accessed >= heat.subtree_accessed
+                            || (any_evicted_protected && !heat.self_protected)
+                            || self
+                                .cache
+                                .checkpoint(id)
+                                .is_ok_and(|node| node.child_count() == 0)
+                    });
+                if needs_rerank {
+                    candidates = VecDeque::from(
+                        self.cache
+                            .demotable_device_checkpoints_with_heat_excluding(
+                                device_pages,
+                                &excluded,
+                            ),
+                    );
+                }
+                batch_rerank.force_rerank = false;
+                batch_rerank.evicted_ancestors.clear();
             }
-            let tail = self.cache.checkpoint(checkpoint)?.tail_pages();
-            let sources: Vec<PageId> = match direction {
-                KvMigrationDirection::Demote => tail
-                    .iter()
-                    .copied()
-                    .filter(|p| p.0 < device_pages)
-                    .take(remaining)
-                    .collect(),
-                KvMigrationDirection::Promote => tail
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|p| p.0 >= device_pages)
-                    .take(remaining)
-                    .collect(),
+            let Some((checkpoint, demotion_heat)) = candidates.pop_front() else {
+                break;
             };
+            let sources: Vec<PageId> = self
+                .cache
+                .checkpoint(checkpoint)?
+                .tail_pages()
+                .iter()
+                .copied()
+                .filter(|p| p.0 < device_pages)
+                .take(remaining)
+                .collect();
             if sources.is_empty() {
                 continue;
             }
-            if let Err(error) = self.cache.pin(checkpoint) {
-                for prior in &plans {
-                    let _ = self.cache.unpin(prior.checkpoint);
-                    self.release_unaliased_destinations(&prior.pairs);
-                }
-                return Err(error);
-            }
-            let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
-            let mut pairs = Vec::with_capacity(sources.len());
-            for src in sources {
-                let dst = dst_iter.next().expect("remaining bounded by dst_iter length");
-                self.remove_free_page(dst);
-                pairs.push((src, dst));
-                all_pairs.push((src, dst));
-                remaining -= 1;
-            }
-            plans.push(KvPageMigrationPlan {
+            let destinations = self.collect_or_reclaim_host_destinations(
+                sources.len(),
                 checkpoint,
-                pairs,
-                required_fence,
-            });
+                demotion_heat,
+                &excluded,
+                &mut reclaim,
+                Some(&mut batch_rerank),
+            )?;
+            if destinations.is_empty() {
+                // This candidate is colder than every evictable host checkpoint (or hit the
+                // per-call host-eviction budget); do not skip ahead to evict warmer host
+                // checkpoints for a warmer device candidate.
+                break;
+            }
+            let count = self.append_kv_migration_plan(
+                &mut plans,
+                &mut all_pairs,
+                checkpoint,
+                &sources,
+                destinations,
+            )?;
+            remaining -= count;
+            if count < sources.len() {
+                // Exhausted all unaliased host pages and strictly colder host victims (or the
+                // per-call eviction budget) for this candidate; stop rather than evicting warmer
+                // host checkpoints for later ones.
+                break;
+            }
         }
+        Ok(Self::finish_kv_migration_batch(plans, all_pairs))
+    }
+    /// Pins `checkpoint`, removes every assigned destination page from `free_pages`, and appends
+    /// its plan to `plans`/`all_pairs`. On a pin failure every prior reservation in `plans` is
+    /// rolled back.
+    fn append_kv_migration_plan(
+        &mut self,
+        plans: &mut Vec<KvPageMigrationPlan>,
+        all_pairs: &mut Vec<(PageId, PageId)>,
+        checkpoint: CheckpointId,
+        sources: &[PageId],
+        destinations: Vec<PageId>,
+    ) -> Result<usize> {
+        if let Err(error) = self.cache.pin(checkpoint) {
+            for prior in plans.iter() {
+                let _ = self.cache.unpin(prior.checkpoint);
+                self.release_unaliased_destinations(&prior.pairs);
+            }
+            return Err(error);
+        }
+        let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
+        let count = destinations.len();
+        let mut pairs = Vec::with_capacity(count);
+        for (src, dst) in sources.iter().copied().zip(destinations) {
+            self.remove_free_page(dst);
+            pairs.push((src, dst));
+            all_pairs.push((src, dst));
+        }
+        plans.push(KvPageMigrationPlan {
+            checkpoint,
+            pairs,
+            required_fence,
+        });
+        Ok(count)
+    }
+    fn finish_kv_migration_batch(
+        plans: Vec<KvPageMigrationPlan>,
+        pairs: Vec<(PageId, PageId)>,
+    ) -> Option<KvPageMigrationBatch> {
         if plans.is_empty() {
-            return Ok(None);
+            return None;
         }
         let required_fence = plans
             .iter()
             .map(|p| p.required_fence)
             .max()
             .unwrap_or(Fence(0));
-        Ok(Some(KvPageMigrationBatch {
+        Some(KvPageMigrationBatch {
             plans,
-            pairs: all_pairs,
+            pairs,
             required_fence,
-        }))
+        })
     }
     /// Completes an asynchronous demotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
@@ -2538,16 +3064,26 @@ impl RequestScheduler {
         let mut total_moved = 0usize;
         for (index, plan) in batch.plans.iter().enumerate() {
             let cp = self.cache.checkpoint(plan.checkpoint)?;
-            if !cp.ready() || cp.pin_count() > 0 || cp.last_use_fence() > self.cache.completed() {
+            if !cp.ready()
+                || cp.pin_count() > 0
+                || cp.last_use_fence() > self.cache.completed()
+            {
                 self.release_unaliased_destinations(&plan.pairs);
                 continue;
             }
-            if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
-                for unremapped in &batch.plans[index..] {
-                    self.release_unaliased_destinations(&unremapped.pairs);
+            match self.cache.try_remap_tail_pages(plan.checkpoint, &plan.pairs) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.release_unaliased_destinations(&plan.pairs);
+                    continue;
                 }
-                self.count_migrated_pages(direction, total_moved);
-                return Err(error);
+                Err(error) => {
+                    for unremapped in &batch.plans[index..] {
+                        self.release_unaliased_destinations(&unremapped.pairs);
+                    }
+                    self.count_migrated_pages(direction, total_moved);
+                    return Err(error);
+                }
             }
             for &(old, _) in &plan.pairs {
                 debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
@@ -2728,8 +3264,9 @@ impl RequestScheduler {
                 prefix_state = None;
                 continue;
             }
-            // Defer admission while enough backing is already fenced for reclamation.
-            if self.pending_resources(pages, snapshots) {
+            // Pending pages reduce the eviction target but cannot be allocated yet.
+            let (projected, can_wait) = self.pending_capacity(pages, snapshots);
+            if can_wait {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "request resources are awaiting GPU retirement",
@@ -2750,6 +3287,7 @@ impl RequestScheduler {
                     ));
                 }
             }
+            let need_pages = pages.saturating_sub(projected);
             let evicted = self.evict_for_pressure_cached(
                 need_pages,
                 need_snapshots,
@@ -2843,11 +3381,12 @@ impl RequestScheduler {
                     prefix_state = None;
                     continue;
                 }
-                if self.pending_page_count() >= want {
+                let projected = self.pending_page_count();
+                if projected >= want {
                     break;
                 }
                 let evicted = self.evict_for_pressure_cached(
-                    want - self.free_writable_page_count(),
+                    want - projected,
                     0,
                     true,
                     &mut prefix_state,
@@ -3087,6 +3626,93 @@ impl RequestScheduler {
         })
     }
 
+    /// Deepest compacted ancestor matching `history` strictly above
+    /// `resident_tokens` and strictly below `before` whose KV pages remain
+    /// resident inside a ready GPU checkpoint.
+    #[cfg(test)]
+    pub(crate) fn lookup_compacted_ancestor(
+        &self,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        before: u64,
+    ) -> Result<Option<crate::cache::CompactedMatch>> {
+        self.cache.lookup_compacted(history, resident_tokens, before)
+    }
+
+    /// True when the in-flight inbound restore for `key` targets a zero-copy
+    /// GPU cache split (`pages == 0`, row-only transfer onto a resident child).
+    pub(crate) fn is_split_inbound(&self, key: &PrefixKey) -> bool {
+        self.tickets
+            .get(key)
+            .is_some_and(|ticket| ticket.split_child.is_some())
+    }
+
+    /// True when the in-flight inbound restore for `key` is a consume-once
+    /// ephemeral handoff restore that must not be marked host-resident or
+    /// re-offloaded.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn is_ephemeral_inbound(&self, key: &PrefixKey) -> bool {
+        self.tickets
+            .get(key)
+            .is_some_and(|ticket| ticket.ephemeral)
+    }
+
+    /// Read-only O(1) check whether `key` already has a GPU-ready checkpoint in
+    /// the local prefix cache.
+    pub fn has_ready_prefix_key(&self, key: &PrefixKey) -> bool {
+        self.cache.ready_by_prefix(key).is_some()
+    }
+
+    /// Read-only check whether the exact full prompt endpoint already has a
+    /// GPU-ready checkpoint in the local prefix cache.
+    pub fn has_ready_full_prefix(
+        &self,
+        tokens: &[u32],
+        conditioning: &[ConditioningEvent],
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+    ) -> bool {
+        if tokens.is_empty() {
+            return false;
+        }
+        let parameters = &self.capabilities.core_parameters;
+        if core_parameters.len() != parameters.len()
+            || parameters
+                .iter()
+                .any(|parameter| !core_parameters.contains_key(parameter.name.as_str()))
+        {
+            return false;
+        }
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history =
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        if history.append(tokens, conditioning).is_err() {
+            return false;
+        }
+        history
+            .key_at(tokens.len() as u64)
+            .is_some_and(|key| self.cache.ready_by_prefix(&key).is_some())
+    }
+
+    /// Probes compacted ancestors matching `history` strictly above
+    /// `resident_tokens` and strictly below `before` in descending token order,
+    /// returning the first non-`None` value produced by `accept`.
+    pub(crate) fn find_compacted_ancestor<T>(
+        &self,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        before: u64,
+        accept: impl FnMut(crate::cache::CompactedMatch) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.cache
+            .find_compacted_map(history, resident_tokens, before, accept)
+    }
+
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
@@ -3145,12 +3771,12 @@ impl RequestScheduler {
             lookup,
             core_parameters,
         } = plan;
-        // Lookups count once per admitted request, not per attempt of a waiting one.
+        // Count slot assignments even if the worker later rolls one back during input setup.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = &inbound {
-            if !spec.cache_write_policy.allows_gpu_checkpoints() {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() && !inbound.ephemeral {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Invalid,
                     "no-store requests cannot perform inbound prefix-cache restores",
@@ -3160,8 +3786,7 @@ impl RequestScheduler {
             if inbound.key.consumed_tokens != consumed
                 || consumed <= lookup.consumed_tokens
                 || history.key_at(consumed) != Some(inbound.key)
-                || inbound.pages as u64
-                    != consumed / page_tokens - lookup.consumed_tokens / page_tokens
+                || !self.inbound_pages_valid(inbound, &history, lookup.consumed_tokens, consumed)
             {
                 return Err(
                     "inbound checkpoint does not extend the admission plan's prefix history".into(),
@@ -3175,9 +3800,13 @@ impl RequestScheduler {
         let creating = inbound
             .as_ref()
             .is_some_and(|inbound| !self.tickets.contains_key(&inbound.key));
-        // The request pins its own prefix; a new ticket pins the ancestor instead.
+        // The request pins its own prefix; a new ticket pins the split child (to keep its
+        // compacted pages resident) or the ancestor instead.
         let pinned = if inbound.is_none() || creating {
-            lookup.checkpoint
+            inbound
+                .as_ref()
+                .and_then(|inbound| inbound.split_child)
+                .or(lookup.checkpoint)
         } else {
             None
         };
@@ -3236,6 +3865,40 @@ impl RequestScheduler {
             generation,
         };
         let fresh_admission = accounting.is_none();
+        let mut checkpoints = match accounting {
+            Some(accounting) => accounting,
+            None => match self.cache.new_use_epoch() {
+                Ok(epoch) => CheckpointAccounting::for_epoch(
+                    epoch,
+                    consumed as usize,
+                    spec.prompt.len(),
+                ),
+                Err(error) => {
+                    if let Some(id) = pinned {
+                        self.cache.unpin(id)?;
+                    }
+                    return Err(error);
+                }
+            },
+        };
+        checkpoints.clear_reservations();
+        let demand_epoch = checkpoints.demand_epoch;
+        // Split admissions restore from the split child rather than `lookup.checkpoint`,
+        // and `ensure_resources` can compact or evict an unpinned ancestor or sibling;
+        // joined tickets likewise leave `lookup.checkpoint` unpinned.
+        let touch_lookup = inbound
+            .as_ref()
+            .is_none_or(|inbound| inbound.split_child.is_none());
+        if touch_lookup
+            && let Some(id) = lookup.checkpoint
+            && self.cache.checkpoint(id).is_ok()
+        {
+            if fresh_admission {
+                self.cache.touch_hit(id, demand_epoch)?;
+            } else {
+                self.cache.touch(id, demand_epoch)?;
+            }
+        }
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
@@ -3248,7 +3911,12 @@ impl RequestScheduler {
                 self.tickets.insert(
                     inbound.key,
                     Ticket {
-                        parent: lookup.checkpoint,
+                        parent: if inbound.split_child.is_some() {
+                            None
+                        } else {
+                            lookup.checkpoint
+                        },
+                        split_child: inbound.split_child,
                         pages: pages.clone(),
                         snapshot,
                         history: history.clone(),
@@ -3256,6 +3924,7 @@ impl RequestScheduler {
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
                         preserve_boundary: false,
+                        ephemeral: inbound.ephemeral,
                     },
                 );
                 ticket = Some(InboundTicket {
@@ -3264,11 +3933,9 @@ impl RequestScheduler {
                     slot: self.snapshot_slot(snapshot),
                 });
             } else {
-                self.tickets
-                    .get_mut(&inbound.key)
-                    .unwrap()
-                    .waiters
-                    .push((handle, fresh_admission));
+                let existing = self.tickets.get_mut(&inbound.key).unwrap();
+                existing.waiters.push((handle, fresh_admission));
+                existing.ephemeral &= inbound.ephemeral;
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
@@ -3287,19 +3954,6 @@ impl RequestScheduler {
         } else {
             (RequestPhase::Initialize, None, None, Vec::new())
         };
-        let mut checkpoints = match accounting {
-            Some(accounting) => accounting,
-            None => CheckpointAccounting::for_epoch(self.cache.new_use_epoch()?, consumed as usize, spec.prompt.len()),
-        };
-        checkpoints.clear_reservations();
-        let demand_epoch = checkpoints.demand_epoch;
-        if let Some(id) = lookup.checkpoint {
-            if fresh_admission {
-                self.cache.touch_hit(id, demand_epoch)?;
-            } else {
-                self.cache.touch(id, demand_epoch)?;
-            }
-        }
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -3398,7 +4052,10 @@ impl RequestScheduler {
             && spec.cache_write_policy.allows_gpu_checkpoints()
             && let Some(id) = lookup.checkpoint
         {
-            self.record_publication(id);
+            if spec.cache_write_policy.allows_host_offload() {
+                self.cache.mark_offloadable(id)?;
+                self.record_publication(id);
+            }
             if spec.prefill_only && lookup.consumed_tokens == self.request(handle)?.prompt_tokens as u64 {
                 self.promote_request_anchor(handle)?;
             }
@@ -3428,30 +4085,76 @@ impl RequestScheduler {
         if !success {
             return self.fail_ticket(ticket);
         }
-        let proposal = Publication {
-            parent: ticket.parent,
-            consumed_tokens: key.consumed_tokens,
-            tail_pages: ticket.pages.clone(),
-            snapshot: StateSnapshot {
-                id: ticket.snapshot,
-                consumed_tokens: key.consumed_tokens,
-            },
-            ready_after: self.completed,
+        // If all waiters on an ephemeral handoff restore cancelled or failed
+        // admission before `StoreEvent::Fetched` arrived, reclaim the pages and
+        // snapshot without publishing an unowned checkpoint into the GPU cache.
+        if ticket.ephemeral && ticket.waiters.is_empty() {
+            return self.fail_ticket(ticket);
+        }
+        // A concurrent deeper split on `ticket.split_child` transfers shallower
+        // compacted ancestors onto the newly inserted parent; resolve the
+        // current holder along `chain(child_id)` while keeping the original
+        // `ticket.pinned_checkpoint()` for unpinning.
+        let resolved_split_child = ticket.split_child.map(|child_id| {
+            self.cache
+                .resolve_split_target(child_id, key)
+                .unwrap_or(child_id)
+        });
+        let parent_tokens = match resolved_split_child {
+            Some(target_id) => self
+                .cache
+                .checkpoint(target_id)
+                .ok()
+                .and_then(|child| child.parent())
+                .and_then(|parent| self.cache.checkpoint(parent).ok())
+                .map_or(0, |parent| parent.prefix().consumed_tokens),
+            None => ticket
+                .parent
+                .and_then(|parent| self.cache.checkpoint(parent).ok())
+                .map_or(0, |parent| parent.prefix().consumed_tokens),
         };
-        let parent_tokens = ticket
-            .parent
-            .and_then(|parent| self.cache.checkpoint(parent).ok())
-            .map_or(0, |parent| parent.prefix().consumed_tokens);
         let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
-        let result = match self.cache.publish_with_retention_and_cost(
-            &ticket.history,
-            &proposal,
-            ticket.role,
-            ticket.demand_epoch,
-            has_fresh_waiter,
-            cost,
-        ) {
+        let offloadable = !ticket.ephemeral;
+        let result = match resolved_split_child {
+            Some(target_id) => self.cache.split_compacted_ancestor(
+                target_id,
+                &ticket.history,
+                key.consumed_tokens,
+                StateSnapshot {
+                    id: ticket.snapshot,
+                    consumed_tokens: key.consumed_tokens,
+                },
+                self.completed,
+                ticket.role,
+                ticket.demand_epoch,
+                has_fresh_waiter,
+                cost,
+                offloadable,
+            ),
+            None => {
+                let proposal = Publication {
+                    parent: ticket.parent,
+                    consumed_tokens: key.consumed_tokens,
+                    tail_pages: ticket.pages.clone(),
+                    snapshot: StateSnapshot {
+                        id: ticket.snapshot,
+                        consumed_tokens: key.consumed_tokens,
+                    },
+                    ready_after: self.completed,
+                };
+                self.cache.publish_with_retention_cost_and_offloadable(
+                    &ticket.history,
+                    &proposal,
+                    ticket.role,
+                    ticket.demand_epoch,
+                    has_fresh_waiter,
+                    cost,
+                    offloadable,
+                )
+            }
+        };
+        let result = match result {
             Ok(result) => result,
             Err(error) => {
                 self.fail_ticket(ticket)?;
@@ -3459,7 +4162,12 @@ impl RequestScheduler {
             }
         };
         let (id, ready) = match result {
-            PublishResult::Created { id, ready } => (id, ready),
+            PublishResult::Created { id, ready } => {
+                if let Some(target_id) = resolved_split_child {
+                    self.partition_compacted_ancestors_on_split(target_id, id, key);
+                }
+                (id, ready)
+            }
             PublishResult::Existing { id, ready } => {
                 self.extend_free_pages(ticket.pages.iter().copied());
                 self.release_snapshot(ticket.snapshot);
@@ -3469,8 +4177,8 @@ impl RequestScheduler {
         if ticket.preserve_boundary {
             self.cache.preserve_boundary(id)?;
         }
-        if let Some(parent) = ticket.parent {
-            self.cache.unpin(parent)?;
+        if let Some(pinned) = ticket.pinned_checkpoint() {
+            self.cache.unpin(pinned)?;
         }
         if !ready {
             // The checkpoint becomes ready at a later fence; the waiters are
@@ -3488,7 +4196,9 @@ impl RequestScheduler {
                 self.cache.touch(id, ticket.demand_epoch)?;
             }
         }
-        self.record_publication(id);
+        if offloadable {
+            self.record_publication(id);
+        }
         let snapshot = self.cache.checkpoint(id)?.snapshot();
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
@@ -3509,10 +4219,11 @@ impl RequestScheduler {
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
         self.bump_prefix_topology();
+        let pinned = ticket.pinned_checkpoint();
         self.extend_free_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
-        if let Some(parent) = ticket.parent {
-            self.cache.unpin(parent)?;
+        if let Some(pinned) = pinned {
+            self.cache.unpin(pinned)?;
         }
         for &(handle, _) in &ticket.waiters {
             self.retire(handle, false)?;
@@ -3619,8 +4330,34 @@ impl RequestScheduler {
         }
     }
 
+    /// Marks a GPU checkpoint as already offered to the host store (for example,
+    /// after an explicit non-ephemeral disaggregated handoff put succeeded) so
+    /// subsequent descendants list it in `PublishedCheckpoint::ancestors` and
+    /// transfer only incremental delta pages without re-queuing a duplicate
+    /// background copy-out.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn mark_offered_publication(&mut self, id: CheckpointId) {
+        if self.cache.mark_offloadable(id).is_ok() {
+            self.offered_publications.insert(id);
+        }
+    }
+
+    /// Removes `id` from the pending background publication queue while keeping it
+    /// in `offered_publications` so pool-only restores that were just fetched from
+    /// Selene do not bounce a redundant `PutBegin -> Present` back to Selene.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn suppress_pending_publication(&mut self, id: CheckpointId) {
+        self.publications.retain(|&queued| queued != id);
+    }
+
     fn record_publication(&mut self, id: CheckpointId) {
-        if !self.track_publications || !self.offered_publications.insert(id) {
+        if !self.track_publications
+            || !self
+                .cache
+                .checkpoint(id)
+                .is_ok_and(|node| node.offloadable())
+            || !self.offered_publications.insert(id)
+        {
             return;
         }
         // Bound queued notifications when the store delays draining them.
@@ -3641,6 +4378,38 @@ impl RequestScheduler {
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
+    }
+
+    fn apply_completion_counting_freed_host(&mut self, update: CompletionUpdate) -> (usize, bool) {
+        self.stats.snapshot_publications += update.published.len() as u64;
+        for id in update.published {
+            self.record_publication(id);
+        }
+        let mut freed_host_pages = 0usize;
+        for page in update.reusable.pages {
+            self.insert_free_page(page);
+            if page.0 >= self.device_pages && self.page_snapshot_refs[page.0 as usize] == 0 {
+                freed_host_pages += 1;
+            }
+        }
+        let mut freed_host_snapshot_ref = false;
+        for snapshot in update.reusable.snapshots {
+            self.release_snapshot(snapshot);
+            if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                let start = range.start.max(self.device_pages);
+                if start < range.end {
+                    freed_host_snapshot_ref = true;
+                    for page in start..range.end {
+                        if self.page_snapshot_refs[page as usize] == 0
+                            && self.free_pages.contains(&PageId(page))
+                        {
+                            freed_host_pages += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (freed_host_pages, freed_host_snapshot_ref)
     }
 
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
@@ -3674,8 +4443,9 @@ impl RequestScheduler {
         self.cache.has_pins() && (self.pinned_eviction_pressure || self.has_starved_request())
     }
 
-    pub fn record_host_lookup(&mut self) {
+    pub fn record_host_lookup_tokens(&mut self, lookup_tokens: u64) {
         self.stats.host_lookups += 1;
+        self.stats.host_lookup_tokens += lookup_tokens;
     }
 
     /// Keep model-declared bidirectional spans inside one prefill submission.
@@ -4489,7 +5259,7 @@ impl RequestScheduler {
                 self.cache.mark_used(prefix, fence)?;
             }
         }
-        self.note_ttft_round(step);
+        self.note_ttft_round(step, origin);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
@@ -5140,13 +5910,15 @@ impl RequestScheduler {
             .as_ref()
             .expect("validated live request")
             .history;
-        let result = self.cache.publish_with_retention_and_cost(
+        let allow_host_offload = self.request(handle)?.cache_write_policy.allows_host_offload();
+        let result = self.cache.publish_with_retention_cost_and_offloadable(
             history,
             &proposal,
             capture.role,
             demand_epoch,
             true,
             cost,
+            allow_host_offload,
         )?;
         if preserve_boundary {
             self.cache.preserve_boundary(result.id())?;
@@ -5170,7 +5942,9 @@ impl RequestScheduler {
             self.stats.snapshot_publications += 1;
             self.bump_prefix_topology();
         } else {
-            if let PublishResult::Existing { id, ready: true } = result {
+            if allow_host_offload
+                && let PublishResult::Existing { id, ready: true } = result
+            {
                 self.reoffer_publication(id);
             }
             self.release_snapshot(capture.snapshot);
@@ -5418,6 +6192,7 @@ impl RequestScheduler {
         }
         let request = self.request(handle)?;
         let allow_checkpoints = request.cache_write_policy.allows_gpu_checkpoints();
+        let allow_host_offload = request.cache_write_policy.allows_host_offload();
         let publication = (publish && allow_checkpoints && request.terminal_snapshot_ready)
             .then(|| Publication {
             parent: request.prefix,
@@ -5455,13 +6230,14 @@ impl RequestScheduler {
                     .as_ref()
                     .expect("validated live request")
                     .history;
-                Some(self.cache.publish_with_retention_and_cost(
+                Some(self.cache.publish_with_retention_cost_and_offloadable(
                     history,
                     proposal,
                     RetentionRole::Endpoint,
                     demand_epoch,
                     true,
                     cost,
+                    allow_host_offload,
                 )?)
             }
             None => None,
@@ -5480,7 +6256,7 @@ impl RequestScheduler {
             if let Some(parent) = parent {
                 self.cache.touch(parent, epoch)?;
             }
-            if self.track_publications && allow_checkpoints {
+            if self.track_publications && allow_host_offload {
                 if let Some(parent) = parent {
                     self.reused.push(self.cache.checkpoint(parent)?.prefix());
                 }
@@ -5493,8 +6269,8 @@ impl RequestScheduler {
         }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
-        if matches!(result, Some(PublishResult::Created { .. })) {
-            if let Some(PublishResult::Created { ready: true, .. }) = result {
+        if let Some(PublishResult::Created { ready, .. }) = result {
+            if ready {
                 self.stats.snapshot_publications += 1;
             }
             request
@@ -5503,12 +6279,12 @@ impl RequestScheduler {
             snapshot = None;
         }
         if let Some(prefix) = request.prefix {
-            if allow_checkpoints && (!publish || request.error_code.is_some()) {
+            if allow_host_offload && (!publish || request.error_code.is_some()) {
                 self.record_publication(prefix);
             }
             self.cache.unpin(prefix)?;
         }
-        if allow_checkpoints
+        if allow_host_offload
             && request.preempted
             && let Some(
                 PublishResult::Created { id, ready: true }
@@ -6324,6 +7100,7 @@ mod tail_balance_tests {
             }],
             output_buffers: vec!["image".into()],
             audio_outputs: vec![None],
+            preview_outputs: std::collections::HashMap::new(),
             image_variant_count: 1,
             min_steps: 1,
             max_steps: 16,

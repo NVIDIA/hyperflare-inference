@@ -209,12 +209,22 @@ def test_invalid_files_are_usage_errors(tmp_path, text, message):
 @pytest.mark.parametrize("text, expected", [
     ("0", 0), ("4096", 4096), ("16G", 16 << 30), ("16g", 16 << 30), ("1.5G", 3 << 29), ("512M", 512 << 20),
     ("8 GiB", 8 << 30), ("2T", 2 << 40), ("64K", 64 << 10),
+    ("0B", 0), ("0G", 0), ("0.0G", 0), ("1B", 1), ("1073741827B", (1 << 30) + 3),
+    ("18446744073709551615B", (1 << 64) - 1), ("9007199254740993", (1 << 53) + 1),
+    ("18446744073709551615", (1 << 64) - 1), (".5kB", 512), ("1.mIb", 1 << 20),
+    ("0.99999999999999999999TiB", (1 << 40) - 1), ("17179869183.99999999GiB", (1 << 64) - 11),
+    ("0" * 5000 + "1G", 1 << 30), ("\u00a01G\u00a0", 1 << 30), ("1\u2003G", 1 << 30),
 ])
 def test_sizes_use_binary_units(text, expected):
     assert parse_size(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "G", "-1G", "16X", "1e3"])
+@pytest.mark.parametrize("text", [
+    "", "G", "B", "-1G", "16X", "1e3", "1BiB", "1.2.3G", "16 GB extra", "\u0661G", "1\u212aB",
+    "1\x1cG", "\x1d1B", "1B\x1e", "\x1f1G",
+    "0.0001K", "0.9", "1.5", "0.0", "0.5B", "1.0B", "1.5B", ".", ".G",
+    "18446744073709551616", "18446744073709551616B", "17179869184GiB",
+])
 def test_malformed_sizes_are_usage_errors(text):
     with pytest.raises(UsageError):
         parse_size(text)
@@ -266,15 +276,90 @@ def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, 
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
 
 
+@pytest.mark.parametrize("key", ["limit", "pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", [
+    "1B", "1073741827B", "-1073741827B", "18446744073709551615B", "17179869183.99999999GiB",
+    ".5kB", "1.mIb", " -8G ",
+])
+def test_memory_limits_accept_sizes_and_reserves(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("key", ["limit", "pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", [
+    "- 8G", "0.0001K", "-0.0001K", "0.5B", "1.0B", "1.5B", "-0.5B", "+30G", "-+30G", "-0.0",
+    "1BiB", "17179869184GiB", "18446744073709551616B",
+])
+def test_memory_limits_reject_invalid_sizes_and_reserves(tmp_path, key, value):
+    with pytest.raises(UsageError, match=f"memory {key}"):
+        load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("1B", 1), ("18446744073709551615B", (1 << 64) - 1), ("9007199254740993", (1 << 53) + 1),
+])
+def test_memory_reserve_preserves_exact_bytes(tmp_path, value, expected):
+    config = load(tmp_path, f'[memory]\nreserve = "{value}"\n')
+    assert config.reserve_bytes == expected
+
+
+@pytest.mark.parametrize("value", ["0.0001K", "0.9", "1.5", "0.5B", "1.5B", "17179869184GiB"])
+def test_memory_reserve_rejects_invalid_sizes(tmp_path, value):
+    with pytest.raises(UsageError, match="memory size"):
+        load(tmp_path, f'[memory]\nreserve = "{value}"\n')
+
+
+@pytest.mark.parametrize("key, value", [
+    ("limit", "GREEDY"),
+    ("kv_cache_limit", "AUTO"), ("kv_cache_limit", "MEMORY"), ("kv_cache_limit", " Context "),
+    ("kv_cache_limit", "ConCURRENCY"), ("kv_cache_limit", "18446744073709551615"),
+    ("kv_cache_limit", "0" * 5000 + "1"),
+])
+def test_memory_limits_accept_named_modes_and_token_counts(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("value", [
+    "0", "18446744073709551616", "-1", "1k", "0" * 5000, "9" * 5000, "AUTO\\u001c", "\\u001d1",
+])
+def test_kv_cache_limit_rejects_invalid_token_counts(tmp_path, value):
+    with pytest.raises(UsageError, match="memory kv_cache_limit"):
+        load(tmp_path, f'[memory]\nkv_cache_limit = "{value}"\n')
+
+
+@pytest.mark.parametrize("section, key, literal, pattern", [
+    ("memory", "limit", "\\u001fGREEDY", "memory limit"),
+    ("memory", "limit", "1\\u001cG", "memory limit"),
+    ("memory", "limit", "\\u001c", "memory limit"),
+    ("memory", "reserve", "\\u001c", "memory size"),
+    ("memory", "kv_cache_limit", "\\u001d", "memory kv_cache_limit"),
+    ("memory", "kv_cache_extend", "\\u001e", "memory kv_cache_extend"),
+    ("memory", "pool_vram", "\\u001d1B", "memory pool_vram"),
+    ("memory", "pool_vram", "\\u001f", "memory pool_vram"),
+    ("memory", "pool_ram", "1B\\u001e", "memory pool_ram"),
+    ("memory", "pool_ram", "\\u001c", "memory pool_ram"),
+    ("prefix_cache", "memory", "\\u001c", "prefix_cache memory"),
+    ("prefix_cache", "disk_limit", "\\u001d", "prefix_cache disk_limit"),
+    ("prefix_cache", "background_batch_bytes", "\\u001e", "prefix_cache background_batch_bytes"),
+])
+def test_memory_limits_reject_ascii_control_separators(tmp_path, section, key, literal, pattern):
+    with pytest.raises(UsageError, match=pattern):
+        load(tmp_path, f'[{section}]\n{key} = "{literal}"\n')
+
+
 @pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
-@pytest.mark.parametrize("value", ["", "  ", "0", "0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K"])
+@pytest.mark.parametrize("value", [
+    "", "  ", "0", "0G", "0.0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K",
+])
 def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
     config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
     assert config.get(f"memory.{key}") == Setting(value, "[memory]")
 
 
 @pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
-@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots"])
+@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots", "greedy"])
 def test_pool_memory_limits_reject_invalid_values(tmp_path, key, value):
     with pytest.raises(UsageError, match=f"memory {key}"):
         load(tmp_path, f'[memory]\n{key} = "{value}"\n')
@@ -287,13 +372,16 @@ def test_pool_memory_limits_require_string_values(tmp_path, key, literal):
         load(tmp_path, f"[memory]\n{key} = {literal}\n")
 
 
-@pytest.mark.parametrize("value", ["", "  ", "off", "OFF", "auto", "ram", "512k", "2M", "250000"])
+@pytest.mark.parametrize("value", ["", "  ", "off", "OFF", "auto", "ram", "512k", "2M", "250000", "0" * 5000 + "1k"])
 def test_kv_cache_extend_accepts_valid_values(tmp_path, value):
     config = load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
     assert config.get("memory.kv_cache_extend") == Setting(value, "[memory]")
 
 
-@pytest.mark.parametrize("value", ["0", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"])
+@pytest.mark.parametrize("value", [
+    "0", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M",
+    "0" * 5000, "9" * 5000, "9" * 5000 + "M",
+])
 def test_kv_cache_extend_rejects_invalid_values(tmp_path, value):
     with pytest.raises(UsageError, match="memory kv_cache_extend"):
         load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
@@ -357,6 +445,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "port"): "9001",
         ("server", "api_key"): '"secret"',
         ("server", "api_key_file"): '"/tmp/flare-api.key"',
+        ("server", "allowed_origins"): '["http://localhost:3000", "http://open_webui:3000", "https://ui.example"]',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_policy"): '"throughput"',
@@ -364,6 +453,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "prefill_servers"): '["http://127.0.0.1:8001", "http://127.0.0.1:8002"]',
+        ("server", "prefill_handoff_policy"): '"strict"',
+        ("server", "prefill_api_key_file"): '"/tmp/prefill.key"',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",
@@ -383,6 +475,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("prefix_cache", "compression"): '"cpu"',
         ("prefix_cache", "pool"): '"tls:127.0.0.1:9443"',
         ("prefix_cache", "pool_ca"): '"/tmp/ca.pem"',
+        ("prefix_cache", "pool_cert"): '"/tmp/client.pem"',
+        ("prefix_cache", "pool_key"): '"/tmp/client.key"',
+        ("prefix_cache", "pool_token_file"): '"/tmp/pool.token"',
         ("paths", "core_cache"): '"/tmp/cores"',
         ("paths", "prefix_cache"): '"/tmp/prefix"',
         ("paths", "hub_cache"): '"/tmp/hub"',
@@ -392,6 +487,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
         ("roce", "traffic_class"): "106",
         ("preparation", "checkout"): '"/tmp/recipes"',
+        ("updates", "auto"): "false",
     }
     rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
     assert set(sample_values) == rust_pairs, (
@@ -415,9 +511,17 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
     assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
     assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("server.prefill_servers") == Setting(
+        ["http://127.0.0.1:8001", "http://127.0.0.1:8002"], "[server]"
+    )
+    assert loaded.get("server.prefill_handoff_policy") == Setting("strict", "[server]")
+    assert loaded.get("server.prefill_api_key_file") == Setting("/tmp/prefill.key", "[server]")
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_cert") == Setting("/tmp/client.pem", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_key") == Setting("/tmp/client.key", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_token_file") == Setting("/tmp/pool.token", "[prefix_cache]")
 
     overlay = load(
         tmp_path,
@@ -426,16 +530,41 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
     assert overlay.get("memory.limit") == Setting("48G", "[memory]")
 
+    greedy = load(tmp_path, '[memory]\nlimit = "greedy"\n')
+    assert greedy.get("memory.limit") == Setting("greedy", "[memory]")
+    with pytest.raises(UsageError, match="limit and reserve"):
+        load(tmp_path, '[memory]\nlimit = "greedy"\nreserve = "8G"\n')
+
     empty_limit = load(tmp_path, '[memory]\nlimit = ""\nreserve = "0"\n')
     assert empty_limit.get("memory.limit") == Setting("", "[memory]")
     assert empty_limit.reserve_bytes == 0
 
     with pytest.raises(UsageError, match="api_key and api_key_file"):
         load(tmp_path, '[server]\napi_key = "a"\napi_key_file = "/tmp/b"\n')
+    for bad_origin in ('["*"]', '["null"]', '["http://localhost:3000/path"]', '["http://[fe80::1%eth0]:8000"]', '[123]'):
+        with pytest.raises(UsageError, match="allowed_origins"):
+            load(tmp_path, f'[server]\nallowed_origins = {bad_origin}\n')
+    for bad_prefill in ('["unix:/tmp/p.sock"]', '["http://"]', '["127.0.0.1:8001"]', '[123]'):
+        with pytest.raises(UsageError, match="prefill_servers"):
+            load(tmp_path, f'[server]\nprefill_servers = {bad_prefill}\n')
+    with pytest.raises(UsageError, match="prefill_handoff_policy"):
+        load(tmp_path, '[server]\nprefill_handoff_policy = "local"\n')
     with pytest.raises(UsageError, match="limit and reserve"):
         load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
     with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):
         load(tmp_path, '[prefix_cache]\npool = "unix:/tmp/selene.sock"\npool_ca = "/tmp/ca.pem"\n')
+    with pytest.raises(UsageError, match="pool_cert and pool_key in \\[prefix_cache\\] must be set together"):
+        load(tmp_path, '[prefix_cache]\npool = "tls:127.0.0.1:9443"\npool_cert = "/tmp/c.pem"\n')
+    with pytest.raises(UsageError, match="pool_cert and pool_key in \\[prefix_cache\\] require a tls:"):
+        load(
+            tmp_path,
+            '[prefix_cache]\npool = "127.0.0.1:9443"\npool_cert = "/tmp/c.pem"\npool_key = "/tmp/c.key"\n',
+        )
+    with pytest.raises(UsageError, match="pool_token_file in \\[prefix_cache\\] requires a network"):
+        load(
+            tmp_path,
+            '[prefix_cache]\npool = "unix:/tmp/selene.sock"\npool_token_file = "/tmp/tok"\n',
+        )
 
     for section, section_aliases in rust_aliases.items():
         for alias in section_aliases:
@@ -451,3 +580,167 @@ def test_roce_selection_defaults_to_every_device_and_best_effort_traffic(tmp_pat
     configuration = load(tmp_path, '[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\ntraffic_class = 106\n')
     assert configuration.get("roce.devices") == Setting(["rocep1s0f1", "roceP2p1s0f1"], "[roce]")
     assert configuration.get("roce.traffic_class") == Setting(106, "[roce]")
+
+
+def test_debug_serve_forwards_allowed_origins_without_leaking_into_export_options(tmp_path):
+    from types import SimpleNamespace
+
+    from ignition.cli.serve import _debug_serve_options, _server_options
+
+    model = SimpleNamespace(model_id="demo-model")
+    recipe = SimpleNamespace(served_name=lambda _cp: "demo-served", image_bytes=1024)
+    checkpoint = SimpleNamespace(decode_weight_bytes=0)
+    plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=4096,
+    )
+
+    empty_cfg = load(tmp_path, "")
+    assert "allowed_origins" not in _server_options(empty_cfg, model, plan)
+    assert "allowed_origins" not in _debug_serve_options(empty_cfg, model, plan)
+
+    with_origins = load(
+        tmp_path,
+        '[server]\nallowed_origins = ["http://localhost:3000", "http://open_webui:3000"]\n',
+    )
+    export_opts = _server_options(with_origins, model, plan)
+    assert "allowed_origins" not in export_opts
+    debug_opts = _debug_serve_options(with_origins, model, plan)
+    assert debug_opts["allowed_origins"] == ["http://localhost:3000", "http://open_webui:3000"]
+
+
+def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode():
+    from types import SimpleNamespace
+    import pytest
+
+    from ignition.cli.serve import _diagnostic_options, _serve_prepared
+    from ignition.errors import PreparationError
+    from ignition.preparation.model import merge_server_options
+
+    class _FakeTensor:
+        def __init__(self, values):
+            self._values = list(values)
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return list(self._values)
+
+    # merge_server_options preserves prepared max_body_bytes, clamps to 256 MiB, and ignores bool.
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 4 << 20})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": True})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 512 << 20}, None)["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 512 << 20}, {})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({}, {"max_body_bytes": 512 << 20})["max_body_bytes"] == 256 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": 0})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": -1})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": "bad"})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 32 << 20}, {"max_body_bytes": None})["max_body_bytes"] == 32 << 20
+    assert merge_server_options({"max_body_bytes": 0}, {"max_body_bytes": 64 << 20})["max_body_bytes"] == 64 << 20
+    assert "max_body_bytes" not in merge_server_options({}, {"max_body_bytes": None})
+    assert "max_body_bytes" not in merge_server_options({"max_body_bytes": None}, None)
+    for invalid_body in (False, True, 0, -1, "bad"):
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            merge_server_options({}, {"max_body_bytes": invalid_body})
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            merge_server_options({"max_body_bytes": invalid_body}, None)
+
+    base_options = {"model_id": "demo", "max_body_bytes": 4 << 20}
+
+    # Text core: caps pages and snapshots to retained backing.
+    text_model = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 64,
+            "state_rows": 16,
+            "snapshots": 10,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([10, 32])},
+    )
+    limited_text = _diagnostic_options(text_model, base_options)
+    assert limited_text["pages"] == 32
+    assert limited_text["snapshots"] == 7
+
+    # Diffusion core (pages=0, state_rows>0): enforces state-row backing and emits zero pages/snapshots.
+    diffusion_ok = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 0,
+            "state_rows": 4,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([4, 0])},
+    )
+    limited_diff = _diagnostic_options(diffusion_ok, base_options)
+    assert limited_diff["pages"] == 0
+    assert limited_diff["snapshots"] == 0
+
+    diffusion_short = SimpleNamespace(
+        max_active=2,
+        server_config={
+            "pages": 0,
+            "state_rows": 4,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 1}]},
+        },
+        buffers={"memory_capacity": _FakeTensor([2, 0])},
+    )
+    with pytest.raises(PreparationError, match="diagnostic backing"):
+        _diagnostic_options(diffusion_short, base_options)
+
+    # Stateless encode core (pages=0, state_rows=0): requires no memory_capacity buffer and emits zero pages/snapshots.
+    started_options = []
+
+    class _FakeServer:
+        address = "127.0.0.1:0"
+
+        def wait(self, _ms):
+            raise KeyboardInterrupt
+
+    class _FakePreparedEncode:
+        max_active = 4
+        memory_report = {"ranks": []}
+        server_config = {
+            "pages": 0,
+            "state_rows": 0,
+            "snapshots": 0,
+            "model_contract": {"graphs": [{"state_rows_per_request": 0}]},
+        }
+        buffers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start_server(self, *, bind, options):
+            started_options.append((bind, dict(options)))
+            return _FakeServer()
+
+    code = _serve_prepared(_FakePreparedEncode(), "127.0.0.1:0", base_options)
+    assert code == 0
+    assert started_options == [("127.0.0.1:0", {**base_options, "pages": 0, "snapshots": 0})]
+    
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://127.0.0.1:8001",
+        "http://:8001",
+        "http://bad host:8001",
+        "http://[fe80::1%eth0]:8001",
+    ],
+)
+def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
+    with pytest.raises(UsageError):
+        load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')

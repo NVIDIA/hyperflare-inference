@@ -363,6 +363,11 @@ impl Cascade {
         self.pending.len() + self.moving.len()
     }
 
+    /// Number of put requests currently live on the pool wire.
+    pub(crate) fn active_puts(&self) -> usize {
+        self.moving.len()
+    }
+
     /// True when at least one put request is currently live on the pool wire.
     pub(crate) fn has_active_puts(&self) -> bool {
         !self.moving.is_empty()
@@ -381,10 +386,22 @@ impl Cascade {
     }
 
     /// Start bounded puts; unavailable destinations leave records local.
+    #[cfg(test)]
     pub(crate) fn pump<S: crate::store::TierStore, P: PoolPort>(
         &mut self,
         inner: &mut S,
         pool: &mut P,
+    ) {
+        self.pump_with_reserved(inner, pool, 0);
+    }
+
+    /// Start bounded puts while accounting for `reserved_puts` already open on
+    /// the same pool session (such as direct GPU handoff puts).
+    pub(crate) fn pump_with_reserved<S: crate::store::TierStore, P: PoolPort>(
+        &mut self,
+        inner: &mut S,
+        pool: &mut P,
+        reserved_puts: usize,
     ) {
         let up = pool.ready();
         let ready = up && self.now() >= self.retry_after;
@@ -415,7 +432,12 @@ impl Cascade {
                 inner.retired(record.key, record.tier, Retirement::Failed, &[]);
             }
         }
-        while ready && self.moving.len() < MOVES_MAX && self.now() >= self.retry_after {
+        let open_limit = pool.max_open_puts() as usize;
+        while ready
+            && self.moving.len() < MOVES_MAX
+            && self.moving.len() + reserved_puts < open_limit
+            && self.now() >= self.retry_after
+        {
             let Some(entry) = self.pending.pop_front() else {
                 break;
             };
@@ -507,6 +529,8 @@ impl Cascade {
                 .or_else(|| entry.path.front().map(|_| entry.record.key)),
             row: record.row,
             packed: packed_offer,
+            handoff_lease_ms: 0,
+            ephemeral: false,
             source: PutSource::Host(Box::new(PinBytes {
                 pin,
                 page_bytes: self.page_bytes,

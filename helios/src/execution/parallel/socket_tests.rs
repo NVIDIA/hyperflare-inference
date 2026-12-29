@@ -949,6 +949,56 @@ fn three_rank_pipelined_execution_and_coordinated_drain_on_unix_and_tcp() {
 }
 
 #[test]
+fn delayed_ready_preserves_the_full_graph_window_and_queued_completion() {
+    let manifest = pipelined_manifest();
+    let local = MockControl::new();
+    let barrier = TimedBarrier::new(2);
+    local.state.lock().unwrap().commit_barrier = Some(barrier.clone());
+    let (mut coord, mut channels) = start_coordinator_with_raw_peers(manifest.clone(), local.clone(), 1);
+    let mut peer = channels.pop().unwrap();
+    let start = Instant::now();
+    let clock = Arc::new(Mutex::new(start));
+    coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(wait_channel_message(&mut peer).unwrap().0, PREPARE);
+    let step = TIMEOUT - Duration::from_secs(1);
+    *clock.lock().unwrap() += step;
+    assert!(coord.poll().unwrap().is_none());
+    let commit = thread::spawn(move || {
+        peer.send(READY, &identity(Fence(1), 0)).unwrap();
+        let (tag, bytes) = wait_channel_message(&mut peer).unwrap();
+        assert_eq!((tag, bytes.as_slice()), (COMMIT, identity(Fence(1), 0).as_slice()));
+        barrier.wait().unwrap();
+        peer
+    });
+    poll_until_submitted(&mut coord, &local, 1);
+    let mut peer = commit.join().unwrap();
+
+    // Reports arrive just inside each stall window, including the first one after COMMIT.
+    let limit = Instant::now() + Duration::from_secs(5);
+    for sequence in 1..=4 {
+        *clock.lock().unwrap() += step;
+        peer.send(DISK_PROGRESS, &progress_packet(Fence(1), 0, sequence)).unwrap();
+        while coord.pending[0].peer_results[0].progress_sequence < sequence {
+            assert!(Instant::now() < limit, "missing disk progress report {sequence}");
+            assert!(coord.poll().unwrap().is_none());
+        }
+    }
+    *clock.lock().unwrap() += step;
+    assert!(coord.poll().unwrap().is_none(), "the ceiling starts at COMMIT, not PREPARE");
+
+    // Both completions are available when rank zero polls past the ceiling.
+    local.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    let remote = default_completion(&manifest, Fence(1), 0, 200);
+    peer.send(COMPLETE, &completion_with_outputs(&remote)).unwrap();
+    *clock.lock().unwrap() = start + TIMEOUT * 6;
+    let frame = coord.poll().unwrap().unwrap();
+    assert_eq!(frame.fence, Fence(1));
+    assert_eq!(frame.timing.wall_ns, (TIMEOUT * 6).as_nanos() as u64);
+    assert!(close_released_idle_coordinator(&mut coord, peer).drained);
+}
+
+#[test]
 fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     let manifest = pipelined_manifest();
 
@@ -1053,7 +1103,7 @@ fn pipelined_commit_services_the_socket_without_a_local_fence_wake() {
         channel.receive(STARTED).unwrap();
         for seq in 1..=2 {
             let fence = Fence(seq);
-            wire::prepare_into(&mut Vec::new(), &manifest, fence, 0, false, false, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
+            wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, fence, 0, false, false, 0, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
             assert_eq!(read_identity(&channel.receive(READY).unwrap()).unwrap(), (fence, 0));
             if seq == 2 {
                 // Two decisions after READY distinguish skipping the first fence-only park
@@ -1077,6 +1127,91 @@ fn pipelined_commit_services_the_socket_without_a_local_fence_wake() {
         channel.receive(DRAINED).unwrap();
         channel.send(RELEASE, &[]).unwrap();
         assert!(worker.join().unwrap().drained);
+    }
+}
+
+fn wait_for_offload_turn(gate: &Arc<CopyEngineGate>) {
+    gate.wait_offload_waiting(1, Duration::from_secs(5));
+    for _ in 0..64 {
+        if gate.should_yield_to_offload() {
+            break;
+        }
+        let _guard = gate.enter_peer_graph().unwrap();
+    }
+    assert!(gate.should_yield_to_offload());
+}
+
+#[test]
+fn early_ready_peer_survives_a_disk_renewed_head_while_another_peer_drains_for_offload() {
+    use crate::engram::{Binding, Index, Shared};
+
+    let manifest = pipelined_manifest();
+    let ranks = [MockControl::new(), MockControl::new(), MockControl::new()];
+    let barrier = TimedBarrier::new(ranks.len());
+    for rank in &ranks {
+        rank.state.lock().unwrap().commit_barrier = Some(barrier.clone());
+    }
+    let (mut coord, channels) = start_coordinator_with_raw_peers(manifest.clone(), ranks[0].clone(), 2);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+    let gate = Arc::new(CopyEngineGate::new());
+    let leases = [
+        PeerGraphLeases::default(),
+        PeerGraphLeases::new(Some(gate.clone()), vec![true; manifest.graphs.len()]),
+    ];
+    let mut peers = Vec::new();
+    for ((mut channel, mut leases), rank) in channels.into_iter().zip(leases).zip(&ranks[1..]) {
+        let mut engine = MockEngine::new(manifest.clone(), rank.clone());
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        engine.manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let watchdog = Arc::new(WatchdogState::for_ranks([engine.manifest()]));
+        watchdog.graph_clock.set(clock.clone()).unwrap();
+        let handle = thread::spawn(move || {
+            serve_rank_loop(&mut engine, &mut channel, &mut leases, &watchdog, TIMEOUT, None)
+        });
+        peers.push((stats, handle));
+    }
+
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    poll_until_submitted(&mut coord, &ranks[0], 1);
+    let offload_gate = gate.clone();
+    let offload = thread::spawn(move || {
+        let _guard = offload_gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+    });
+    wait_for_offload_turn(&gate);
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    ranks[2].wait_validated_and_parked(2);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !coord.pending[1].ready[0] {
+        assert!(Instant::now() < limit, "missing READY from the ungated peer");
+        assert!(coord.poll().unwrap().is_none());
+    }
+    // Each report confirms that the peer processed the clock tick with frame 1 in flight.
+    for sequence in 1..=5 {
+        *clock.lock().unwrap() += TIMEOUT / 3;
+        for (stats, _) in &peers {
+            stats.record_disk_progress(1);
+        }
+        while coord.pending[0].peer_results.iter().any(|p| p.progress_sequence < sequence) {
+            assert!(Instant::now() < limit, "missing disk progress report {sequence}");
+            assert!(coord.poll().unwrap().is_none());
+            thread::yield_now();
+        }
+        assert_eq!(coord.pending[1].ready, [true, false]);
+        assert!(!coord.pending[1].committed);
+    }
+    for fence in [Fence(1), Fence(2)] {
+        poll_until_submitted(&mut coord, &ranks[0], fence.0 as usize);
+        for rank in &ranks {
+            rank.complete_frame(default_completion(&manifest, fence, 0, 200));
+        }
+        assert_eq!(poll_until_some(&mut coord).fence, fence);
+    }
+    offload.join().unwrap();
+    assert!(coord.close().drained);
+    for (_, peer) in peers {
+        peer.join().unwrap().unwrap();
     }
 }
 
@@ -1110,7 +1245,7 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
 
     // Prepare and commit frame 1 so the peer holds an active CopyEngineGate lease.
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1131,19 +1266,12 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
         *offload_flag.0.lock().unwrap() = true;
         offload_flag.1.notify_all();
     });
-    gate.wait_offload_waiting(1, Duration::from_secs(5));
-    for _ in 0..64 {
-        if gate.should_yield_to_offload() {
-            break;
-        }
-        let _guard = gate.enter_peer_graph().unwrap();
-    }
-    assert!(gate.should_yield_to_offload());
+    wait_for_offload_turn(&gate);
 
     // Send PREPARE for frame 2: wait until the peer has validated frame 2, passed the
     // should_drain_for_offload() check, and parked in the active loop, then verify READY
     // was held rather than emitted while frame 1 remains active.
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1202,7 +1330,7 @@ fn peer_control_loop_rejects_protocol_violations() {
     assert_eq!(wait_channel_message(&mut root_chan).unwrap().0, HELLO);
     root_chan.send(READY, &[]).unwrap();
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1216,15 +1344,8 @@ fn peer_control_loop_rejects_protocol_violations() {
     let ot = thread::spawn(move || {
         assert!(og.enter_offload_batch(OffloadPriority::Urgent).is_err());
     });
-    gate.wait_offload_waiting(1, Duration::from_secs(5));
-    for _ in 0..64 {
-        if gate.should_yield_to_offload() {
-            break;
-        }
-        let _guard = gate.enter_peer_graph().unwrap();
-    }
-    assert!(gate.should_yield_to_offload());
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
+    wait_for_offload_turn(&gate);
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1261,7 +1382,7 @@ fn peer_control_loop_rejects_protocol_violations() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         let expected = match case {
             "bad-prepare-graph" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 99, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 99, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1272,7 +1393,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                 "commit arrived without preparation"
             }
             "commit-mismatch" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1284,7 +1405,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                 "commit identity differs"
             }
             "double-prepare" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1292,7 +1413,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                     read_identity(&root_chan.receive(READY).unwrap()).unwrap(),
                     (Fence(1), 0)
                 );
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1776,7 +1897,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         match case {
             "drain-prepared" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1792,7 +1913,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
                 );
             }
             "drain-active" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();

@@ -83,6 +83,7 @@ pub enum GraphKind {
     DiffusionDenoise,
     DiffusionDecode,
     AudioEncode,
+    Encode,
 }
 
 impl GraphKind {
@@ -95,6 +96,10 @@ impl GraphKind {
             self,
             Self::DiffusionEncode | Self::DiffusionDenoise | Self::DiffusionDecode
         )
+    }
+
+    pub fn is_encode(self) -> bool {
+        self == Self::Encode
     }
 
     pub fn pipelines(self) -> bool {
@@ -167,6 +172,7 @@ impl TryFrom<&str> for GraphKind {
             "diffusion_denoise" => Ok(Self::DiffusionDenoise),
             "diffusion_decode" => Ok(Self::DiffusionDecode),
             "audio_encode" => Ok(Self::AudioEncode),
+            "encode" => Ok(Self::Encode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -726,6 +732,28 @@ pub(crate) fn valid_packed_prefill_geometry(
         && packed.is_multiple_of(64)
         && packed <= i32::MAX as usize
         && max_chunk.is_none_or(|chunk| packed <= chunk)
+}
+
+/// Shared geometry check for stateless `Encode` graphs. Enforces `1 <= batch <= max_batch`,
+/// `1 <= tokens <= i32::MAX`, and effective packed token capacity `eff_packed` (where `packed == 0`
+/// resolves to `batch * tokens`) within `[max(batch, tokens), min(batch * tokens, i32::MAX)]`.
+pub(crate) fn valid_encode_geometry(
+    batch: usize,
+    tokens: usize,
+    packed: usize,
+    max_batch: usize,
+) -> bool {
+    if !(1..=max_batch).contains(&batch) || tokens == 0 || tokens > i32::MAX as usize {
+        return false;
+    }
+    let Some(rect) = batch.checked_mul(tokens) else {
+        return false;
+    };
+    let eff_packed = if packed == 0 { rect } else { packed };
+    eff_packed >= batch
+        && eff_packed >= tokens
+        && eff_packed <= rect
+        && eff_packed <= i32::MAX as usize
 }
 
 impl ExecutionManifest {
@@ -1516,12 +1544,14 @@ impl ExecutionManifest {
             })
             .collect();
         for graph in &self.graphs {
-            if graph.kind == GraphKind::DiffusionDecode && graph.output_bindings.is_empty() {
+            if matches!(graph.kind, GraphKind::DiffusionDecode | GraphKind::Encode)
+                && graph.output_bindings.is_empty()
+            {
                 return Err(Error::execution(
                     ExecutionError::Manifest,
                     format!(
-                        "diffusion decode graph {} requires at least one output binding",
-                        graph.name
+                        "{:?} graph {} requires at least one output binding",
+                        graph.kind, graph.name
                     ),
                 ));
             }
@@ -1592,9 +1622,20 @@ impl ExecutionManifest {
                 {
                     return Err("packed prefill B/W/P geometry is invalid".into());
                 }
+            } else if graph.kind == GraphKind::Encode {
+                if graph.draft_tokens != 0
+                    || !valid_encode_geometry(
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.packed_token_capacity,
+                        self.request_capacity(),
+                    )
+                {
+                    return Err("encode B/T/P geometry is invalid".into());
+                }
             } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0 {
                 return Err(
-                    "draft depth and target rows require a speculative or packed prefill operation"
+                    "draft depth and target rows require a speculative, packed prefill, or encode operation"
                         .into(),
                 );
             }
@@ -1658,6 +1699,8 @@ impl ExecutionManifest {
                         && graph.token_capacity > 0
                         && graph.batch_capacity.checked_mul(graph.token_capacity).is_some()
                 }
+                // `GraphKind::Encode` B/T/P geometry was validated above.
+                GraphKind::Encode => true,
                 _ => {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && graph.token_capacity == 1

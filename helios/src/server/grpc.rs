@@ -275,6 +275,7 @@ fn convert_tools(defs: Vec<ToolDefinition>) -> std::result::Result<Vec<inference
             parameters,
             raw_parameters,
             declared_parameters,
+            defer_loading: false,
             strict: def.strict,
             custom: false,
             grammar: None,
@@ -395,9 +396,145 @@ impl Drop for ActivityGuard<'_> {
 
 struct PrefillAnchorOutcome {
     prompt_tokens: Arc<Vec<u32>>,
+    conditioning: Arc<Vec<crate::cache::ConditioningEvent>>,
     prefix_boundary_tokens: usize,
     reused_tokens: u64,
     prefix: Option<Arc<RenderedPrefix>>,
+}
+
+struct BranchAbortCleanup {
+    armed: bool,
+    model: Arc<runtime::ModelRuntime>,
+    histories: Vec<crate::cache::PrefixHistory>,
+    generated_tokens: Vec<u32>,
+    retain_up_to_tokens: u64,
+}
+
+impl BranchAbortCleanup {
+    fn new(model: Arc<runtime::ModelRuntime>, retain_up_to_tokens: u64) -> Self {
+        Self {
+            armed: true,
+            model,
+            histories: Vec::new(),
+            generated_tokens: Vec::new(),
+            retain_up_to_tokens,
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    fn push_history(&mut self, history: crate::cache::PrefixHistory) {
+        self.histories.push(history);
+    }
+
+    fn push_generated_token(&mut self, token: u32) {
+        self.generated_tokens.push(token);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BranchAbortCleanup {
+    fn drop(&mut self) {
+        if !self.armed || self.histories.is_empty() {
+            return;
+        }
+        let model = Arc::clone(&self.model);
+        let mut histories = std::mem::take(&mut self.histories);
+        let generated_tokens = std::mem::take(&mut self.generated_tokens);
+        if !generated_tokens.is_empty()
+            && let Some(history) = histories.first_mut()
+        {
+            let _ = history.append(&generated_tokens, &[]);
+        }
+        let retain_up_to_tokens = self.retain_up_to_tokens;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                model.evict_prefix_branch_detached(histories, retain_up_to_tokens);
+            });
+        } else {
+            model.evict_prefix_branch_detached(histories, retain_up_to_tokens);
+        }
+    }
+}
+
+/// Pairs an active generation with optional ephemeral branch-abort cleanup so
+/// dropping the guard on early return, error, or cancellation cancels the
+/// generation and drains any already-buffered generated tokens before queuing
+/// detached branch eviction.
+struct GenerationAbortGuard {
+    generation: runtime::Generation,
+    cleanup: Option<BranchAbortCleanup>,
+}
+
+impl Drop for GenerationAbortGuard {
+    fn drop(&mut self) {
+        self.generation.cancel();
+        if let Some(cleanup) = self.cleanup.as_mut().filter(|c| c.is_armed()) {
+            while let Ok(event) = self.generation.events.try_recv() {
+                match event {
+                    runtime::GenerationEvent::Token(token) => {
+                        cleanup.push_generated_token(token);
+                    }
+                    runtime::GenerationEvent::LogprobToken(token) => {
+                        cleanup.push_generated_token(token.token);
+                    }
+                    runtime::GenerationEvent::Protocol(pieces) => {
+                        for piece in pieces {
+                            if let crate::output::Piece::Token(token) = piece {
+                                cleanup.push_generated_token(token);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn build_continuation_prefix_history(
+    model: &runtime::ModelRuntime,
+    core_parameters: &crate::model::CoreParameters,
+    cache_salt: Option<&str>,
+    prompt_tokens: &[u32],
+    generated_tokens: &[u32],
+    conditioning: &[crate::cache::ConditioningEvent],
+) -> crate::Result<crate::cache::PrefixHistory> {
+    let resolved = model
+        .config()
+        .contract
+        .resolve_core_parameters(core_parameters)?;
+    let parameter_values = model
+        .config()
+        .contract
+        .core_parameters
+        .iter()
+        .map(|parameter| (parameter.name.as_str(), resolved[parameter.name.as_str()]));
+    let effective_salt = runtime::escape_raw_cache_salt(cache_salt);
+    let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+        model.config().identity,
+        parameter_values,
+        effective_salt.as_deref(),
+    );
+    history.append(prompt_tokens, conditioning)?;
+    if !generated_tokens.is_empty() {
+        history.append(generated_tokens, &[])?;
+    }
+    Ok(history)
+}
+
+fn record_tokens(
+    record: &super::continuations::ContinuationRecord,
+) -> impl Iterator<Item = &u32> {
+    record
+        .prompt_tokens
+        .iter()
+        .chain(record.generated_tokens.iter())
 }
 
 fn closed_prefix_boundary(prefix: Option<&RenderedPrefix>, prompt_len: usize) -> usize {
@@ -407,16 +544,48 @@ fn closed_prefix_boundary(prefix: Option<&RenderedPrefix>, prompt_len: usize) ->
         .unwrap_or(prompt_len)
 }
 
-fn common_prefix_len(
-    candidate: &[u32],
-    parent_prompt: &[u32],
-    parent_generated: &[u32],
+fn common_prefix_len<'a>(
+    a: impl IntoIterator<Item = &'a u32>,
+    b: impl IntoIterator<Item = &'a u32>,
 ) -> usize {
-    candidate
-        .iter()
-        .zip(parent_prompt.iter().chain(parent_generated.iter()))
-        .take_while(|(a, b)| a == b)
+    a.into_iter()
+        .zip(b)
+        .take_while(|(lhs, rhs)| lhs == rhs)
         .count()
+}
+
+/// Shared prefix length across both token IDs and ordered multimodal
+/// `ConditioningEvent` digests. Because `PrefixHistory` hashes conditioning
+/// events with `position < N` into boundary `N`, any differing event at
+/// position `p` caps the shared prefix at `p`.
+fn common_conditioned_prefix_len<'a>(
+    tokens_a: impl IntoIterator<Item = &'a u32>,
+    cond_a: &[crate::cache::ConditioningEvent],
+    tokens_b: impl IntoIterator<Item = &'a u32>,
+    cond_b: &[crate::cache::ConditioningEvent],
+) -> u64 {
+    let mut shared = common_prefix_len(tokens_a, tokens_b) as u64;
+    let mut ia = cond_a.iter().take_while(|e| e.position < shared);
+    let mut ib = cond_b.iter().take_while(|e| e.position < shared);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), Some(b)) => {
+                shared = shared.min(a.position.min(b.position));
+                break;
+            }
+            (Some(a), None) => {
+                shared = shared.min(a.position);
+                break;
+            }
+            (None, Some(b)) => {
+                shared = shared.min(b.position);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    shared
 }
 
 fn parent_has_assistant_reasoning(parent: &super::continuations::ContinuationRecord) -> bool {
@@ -496,6 +665,7 @@ fn validate_inherited_header(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_prefill_anchor(
     state: &Arc<HttpState>,
     messages: Vec<inference::Message>,
@@ -504,6 +674,9 @@ async fn run_prefill_anchor(
     cache_salt: Option<String>,
     template_options: serde_json::Map<String, Value>,
     previous_prefix: Option<Arc<RenderedPrefix>>,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    parent: Option<&super::continuations::ContinuationRecord>,
+    mut abort_cleanup: Option<&mut BranchAbortCleanup>,
 ) -> std::result::Result<PrefillAnchorOutcome, Status> {
     if messages.is_empty() {
         return Err(Status::invalid_argument(
@@ -528,8 +701,8 @@ async fn run_prefill_anchor(
         input: inference::Input::Conversation(messages),
         checkpoint_hints: Vec::new(),
         options: inference::Options {
-            core_parameters,
-            cache_salt,
+            core_parameters: core_parameters.clone(),
+            cache_salt: cache_salt.clone(),
             template: template_options,
             ..Default::default()
         },
@@ -545,7 +718,7 @@ async fn run_prefill_anchor(
     let prep_state = state.clone();
     let prep_model = model.clone();
     let prep_grammar = grammar.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let mut prepared = tokio::task::spawn_blocking(move || {
         let _permit = frontend_permit;
         request::compile_strict_validators_requiring_raw(&prep_grammar, &inf_request)?;
         request::prepare_validated_inference_with_prefix(
@@ -565,10 +738,59 @@ async fn run_prefill_anchor(
     .map_err(|e| Status::internal(format!("frontend task failed: {e}")))?
     .map_err(|e| map_error_to_status(&e))?;
 
+    prepared.prompt.cache_write_policy = cache_write_policy;
     let next_prefix = prepared.prefix.map(Arc::new);
     let rendered_tokens = Arc::new(prepared.prompt.tokens.clone());
+    let conditioning = Arc::new(prepared.prompt.conditioning.clone());
     let prefix_boundary_tokens =
         closed_prefix_boundary(next_prefix.as_deref(), rendered_tokens.len());
+    if let Some(cleanup) = abort_cleanup.as_mut() {
+        if let Some(parent_rec) = parent {
+            let shared = common_conditioned_prefix_len(
+                rendered_tokens.as_slice(),
+                &conditioning,
+                record_tokens(parent_rec),
+                &parent_rec.conditioning,
+            );
+            cleanup.retain_up_to_tokens = cleanup.retain_up_to_tokens.min(shared);
+        }
+        if let Ok(history) = build_continuation_prefix_history(
+            &model,
+            &core_parameters,
+            cache_salt.as_deref(),
+            &rendered_tokens,
+            &[],
+            &conditioning,
+        ) {
+            cleanup.push_history(history);
+        }
+    }
+    if let Some(pool) = state.prefill_pool.get() {
+        let query_model = Arc::clone(&model);
+        let probe = prepared.prompt.clone();
+        let already_resident = prepared.prompt.cache_write_policy.allows_gpu_checkpoints()
+            && tokio::task::spawn_blocking(move || query_model.has_ready_prefix(&probe))
+                .await
+                .unwrap_or(false);
+        if !already_resident {
+            match pool
+                .delegate_prefill_only(&prepared.prompt, state.runtime.metrics())
+                .await
+                .map_err(|e| map_error_to_status(&e))?
+            {
+                Some(reused_tokens) => {
+                    return Ok(PrefillAnchorOutcome {
+                        prompt_tokens: rendered_tokens,
+                        conditioning,
+                        prefix_boundary_tokens,
+                        reused_tokens,
+                        prefix: next_prefix,
+                    });
+                }
+                None => {}
+            }
+        }
+    }
     let mut generation = model
         .prefill_anchor(prepared.prompt)
         .map_err(|e| map_error_to_status(&e))?;
@@ -581,6 +803,7 @@ async fn run_prefill_anchor(
             } => {
                 return Ok(PrefillAnchorOutcome {
                     prompt_tokens: rendered_tokens,
+                    conditioning,
                     prefix_boundary_tokens,
                     reused_tokens: reused_prompt_tokens,
                     prefix: next_prefix,
@@ -596,6 +819,32 @@ async fn run_prefill_anchor(
     Err(map_error_to_status(&generation.failure()))
 }
 
+async fn evict_superseded_flush(
+    model: &Arc<runtime::ModelRuntime>,
+    core_parameters: &crate::model::CoreParameters,
+    cache_salt: Option<&str>,
+    prev_tokens: &[u32],
+    prev_conditioning: &[crate::cache::ConditioningEvent],
+    next_tokens: &[u32],
+) {
+    let shared = common_prefix_len(prev_tokens, next_tokens) as u64;
+    if let Ok(history) = build_continuation_prefix_history(
+        model,
+        core_parameters,
+        cache_salt,
+        prev_tokens,
+        &[],
+        prev_conditioning,
+    ) && history.token_count() > shared
+    {
+        let model = Arc::clone(model);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = model.evict_prefix_branch(vec![history], shared);
+        })
+        .await;
+    }
+}
+
 #[tonic::async_trait]
 impl ContinuationService for ContinuationsGrpc {
     async fn get_capabilities(
@@ -605,7 +854,7 @@ impl ContinuationService for ContinuationsGrpc {
         let config = self.state.runtime.config();
         let (text_model, has_grammar) = match &self.state.runtime {
             ServingRuntime::Text { model, grammar } => (Some(model), grammar.is_some()),
-            ServingRuntime::Diffusion(_) => (None, false),
+            ServingRuntime::Diffusion(_) | ServingRuntime::Encode(_) => (None, false),
         };
         let tool_kind = config.contract.frontend.tools.as_ref().map(|t| t.kind);
         let strict_tools = has_grammar && tool_kind.is_some_and(supports_strict_tools_dialect);
@@ -698,44 +947,49 @@ impl ContinuationService for ContinuationsGrpc {
         )
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        let (consumed_tokens, prefix, prompt_tokens, prefix_boundary_tokens) = if req.prefill {
-            let outcome = run_prefill_anchor(
-                &self.state,
-                messages.clone(),
-                tools.clone(),
-                core_parameters.clone(),
-                cache_salt.clone(),
-                template_options.clone(),
-                None,
-            )
-            .await?;
-            let count = outcome.prompt_tokens.len() as u64;
-            (
-                count,
-                outcome.prefix,
-                outcome.prompt_tokens,
-                outcome.prefix_boundary_tokens,
-            )
-        } else {
-            let validation_req = inference::Request {
-                input: inference::Input::Conversation(messages.clone()),
-                checkpoint_hints: Vec::new(),
-                options: inference::Options {
-                    core_parameters: core_parameters.clone(),
-                    cache_salt: cache_salt.clone(),
-                    template: template_options.clone(),
-                    ..Default::default()
-                },
-                tools: tools.clone(),
-                tool_choice: inference::ToolChoice::Auto,
-                parallel_tool_calls: true,
-                choices: 1,
+        let (consumed_tokens, prefix, prompt_tokens, conditioning, prefix_boundary_tokens) =
+            if req.prefill {
+                let outcome = run_prefill_anchor(
+                    &self.state,
+                    messages.clone(),
+                    tools.clone(),
+                    core_parameters.clone(),
+                    cache_salt.clone(),
+                    template_options.clone(),
+                    None,
+                    crate::cache::PrefixCacheWritePolicy::Default,
+                    None,
+                    None,
+                )
+                .await?;
+                let count = outcome.prompt_tokens.len() as u64;
+                (
+                    count,
+                    outcome.prefix,
+                    outcome.prompt_tokens,
+                    outcome.conditioning,
+                    outcome.prefix_boundary_tokens,
+                )
+            } else {
+                let validation_req = inference::Request {
+                    input: inference::Input::Conversation(messages.clone()),
+                    checkpoint_hints: Vec::new(),
+                    options: inference::Options {
+                        core_parameters: core_parameters.clone(),
+                        cache_salt: cache_salt.clone(),
+                        template: template_options.clone(),
+                        ..Default::default()
+                    },
+                    tools: tools.clone(),
+                    tool_choice: inference::ToolChoice::Auto,
+                    parallel_tool_calls: true,
+                    choices: 1,
+                };
+                validation_req
+                    .validate()
+                    .map_err(|e| map_error_to_status(&e))?;
+                (0, None, Arc::new(Vec::new()), Arc::new(Vec::new()), 0)
             };
-            validation_req
-                .validate()
-                .map_err(|e| map_error_to_status(&e))?;
-            (0, None, Arc::new(Vec::new()), 0)
-        };
 
         let continuation_id = next_continuation_id(&self.state);
         let saved = self
@@ -754,6 +1008,7 @@ impl ContinuationService for ContinuationsGrpc {
                 prefix,
                 prompt_tokens,
                 generated_tokens: Arc::new(Vec::new()),
+                conditioning,
                 prefix_boundary_tokens,
             })
             .map_err(map_continuation_error_to_status)?;
@@ -778,11 +1033,69 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<DeleteContinuationRequest>,
     ) -> std::result::Result<Response<DeleteContinuationResponse>, Status> {
-        let id = request.into_inner().continuation_id;
-        if !self.state.continuations.delete(&id) {
-            return Err(Status::not_found(format!("continuation {id:?} not found")));
+        let req = request.into_inner();
+        let Some(removed) = self.state.continuations.delete(&req.continuation_id) else {
+            return Err(Status::not_found(format!(
+                "continuation {:?} not found",
+                req.continuation_id
+            )));
+        };
+        let mut evicted_checkpoints = 0u64;
+        let mut evicted_pages = 0u64;
+        if req.evict_prefix_cache
+            && let Ok((model, _)) = self.state.text_runtime()
+        {
+            let retain_up_to_tokens = if !req.evict_stop_continuation_id.is_empty() {
+                self.state
+                    .continuations
+                    .get(&req.evict_stop_continuation_id)
+                    .map(|stop| {
+                        common_conditioned_prefix_len(
+                            record_tokens(&removed),
+                            &removed.conditioning,
+                            record_tokens(&stop),
+                            &stop.conditioning,
+                        )
+                    })
+            } else if let Some(parent_id) = removed.parent_continuation_id.as_deref() {
+                self.state.continuations.get(parent_id).map(|stop| {
+                    common_conditioned_prefix_len(
+                        record_tokens(&removed),
+                        &removed.conditioning,
+                        record_tokens(&stop),
+                        &stop.conditioning,
+                    )
+                })
+            } else {
+                Some(0)
+            };
+            if let Some(retain_up_to) = retain_up_to_tokens
+                && let Ok(history) = build_continuation_prefix_history(
+                    model,
+                    &removed.core_parameters,
+                    removed.cache_salt.as_deref(),
+                    &removed.prompt_tokens,
+                    &removed.generated_tokens,
+                    &removed.conditioning,
+                )
+                && history.token_count() > retain_up_to
+            {
+                let model = Arc::clone(model);
+                if let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
+                    model.evict_prefix_branch(vec![history], retain_up_to)
+                })
+                .await
+                {
+                    evicted_checkpoints = report.evicted_checkpoints as u64;
+                    evicted_pages = report.evicted_pages as u64;
+                }
+            }
         }
-        Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        Ok(Response::new(DeleteContinuationResponse {
+            deleted: true,
+            evicted_checkpoints,
+            evicted_pages,
+        }))
     }
 
     async fn append(
@@ -892,12 +1205,26 @@ impl ContinuationService for ContinuationsGrpc {
 
         let mut accumulated = String::new();
         let mut last_prompt_tokens: Arc<Vec<u32>> = Arc::new(Vec::new());
+        let mut last_conditioning: Arc<Vec<crate::cache::ConditioningEvent>> =
+            Arc::new(Vec::new());
         let mut last_prefix_boundary: usize = 0;
         let mut last_reused_tokens: u64 = 0;
         let mut last_prefix = parent_prefix;
         let mut prefilled_once = false;
         let mut dirty = false;
-
+        let append_cache_policy = if header.ephemeral_prefix_cache {
+            crate::cache::PrefixCacheWritePolicy::GpuOnly
+        } else {
+            crate::cache::PrefixCacheWritePolicy::Default
+        };
+        let append_retain_up_to = parent.as_ref().map_or(0u64, |p| {
+            p.prompt_tokens
+                .len()
+                .saturating_add(p.generated_tokens.len()) as u64
+        });
+        let mut abort_cleanup = header
+            .ephemeral_prefix_cache
+            .then(|| BranchAbortCleanup::new(Arc::clone(model), append_retain_up_to));
         while let Some(item) = stream.next().await {
             let item = item?;
             match item.payload {
@@ -922,9 +1249,24 @@ impl ContinuationService for ContinuationsGrpc {
                             cache_salt.clone(),
                             template_options.clone(),
                             last_prefix.clone(),
+                            append_cache_policy,
+                            parent.as_deref(),
+                            abort_cleanup.as_mut(),
                         )
                         .await?;
+                        if header.ephemeral_prefix_cache && prefilled_once {
+                            evict_superseded_flush(
+                                model,
+                                &core_parameters,
+                                cache_salt.as_deref(),
+                                &last_prompt_tokens,
+                                &last_conditioning,
+                                &outcome.prompt_tokens,
+                            )
+                            .await;
+                        }
                         last_prompt_tokens = outcome.prompt_tokens;
+                        last_conditioning = outcome.conditioning;
                         last_prefix_boundary = outcome.prefix_boundary_tokens;
                         last_reused_tokens = outcome.reused_tokens;
                         if outcome.prefix.is_some() {
@@ -955,9 +1297,24 @@ impl ContinuationService for ContinuationsGrpc {
                 cache_salt.clone(),
                 template_options.clone(),
                 last_prefix.clone(),
+                append_cache_policy,
+                parent.as_deref(),
+                abort_cleanup.as_mut(),
             )
             .await?;
+            if header.ephemeral_prefix_cache && prefilled_once {
+                evict_superseded_flush(
+                    model,
+                    &core_parameters,
+                    cache_salt.as_deref(),
+                    &last_prompt_tokens,
+                    &last_conditioning,
+                    &outcome.prompt_tokens,
+                )
+                .await;
+            }
             last_prompt_tokens = outcome.prompt_tokens;
+            last_conditioning = outcome.conditioning;
             last_prefix_boundary = outcome.prefix_boundary_tokens;
             last_reused_tokens = outcome.reused_tokens;
             if outcome.prefix.is_some() {
@@ -985,9 +1342,13 @@ impl ContinuationService for ContinuationsGrpc {
                 prefix: last_prefix,
                 prompt_tokens: last_prompt_tokens,
                 generated_tokens: Arc::new(Vec::new()),
+                conditioning: last_conditioning,
                 prefix_boundary_tokens: last_prefix_boundary,
             })
             .map_err(map_continuation_error_to_status)?;
+        if let Some(cleanup) = abort_cleanup.as_mut() {
+            cleanup.disarm();
+        }
 
         Ok(Response::new(AppendResponse {
             continuation: Some(continuation_info(&saved)),
@@ -1761,7 +2122,7 @@ async fn run_session_turn(
     })
     .await;
 
-    let (prepared, strict_validators) = match prep_result {
+    let (mut prepared, strict_validators) = match prep_result {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             let _ =
@@ -1774,11 +2135,14 @@ async fn run_session_turn(
             return;
         }
     };
+    if start.ephemeral_prefix_cache {
+        prepared.prompt.cache_write_policy = crate::cache::PrefixCacheWritePolicy::GpuOnly;
+    }
 
     let prompt_tokens = prepared.prompt.tokens.len();
-    let parent_prefix_tokens = parent.as_ref().map_or(0usize, |p| {
-        common_prefix_len(&prepared.prompt.tokens, &p.prompt_tokens, &p.generated_tokens)
-    });
+    let parent_prefix_tokens = parent
+        .as_ref()
+        .map_or(0usize, |p| common_prefix_len(&prepared.prompt.tokens, record_tokens(p)));
     if start.require_exact_prefix {
         let Some(parent_rec) = parent.as_ref() else {
             let _ = emit_turn_error(
@@ -1816,6 +2180,7 @@ async fn run_session_turn(
     }
 
     let turn_prompt_tokens = Arc::new(prepared.prompt.tokens.clone());
+    let turn_conditioning = Arc::new(prepared.prompt.conditioning.clone());
     let speculative_grammar_active =
         prepared.prompt.grammar.is_some() && model.has_grammar_delivery();
     let next_prefix = prepared.prefix.map(Arc::new);
@@ -1828,16 +2193,75 @@ async fn run_session_turn(
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
 
-    let mut generation = match model.generate(prepared.prompt) {
-        Ok(generation) => generation,
+    let mut abort_cleanup = if start.ephemeral_prefix_cache {
+        let mut cleanup = BranchAbortCleanup::new(Arc::clone(&model), parent_prefix_tokens as u64);
+        if let Ok(history) = build_continuation_prefix_history(
+            &model,
+            &core_parameters,
+            cache_salt.as_deref(),
+            &turn_prompt_tokens,
+            &[],
+            &turn_conditioning,
+        ) {
+            cleanup.push_history(history);
+        }
+        Some(cleanup)
+    } else {
+        None
+    };
+
+    let handoff_pipeline = if let Some(pool) = state.prefill_pool.get() {
+        match pool
+            .delegate_prompts(
+                &model,
+                std::slice::from_mut(&mut prepared.prompt),
+                state.runtime.metrics(),
+            )
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(err) => {
+                if let Some(cleanup) = abort_cleanup.as_mut() {
+                    cleanup.disarm();
+                }
+                let _ = emit_turn_error(
+                    &tx,
+                    map_error_to_session_code(&err),
+                    err.to_string(),
+                    true,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let generation = match model.generate(prepared.prompt) {
+        Ok(mut generation) => {
+            if let Some(permit) = handoff_pipeline {
+                generation.attach_handoff_pipeline(permit);
+            }
+            generation
+        }
         Err(err) => {
+            if let Some(cleanup) = abort_cleanup.as_mut() {
+                cleanup.disarm();
+            }
             let _ =
                 emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
             return;
         }
     };
+    let mut turn_guard = GenerationAbortGuard {
+        generation,
+        cleanup: abort_cleanup,
+    };
 
-    if let Err(err) = runtime::await_admission(std::slice::from_mut(&mut generation)).await {
+    if let Err(err) =
+        runtime::await_admission(std::slice::from_mut(&mut turn_guard.generation)).await
+    {
         let _ = emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
         return;
     }
@@ -1855,13 +2279,16 @@ async fn run_session_turn(
     let mut started_emitted = false;
     let mut ttft_ms: Option<u64> = None;
 
-    while let Some(event) = generation.events.recv().await {
+    while let Some(event) = turn_guard.generation.events.recv().await {
         match event {
             runtime::GenerationEvent::Token(token) => {
                 generated_token_ids.push(token);
+                if let Some(cleanup) = turn_guard.cleanup.as_mut() {
+                    cleanup.push_generated_token(token);
+                }
                 if !started_emitted {
                     started_emitted = true;
-                    let reused = generation.take_reused_prompt_tokens().unwrap_or(0);
+                    let reused = turn_guard.generation.take_reused_prompt_tokens().unwrap_or(0);
                     if !emit_turn(
                         &tx,
                         session_server_event::Event::Started(TurnStarted {
@@ -1920,11 +2347,14 @@ async fn run_session_turn(
                 for piece in &pieces {
                     if let crate::output::Piece::Token(token) = piece {
                         generated_token_ids.push(*token);
+                        if let Some(cleanup) = turn_guard.cleanup.as_mut() {
+                            cleanup.push_generated_token(*token);
+                        }
                     }
                 }
                 if !started_emitted {
                     started_emitted = true;
-                    let reused = generation.take_reused_prompt_tokens().unwrap_or(0);
+                    let reused = turn_guard.generation.take_reused_prompt_tokens().unwrap_or(0);
                     if !emit_turn(
                         &tx,
                         session_server_event::Event::Started(TurnStarted {
@@ -2112,6 +2542,7 @@ async fn run_session_turn(
                     prefix: next_prefix,
                     prompt_tokens: turn_prompt_tokens,
                     generated_tokens: Arc::new(generated_token_ids),
+                    conditioning: turn_conditioning,
                     prefix_boundary_tokens,
                 }) {
                     Ok(rec) => rec,
@@ -2126,6 +2557,9 @@ async fn run_session_turn(
                         return;
                     }
                 };
+                if let Some(cleanup) = turn_guard.cleanup.as_mut() {
+                    cleanup.disarm();
+                }
                 let info = continuation_info(&saved);
                 let elapsed_ms =
                     turn_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -2162,7 +2596,7 @@ async fn run_session_turn(
         }
     }
 
-    let err = generation.failure();
+    let err = turn_guard.generation.failure();
     let _ = emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
 }
 
@@ -2304,5 +2738,50 @@ mod tests {
             "",
         );
         assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn common_conditioned_prefix_len_caps_at_first_differing_conditioning_event() {
+        use crate::cache::ConditioningEvent;
+
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let img_a = ConditioningEvent {
+            position: 3,
+            identity: [0xAA; 32],
+        };
+        let img_b = ConditioningEvent {
+            position: 3,
+            identity: [0xBB; 32],
+        };
+        let img_late = ConditioningEvent {
+            position: 6,
+            identity: [0xCC; 32],
+        };
+
+        // Identical tokens and events keep full shared length.
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a], &tokens, &[img_a]),
+            8
+        );
+        // Different conditioning digest at identical token position caps at that position.
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a], &tokens, &[img_b]),
+            3
+        );
+        // Missing/extra conditioning event at position p caps at p.
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens, &[img_a]),
+            6
+        );
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a], &tokens, &[img_a, img_late]),
+            6
+        );
+        // Events at or beyond token divergence do not further shrink the prefix.
+        let tokens_short = [1u32, 2, 3, 4, 5, 99];
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens_short, &[img_a]),
+            5
+        );
     }
 }

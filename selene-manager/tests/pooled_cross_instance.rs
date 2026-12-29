@@ -480,7 +480,7 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
         world: WORLD,
         gpu_uuid: gpu_uuid(gpu_seed, 0),
     };
-    let mut records = vec![offer.encode(); WORLD];
+    let mut records = vec![offer.encode().unwrap(); WORLD];
     for (index, (stream, _, _)) in peers.iter_mut().enumerate() {
         records[index + 1] = read_frame(stream).unwrap();
     }
@@ -498,10 +498,7 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
     .unwrap()
     .unwrap();
 
-    let pool_options = PoolOptions {
-        address: manager_addr.to_owned(),
-        ca: None,
-    };
+    let pool_options = PoolOptions::new(manager_addr);
     let mut startup = Startup::default();
     startup
         .start_pool(
@@ -542,7 +539,7 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
             max_active: 8,
             input_staging: 0,
             shard: Some((0, WORLD)),
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -744,7 +741,7 @@ fn run_spanning_peer(
         world: WORLD,
         gpu_uuid: gpu_uuid(gpu_seed, rank),
     };
-    write_frame(&mut stream, &offer.encode()).unwrap();
+    write_frame(&mut stream, &offer.encode().unwrap()).unwrap();
     let mut records = Vec::with_capacity(WORLD);
     for _ in 0..WORLD {
         records.push(read_frame(&mut stream).unwrap());
@@ -753,10 +750,7 @@ fn run_spanning_peer(
         .unwrap()
         .unwrap();
 
-    let pool_options = PoolOptions {
-        address: manager_addr.to_owned(),
-        ca: None,
-    };
+    let pool_options = PoolOptions::new(manager_addr);
     let mut startup = Startup::default();
     startup
         .start_pool(
@@ -797,7 +791,7 @@ fn run_spanning_peer(
             max_active: 8,
             input_staging: 0,
             shard: Some((rank, WORLD)),
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -1164,10 +1158,7 @@ struct SingleProcessInstance {
 impl SingleProcessInstance {
     fn start(root: &Path, manager_addr: &str, gpu_seed: u8, disk_limit: u64) -> Self {
         let geom = whole_geometry();
-        let pool_options = PoolOptions {
-            address: manager_addr.to_owned(),
-            ca: None,
-        };
+        let pool_options = PoolOptions::new(manager_addr);
         let mut startup = Startup::default();
         startup
             .start_pool(
@@ -1208,7 +1199,7 @@ impl SingleProcessInstance {
                 max_active: 8,
                 input_staging: 0,
                 shard: None,
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,

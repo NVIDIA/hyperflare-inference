@@ -155,6 +155,8 @@ class Checkpoint:
     expansion_bytes: int = 0
     # Estimated resident device weights after optional lossless expert-scale compression.
     scale_compressed_device_bytes: Mapping[str, int] = field(default_factory=dict)
+    # Estimated resident device weights after optional load-time quantization (keyed by recipe-defined scope).
+    online_quantized_device_bytes: Mapping[str, int] = field(default_factory=dict)
     # Per-rank costs replacing the recipe's `ranks` and `plain_ranks` when this checkpoint's draft or state
     # layout differs, such as a draft model that only this checkpoint carries. The declared sizes may be
     # a subset of the recipe's when the checkpoint's stored shards exclude a tensor-parallel size.
@@ -181,6 +183,15 @@ class Checkpoint:
             raise ValueError("checkpoint context must be a 64-aligned positive int32")
         if self.overlay is not None and not isinstance(self.overlay, CheckpointOverlay):
             raise ValueError("checkpoint overlay must be a CheckpointOverlay or None")
+        for field_name in ("scale_compressed_device_bytes", "online_quantized_device_bytes"):
+            mapping = getattr(self, field_name)
+            if not isinstance(mapping, Mapping):
+                raise ValueError(f"checkpoint {field_name} must be a mapping")
+            for key, value in mapping.items():
+                if not isinstance(key, str) or not key or type(value) is not int or value <= 0:
+                    raise ValueError(
+                        f"checkpoint {field_name} entries must map nonempty strings to positive byte counts"
+                    )
 
     def __reduce__(self):
         return (
@@ -239,6 +250,10 @@ class Recipe:
 
     `prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress)` loads,
     tunes, and captures the plan's serving catalog and returns the prepared model.
+    `rebuild(importer, plan, *, compile_forwards, kernel_cache, progress)`, when
+    provided, validates and loads prepared weights from an authenticated
+    `PreparedWeightImporter` without the original checkpoint, captures the plan's
+    serving catalog, and returns the prepared model.
     `usage(prepared)` reports each rank's device memory in rank order.
     `served_model_name` is the canonical model name advertised by the API,
     independent of checkpoint selection aliases and storage formats.
@@ -301,6 +316,13 @@ class Recipe:
     # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
     # subtracted from the planner's resident-weight estimate. Called with the world size.
     host_offload_bytes: Callable[[int], int] | None = None
+    # Optional prepared-weight rebuild entrypoint invoked by `ignition rebuild`:
+    # `rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs, core_storage)`.
+    rebuild: Callable | None = None
+    # Persistent-worker SM count reserved in a dedicated CUDA Green Context at serve time
+    # (0 when the recipe launches no persistent worker, or a callable of `Plan` returning a
+    # nonnegative uint32 int).
+    worker_sm_count: int | Callable[..., int] = 0
 
     def __post_init__(self):
         if type(self.page_tokens) is not int or self.page_tokens < 0:
@@ -313,6 +335,13 @@ class Recipe:
             raise TypeError("recipe inspect_replacement must be callable")
         if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
             raise TypeError("recipe host_offload_bytes must be callable")
+        if self.rebuild is not None and not callable(self.rebuild):
+            raise TypeError("recipe rebuild must be callable")
+        if not callable(self.worker_sm_count):
+            if type(self.worker_sm_count) is not int or not 0 <= self.worker_sm_count < (1 << 32):
+                raise ValueError(
+                    "recipe worker_sm_count must be a nonnegative uint32 integer or callable"
+                )
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
@@ -432,6 +461,15 @@ class Recipe:
             recipe=self, checkpoint=checkpoint, root=params, defaults=self.parameters, world_size=world_size,
         )
         return params.adjust_weights_bytes(base, context)
+
+    def declared_worker_sm_count(self, plan=None) -> int:
+        """Return the persistent-worker SM count declared by this recipe for `plan` (0 when none)."""
+        raw = self.worker_sm_count(plan) if callable(self.worker_sm_count) else self.worker_sm_count
+        if type(raw) is not int or not 0 <= raw < (1 << 32):
+            raise ValueError(
+                f"recipe worker_sm_count must evaluate to a nonnegative uint32 integer, got {raw!r}"
+            )
+        return raw
 
     def live_rows(self, concurrency: int, speculation: SpeculationParameters | None) -> int:
         """Permanently backed null, live, and speculative execution rows."""

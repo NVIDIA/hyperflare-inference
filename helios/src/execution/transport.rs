@@ -31,8 +31,174 @@ enum TuningPhase {
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
     cache::Fence,
-    cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
+    cuda::{BATCH_BYTES, BATCH_ENTRIES, DeviceBuffer, Event, PinnedHost, Stream},
 };
+
+const D2H_TAIL_FENCE_BYTES: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_u64_nvidia_param(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn strip_matching_quotes(raw: &str) -> &str {
+    let s = raw.trim();
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+/// Report whether `/proc/driver/nvidia/params` enables PCIe Relaxed Ordering
+/// globally (`EnablePCIERelaxedOrderingMode != 0`) or through `RegistryDwords`
+/// / `RegistryDwordsPerDevice` (`RmSetPCIERelaxedOrdering != 0`, matched
+/// case-insensitively). Unparseable values on a matching key fail safe to `true`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pcie_relaxed_ordering_requires_d2h_fence(params: &str) -> bool {
+    let mut global_ro = 0u64;
+    let mut rm_ro = 0u64;
+    let mut per_device_ro = false;
+    for line in params.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let unquoted = strip_matching_quotes(value);
+        match key.trim() {
+            "EnablePCIERelaxedOrderingMode" => match parse_u64_nvidia_param(unquoted) {
+                Some(parsed) => global_ro = parsed,
+                None => return true,
+            },
+            "RegistryDwords" => {
+                for entry in unquoted.split(';') {
+                    if let Some((k, v)) = entry.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("RmSetPCIERelaxedOrdering")
+                    {
+                        match parse_u64_nvidia_param(v) {
+                            Some(parsed) => rm_ro = parsed,
+                            None => return true,
+                        }
+                    }
+                }
+            }
+            "RegistryDwordsPerDevice" => {
+                let mut device_ro = 0u64;
+                for mut segment in unquoted.split(';') {
+                    while let Some((raw_k, raw_v)) = segment.split_once('=') {
+                        let k = raw_k.split_whitespace().last().unwrap_or("");
+                        let v_trimmed = raw_v.trim_start();
+                        let (val, rest) = match v_trimmed.find(char::is_whitespace) {
+                            Some(idx) => (&v_trimmed[..idx], v_trimmed[idx..].trim_start()),
+                            None => (v_trimmed, ""),
+                        };
+                        if k.eq_ignore_ascii_case("pci") {
+                            per_device_ro |= device_ro != 0;
+                            device_ro = 0;
+                        } else if k.eq_ignore_ascii_case("RmSetPCIERelaxedOrdering") {
+                            match parse_u64_nvidia_param(val) {
+                                Some(parsed) => device_ro = parsed,
+                                None => return true,
+                            }
+                        }
+                        segment = rest;
+                    }
+                }
+                per_device_ro |= device_ro != 0;
+            }
+            _ => {}
+        }
+    }
+    global_ro != 0 || rm_ro != 0 || per_device_ro
+}
+
+#[cfg(target_os = "linux")]
+fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    match std::fs::read_to_string("/proc/driver/nvidia/params") {
+        Ok(params) => pcie_relaxed_ordering_requires_d2h_fence(&params),
+        // Fail-safe on Linux when driver parameters cannot be read (for example,
+        // inside a restricted container where /proc/driver/nvidia is masked).
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    false
+}
+
+/// Compute the trailing non-posted H2D readback span `(host_tail_addr, count)`
+/// for a staged pinned D2H destination of `len` bytes.
+fn d2h_tail_fence_span(
+    host_base: u64,
+    len: usize,
+    fence_device_ptr: u64,
+) -> Result<Option<(u64, usize)>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let count = len.min(D2H_TAIL_FENCE_BYTES);
+    let offset = (len - count) as u64;
+    let tail = host_base.checked_add(offset).filter(|&tail| {
+        host_base != 0
+            && fence_device_ptr != 0
+            && host_base.checked_add(len as u64).is_some()
+            && usize::try_from(tail).is_ok()
+    });
+    match tail {
+        Some(tail) => Ok(Some((tail, count))),
+        None => Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "invalid D2H tail fence span ({len} bytes at {host_base:#x}, fence {fence_device_ptr:#x})"
+            ),
+        )),
+    }
+}
+
+/// Drain posted PCIe device-to-host writes into coherent host memory before
+/// stream event or wake-word completion.
+///
+/// Under PCIe Relaxed Ordering, posted `RO=1` D2H writes can be overtaken by a
+/// subsequent event or wake-word completion write in the Root Complex. Queueing
+/// a same-stream non-posted H2D read (`cuMemcpyHtoDAsync_v2`) of up to 64
+/// trailing bytes from each distinct staged pinned destination into a dedicated
+/// device scratch buffer enforces both PCIe link ordering (non-posted read
+/// behind prior posted writes) and per-buffer Root Complex address-hazard drain
+/// before completion becomes visible to the CPU.
+unsafe fn flush_d2h_tail(
+    stream: &Stream,
+    fence: &DeviceBuffer,
+    host_base: u64,
+    len: usize,
+) -> Result<()> {
+    let Some((tail, count)) = d2h_tail_fence_span(host_base, len, fence.ptr())? else {
+        return Ok(());
+    };
+    // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live pinned
+    // host range and `fence` is a live `>= D2H_TAIL_FENCE_BYTES`-byte device
+    // buffer retained until `stream` drains.
+    unsafe {
+        stream.copy_htod_async(
+            fence.ptr(),
+            tail as usize as *const std::ffi::c_void,
+            count,
+        )
+    }
+    .map_err(|error| {
+        Error::Execution(ExecutionError::State(Failure::caused_by(
+            format!(
+                "flushing {count}-byte D2H tail from {tail:#x} (span {len} bytes at {host_base:#x}) into fence {:#x}: {error}",
+                fence.ptr()
+            ),
+            error,
+        )))
+    })
+}
 
 use super::{
     COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
@@ -64,7 +230,7 @@ pub(crate) mod host_wait {
     use std::{
         sync::{
             OnceLock,
-            atomic::{AtomicU32, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -72,6 +238,9 @@ pub(crate) mod host_wait {
     /// CPUID leaf 1 ECX bit 31: hypervisor present.
     const HYPERVISOR_PRESENT_ECX_BIT: u32 = 1 << 31;
     const WAITPKG_ECX_BIT: u32 = 1 << 5;
+    /// CPUID leaf 7 sub-leaf 2 EDX bit 7 (`MONITOR_MITG_NO`): processor and loaded microcode are
+    /// not affected by `MONITOR`/`UMONITOR` tracking-table overflow or `IGN_UMONITOR` mitigation.
+    const MONITOR_MITG_NO_EDX_BIT: u32 = 1 << 7;
     /// AMD CPUID extended leaf `0x80000001` ECX bit 29: `MONITORX`/`MWAITX` support.
     const MWAITX_EXT_ECX_BIT: u32 = 1 << 29;
     /// C0.1 state for UMWAIT: shallow power-saving state with sub-microsecond store wakeup.
@@ -82,6 +251,20 @@ pub(crate) mod host_wait {
     /// AMD MWAITX ECX extension bit 1: enable bounded timer using `EBX` TSC cycles (bit 0 MUST
     /// remain 0 in ring 3 to avoid `#GP`).
     const MWAITX_TIMER_ENABLE: u32 = 1 << 1;
+    /// Minimum wait limit (microseconds) sampled by the Intel `UMWAIT` runtime circuit breaker so
+    /// sub-5 us deadline tails do not trigger false positives.
+    const MIN_CIRCUIT_BREAKER_LIMIT_US: u64 = 5;
+    /// Tumbling window and trip count for missed store wakes (`UMWAIT` reached either the OS
+    /// `IA32_UMWAIT_CONTROL` limit with `CF == 1` or the caller's `EDX:EAX` deadline while the
+    /// post-wait reload observed `word != old`). Using 12/16 tolerates boundary exit overhead on
+    /// 5 us multi-lane slices (`P(false trip) < 1e-12` at 5% jitter, `< 2e-9` at 10%) while still
+    /// tripping within one window when store wakes genuinely fail.
+    const MISSED_WAKE_WINDOW: u32 = 16;
+    const MISSED_WAKE_THRESHOLD: u32 = 12;
+    /// Tumbling window and trip count for degenerate immediate exits (`UMWAIT` `CF == 0`,
+    /// unchanged word, elapsed < 500 ns while `limit_us >= 5`).
+    const IMMEDIATE_EXIT_WINDOW: u32 = 64;
+    const IMMEDIATE_EXIT_THRESHOLD: u32 = 32;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) enum WaitMode {
@@ -121,13 +304,37 @@ pub(crate) mod host_wait {
         })
     }
 
+    pub(super) fn waitpkg_supported(
+        hypervisor: bool,
+        max_leaf: u32,
+        leaf7_0_eax: u32,
+        leaf7_0_ecx: u32,
+        leaf7_2_edx: u32,
+    ) -> bool {
+        if hypervisor || max_leaf < 7 {
+            return false;
+        }
+        if (leaf7_0_ecx & WAITPKG_ECX_BIT) == 0 {
+            return false;
+        }
+        leaf7_0_eax >= 2 && (leaf7_2_edx & MONITOR_MITG_NO_EDX_BIT) != 0
+    }
+
     pub(super) fn waitpkg_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            if hypervisor_present() || cpuid(0).eax < 7 {
+            let hypervisor = hypervisor_present();
+            let max_leaf = cpuid(0).eax;
+            if hypervisor || max_leaf < 7 {
                 return false;
             }
-            (cpuid_count(7, 0).ecx & WAITPKG_ECX_BIT) != 0
+            let leaf7_0 = cpuid_count(7, 0);
+            let leaf7_2_edx = if leaf7_0.eax >= 2 {
+                cpuid_count(7, 2).edx
+            } else {
+                0
+            };
+            waitpkg_supported(hypervisor, max_leaf, leaf7_0.eax, leaf7_0.ecx, leaf7_2_edx)
         })
     }
 
@@ -173,11 +380,172 @@ pub(crate) mod host_wait {
         }
     }
 
-    fn active_mode() -> WaitMode {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum UmwaitOutcome {
+        /// Post-`UMONITOR` re-check observed a changed word before `UMWAIT` executed.
+        ChangedBeforeWait,
+        /// `UMWAIT` executed and returned with `CF == 0` (store/interrupt wake or caller's
+        /// `EDX:EAX` TSC deadline reached).
+        Exited,
+        /// `UMWAIT` executed and returned with `CF == 1` (`IA32_UMWAIT_CONTROL` OS limit
+        /// reached).
+        OsLimitReached,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct UmwaitResult {
+        pub(super) outcome: UmwaitOutcome,
+        /// Elapsed TSC ticks between serialized `RDTSC` reads immediately before and after
+        /// `UMWAIT` (before the caller's post-wait reload). Zero when `ChangedBeforeWait`.
+        pub(super) elapsed_tsc: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum UmwaitTripReason {
+        MissedStoreWake { missed: u32, samples: u32 },
+        ImmediateSpuriousExit { immediate: u32, samples: u32 },
+    }
+
+    /// Per-thread tumbling-window ratio tracker (zero atomics and no cross-thread contention).
+    #[derive(Clone, Copy, Debug)]
+    struct WindowCounter {
+        total: u32,
+        anomalies: u32,
+    }
+
+    impl WindowCounter {
+        const fn new() -> Self {
+            Self {
+                total: 0,
+                anomalies: 0,
+            }
+        }
+
+        fn record(&mut self, anomaly: bool, window: u32, threshold: u32) -> Option<(u32, u32)> {
+            let next_total = self.total.saturating_add(1);
+            let next_anomalies = self.anomalies.saturating_add(u32::from(anomaly));
+            let tripped = next_anomalies >= threshold;
+            if tripped || next_total >= window {
+                *self = Self::new();
+                return tripped.then_some((next_anomalies, next_total));
+            }
+            self.total = next_total;
+            self.anomalies = next_anomalies;
+            None
+        }
+    }
+
+    /// Per-thread anomaly windows for [`WaitpkgCircuitBreaker`]. Keeping windows thread-local
+    /// avoids `LOCK CMPXCHG` contention across waking TP ranks and prevents healthy CPU-store
+    /// rank handoffs on one thread from diluting GPU PCIe-DMA mailbox misses on another.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ThreadBreakerWindows {
+        missed_wakes: WindowCounter,
+        immediate_exits: WindowCounter,
+    }
+
+    impl ThreadBreakerWindows {
+        pub(super) const fn new() -> Self {
+            Self {
+                missed_wakes: WindowCounter::new(),
+                immediate_exits: WindowCounter::new(),
+            }
+        }
+    }
+
+    /// Runtime circuit breaker for Intel `UMONITOR`/`UMWAIT`.
+    /// Disables `WaitMode::Waitpkg` if `UMWAIT` repeatedly runs to its OS time limit (`CF == 1`)
+    /// or the caller's `EDX:EAX` deadline while the post-wait reload observes a changed word
+    /// (treated as a heuristic because a store can race the reload), or returns immediately without
+    /// parking (`CF == 0`, unchanged word, `< 500 ns` measured strictly across `UMWAIT`).
+    /// `tripped` lives on its own 64-byte cache line and stays read-only until a trip occurs.
+    /// AMD `MWAITX` never touches this breaker.
+    pub(super) struct WaitpkgCircuitBreaker {
+        tripped: super::super::watchdog::CacheAligned<AtomicBool>,
+    }
+
+    impl WaitpkgCircuitBreaker {
+        pub(super) const fn new() -> Self {
+            Self {
+                tripped: super::super::watchdog::CacheAligned(AtomicBool::new(false)),
+            }
+        }
+
+        #[inline]
+        pub(super) fn is_tripped(&self) -> bool {
+            self.tripped.0.load(Ordering::Relaxed)
+        }
+
+        pub(super) fn observe(
+            &self,
+            windows: &mut ThreadBreakerWindows,
+            outcome: UmwaitOutcome,
+            changed: bool,
+            limit_us: u64,
+            elapsed_tsc: u64,
+            ticks_per_us: u64,
+        ) -> Option<UmwaitTripReason> {
+            let delta_tsc = ticks_per_us.saturating_mul(limit_us);
+            if outcome == UmwaitOutcome::ChangedBeforeWait
+                || limit_us < MIN_CIRCUIT_BREAKER_LIMIT_US
+                || delta_tsc == 0
+                || self.is_tripped()
+            {
+                return None;
+            }
+            let reason = if changed {
+                let missed = outcome == UmwaitOutcome::OsLimitReached || elapsed_tsc >= delta_tsc;
+                windows
+                    .missed_wakes
+                    .record(missed, MISSED_WAKE_WINDOW, MISSED_WAKE_THRESHOLD)
+                    .map(|(missed, samples)| UmwaitTripReason::MissedStoreWake { missed, samples })
+            } else {
+                let immediate_threshold_tsc = (ticks_per_us / 2).max(1);
+                let immediate =
+                    outcome == UmwaitOutcome::Exited && elapsed_tsc < immediate_threshold_tsc;
+                windows
+                    .immediate_exits
+                    .record(immediate, IMMEDIATE_EXIT_WINDOW, IMMEDIATE_EXIT_THRESHOLD)
+                    .map(|(immediate, samples)| UmwaitTripReason::ImmediateSpuriousExit {
+                        immediate,
+                        samples,
+                    })
+            };
+            if let Some(reason) = reason
+                && !self.tripped.0.swap(true, Ordering::Relaxed)
+            {
+                return Some(reason);
+            }
+            None
+        }
+    }
+
+    static WAITPKG_BREAKER: WaitpkgCircuitBreaker = WaitpkgCircuitBreaker::new();
+
+    thread_local! {
+        static WAITPKG_WINDOWS: std::cell::Cell<ThreadBreakerWindows> =
+            const { std::cell::Cell::new(ThreadBreakerWindows::new()) };
+    }
+
+    pub(super) fn effective_mode(base: WaitMode, waitpkg_tripped: bool) -> WaitMode {
+        match base {
+            WaitMode::Waitpkg if waitpkg_tripped => WaitMode::Pause,
+            mode => mode,
+        }
+    }
+
+    fn base_mode() -> WaitMode {
         static MODE: OnceLock<WaitMode> = OnceLock::new();
         *MODE.get_or_init(|| {
             select_wait_mode(hypervisor_present(), waitpkg_available(), mwaitx_available())
         })
+    }
+
+    fn active_mode() -> WaitMode {
+        match base_mode() {
+            WaitMode::Waitpkg => effective_mode(WaitMode::Waitpkg, WAITPKG_BREAKER.is_tripped()),
+            mode => mode,
+        }
     }
 
     #[cfg(test)]
@@ -291,30 +659,68 @@ pub(crate) mod host_wait {
     macro_rules! define_umwait {
         ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
             /// Arm UMONITOR on `word`, re-check its value against `old`, and execute UMWAIT
-            /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+            /// in C0.1 until a store touches the cache line or TSC advances by `delta_tsc`.
+            ///
+            /// Computes the `EDX:EAX` deadline from a serialized `RDTSC` captured immediately
+            /// before `UMWAIT` and captures a serialized exit `RDTSC` immediately after `UMWAIT`
+            /// (before the caller's post-wait reload). Returns whether `word` changed before
+            /// `UMWAIT`, or whether `UMWAIT` returned with `CF == 0` versus `CF == 1`
+            /// (`IA32_UMWAIT_CONTROL` limit reached), plus the instruction-bracketed elapsed TSC.
             ///
             /// # Safety
             /// `word` must point to a live, naturally aligned value and WAITPKG must be available.
-            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) {
-                let lo = deadline as u32;
-                let hi = (deadline >> 32) as u32;
+            unsafe fn $name(word: *const $ty, old: $ty, delta_tsc: u64) -> UmwaitResult {
+                let wait_start: u64;
+                let wait_end: u64;
+                let status: u8;
                 unsafe {
                     std::arch::asm!(
+                        "mov {status}, 0",
+                        "mov {wait_start}, 0",
+                        "mov {wait_end}, 0",
                         ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
                         $mov,
                         $cmp,
                         "jne 2f",
-                        "mov eax, {lo:e}",
+                        "lfence",
+                        "rdtsc",
+                        "lfence",
+                        "shl rdx, 32",
+                        "or rax, rdx",
+                        "mov {wait_start}, rax",
+                        "add rax, {delta}",
+                        "mov rdx, rax",
+                        "shr rdx, 32",
                         ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                        "setc {status}",
+                        "add {status}, 1",
+                        "lfence",
+                        "rdtsc",
+                        "lfence",
+                        "shl rdx, 32",
+                        "or rax, rdx",
+                        "mov {wait_end}, rax",
                         "2:",
                         inout("rax") word => _,
                         in("ecx") UMWAIT_C01,
-                        in("edx") hi,
-                        lo = in(reg) lo,
+                        out("rdx") _,
+                        delta = in(reg) delta_tsc,
                         old = in(reg) old,
                         tmp = out(reg) _,
+                        wait_start = out(reg) wait_start,
+                        wait_end = out(reg) wait_end,
+                        status = out(reg_byte) status,
                         options(nostack),
                     );
+                }
+                let outcome = match status {
+                    0 => UmwaitOutcome::ChangedBeforeWait,
+                    1 => UmwaitOutcome::Exited,
+                    _ => UmwaitOutcome::OsLimitReached,
+                };
+                UmwaitResult {
+                    outcome,
+                    elapsed_tsc: wait_end.wrapping_sub(wait_start),
                 }
             }
         };
@@ -373,7 +779,7 @@ pub(crate) mod host_wait {
         load: impl Fn() -> T,
         old: T,
         limit_us: u64,
-        umwait: impl FnOnce(u64),
+        umwait: impl FnOnce(u64) -> UmwaitResult,
         mwaitx: impl FnOnce(u32),
     ) -> bool {
         if load() != old {
@@ -381,22 +787,58 @@ pub(crate) mod host_wait {
         }
         match active_mode() {
             WaitMode::Waitpkg => {
-                // Read/calibrate TSC rate before sampling RDTSC so the first cold call on CPUs
+                use std::io::Write;
+                // Read/calibrate TSC rate before entering UMWAIT so the first cold call on CPUs
                 // lacking CPUID leaf 0x15 does not expire immediately against a stale TSC.
-                let delta = tsc_ticks_per_us().saturating_mul(limit_us);
-                // SAFETY: RDTSC is always available on x86_64; WAITPKG checked via active_mode.
-                let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(delta);
-                umwait(deadline);
-                load() != old
+                let ticks_per_us = tsc_ticks_per_us();
+                let delta_tsc = ticks_per_us.saturating_mul(limit_us);
+                let result = umwait(delta_tsc);
+                let changed = load() != old;
+                let reason = WAITPKG_WINDOWS.with(|cell| {
+                    let mut windows = cell.get();
+                    let reason = WAITPKG_BREAKER.observe(
+                        &mut windows,
+                        result.outcome,
+                        changed,
+                        limit_us,
+                        result.elapsed_tsc,
+                        ticks_per_us,
+                    );
+                    cell.set(windows);
+                    reason
+                });
+                if let Some(reason) = reason {
+                    match reason {
+                        UmwaitTripReason::MissedStoreWake { missed, samples } => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "Disabling x86_64 UMONITOR/UMWAIT host wait after \
+                                 {missed}/{samples} timed-out store wakes; falling back to \
+                                 spin/yield."
+                            );
+                        }
+                        UmwaitTripReason::ImmediateSpuriousExit { immediate, samples } => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "Disabling x86_64 UMONITOR/UMWAIT host wait after \
+                                 {immediate}/{samples} immediate no-change exits; falling back \
+                                 to spin/yield."
+                            );
+                        }
+                    }
+                }
+                changed
             }
             WaitMode::Mwaitx => {
                 mwaitx(mwaitx_cycles(limit_us));
                 load() != old
             }
             WaitMode::Pause => {
-                // Every production caller gates on `has_hw_wait()`, so `Pause` is never entered
-                // on production wait paths. Yield cooperatively rather than busy-spinning so even
-                // an un-gated or test call on a hypervisor/legacy CPU cannot starve other threads.
+                // Callers gate on `has_hw_wait()`, so steady-state waits avoid this arm, but a
+                // caller that read `has_hw_wait() == true` before `WAITPKG_BREAKER` tripped can
+                // enter `Pause` transiently before observing `false` on its next check. Yield
+                // cooperatively rather than busy-spinning so transient post-trip, un-gated, or test
+                // calls on a hypervisor/legacy CPU cannot starve other threads.
                 std::thread::yield_now();
                 load() != old
             }
@@ -409,8 +851,10 @@ pub(crate) mod host_wait {
     }
 
     /// Whether hardware user-space cache-line monitoring (`MWAITX` or `WAITPKG`) is active.
-    /// Returns `false` on hypervisor guests (`CPUID.1:ECX[31] == 1`) and CPUs lacking those
-    /// extensions so callers remain on cooperative spin/yield backoff.
+    /// Returns `false` on hypervisor guests (`CPUID.1:ECX[31] == 1`), Intel `WAITPKG` CPUs
+    /// lacking `MONITOR_MITG_NO` (`CPUID.(7,2).EDX[7]`) or whose runtime `UMWAIT` circuit breaker
+    /// tripped, and CPUs lacking those extensions so callers remain on cooperative spin/yield
+    /// backoff.
     pub(crate) fn has_hw_wait() -> bool {
         mode_has_hw_wait(active_mode())
     }
@@ -424,7 +868,7 @@ pub(crate) mod host_wait {
             || word.load(Ordering::Acquire),
             old,
             limit_us,
-            |deadline| unsafe { umwait_u32(word.as_ptr() as *const u32, old, deadline) },
+            |delta_tsc| unsafe { umwait_u32(word.as_ptr() as *const u32, old, delta_tsc) },
             |cycles| unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, cycles) },
         )
     }
@@ -436,7 +880,7 @@ pub(crate) mod host_wait {
             || word.load(Ordering::Acquire),
             old,
             limit_us,
-            |deadline| unsafe { umwait_u64(word.as_ptr() as *const u64, old, deadline) },
+            |delta_tsc| unsafe { umwait_u64(word.as_ptr() as *const u64, old, delta_tsc) },
             |cycles| unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, cycles) },
         )
     }
@@ -969,6 +1413,38 @@ struct ResolvedVideoEncode {
     fps: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackState {
+    WaitingProduced,
+    WaitingTransferred,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WddmOffloadPolicy {
+    use_queued_sm_uploads: bool,
+    defer_readback: bool,
+    serialize_offload_frames: bool,
+}
+
+fn wddm_offload_policy(
+    single_engine_wddm: bool,
+    async_transfer_channels: usize,
+    has_queued_upload_module: bool,
+) -> WddmOffloadPolicy {
+    if !single_engine_wddm || async_transfer_channels == 0 {
+        return WddmOffloadPolicy {
+            use_queued_sm_uploads: false,
+            defer_readback: false,
+            serialize_offload_frames: false,
+        };
+    }
+    WddmOffloadPolicy {
+        use_queued_sm_uploads: has_queued_upload_module,
+        defer_readback: true,
+        serialize_offload_frames: !has_queued_upload_module,
+    }
+}
+
 struct Pending {
     logprobs: u64,
     logprob_width: usize,
@@ -979,6 +1455,7 @@ struct Pending {
     blocks_following: bool,
     dispatched: Instant,
     queued: bool,
+    readback_state: ReadbackState,
 }
 
 struct Frame {
@@ -1009,10 +1486,10 @@ impl Readback {
         })
     }
 
-    fn device_copy_destination(&self) -> Option<u64> {
+    fn host_tail_span(&self, active_nbytes: usize) -> (u64, usize) {
         match self {
-            Self::MappedHost { .. } => None,
-            Self::DeviceCopy(host) => Some(host.address() as u64),
+            Self::MappedHost { address, nbytes } => (*address as u64, active_nbytes.min(*nbytes)),
+            Self::DeviceCopy(host) => (host.address() as u64, active_nbytes.min(host.bytes().len())),
         }
     }
 
@@ -1104,8 +1581,8 @@ impl ReadbackCopyBatch {
         nbytes: usize,
         submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
     ) -> Result<()> {
-        if let Some(dst) = readback.device_copy_destination() {
-            self.push_and_flush(dst, source as u64, nbytes, submit)?;
+        if let Readback::DeviceCopy(host) = readback {
+            self.push_and_flush(host.address() as u64, source as u64, nbytes, submit)?;
         }
         Ok(())
     }
@@ -1188,6 +1665,7 @@ struct Resources {
     copy: Stream,
     frames: [Frame; 2],
     output_readback: Option<PinnedHost>,
+    d2h_tail_fence: Option<DeviceBuffer>,
     nvenc: Option<tinymp4::NvencLibrary>,
     engram: Option<crate::engram::Transfers>,
     grammar_delivery: Option<crate::grammar_delivery::Transfers>,
@@ -1202,6 +1680,8 @@ pub struct GraphExecutor {
     output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     video_encodes: Vec<Vec<ResolvedVideoEncode>>,
     pub(super) copy_logprobs: bool,
+    defer_readback: bool,
+    serialize_offload_frames: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
     startup_next: usize,
@@ -1338,12 +1818,19 @@ impl GraphExecutor {
             None
         };
         #[cfg(not(windows))]
+        let single_engine_wddm = false;
+        #[cfg(windows)]
+        let single_engine_wddm = model.is_single_engine_wddm(manifest.device)?;
+        let wddm_policy = wddm_offload_policy(
+            single_engine_wddm,
+            manifest.async_transfer_channels,
+            manifest.queued_upload_module.is_some(),
+        );
+        #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
         let queued_copy = match manifest.queued_upload_module {
-            Some(module) if manifest.async_transfer_channels != 0
-                && model.is_single_engine_wddm_sm89(manifest.device)? =>
-            {
+            Some(module) if wddm_policy.use_queued_sm_uploads => {
                 // The signed rank owns the module until the executor drains both frames.
                 Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
                     model.module_function(module, name)
@@ -1352,6 +1839,8 @@ impl GraphExecutor {
             _ => None,
         };
         let queued_sm_uploads = queued_copy.is_some();
+        let defer_readback = wddm_policy.defer_readback;
+        let serialize_offload_frames = wddm_policy.serialize_offload_frames;
         let records = manifest.buffer("completion_records")?;
         let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;
@@ -1368,7 +1857,7 @@ impl GraphExecutor {
             Ok(Frame {
                 input,
                 mapped_input,
-                output: if queued_sm_uploads {
+                output: if queued_sm_uploads || defer_readback {
                     Readback::new(&model, records.address + index * record_bytes, record_bytes)?
                 } else {
                     Readback::DeviceCopy(model.host_buffer(record_bytes)?)
@@ -1418,7 +1907,16 @@ impl GraphExecutor {
         };
         let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
-        let park_mode = if model.is_integrated(manifest.device)? {
+        let is_integrated = model.is_integrated(manifest.device)?;
+        #[cfg(not(target_os = "linux"))]
+        let is_integrated = false;
+        let d2h_tail_fence = if !is_integrated && detect_pcie_relaxed_ordering_d2h_fence() {
+            Some(copy.alloc_device(D2H_TAIL_FENCE_BYTES)?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let park_mode = if is_integrated {
             #[cfg(target_arch = "aarch64")]
             {
                 if host_wait::wfxt_available() {
@@ -1473,11 +1971,14 @@ impl GraphExecutor {
             output_readbacks,
             video_encodes,
             copy_logprobs: rank_zero,
+            defer_readback,
+            serialize_offload_frames,
             resources: Some(Resources {
                 model,
                 copy,
                 frames,
                 output_readback,
+                d2h_tail_fence,
                 nvenc,
                 engram,
                 grammar_delivery,
@@ -1590,42 +2091,54 @@ impl GraphExecutor {
             // SAFETY: `status_buf.address` is a validated 4-byte Device or MappedHost buffer
             // owned by the live core, and `reset`/`readback` stay alive until `completed` drains
             // (or are retained via `mem::forget` on wake / process abort on startup if undrained).
+            // Wait for the tuning graph to finish before queuing the status download so the
+            // readback copy cannot head-of-line block in-graph `AsyncTransfer` copies on a
+            // single-copy-engine WDDM adapter.
             unsafe {
                 resources.model.upload(status_buf.address, &reset, 0, 4)?;
             }
             resources.model.launch(graph.handle)?;
+            resources.model.record(&completed)?;
+            let wait_completed = || -> Result<()> {
+                while !completed.completed()? {
+                    if deadline
+                        .checked_duration_since(Instant::now())
+                        .is_none_or(|d| d.is_zero())
+                    {
+                        if let Some(collectives) = &self.manifest.collectives {
+                            collectives.health()?;
+                        }
+                        return Err(match phase {
+                            TuningPhase::Startup => {
+                                "startup tuning graph completion deadline expired".into()
+                            }
+                            TuningPhase::Wake => Error::execution(
+                                ExecutionError::Drain,
+                                format!(
+                                    "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
+                                    graph.name,
+                                    WAKE_TUNING_TIMEOUT.as_secs()
+                                ),
+                            ),
+                        });
+                    }
+                    if let Some(collectives) = &self.manifest.collectives {
+                        collectives.check_running()?;
+                    }
+                    self.manifest.check_async_transfers()?;
+                    std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
+                }
+                Ok(())
+            };
+            wait_completed()?;
             unsafe {
                 resources.model.download(&readback, status_buf.address, 4)?;
+                if let Some(fence) = resources.d2h_tail_fence.as_ref() {
+                    flush_d2h_tail(&resources.model, fence, readback.address() as u64, 4)?;
+                }
             }
             resources.model.record(&completed)?;
-            while !completed.completed()? {
-                if deadline
-                    .checked_duration_since(Instant::now())
-                    .is_none_or(|d| d.is_zero())
-                {
-                    if let Some(collectives) = &self.manifest.collectives {
-                        collectives.health()?;
-                    }
-                    return Err(match phase {
-                        TuningPhase::Startup => {
-                            "startup tuning graph completion deadline expired".into()
-                        }
-                        TuningPhase::Wake => Error::execution(
-                            ExecutionError::Drain,
-                            format!(
-                                "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
-                                graph.name,
-                                WAKE_TUNING_TIMEOUT.as_secs()
-                            ),
-                        ),
-                    });
-                }
-                if let Some(collectives) = &self.manifest.collectives {
-                    collectives.check_running()?;
-                }
-                self.manifest.check_async_transfers()?;
-                std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
-            }
+            wait_completed()?;
             if let Some(collectives) = &self.manifest.collectives {
                 collectives.health()?;
             }
@@ -1891,7 +2404,7 @@ impl GraphExecutor {
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
                 .any(|pending| pending.blocks_following)
-            && (!grammar_constrained
+            && (!(grammar_constrained || self.serialize_offload_frames)
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
     /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
@@ -2037,6 +2550,9 @@ impl GraphExecutor {
                 requires_empty_queue,
                 blocks_following,
             );
+        if self.serialize_offload_frames {
+            return Ok((true, true));
+        }
         let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
             graph.kind,
             requires_empty_queue,
@@ -2237,6 +2753,11 @@ impl GraphExecutor {
             }
             bytes / 4
         } else { 0 };
+        let readback_state = if self.defer_readback {
+            ReadbackState::WaitingProduced
+        } else {
+            ReadbackState::WaitingTransferred
+        };
         frame.pending = Some(Pending {
             logprobs,
             logprob_width,
@@ -2247,8 +2768,10 @@ impl GraphExecutor {
             blocks_following,
             dispatched,
             queued,
+            readback_state,
         });
         self.next_sequence += 1;
+        let defer_readback = self.defer_readback;
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
@@ -2284,99 +2807,18 @@ impl GraphExecutor {
             }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
-            resources.copy.wait(&frame.produced)?;
-            let address = self.manifest.buffer("completion_records")?.address
-                + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
-            // row in each retained allocation. The copy stream waits for the model event,
-            // and pinned destinations are not read or reused before `transferred` completes.
-            // Shutdown drains both streams before releasing any owner.
-            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
-            // submission on the copy stream.
-            unsafe {
-                let mut downloads = ReadbackCopyBatch::new();
-                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
-                    resources.copy.copy_batch(dst, src, sizes)
-                };
-                downloads.push_readback(
-                    &frame.output,
-                    address,
-                    self.manifest.completion_bytes(),
-                    &mut submit_downloads,
+            if !defer_readback {
+                enqueue_frame_readback(
+                    &self.manifest,
+                    &self.output_readbacks[graph_index],
+                    &resources.copy,
+                    resources.output_readback.as_ref(),
+                    resources.d2h_tail_fence.as_ref(),
+                    &resources.park_mode,
+                    frame,
+                    index,
+                    true,
                 )?;
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    downloads.push_readback(
-                        frame.prompt_logprobs.as_ref().unwrap(),
-                        b.address + index * b.nbytes / 2,
-                        prompt_rows * super::PROMPT_FIELDS * 4,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    downloads.push_readback(
-                        frame.confidence.as_ref().unwrap(),
-                        confidence.address + index * confidence.nbytes / 2,
-                        confidence.nbytes / 2,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                let readiness_plan = Self::readiness_plan(&self.manifest, graph);
-                if readiness_plan.downloads_readiness() {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                let graph_readbacks = &self.output_readbacks[graph_index];
-                if !graph_readbacks.is_empty() {
-                    let host = resources.output_readback.as_ref().ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::State,
-                            "output readback buffer is not allocated",
-                        )
-                    })?;
-                    let base = host.address() as u64;
-                    for item in graph_readbacks {
-                        downloads.push_and_flush(
-                            base + item.host_offset as u64,
-                            item.device_address,
-                            item.nbytes,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                downloads.flush(&mut submit_downloads)?;
-                if logprobs != 0 {
-                    let b = self.manifest.buffer("completion_logprobs")?;
-                    frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
-                        &resources.copy, b.address + index * b.nbytes / 2,
-                        b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
-                        self.manifest.request_capacity() * self.manifest.completion_token_capacity,
-                    )?;
-                }
-            }
-            resources.copy.record(&frame.transferred)?;
-            if let Some(wake) = resources.park_mode.wake() {
-                // SAFETY: Resources retain the mapped word until close drains both streams.
-                unsafe { resources.copy.write_value(wake.device, fence.0 as u32) }?;
             }
             Ok(())
         };
@@ -2409,20 +2851,88 @@ impl GraphExecutor {
         else {
             return Ok(None);
         };
-        match resources.frames[frame_idx].transferred.completed() {
-            Ok(false) => {
-                check_collectives_for_poll(
-                    self.manifest.collectives.as_ref(),
-                    &mut self.poison,
-                    false,
-                )?;
-                return Ok(None);
+        if resources.frames[frame_idx]
+            .pending
+            .as_ref()
+            .unwrap()
+            .readback_state
+            == ReadbackState::WaitingProduced
+        {
+            match resources.frames[frame_idx].produced.completed() {
+                Ok(false) => {
+                    check_collectives_for_poll(
+                        self.manifest.collectives.as_ref(),
+                        &mut self.poison,
+                        false,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+                Ok(true) => {}
             }
-            Err(error) => {
-                self.poison = Some(error.clone());
-                return Err(error);
+            let graph_index = resources.frames[frame_idx]
+                .pending
+                .as_ref()
+                .unwrap()
+                .graph_index;
+            let copied = match enqueue_frame_readback(
+                &self.manifest,
+                &self.output_readbacks[graph_index],
+                &resources.copy,
+                resources.output_readback.as_ref(),
+                resources.d2h_tail_fence.as_ref(),
+                &resources.park_mode,
+                &resources.frames[frame_idx],
+                frame_idx,
+                false,
+            ) {
+                Ok(copied) => copied,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            resources.frames[frame_idx]
+                .pending
+                .as_mut()
+                .unwrap()
+                .readback_state = ReadbackState::WaitingTransferred;
+            if copied {
+                match resources.frames[frame_idx].transferred.completed() {
+                    Ok(false) => {
+                        check_collectives_for_poll(
+                            self.manifest.collectives.as_ref(),
+                            &mut self.poison,
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                    Ok(true) => {}
+                }
             }
-            Ok(true) => {}
+        } else {
+            match resources.frames[frame_idx].transferred.completed() {
+                Ok(false) => {
+                    check_collectives_for_poll(
+                        self.manifest.collectives.as_ref(),
+                        &mut self.poison,
+                        false,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+                Ok(true) => {}
+            }
         }
         check_collectives_for_poll(
             self.manifest.collectives.as_ref(),
@@ -2715,6 +3225,35 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// Deliver compact grammar bitmasks replicated from rank zero into this peer rank's
+    /// active staging frame and release its readiness flag.
+    pub(crate) fn deliver_grammar_masks(
+        &self,
+        fence: Fence,
+        dma_rows: usize,
+        used_compact_rows: usize,
+        row_mask_index: &[i32],
+        compact_masks: &[i32],
+    ) -> Result<()> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let gd = resources.grammar_delivery.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "received replicated grammar masks without Execution.grammar_delivery",
+            )
+        })?;
+        gd.deliver_replicated(
+            fence.0,
+            dma_rows,
+            used_compact_rows,
+            row_mask_index,
+            compact_masks,
+        )
+    }
+
     /// True when the rank's collective transport requests a between-frame sequence rollover.
     pub(crate) fn needs_collective_rollover(&self) -> bool {
         self.manifest
@@ -2866,6 +3405,165 @@ impl GraphExecutor {
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
+}
+
+fn enqueue_frame_readback(
+    manifest: &ExecutionManifest,
+    graph_readbacks: &[ResolvedOutputReadback],
+    copy: &Stream,
+    output_readback: Option<&PinnedHost>,
+    d2h_tail_fence: Option<&DeviceBuffer>,
+    park_mode: &ParkMode,
+    frame: &Frame,
+    index: usize,
+    wait_produced: bool,
+) -> Result<bool> {
+    let pending = frame
+        .pending
+        .as_ref()
+        .expect("enqueue_frame_readback requires a pending frame");
+    let graph = &manifest.graphs[pending.graph_index];
+    let address = manifest.buffer("completion_records")?.address + index * manifest.completion_bytes();
+    let mut submitted_copy = false;
+    // Each `Readback` telemetry buffer (`DeviceCopy` or `MappedHost`) is an
+    // independent pinned host allocation that can land on distinct memory
+    // channels, and `cuMemcpyBatchAsync_v2` may dispatch batch entries
+    // concurrently. Record the trailing span of each active telemetry readback
+    // (at most 6; 1 on non-speculative steps), and fence each of those spans
+    // plus every `graph_readbacks` item with a same-stream 64-byte H2D read
+    // before recording `frame.transferred` and writing any wake word.
+    let mut tail_spans = [(0u64, 0usize); 6];
+    let mut tail_count = 0usize;
+    let mut record_tail = |host_base: u64, nbytes: usize| {
+        if nbytes > 0 {
+            debug_assert!(tail_count < tail_spans.len());
+            if let Some(slot) = tail_spans.get_mut(tail_count) {
+                *slot = (host_base, nbytes);
+                tail_count += 1;
+            }
+        }
+    };
+    let mut output_readback_base = 0u64;
+    if wait_produced {
+        copy.wait(&frame.produced)?;
+    }
+    // SAFETY: The manifest bounds all completion/sidecar rows; `index` selects one
+    // row in each retained allocation. When `wait_produced` is true, the copy stream waits
+    // for `frame.produced`; otherwise the caller has already observed `frame.produced` complete.
+    // Pinned destinations are not read or reused before `transferred` completes, and shutdown
+    // drains both streams before releasing any owner.
+    unsafe {
+        let mut downloads = ReadbackCopyBatch::new();
+        let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+            submitted_copy = true;
+            copy.copy_batch(dst, src, sizes)
+        };
+        {
+            let mut queue_readback = |readback: &Readback, source: usize, nbytes: usize| -> Result<()> {
+                let (host_base, tail_nbytes) = readback.host_tail_span(nbytes);
+                record_tail(host_base, tail_nbytes);
+                downloads.push_readback(readback, source, nbytes, &mut submit_downloads)
+            };
+            queue_readback(&frame.output, address, manifest.completion_bytes())?;
+            if pending.prompt_rows != 0 {
+                let b = manifest.buffer("prompt_logprobs")?;
+                queue_readback(
+                    frame.prompt_logprobs.as_ref().unwrap(),
+                    b.address + index * b.nbytes / 2,
+                    pending.prompt_rows * super::PROMPT_FIELDS * 4,
+                )?;
+            }
+            if graph.confidence_width > 0 {
+                let confidence = manifest.buffer("proposal_confidence")?;
+                queue_readback(
+                    frame.confidence.as_ref().unwrap(),
+                    confidence.address + index * confidence.nbytes / 2,
+                    confidence.nbytes / 2,
+                )?;
+            }
+            if reads_speculative_survival(graph) {
+                if let Some(readback) = &frame.survival {
+                    let buffer = manifest.buffer("completion_speculative_survival")?;
+                    queue_readback(readback, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2)?;
+                }
+            }
+            let readiness_plan = GraphExecutor::readiness_plan(manifest, graph);
+            if readiness_plan.downloads_readiness() {
+                if let Some(readback) = &frame.readiness {
+                    let buffer = manifest.buffer("readiness_timestamps")?;
+                    queue_readback(readback, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2)?;
+                }
+            }
+        }
+        if !graph_readbacks.is_empty() {
+            let host = output_readback.ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "output readback buffer is not allocated",
+                )
+            })?;
+            output_readback_base = host.address() as u64;
+            for item in graph_readbacks {
+                downloads.push_and_flush(
+                    output_readback_base + item.host_offset as u64,
+                    item.device_address,
+                    item.nbytes,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        downloads.flush(&mut submit_downloads)?;
+        if pending.logprobs != 0 {
+            let b = manifest.buffer("completion_logprobs")?;
+            let readback = frame.logprobs.as_ref().unwrap();
+            let width = (2 + 2 * pending.logprob_width) * 4;
+            let rows = manifest.request_capacity() * manifest.completion_token_capacity;
+            let source_pitch = b.shape[3] * 4;
+            let active_nbytes = match readback {
+                Readback::DeviceCopy(_) => {
+                    submitted_copy = true;
+                    width * rows
+                }
+                Readback::MappedHost { .. } => rows * source_pitch,
+            };
+            let (host_base, tail_nbytes) = readback.host_tail_span(active_nbytes);
+            record_tail(host_base, tail_nbytes);
+            readback.enqueue_pitched_copy(
+                copy,
+                b.address + index * b.nbytes / 2,
+                source_pitch,
+                width,
+                rows,
+            )?;
+        }
+        if let Some(fence) = d2h_tail_fence {
+            for &(host_base, len) in &tail_spans[..tail_count] {
+                submitted_copy = true;
+                flush_d2h_tail(copy, fence, host_base, len)?;
+            }
+            for item in graph_readbacks {
+                if item.nbytes > 0 {
+                    submitted_copy = true;
+                }
+                flush_d2h_tail(
+                    copy,
+                    fence,
+                    output_readback_base + item.host_offset as u64,
+                    item.nbytes,
+                )?;
+            }
+        }
+    }
+    if wait_produced || submitted_copy {
+        copy.record(&frame.transferred)?;
+    }
+    if wait_produced {
+        if let Some(wake) = park_mode.wake() {
+            // SAFETY: Resources retain the mapped word until close drains both streams.
+            unsafe { copy.write_value(wake.device, pending.fence.0 as u32) }?;
+        }
+    }
+    Ok(submitted_copy)
 }
 
 fn handle_nvenc_encode_result(
@@ -3217,7 +3915,11 @@ pub(super) fn decode_records_with_options(
     let mut records = CompletionRecords {
         records: vec![CompletionRecord::default(); capacity],
     };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
+    for (slot, (record, bytes)) in records
+        .iter_mut()
+        .zip(bytes.chunks_exact(fields * 8))
+        .enumerate()
+    {
         let mut fields = vec![0i64; fields];
         for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
             *field = i64::from_le_bytes(bytes.try_into().unwrap());
@@ -3266,7 +3968,18 @@ pub(super) fn decode_records_with_options(
         {
             return Err(Error::execution(
                 ExecutionError::Completion,
-                "invalid or stale device completion record",
+                format!(
+                    "invalid or stale device completion record (slot={slot}, expected_fence={}, status={}, generation={}, submission_sequence={}, consumed_tokens={}, generated_tokens={}, token_id={}, error_code={}, reserved={})",
+                    fence.0,
+                    record.status,
+                    record.generation,
+                    record.submission_sequence,
+                    record.consumed_tokens,
+                    record.generated_tokens,
+                    record.token_id,
+                    record.error_code,
+                    record.reserved,
+                ),
             ));
         }
     }
@@ -3530,6 +4243,185 @@ mod input_copy_tests {
         }
         assert_eq!(cursor, big);
     }
+
+    #[test]
+    fn pcie_relaxed_ordering_params_detection() {
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(""));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "malformed line without colon\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"ForceP2P=0x11\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: \"0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0x0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=0x0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 1\nRegistryDwords: \"\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: \"1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0x1\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RMSetPCIERelaxedOrdering=1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPcieRelaxedOrdering=0x2\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"ForceP2P=0x11; RmSetPCIERelaxedOrdering = 2 ; Other=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwords: 'RmSetPCIERelaxedOrdering=0x1'\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwords: RmSetPCIERelaxedOrdering=0X2;ForceP2P=0x11\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"ForceP2P=0x11;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=1;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        // RegistryDwordsPerDevice: enabled on any device triggers the fence.
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrdering=1 pci=0000:02:00.0;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RMSetPCIERelaxedOrdering=0x1;pci=0000:02:00.0;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrdering=0 pci=0000:02:00.0;RmSetPCIERelaxedOrdering=0x0\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrdering=1;RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci = 0000:01:00.0; RmSetPCIERelaxedOrdering = 1\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0 RmSetPCIERelaxedOrdering = 1\"\n"
+        ));
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0; RmSetPCIERelaxedOrdering=1; RmSetPCIERelaxedOrdering=0\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0; RmSetPCIERelaxedOrdering=0 pci=0000:02:00.0; RmSetPCIERelaxedOrdering = 1\"\n"
+        ));
+        // Unparseable values on a matching RO key fail safe to enabled.
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: invalid\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "EnablePCIERelaxedOrderingMode: 0\nRegistryDwords: \"RmSetPCIERelaxedOrdering=nope\"\n"
+        ));
+        assert!(pcie_relaxed_ordering_requires_d2h_fence(
+            "RegistryDwordsPerDevice: \"pci=0000:01:00.0;RMSetPCIERelaxedOrdering=bad\"\n"
+        ));
+        // Substring non-matches must not trigger the fence.
+        assert!(!pcie_relaxed_ordering_requires_d2h_fence(
+            "FooEnablePCIERelaxedOrderingMode: 1\nRegistryDwords: \"RmSetPCIERelaxedOrderingEx=1\"\nRegistryDwordsPerDevice: \"pci=0000:01:00.0;RmSetPCIERelaxedOrderingEx=1\"\n"
+        ));
+    }
+
+    #[test]
+    fn d2h_tail_fence_span_bounds_and_tail_offsets() {
+        let base = 0x7f00_0000_0000u64;
+        let fence = 0x1000_0000u64;
+        assert_eq!(d2h_tail_fence_span(base, 0, fence).unwrap(), None);
+        assert_eq!(d2h_tail_fence_span(0, 0, 0).unwrap(), None);
+        for len in [1usize, 4, 32, 63] {
+            assert_eq!(
+                d2h_tail_fence_span(base, len, fence).unwrap(),
+                Some((base, len))
+            );
+        }
+        assert_eq!(
+            d2h_tail_fence_span(base, 64, fence).unwrap(),
+            Some((base, 64))
+        );
+        assert_eq!(
+            d2h_tail_fence_span(base, 12_288, fence).unwrap(),
+            Some((base + 12_288 - 64, 64))
+        );
+        assert!(d2h_tail_fence_span(0, 64, fence).is_err());
+        assert!(d2h_tail_fence_span(base, 64, 0).is_err());
+        assert!(d2h_tail_fence_span(u64::MAX - 16, 32, fence).is_err());
+
+        let mapped = Readback::MappedHost {
+            address: base as usize,
+            nbytes: 1024,
+        };
+        assert_eq!(mapped.host_tail_span(0), (base, 0));
+        assert_eq!(mapped.host_tail_span(256), (base, 256));
+        assert_eq!(mapped.host_tail_span(4096), (base, 1024));
+    }
+
+    #[test]
+    fn decode_records_stale_fence_reports_diagnostic_fields_with_stable_prefix() {
+        const CAPACITY: usize = 64;
+        const FIELDS: usize = COMPLETION_METADATA_FIELDS + 8;
+        let mut bytes = vec![0u8; CAPACITY * FIELDS * 8];
+        let slot = 63usize;
+        let slot_base = slot * FIELDS * 8;
+        let write_field = |buf: &mut [u8], field_idx: usize, value: i64| {
+            let offset = slot_base + field_idx * 8;
+            buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        // Populate a valid-vector but stale `fence - 2` record in trailing slot 63.
+        let expected_fence = Fence(100);
+        write_field(&mut bytes, 0, 7); // generation
+        write_field(&mut bytes, 1, 98); // submission_sequence = fence - 2
+        write_field(&mut bytes, 2, 128); // consumed_tokens
+        write_field(&mut bytes, 3, 1); // generated_tokens
+        write_field(&mut bytes, 4, 42); // token_id
+        write_field(&mut bytes, 5, 1); // status = active
+        write_field(&mut bytes, 6, 0); // error_code
+        write_field(&mut bytes, 7, 0); // reserved
+        write_field(&mut bytes, 8, 1); // emitted_count
+        write_field(&mut bytes, 9, 0); // offered_drafts
+        write_field(&mut bytes, 10, 0); // accepted_drafts
+        write_field(&mut bytes, 11, 0); // copy_offered_mask
+        write_field(&mut bytes, 12, -1); // model_reserved
+        write_field(&mut bytes, 13, 0); // draft_cache_consumed
+        write_field(&mut bytes, 14, 0); // reserved vector field
+        write_field(&mut bytes, 15, 1); // verification_width
+        write_field(&mut bytes, COMPLETION_METADATA_FIELDS, 42);
+        for tok_idx in 1..8 {
+            write_field(&mut bytes, COMPLETION_METADATA_FIELDS + tok_idx, -1);
+        }
+
+        let err = decode_records_with_options(&bytes, expected_fence, CAPACITY, FIELDS, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("invalid or stale device completion record"),
+            "unexpected prefix: {err}"
+        );
+        for needle in [
+            "slot=63",
+            "expected_fence=100",
+            "status=1",
+            "generation=7",
+            "submission_sequence=98",
+            "consumed_tokens=128",
+            "generated_tokens=1",
+            "token_id=42",
+            "error_code=0",
+            "reserved=0",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in {err:?}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]
@@ -3677,6 +4569,121 @@ mod confidence_tests {
     }
 
     #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn d2h_tail_fence_repeated_ping_pong_transfers_preserve_trailing_bytes() {
+        const FRAME_BYTES: usize = 12_288;
+        const PATTERNS: usize = 64;
+        const ITERATIONS: usize = 4096;
+        const TAIL_WINDOW: usize = 256;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device_patterns = 0u64;
+        let total_bytes = FRAME_BYTES * PATTERNS;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemAlloc_v2",
+                    (driver.allocate)(&mut device_patterns, total_bytes),
+                )
+                .unwrap();
+        }
+        {
+            let copy = Stream::open(context as usize, 0).unwrap();
+            let mut host_patterns = vec![0u8; total_bytes];
+            for (pattern, chunk) in host_patterns.chunks_exact_mut(FRAME_BYTES).enumerate() {
+                let tag = ((pattern as u64) + 1) << 32;
+                for (word_index, slot) in chunk.chunks_exact_mut(8).enumerate() {
+                    slot.copy_from_slice(&(tag | word_index as u64).to_le_bytes());
+                }
+            }
+            let mut staging = copy.host_buffer(total_bytes).unwrap();
+            staging.bytes_mut().copy_from_slice(&host_patterns);
+            unsafe {
+                copy.upload(device_patterns as usize, &staging, 0, total_bytes)
+                    .unwrap();
+            }
+            copy.synchronize().unwrap();
+            drop(staging);
+
+            let frames = [
+                copy.host_buffer(FRAME_BYTES).unwrap(),
+                copy.host_buffer(FRAME_BYTES).unwrap(),
+            ];
+            let transferred = [copy.event().unwrap(), copy.event().unwrap()];
+            let fence = copy.alloc_device(D2H_TAIL_FENCE_BYTES).unwrap();
+            let mut in_flight: [Option<(usize, usize)>; 2] = [None, None];
+
+            let verify_slot = |slot: usize, iteration: usize, pattern: usize| {
+                while !transferred[slot].completed().unwrap() {
+                    std::thread::yield_now();
+                }
+                let offset = pattern * FRAME_BYTES;
+                let expected = &host_patterns[offset..offset + FRAME_BYTES];
+                let actual = frames[slot].bytes();
+                let tail_start = FRAME_BYTES - TAIL_WINDOW;
+                assert_eq!(
+                    &actual[tail_start..],
+                    &expected[tail_start..],
+                    "slot {slot} corrupted trailing {TAIL_WINDOW} bytes of pattern {pattern} on iteration {iteration}"
+                );
+                assert_eq!(
+                    actual, expected,
+                    "slot {slot} corrupted frame payload of pattern {pattern} on iteration {iteration}"
+                );
+            };
+
+            for iteration in 0..ITERATIONS {
+                let slot = iteration % 2;
+                if let Some((prev_iter, prev_pattern)) = in_flight[slot].take() {
+                    verify_slot(slot, prev_iter, prev_pattern);
+                }
+                let pattern = iteration % PATTERNS;
+                let src = device_patterns + (pattern * FRAME_BYTES) as u64;
+                let dst = frames[slot].address() as u64;
+                unsafe {
+                    let mut downloads = ReadbackCopyBatch::new();
+                    let mut submit_downloads = |d: &[u64], s: &[u64], sizes: &[usize]| {
+                        copy.copy_batch(d, s, sizes)
+                    };
+                    downloads
+                        .push_and_flush(dst, src, FRAME_BYTES, &mut submit_downloads)
+                        .unwrap();
+                    downloads.flush(&mut submit_downloads).unwrap();
+                    flush_d2h_tail(&copy, &fence, dst, FRAME_BYTES).unwrap();
+                }
+                copy.record(&transferred[slot]).unwrap();
+                in_flight[slot] = Some((iteration, pattern));
+            }
+            for (slot, pending) in in_flight.iter_mut().enumerate() {
+                if let Some((prev_iter, prev_pattern)) = pending.take() {
+                    verify_slot(slot, prev_iter, prev_pattern);
+                }
+            }
+            copy.synchronize().unwrap();
+        }
+        unsafe {
+            driver
+                .check("cuMemFree_v2", (driver.free)(device_patterns))
+                .unwrap();
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn duration_estimate_adapts_faster_downward_than_upward() {
         assert_eq!(update_duration_estimate(0, 0), 0);
         assert_eq!(update_duration_estimate(0, 10_000), 10_000);
@@ -3687,6 +4694,42 @@ mod confidence_tests {
         assert_eq!(update_duration_estimate(10_000, 14_000), 11_000);
     }
 
+    #[test]
+    fn wddm_offload_policy_defers_readbacks_and_serializes_when_queued_upload_absent() {
+        assert_eq!(
+            wddm_offload_policy(false, 1, false),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: false,
+                serialize_offload_frames: false,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 0, true),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: false,
+                serialize_offload_frames: false,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 1, false),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: true,
+                serialize_offload_frames: true,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 1, true),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: true,
+                defer_readback: true,
+                serialize_offload_frames: false,
+            }
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn handoff_sleep_is_predictive_only_even_with_a_warm_duration() {
@@ -3694,6 +4737,7 @@ mod confidence_tests {
             logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
+            readback_state: ReadbackState::WaitingTransferred,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]
@@ -3780,6 +4824,303 @@ mod confidence_tests {
         assert!(!mode_has_hw_wait(WaitMode::Pause));
         assert!(!mode_has_hw_wait(select_wait_mode(true, true, true)));
         assert!(!mode_has_hw_wait(select_wait_mode(false, false, false)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn waitpkg_requires_monitor_mitg_no_and_bare_metal() {
+        use host_wait::waitpkg_supported;
+
+        const WAITPKG: u32 = 1 << 5;
+        const MONITOR_MITG_NO: u32 = 1 << 7;
+
+        assert!(waitpkg_supported(false, 7, 2, WAITPKG, MONITOR_MITG_NO));
+        assert!(waitpkg_supported(false, 0x20, 3, WAITPKG, MONITOR_MITG_NO));
+        // Missing MONITOR_MITG_NO (for example Sapphire/Emerald Rapids affected by overflow/IGN_UMONITOR).
+        assert!(!waitpkg_supported(false, 7, 2, WAITPKG, 0));
+        // Leaf 7 sub-leaf 2 not enumerated.
+        assert!(!waitpkg_supported(false, 7, 1, WAITPKG, MONITOR_MITG_NO));
+        assert!(!waitpkg_supported(false, 7, 0, WAITPKG, MONITOR_MITG_NO));
+        // Missing WAITPKG bit, leaf 7, or running under a hypervisor.
+        assert!(!waitpkg_supported(false, 7, 2, 0, MONITOR_MITG_NO));
+        assert!(!waitpkg_supported(false, 6, 2, WAITPKG, MONITOR_MITG_NO));
+        assert!(!waitpkg_supported(true, 7, 2, WAITPKG, MONITOR_MITG_NO));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn waitpkg_circuit_breaker_trips_on_missed_store_wakes_and_leaves_mwaitx_untouched() {
+        use host_wait::{
+            ThreadBreakerWindows, UmwaitOutcome, UmwaitTripReason, WaitMode,
+            WaitpkgCircuitBreaker, effective_mode,
+        };
+
+        let breaker = WaitpkgCircuitBreaker::new();
+        let mut windows = ThreadBreakerWindows::new();
+        assert!(!breaker.is_tripped());
+
+        // Healthy early store wakes, idle timeouts, pre-wait changes, and sub-5 us waits never trip.
+        // Run an exact multiple of MISSED_WAKE_WINDOW (16) so the next phase starts on a fresh window.
+        for _ in 0..96 {
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, true, 25, 2_000, 2_000),
+                None
+            );
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::OsLimitReached,
+                    false,
+                    25,
+                    50_000,
+                    2_000
+                ),
+                None
+            );
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::ChangedBeforeWait,
+                    true,
+                    25,
+                    0,
+                    2_000
+                ),
+                None
+            );
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::OsLimitReached,
+                    true,
+                    4,
+                    8_000,
+                    2_000
+                ),
+                None
+            );
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, true, 4, 8_000, 2_000),
+                None
+            );
+        }
+        assert!(!breaker.is_tripped());
+
+        // Boundary exit jitter below threshold (11/16 across multiple windows) resets cleanly.
+        for _ in 0..3 {
+            for _ in 0..11 {
+                assert_eq!(
+                    breaker.observe(
+                        &mut windows,
+                        UmwaitOutcome::OsLimitReached,
+                        true,
+                        25,
+                        50_000,
+                        2_000
+                    ),
+                    None
+                );
+            }
+            for _ in 0..5 {
+                assert_eq!(
+                    breaker.observe(&mut windows, UmwaitOutcome::Exited, true, 25, 2_000, 2_000),
+                    None
+                );
+            }
+        }
+        assert!(!breaker.is_tripped());
+
+        // Twelve OS-limit missed store wakes within one 16-sample window trip the breaker once.
+        for _ in 0..11 {
+            assert_eq!(
+                breaker.observe(
+                    &mut windows,
+                    UmwaitOutcome::OsLimitReached,
+                    true,
+                    25,
+                    50_000,
+                    2_000
+                ),
+                None
+            );
+            assert!(!breaker.is_tripped());
+        }
+        assert_eq!(
+            breaker.observe(
+                &mut windows,
+                UmwaitOutcome::OsLimitReached,
+                true,
+                25,
+                50_000,
+                2_000
+            ),
+            Some(UmwaitTripReason::MissedStoreWake {
+                missed: 12,
+                samples: 12,
+            })
+        );
+        assert!(breaker.is_tripped());
+        assert_eq!(
+            breaker.observe(
+                &mut windows,
+                UmwaitOutcome::OsLimitReached,
+                true,
+                25,
+                50_000,
+                2_000
+            ),
+            None
+        );
+
+        // Caller EDX:EAX deadline expiry leaves CF == 0 (Exited) when the OS cap is longer than
+        // limit_us. Twelve 5 us waits reaching elapsed_tsc >= 10_000 with a changed word must trip,
+        // while a genuine early store wake (elapsed_tsc < 10_000) stays healthy.
+        let deadline_breaker = WaitpkgCircuitBreaker::new();
+        let mut deadline_windows = ThreadBreakerWindows::new();
+        for _ in 0..16 {
+            assert_eq!(
+                deadline_breaker.observe(
+                    &mut deadline_windows,
+                    UmwaitOutcome::Exited,
+                    true,
+                    5,
+                    2_000,
+                    2_000
+                ),
+                None
+            );
+        }
+        assert!(!deadline_breaker.is_tripped());
+        for _ in 0..11 {
+            assert_eq!(
+                deadline_breaker.observe(
+                    &mut deadline_windows,
+                    UmwaitOutcome::Exited,
+                    true,
+                    5,
+                    10_000,
+                    2_000
+                ),
+                None
+            );
+            assert!(!deadline_breaker.is_tripped());
+        }
+        assert_eq!(
+            deadline_breaker.observe(
+                &mut deadline_windows,
+                UmwaitOutcome::Exited,
+                true,
+                5,
+                10_000,
+                2_000
+            ),
+            Some(UmwaitTripReason::MissedStoreWake {
+                missed: 12,
+                samples: 12,
+            })
+        );
+        assert!(deadline_breaker.is_tripped());
+
+        // Tripping disables Waitpkg while leaving Mwaitx and Pause untouched.
+        assert_eq!(effective_mode(WaitMode::Waitpkg, false), WaitMode::Waitpkg);
+        assert_eq!(effective_mode(WaitMode::Waitpkg, true), WaitMode::Pause);
+        assert_eq!(effective_mode(WaitMode::Mwaitx, true), WaitMode::Mwaitx);
+        assert_eq!(effective_mode(WaitMode::Pause, true), WaitMode::Pause);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn waitpkg_circuit_breaker_trips_on_immediate_spurious_exits_and_reports_once_concurrently() {
+        use host_wait::{
+            ThreadBreakerWindows, UmwaitOutcome, UmwaitTripReason, WaitpkgCircuitBreaker,
+        };
+        use std::sync::{Arc, Barrier};
+
+        let breaker = WaitpkgCircuitBreaker::new();
+        let mut windows = ThreadBreakerWindows::new();
+        // Normal spurious wakes (>= 500 ns) and sub-5 us waits never trip.
+        // Run an exact multiple of IMMEDIATE_EXIT_WINDOW (64) so the next phase starts on a fresh window.
+        for _ in 0..128 {
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 1_000, 2_000),
+                None
+            );
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 4, 100, 2_000),
+                None
+            );
+        }
+        // Below threshold (31/64 across two windows) resets cleanly.
+        for _ in 0..2 {
+            for _ in 0..31 {
+                assert_eq!(
+                    breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 100, 2_000),
+                    None
+                );
+            }
+            for _ in 0..33 {
+                assert_eq!(
+                    breaker.observe(
+                        &mut windows,
+                        UmwaitOutcome::OsLimitReached,
+                        false,
+                        25,
+                        50_000,
+                        2_000
+                    ),
+                    None
+                );
+            }
+        }
+        assert!(!breaker.is_tripped());
+
+        // 32 immediate (< 500 ns) no-change exits trip the breaker.
+        for _ in 0..31 {
+            assert_eq!(
+                breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 100, 2_000),
+                None
+            );
+            assert!(!breaker.is_tripped());
+        }
+        assert_eq!(
+            breaker.observe(&mut windows, UmwaitOutcome::Exited, false, 25, 100, 2_000),
+            Some(UmwaitTripReason::ImmediateSpuriousExit {
+                immediate: 32,
+                samples: 32,
+            })
+        );
+        assert!(breaker.is_tripped());
+
+        // Independent thread-local windows keep healthy CPU-store waits from diluting another
+        // thread's missed GPU-mailbox wakes, and concurrent threads observe the trip once.
+        let shared = Arc::new(WaitpkgCircuitBreaker::new());
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+        for tid in 0..5 {
+            let b = shared.clone();
+            let start = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut local = ThreadBreakerWindows::new();
+                start.wait();
+                let mut trips = 0usize;
+                for _ in 0..16 {
+                    let (outcome, elapsed_tsc) = if tid == 0 {
+                        (UmwaitOutcome::Exited, 2_000)
+                    } else {
+                        (UmwaitOutcome::OsLimitReached, 50_000)
+                    };
+                    if b.observe(&mut local, outcome, true, 25, elapsed_tsc, 2_000)
+                        .is_some()
+                    {
+                        trips += 1;
+                    }
+                }
+                trips
+            }));
+        }
+        let total_trips: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_trips, 1);
+        assert!(shared.is_tripped());
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -4302,6 +5643,441 @@ mod confidence_tests {
                 .unwrap();
             driver
                 .check("cuGraphDestroy", (driver.graph_destroy)(graph))
+                .unwrap();
+            for ptr in allocations {
+                driver.check("cuMemFree_v2", (driver.free)(ptr)).unwrap();
+            }
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn d2h_tail_fence_graph_executor_exercises_tuning_and_frame_readback() {
+        use super::super::{
+            ABI_VERSION, BufferDescriptor, InputBinding, OutputReadback, SamplingMode,
+            TunedBinding, TuningGraphDescriptor,
+        };
+
+        const BATCH: usize = 4;
+        const HEIGHT: usize = 16;
+        const WIDTH: usize = 16;
+        const PIXEL_BYTES: usize = BATCH * HEIGHT * WIDTH * 3;
+        const RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + DEFAULT_COMPLETION_TOKEN_CAPACITY;
+        const SLOT_BYTES: usize = BATCH * RECORD_FIELDS * 8;
+        const RECORDS_BYTES: usize = 2 * SLOT_BYTES;
+        const CYCLES: u64 = 64;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device = 0;
+        let mut allocations = Vec::new();
+        let alloc = |allocations: &mut Vec<u64>, nbytes: usize| -> u64 {
+            let mut ptr = 0u64;
+            unsafe {
+                driver
+                    .check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, nbytes))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(ptr, 0, nbytes))
+                    .unwrap();
+            }
+            allocations.push(ptr);
+            ptr
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+        }
+
+        let frame_index = alloc(&mut allocations, 4);
+        let submission_sequence = alloc(&mut allocations, 8);
+        let completion_records = alloc(&mut allocations, RECORDS_BYTES);
+        let records_input = alloc(&mut allocations, RECORDS_BYTES);
+        let pixel_input = alloc(&mut allocations, PIXEL_BYTES);
+        let pixel_output = alloc(&mut allocations, PIXEL_BYTES);
+        let tuning_zero = alloc(&mut allocations, 4);
+        let tuning_status = alloc(&mut allocations, 4);
+        let tuned_binding = alloc(&mut allocations, 4);
+
+        let add_copy_node = |graph: *mut std::ffi::c_void, src: u64, dst: u64, nbytes: usize| unsafe {
+            let endpoint = |addr| CopyEndpoint {
+                memory_type: 2,
+                device: addr,
+                pitch: nbytes,
+                height: 1,
+                ..CopyEndpoint::default()
+            };
+            let params = CopyParams {
+                source: endpoint(src),
+                destination: endpoint(dst),
+                width: nbytes,
+                height: 1,
+                depth: 1,
+            };
+            let mut node = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(
+                        &mut node,
+                        graph,
+                        std::ptr::null(),
+                        0,
+                        &params,
+                        context,
+                    ),
+                )
+                .unwrap();
+        };
+
+        // Startup tuning graph overwrites the `-1` sentinel in `tuning_status` with `0`.
+        let mut tuning_graph = std::ptr::null_mut();
+        let mut tuning_executable = std::ptr::null_mut();
+        // Frame graph copies uploaded completion records and RGB payload into readback targets.
+        let mut frame_graph = std::ptr::null_mut();
+        let mut frame_executable = std::ptr::null_mut();
+        unsafe {
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut tuning_graph, 0))
+                .unwrap();
+            add_copy_node(tuning_graph, tuning_zero, tuning_status, 4);
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut tuning_executable, tuning_graph, 0),
+                )
+                .unwrap();
+
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut frame_graph, 0))
+                .unwrap();
+            add_copy_node(frame_graph, records_input, completion_records, RECORDS_BYTES);
+            add_copy_node(frame_graph, pixel_input, pixel_output, PIXEL_BYTES);
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut frame_executable, frame_graph, 0),
+                )
+                .unwrap();
+        }
+
+        let records_host_offset = 64;
+        let pixel_host_offset = (records_host_offset + RECORDS_BYTES + 63) & !63;
+        let input_frame_bytes = pixel_host_offset + PIXEL_BYTES;
+        let manifest = ExecutionManifest {
+            abi_version: ABI_VERSION,
+            completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
+            context: context as usize,
+            device,
+            max_active: BATCH,
+            input_frame_bytes,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            grammar_delivery: None,
+            cache: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: frame_index as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: submission_sequence as usize,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "completion_records".into(),
+                    address: completion_records as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "records_input".into(),
+                    address: records_input as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "pixel_input".into(),
+                    address: pixel_input as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "rgb_output".into(),
+                    address: pixel_output as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "tuning_status".into(),
+                    address: tuning_status as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "tuned_binding".into(),
+                    address: tuned_binding as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                name: "diffusion_decode_b4".into(),
+                kind: GraphKind::DiffusionDecode,
+                sampling_mode: SamplingMode::General,
+                handle: frame_executable as usize,
+                batch_capacity: BATCH,
+                token_capacity: 64,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 0,
+                grammar_delivery: false,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "frame_index".into(),
+                        host_offset: 0,
+                        nbytes: 4,
+                    },
+                    InputBinding {
+                        buffer_name: "submission_sequence".into(),
+                        host_offset: 8,
+                        nbytes: 8,
+                    },
+                    InputBinding {
+                        buffer_name: "records_input".into(),
+                        host_offset: records_host_offset,
+                        nbytes: RECORDS_BYTES,
+                    },
+                    InputBinding {
+                        buffer_name: "pixel_input".into(),
+                        host_offset: pixel_host_offset,
+                        nbytes: PIXEL_BYTES,
+                    },
+                ],
+                tuned_bindings: vec![TunedBinding {
+                    buffer: "tuned_binding".into(),
+                    tuning_graph: "startup_tune".into(),
+                }],
+                output_bindings: vec![OutputReadback {
+                    buffer_name: "rgb_output".into(),
+                    rank_zero_only: true,
+                }],
+            }],
+            peer_copy_graphs: vec![],
+            video_outputs: Vec::new(),
+            audio_output_graphs: Vec::new(),
+            tuning_graphs: vec![TuningGraphDescriptor {
+                name: "startup_tune".into(),
+                handle: tuning_executable as usize,
+                outputs: vec!["tuned_binding".into()],
+                status_buffer: "tuning_status".into(),
+                completed: false,
+            }],
+            persistent_workers: vec![],
+            engram: None,
+            shared_host_kv: None,
+            copy_gate: None,
+            offload: None,
+            collectives: None,
+            async_transfers: None,
+        };
+
+        // Constructing GraphExecutor executes `startup_tune` through `execute_tuning_graph`
+        // (including its 4-byte status D2H tail fence on discrete Linux RO=1 hosts).
+        let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
+        #[cfg(target_os = "linux")]
+        let expected_fence = {
+            let is_integrated = executor
+                .resources
+                .as_ref()
+                .unwrap()
+                .model
+                .is_integrated(device)
+                .unwrap();
+            !is_integrated && detect_pcie_relaxed_ordering_d2h_fence()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let expected_fence = false;
+        assert_eq!(
+            executor.resources.as_ref().unwrap().d2h_tail_fence.is_some(),
+            expected_fence
+        );
+
+        let build_records = |step: u64, slot0_reserved: i64| -> Vec<u8> {
+            let mut buf = vec![0u8; RECORDS_BYTES];
+            for ping in 0..2 {
+                for slot in 0..BATCH {
+                    let base = ping * SLOT_BYTES + slot * RECORD_FIELDS * 8;
+                    let mut write_field = |field_idx: usize, value: i64| {
+                        let offset = base + field_idx * 8;
+                        buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+                    };
+                    let token_id = (100 + step * BATCH as u64 + slot as u64) as i64;
+                    write_field(0, 7); // generation
+                    write_field(1, step as i64); // submission_sequence
+                    write_field(2, step as i64); // consumed_tokens
+                    write_field(3, 1); // generated_tokens
+                    write_field(4, token_id); // token_id
+                    write_field(5, 1); // status = active
+                    write_field(6, 0); // error_code
+                    write_field(7, if slot == 0 { slot0_reserved } else { 0 }); // reserved
+                    write_field(8, 1); // emitted_count
+                    write_field(9, 0); // offered_drafts
+                    write_field(10, 0); // accepted_drafts
+                    write_field(11, 0); // copy_offered_mask
+                    write_field(12, -1); // model_reserved
+                    write_field(13, 0); // draft_cache_consumed
+                    write_field(14, 0); // reserved vector field
+                    write_field(15, 1); // verification_width
+                    write_field(COMPLETION_METADATA_FIELDS, token_id);
+                    for tok_idx in 1..DEFAULT_COMPLETION_TOKEN_CAPACITY {
+                        write_field(COMPLETION_METADATA_FIELDS + tok_idx, -1);
+                    }
+                }
+            }
+            buf
+        };
+
+        for step in 1..=CYCLES {
+            let records_bytes = build_records(step, 0);
+            let payload: Vec<u8> = (0..PIXEL_BYTES)
+                .map(|i| ((i.wrapping_mul(17) ^ (step as usize).wrapping_mul(31) ^ 0x5a) & 0xff) as u8)
+                .collect();
+            let uploads = [
+                Upload {
+                    buffer: "records_input",
+                    offset: 0,
+                    bytes: &records_bytes,
+                },
+                Upload {
+                    buffer: "pixel_input",
+                    offset: 0,
+                    bytes: &payload,
+                },
+            ];
+            let fence = executor.submit(0, &uploads, false).unwrap().unwrap();
+            assert_eq!(fence, Fence(step));
+            let completion = loop {
+                if let Some(done) = executor.poll().unwrap() {
+                    break done;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(completion.fence, Fence(step));
+            assert_eq!(completion.records.len(), BATCH);
+            for (slot, record) in completion.records.iter().enumerate() {
+                assert_eq!(record.submission_sequence, step as i64);
+                assert_eq!(
+                    record.token_id,
+                    (100 + step * BATCH as u64 + slot as u64) as i64
+                );
+            }
+            assert_eq!(completion.outputs.len(), 1);
+            assert_eq!(completion.outputs[0].buffer_name, "rgb_output");
+            assert_eq!(completion.outputs[0].bytes, payload);
+        }
+
+        // Submit a malformed completion frame (`reserved = 1` in slot 0) and verify
+        // production `GraphExecutor::poll` reports the stable prefix and diagnostic suffix.
+        let malformed_step = CYCLES + 1;
+        let bad_records = build_records(malformed_step, 1);
+        let dummy_payload = vec![0x3cu8; PIXEL_BYTES];
+        let bad_uploads = [
+            Upload {
+                buffer: "records_input",
+                offset: 0,
+                bytes: &bad_records,
+            },
+            Upload {
+                buffer: "pixel_input",
+                offset: 0,
+                bytes: &dummy_payload,
+            },
+        ];
+        let bad_fence = executor.submit(0, &bad_uploads, false).unwrap().unwrap();
+        assert_eq!(bad_fence, Fence(malformed_step));
+        let err = loop {
+            match executor.poll() {
+                Ok(None) => std::thread::yield_now(),
+                Ok(Some(_)) => panic!("malformed completion record must fail poll"),
+                Err(error) => break error.to_string(),
+            }
+        };
+        assert!(
+            err.starts_with("invalid or stale device completion record"),
+            "unexpected error prefix: {err}"
+        );
+        for needle in [
+            "slot=0",
+            &format!("expected_fence={malformed_step}"),
+            "reserved=1",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in {err:?}");
+        }
+
+        let shutdown = executor.close();
+        assert!(shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().starts_with("invalid or stale device completion record"))
+        );
+
+        unsafe {
+            driver
+                .check(
+                    "cuGraphExecDestroy",
+                    (driver.executable_destroy)(frame_executable),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy", (driver.graph_destroy)(frame_graph))
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphExecDestroy",
+                    (driver.executable_destroy)(tuning_executable),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy", (driver.graph_destroy)(tuning_graph))
                 .unwrap();
             for ptr in allocations {
                 driver.check("cuMemFree_v2", (driver.free)(ptr)).unwrap();

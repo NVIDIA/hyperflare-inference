@@ -14,6 +14,7 @@ use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
 use super::{
     KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, NativeModel, NativeResources,
     format::{Core, Memory, invalid},
+    policy::{DeviceMemoryClass, ServingMemoryBudget},
 };
 use crate::{
     Result,
@@ -81,6 +82,7 @@ pub(super) struct PendingCapacityPublication {
 /// never exceed the device page-table headroom reserved for them.
 pub(super) struct PlannedHostBudgets {
     pub offload_host: Option<u64>,
+    pub integrated_memory: Option<u64>,
     pub max_sequence_pages: Option<NonZeroU64>,
     pub async_transfer_host_caps: Vec<u64>,
     pub capacity_publication: PendingCapacityPublication,
@@ -141,8 +143,7 @@ pub fn host_ram_bytes() -> Option<MemorySnapshot> {
         .map(|(free, total)| MemorySnapshot { free, total })
 }
 
-/// Implicit host service and system reserve subtracted from an integrated GPU's unified DRAM when
-/// no explicit `--memory-limit` is configured.
+/// Host service and system reserve for automatic and greedy sizing on integrated GPUs.
 pub fn integrated_host_reserve_bytes(total: u64) -> u64 {
     host_reserve_bytes(total)
 }
@@ -202,8 +203,8 @@ pub(super) fn async_transfer_device_reserve_from_specs(
         let max_host_pool = (host_ram_available / ranks).saturating_sub(total_bounce);
         match pool_ram_limit {
             Some(limit) => {
-                let host_cap = match limit.0 {
-                    MemoryLimit::Reserve(reserve) => host_ram_available
+                let host_cap = match limit.limit() {
+                    super::NumericMemoryLimit::Reserve(reserve) => host_ram_available
                         .saturating_sub(host_bounce)
                         .saturating_sub(reserve),
                     _ => limit.cap_bytes(host_ram_available, host_ram_total),
@@ -432,10 +433,15 @@ pub(super) fn append_integrated_meminfo(
     }
 }
 
-/// Minimum swapped process memory (`VmSwap`) that triggers a startup warning when
-/// the process holds a nonzero Engram row cache.
+/// Minimum swapped process memory (`VmSwap`) or swapped resident-table bytes
+/// that triggers a startup warning.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const ENGRAM_SWAP_WARN_THRESHOLD: u64 = 1 << 20;
+
+/// Minimum cgroup-clamped host RAM headroom kept beyond swapped resident-table
+/// bytes before issuing a post-startup `MADV_POPULATE_READ` re-fault.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const RESIDENT_REFAULT_HEADROOM: u64 = 512 << 20;
 
 /// Parse `VmSwap:` from Linux `/proc/<pid>/status` into bytes.
 #[cfg(any(target_os = "linux", test))]
@@ -460,12 +466,218 @@ pub(super) fn read_process_vm_swap() -> Option<u64> {
     parse_proc_status_vm_swap(&status)
 }
 
+/// Parse system-wide used swap (`SwapTotal - SwapFree`) from Linux `/proc/meminfo`.
+/// Used alongside `VmSwap` because `/proc/self/status` `VmSwap:` excludes
+/// `MAP_SHARED` `memfd` (`shmem`) swap entries, whereas `/proc/meminfo` includes them.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn engram_swap_warning(
+pub(super) fn parse_proc_meminfo_swap_used(meminfo: &str) -> Option<u64> {
+    let mut total = None;
+    let mut free = None;
+    for line in meminfo.lines() {
+        let mut fields = line.split_whitespace();
+        let target = match fields.next() {
+            Some("SwapTotal:") => &mut total,
+            Some("SwapFree:") => &mut free,
+            _ => continue,
+        };
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" || fields.next().is_some() {
+            return None;
+        }
+        *target = Some(kib.checked_mul(1024)?);
+    }
+    Some(total?.saturating_sub(free?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_system_swap_used() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo_swap_used(&text)
+}
+
+/// Deduplicated swap scan across Linux `/proc/<pid>/smaps` for resident Engram ranges.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResidentSwapScan {
+    /// Total `Swap:` bytes across all VMAs overlapping at least one target range,
+    /// counting each VMA once even when the kernel merges adjacent mappings.
+    pub(super) total_swapped_bytes: u64,
+    /// Per-range mask indicating which target ranges overlap a VMA with `Swap > 0`.
+    pub(super) needs_refault: Vec<bool>,
+}
+
+/// Parse Linux `/proc/<pid>/smaps` for swapped bytes overlapping `ranges`.
+/// Handles both kernel-split VMAs inside one mapping and kernel-merged adjacent
+/// VMAs spanning multiple mappings without double-counting swapped bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_smaps_swapped_bytes(
+    smaps: &str,
+    ranges: &[(usize, usize)],
+) -> ResidentSwapScan {
+    let mut total_swapped_bytes = 0u64;
+    let mut needs_refault = vec![false; ranges.len()];
+    if ranges.is_empty() {
+        return ResidentSwapScan {
+            total_swapped_bytes,
+            needs_refault,
+        };
+    }
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for line in smaps.lines() {
+        if let Some(first) = line.split_whitespace().next()
+            && let Some((start_hex, end_hex)) = first.split_once('-')
+            && !start_hex.is_empty()
+            && !end_hex.is_empty()
+            && let (Ok(vma_start), Ok(vma_end)) = (
+                usize::from_str_radix(start_hex, 16),
+                usize::from_str_radix(end_hex, 16),
+            )
+        {
+            matched_indices.clear();
+            for (idx, &(start, nbytes)) in ranges.iter().enumerate() {
+                let end = start.saturating_add(nbytes);
+                if nbytes > 0 && vma_start < end && vma_end > start {
+                    matched_indices.push(idx);
+                }
+            }
+            continue;
+        }
+        if matched_indices.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("Swap:") {
+            continue;
+        }
+        if let Some(kib) = fields.next().and_then(|s| s.parse::<u64>().ok())
+            && fields.next() == Some("kB")
+            && fields.next().is_none()
+            && let Some(bytes) = kib.checked_mul(1024)
+            && bytes > 0
+        {
+            total_swapped_bytes = total_swapped_bytes.saturating_add(bytes);
+            for &idx in &matched_indices {
+                needs_refault[idx] = true;
+            }
+        }
+    }
+    ResidentSwapScan {
+        total_swapped_bytes,
+        needs_refault,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn should_refault_resident_swap(
+    swapped_bytes: u64,
+    cgroup_clamped_available: Option<u64>,
+) -> bool {
+    swapped_bytes > 0
+        && cgroup_clamped_available
+            .is_some_and(|avail| avail >= swapped_bytes.saturating_add(RESIDENT_REFAULT_HEADROOM))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResidentSwapMode {
+    /// All Engram tables are held in RAM (not running in `disk` mode).
+    FullRam,
+    /// `disk` storage is active with promoted tables and/or resident scale planes.
+    DiskPromotedOrScales,
+}
+
+/// Inspect resident Engram mappings for swapped pages after all large startup
+/// allocations finish, re-fault swapped mappings when cgroup-clamped host RAM
+/// retains safe headroom, and return the remaining swapped resident bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn recover_resident_engram_swap_with(
+    ranges: &[(usize, usize)],
+    mut read_smaps: impl FnMut() -> Option<String>,
+    read_available_ram: impl FnOnce() -> Option<u64>,
+    mut populate_index: impl FnMut(usize),
+) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let Some(initial_smaps) = read_smaps() else {
+        return 0;
+    };
+    let scan = parse_smaps_swapped_bytes(&initial_smaps, ranges);
+    if scan.total_swapped_bytes == 0 {
+        return 0;
+    }
+    if should_refault_resident_swap(scan.total_swapped_bytes, read_available_ram()) {
+        for (idx, &swapped) in scan.needs_refault.iter().enumerate() {
+            if swapped {
+                populate_index(idx);
+            }
+        }
+        match read_smaps() {
+            Some(after_smaps) => parse_smaps_swapped_bytes(&after_smaps, ranges).total_swapped_bytes,
+            None => scan.total_swapped_bytes,
+        }
+    } else {
+        scan.total_swapped_bytes
+    }
+}
+
+/// SAFETY: Every `(address, nbytes)` entry in `ranges` must identify a live,
+/// readable mapping owned by the caller for the duration of this call.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn recover_resident_engram_swap(ranges: &[(usize, usize)]) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    recover_resident_engram_swap_with(
+        ranges,
+        || std::fs::read_to_string("/proc/self/smaps").ok(),
+        // Use cgroup-clamped host RAM budget (`host_ram_bytes`) rather than raw
+        // `/proc/meminfo` `MemAvailable` so memory-limited containers never
+        // trigger a startup cgroup OOM kill when faulting pages back in.
+        || host_ram_bytes().map(|snapshot| snapshot.free),
+        |idx| {
+            let (address, nbytes) = ranges[idx];
+            let _ = unsafe { crate::engram::populate_resident_range(address, nbytes) };
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn engram_startup_swap_warning(
     vm_swap_bytes: u64,
+    resident_swapped_bytes: u64,
+    resident_total_bytes: u64,
     cache_bytes: u64,
+    resident_mode: ResidentSwapMode,
     integrated: bool,
 ) -> Option<String> {
+    if resident_total_bytes > 0 && resident_swapped_bytes >= ENGRAM_SWAP_WARN_THRESHOLD {
+        let swap_mib = resident_swapped_bytes as f64 / (1u64 << 20) as f64;
+        let resident_gib = resident_total_bytes as f64 / (1u64 << 30) as f64;
+        let cache_note = if cache_bytes > 0 {
+            let cache_mib = cache_bytes as f64 / (1u64 << 20) as f64;
+            format!(" and a {cache_mib:.0} MiB embedding row cache")
+        } else {
+            String::new()
+        };
+        let hint = match (resident_mode, integrated) {
+            (ResidentSwapMode::FullRam, true) => {
+                "lower --prefix-cache-memory, use --embedding-table-storage disk, or raise --memory-limit reserve"
+            }
+            (ResidentSwapMode::FullRam, false) => {
+                "lower --prefix-cache-memory or use --embedding-table-storage disk"
+            }
+            (ResidentSwapMode::DiskPromotedOrScales, true) => {
+                "lower --prefix-cache-memory, lower --embedding-table-cache-size, pass --no-embedding-table-resident-scales, or raise --memory-limit reserve"
+            }
+            (ResidentSwapMode::DiskPromotedOrScales, false) => {
+                "lower --prefix-cache-memory, lower --embedding-table-cache-size, or pass --no-embedding-table-resident-scales"
+            }
+        };
+        return Some(format!(
+            "warning: {swap_mib:.0} MiB of {resident_gib:.1} GiB RAM-resident embedding tables remained swapped to disk after startup allocations{cache_note}; initial lookups may stall on swap-in ({hint})",
+        ));
+    }
     if cache_bytes == 0 || vm_swap_bytes < ENGRAM_SWAP_WARN_THRESHOLD {
         return None;
     }
@@ -688,7 +900,7 @@ pub(super) fn headroom(
 
 /// Memory caches may use on one rank: free memory less the headroom, and on an integrated GPU
 /// also the server's later host allocations and a twentieth of memory for the system when using
-/// the default reserve. An explicit memory limit removes those implicit reserves.
+/// the default reserve. A numeric memory limit removes those implicit reserves.
 fn budget(free: u64, total: u64, headroom: u64, integrated: bool, explicit_limit: bool) -> u64 {
     let host = unified_reserve(total, integrated, explicit_limit);
     free.saturating_sub(headroom.saturating_add(host))
@@ -698,43 +910,39 @@ pub(super) fn unified_reserve(total: u64, integrated: bool, explicit_limit: bool
     if integrated && !explicit_limit { host_reserve_bytes(total) } else { 0 }
 }
 
-pub(super) fn device_headroom(limit: Option<MemoryLimit>, default: u64) -> u64 {
+pub(super) fn device_headroom(limit: Option<super::NumericMemoryLimit>, default: u64) -> u64 {
     match limit {
         None => default,
-        Some(MemoryLimit::Reserve(reserve)) => reserve,
+        Some(super::NumericMemoryLimit::Reserve(reserve)) => reserve,
         Some(_) => 0,
     }
 }
 
 /// Host memory available for prefix-cache offload on an integrated (unified-memory) GPU.
-/// Honors an explicit `--memory-limit` directly without subtracting implicit service or
-/// system reserves; otherwise applies the same scaled host reserve as [`budget`].
+/// Numeric overrides replace the host reserve. Automatic and greedy sizing retain it.
 pub(super) fn integrated_offload_host_budget(
     memory: MemorySnapshot,
     loaded: u64,
-    limit: Option<MemoryLimit>,
+    policy: ServingMemoryBudget,
     future: u64,
 ) -> u64 {
-    match limit {
+    let available = match policy.numeric {
         None => flare_selene::offload::host_pool_budget_from(
             memory.free,
             memory.total,
             future,
             true,
         ),
-        Some(MemoryLimit::Reserve(reserve)) => memory
+        Some(super::NumericMemoryLimit::Reserve(reserve)) => memory
             .free
             .min(memory.total)
             .saturating_sub(reserve)
             .saturating_sub(future),
-        Some(limit) => {
-            let physical = memory.free.min(memory.total).saturating_sub(future);
-            match limit.occupied_bytes(memory.total) {
-                Some(cap) => physical.min(cap.saturating_sub(loaded.saturating_add(future))),
-                None => physical,
-            }
-        }
-    }
+        Some(_) => memory.free.min(memory.total).saturating_sub(future),
+    };
+    policy.occupied.map_or(available, |cap| {
+        available.min(cap.saturating_sub(loaded.saturating_add(future)))
+    })
 }
 
 /// Account for loaded storage and observed module/graph growth. The device observation is
@@ -750,7 +958,7 @@ impl NativeResources {
         // Keep raw system availability for consumption deltas. Clamping both observations
         // to CUDA's smaller total can hide driver/graph allocations while RAM is plentiful.
         #[cfg(unix)]
-        let free = if self.integrated {
+        let free = if self.is_unified() {
             let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
             shared_available(&info, usize::MAX)? as u64
         } else {
@@ -784,7 +992,7 @@ pub(super) fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
 pub(super) fn limited_budget(
     memory: MemorySnapshot,
     loaded: u64,
-    limit: Option<MemoryLimit>,
+    policy @ ServingMemoryBudget { numeric: limit, .. }: ServingMemoryBudget,
     default_headroom: u64,
     integrated: bool,
     future: u64,
@@ -798,15 +1006,18 @@ pub(super) fn limited_budget(
         limit.is_some(),
     )
     .saturating_sub(future);
-    let Some(cap) = limit.and_then(|limit| limit.occupied_bytes(memory.total)) else {
+    let Some(cap) = policy.occupied else {
         return Ok(available);
     };
     let required = loaded
         .checked_add(future)
         .ok_or_else(|| invalid("loaded memory footprint overflows the device budget"))?;
-    let remaining = cap.checked_sub(required).ok_or_else(|| invalid(format!(
-        "memory limit is {cap} bytes, but loaded model resources require {required} bytes"
-    )))?;
+    let remaining = cap.checked_sub(required).ok_or_else(|| {
+        let hint = policy.ceiling_hint(required);
+        invalid(format!(
+            "memory limit is {cap} bytes, but loaded model resources require {required} bytes{hint}"
+        ))
+    })?;
     Ok(available.min(remaining))
 }
 
@@ -826,6 +1037,9 @@ pub(super) fn max_sequence_pages(context: NonZeroU64, page_tokens: usize) -> Res
 }
 
 pub(super) fn execution_row_count(active: u64, width: u64) -> Result<u64> {
+    if width == 0 {
+        return Ok(0);
+    }
     active
         .checked_mul(width)
         .and_then(|rows| rows.checked_add(1))
@@ -835,7 +1049,8 @@ pub(super) fn execution_row_count(active: u64, width: u64) -> Result<u64> {
 
 pub(super) fn page_ceiling_for_draft(
     mode: KvCacheLimit,
-    integrated: bool,
+    memory_class: DeviceMemoryClass,
+    memory_limit: Option<MemoryLimit>,
     context: u64,
     active: u64,
     page_tokens: u64,
@@ -844,7 +1059,8 @@ pub(super) fn page_ceiling_for_draft(
     match super::policy::resolve_kv_cache_limit(
         mode,
         false,
-        integrated,
+        memory_class,
+        memory_limit,
         context,
         active,
         page_tokens,
@@ -968,7 +1184,7 @@ pub(super) fn host_vmm_supported_for_cores(
     !zero_kv
         && extend != KvCacheExtend::Off
         && ranks.iter().zip(cores.iter()).all(|(rank, core)| {
-            if rank.integrated {
+            if rank.is_unified() {
                 return false;
             }
             let Ok(Some((_, host_granularity))) =
@@ -2521,7 +2737,8 @@ pub(super) fn draft_page_offset(contract: &crate::model::PreparedContract) -> u6
 
 pub(super) fn page_ceiling(
     mode: KvCacheLimit,
-    integrated: bool,
+    memory_class: DeviceMemoryClass,
+    memory_limit: Option<MemoryLimit>,
     context: u64,
     active: u64,
     contract: &crate::model::PreparedContract,
@@ -2529,7 +2746,8 @@ pub(super) fn page_ceiling(
     let draft = draft_page_offset(contract);
     page_ceiling_for_draft(
         mode,
-        integrated,
+        memory_class,
+        memory_limit,
         context,
         active,
         contract.cache.page_tokens as u64,
@@ -2596,7 +2814,8 @@ impl MinCacheRequirement {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn min_cache_requirement(
     mode: KvCacheLimit,
-    integrated: bool,
+    memory_class: DeviceMemoryClass,
+    memory_limit: Option<MemoryLimit>,
     context: u64,
     active: u64,
     rows_per_request: u64,
@@ -2630,7 +2849,8 @@ pub(super) fn min_cache_requirement(
     }
     let ceiling = page_ceiling_for_draft(
         mode,
-        integrated,
+        memory_class,
+        memory_limit,
         context,
         active,
         logical_page_tokens,
@@ -2965,7 +3185,7 @@ pub(super) fn plan_prefix_cache_overhead(
     input_window: u64,
     source_window: u64,
     shard: Option<(usize, usize)>,
-    integrated: bool,
+    integrated: Option<u64>,
     max_sequence_pages: Option<NonZeroU64>,
     minimum_pages: u64,
     initial_host_budget: impl FnOnce(u64) -> Result<u64>,
@@ -3201,6 +3421,7 @@ pub(super) struct AutomaticConcurrencyFitRequest<'a> {
     pub(super) execution_rows: u64,
     pub(super) pages: u64,
     pub(super) minimum_pages: u64,
+    pub(super) host_extend_target_pages: Option<u64>,
     pub(super) extend: KvCacheExtend,
     pub(super) zero_kv: bool,
     pub(super) host_vmm_supported: bool,
@@ -3212,11 +3433,35 @@ pub(super) struct AutomaticConcurrencyFitRequest<'a> {
     pub(super) host_pt_budget: &'a HostPtBudget,
 }
 
+/// Resolve the `(device_pages, host_extend_target_pages)` KV footprint required by
+/// Stage-1 automatic concurrency fitting (`active > 2`, or `active > 1` for explicit
+/// `KvCacheLimit::Tokens`), shared between prefix-cache pool withholding and
+/// `automatic_concurrency_candidate_fits`.
+pub(super) fn automatic_stage1_fit_pages(
+    automatic: bool,
+    enforce_stage1: bool,
+    extend: KvCacheExtend,
+    ram_can_spill: bool,
+    minimum_pages: u64,
+    target_pages: u64,
+    stage1_target_pages: u64,
+) -> (u64, Option<u64>) {
+    if !automatic || !enforce_stage1 {
+        (minimum_pages, None)
+    } else if ram_can_spill && extend == KvCacheExtend::Ram {
+        (target_pages.max(minimum_pages), Some(stage1_target_pages))
+    } else if matches!(extend, KvCacheExtend::Tokens(_)) {
+        (target_pages.max(minimum_pages), None)
+    } else {
+        (stage1_target_pages, None)
+    }
+}
+
 /// Evaluate whether an automatic-concurrency candidate fits in local VRAM (and host RAM when
-/// `--kv-cache-extend <TOKENS>` requires spilling beyond `pages`), accounting for `pin_in_device`
-/// KV planes so `size_caches` steps down concurrency before mapping device pools rather than
-/// hard-failing inside `converge_host_kv_plan`. `replicated_allocs` names the replicated KV
-/// planes whose unaliased host-tier chunks are charged once across local ranks.
+/// `--kv-cache-extend <TOKENS>` or explicit `ram` Stage-1 targets require spilling beyond `pages`),
+/// accounting for `pin_in_device` KV planes so `size_caches` steps down concurrency before mapping
+/// device pools rather than hard-failing inside `converge_host_kv_plan`. `replicated_allocs` names
+/// the replicated KV planes whose unaliased host-tier chunks are charged once across local ranks.
 pub(super) fn automatic_concurrency_candidate_fits(
     cores: &[Core],
     available: &[u64],
@@ -3224,15 +3469,26 @@ pub(super) fn automatic_concurrency_candidate_fits(
     req: AutomaticConcurrencyFitRequest<'_>,
     capture_reserve: impl Fn(usize, u64) -> Option<u64>,
 ) -> Result<bool> {
-    let extend_pages = if !req.zero_kv
-        && req.host_vmm_supported
-        && let KvCacheExtend::Tokens(target_tokens) = req.extend
-    {
-        let requested = target_tokens.get().div_ceil(req.page_width.max(1));
+    let extend_pages = if !req.zero_kv && req.host_vmm_supported {
         let max_pages = req
             .ceiling
             .map_or(req.virtual_pages, |limit| limit.maximum.min(req.virtual_pages));
-        (requested > req.pages && requested <= max_pages).then_some(requested)
+        let explicit_tokens = if let KvCacheExtend::Tokens(target_tokens) = req.extend {
+            let requested = target_tokens.get().div_ceil(req.page_width.max(1));
+            (requested > req.pages && requested <= max_pages).then_some(requested)
+        } else {
+            None
+        };
+        let planned_host = req
+            .host_extend_target_pages
+            .map(|target| target.min(max_pages))
+            .filter(|&target| target > req.pages);
+        match (explicit_tokens, planned_host) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     } else {
         None
     };
@@ -3433,13 +3689,20 @@ pub(super) fn capacities(
             .iter()
             .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
     });
+    let has_state_rows = cores.iter().any(|core| {
+        core.allocations
+            .iter()
+            .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0))
+    });
     if !has_kv_planes && page_tokens == 0 {
-        if cores.len() != available.len()
-            || cores.is_empty()
-            || !(1..=64).contains(&active)
-            || width == 0
-        {
+        if cores.len() != available.len() || cores.is_empty() || !(1..=64).contains(&active) {
             return Err(invalid("invalid cache planning geometry"));
+        }
+        if width == 0 {
+            if has_state_rows {
+                return Err(invalid("invalid cache planning geometry"));
+            }
+            return Ok((0, 0, 0));
         }
         let execution = execution_row_count(active, width)?;
         for (rank, (core, &budget)) in cores.iter().zip(available).enumerate() {
@@ -3567,18 +3830,32 @@ impl NativeModel {
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
     ) -> Result<()> {
-        if !matches!(
+        let unified_policy = ServingMemoryBudget::for_unified_host(
             options.memory_limit,
-            Some(MemoryLimit::Bytes(_) | MemoryLimit::Fraction(_))
-        ) {
-            return Ok(());
-        }
+            self.ranks
+                .iter()
+                .zip(initial)
+                .map(|(rank, &mem)| (rank.memory_class, mem)),
+        )
+        .map(|(_, _, budget)| budget);
         for ((rank, core), &memory) in self.ranks.iter().zip(cores).zip(initial) {
-            let fixed = if rank.integrated {
+            let policy = if rank.is_unified() {
+                unified_policy.unwrap()
+            } else {
+                ServingMemoryBudget::for_device(
+                    options.memory_limit,
+                    rank.memory_class,
+                    memory.total,
+                )
+            };
+            if policy.occupied.is_none() {
+                continue;
+            }
+            let fixed = if rank.is_unified() {
                 cores
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |total, (p, _)| {
                         fixed_bytes(p, true)
                             .and_then(|n| {
@@ -3598,7 +3875,7 @@ impl NativeModel {
             };
             let current = unsafe { rank.memory_snapshot()? };
             let loaded = fixed
-                .checked_add(if rank.integrated {
+                .checked_add(if rank.is_unified() {
                     embedding_host_bytes
                 } else {
                     0
@@ -3608,9 +3885,9 @@ impl NativeModel {
             limited_budget(
                 current,
                 loaded,
-                options.memory_limit,
+                policy,
                 headroom(&self.server_config, Some(prepared))?,
-                rank.integrated,
+                rank.is_unified(),
                 0,
             )?;
         }
@@ -3690,6 +3967,15 @@ impl NativeModel {
             .into_iter()
             .max()
             .unwrap_or(1);
+        let stateless = zero_kv && contract.is_encode_only();
+        if stateless && width != 0 {
+            return Err(invalid(
+                "stateless encode core cannot declare continuation state rows per request",
+            ));
+        }
+        if !stateless && width == 0 {
+            return Err(invalid("invalid cache planning geometry"));
+        }
         let mut observations = self
             .ranks
             .iter()
@@ -3703,27 +3989,20 @@ impl NativeModel {
                 memory.free = memory.free.saturating_sub(additional_device_bytes);
             }
         }
-        let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
-        let integrated_state = (integrated > 0)
-            .then(|| -> Result<(MemorySnapshot, u64, u64)> {
-                let free = observations
-                    .iter()
-                    .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
-                    .map(|(m, _)| m.free)
-                    .min()
-                    .unwrap();
-                let total = observations
-                    .iter()
-                    .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
-                    .map(|(m, _)| m.total)
-                    .min()
-                    .unwrap();
+        let integrated = self.ranks.iter().filter(|rank| rank.is_unified()).count() as u64;
+        let unified_host = ServingMemoryBudget::for_unified_host(
+            options.memory_limit,
+            observations
+                .iter()
+                .zip(&self.ranks)
+                .map(|(&mem, rank)| (rank.memory_class, mem)),
+        );
+        let integrated_state = unified_host
+            .map(|(_, memory, _)| -> Result<(MemorySnapshot, u64, u64)> {
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |n, (p, _)| {
                         fixed_bytes(p, true).and_then(|bytes| {
                             n.checked_add(bytes)
@@ -3733,21 +4012,33 @@ impl NativeModel {
                 let observed_drop = initial
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
-                    .map(|(m, _)| m.free.saturating_sub(free))
+                    .filter(|(_, r)| r.is_unified())
+                    .map(|(m, _)| m.free.saturating_sub(memory.free))
                     .max()
                     .unwrap_or(0);
                 let (loaded, deferred) =
                     integrated_cache_accounting(cores_fixed, observed_drop, 0, embedding_memory)?;
-                Ok((MemorySnapshot { free, total }, loaded, deferred))
+                Ok((memory, loaded, deferred))
             })
             .transpose()?;
+        let integrated_memory = integrated_state.map(|(memory, _, _)| memory.total);
+        let host_class = self.host_memory_class();
+        let policy = unified_host.map_or_else(
+            || {
+                ServingMemoryBudget::for_device(
+                    options.memory_limit,
+                    host_class,
+                    observations[0].total,
+                )
+            },
+            |(_, _, budget)| budget,
+        );
         let host_budget_for = |future: u64| -> Result<u64> {
             match integrated_state {
                 Some((memory, loaded, deferred)) => Ok(integrated_offload_host_budget(
                     memory,
                     loaded,
-                    options.memory_limit,
+                    policy,
                     future.saturating_add(deferred),
                 )),
                 None => {
@@ -3797,7 +4088,8 @@ impl NativeModel {
         } else {
                 let ceiling = match page_ceiling(
                     options.kv_cache_limit,
-                    integrated > 0,
+                    host_class,
+                    options.memory_limit,
                     context,
                     active as u64,
                     &contract,
@@ -3808,7 +4100,8 @@ impl NativeModel {
                             && matches!(options.kv_cache_limit, KvCacheLimit::Tokens(_))
                             && page_ceiling(
                                 options.kv_cache_limit,
-                                integrated > 0,
+                                host_class,
+                                options.memory_limit,
                                 context,
                                 1,
                                 &contract,
@@ -3900,7 +4193,7 @@ impl NativeModel {
             input_window,
             source_window,
             self.cluster().map(|cluster| (cluster.rank, cluster.world)),
-            integrated > 0,
+            integrated_memory,
             max_sequence_pages,
             minimum_pages,
             &host_budget_for,
@@ -3918,21 +4211,12 @@ impl NativeModel {
         let mut available = Vec::new();
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
-            let (memory, loaded, future, share) = if rank.integrated {
-                let memory = MemorySnapshot {
-                    free: observations
-                        .iter()
-                        .zip(&self.ranks)
-                        .filter(|(_, r)| r.integrated)
-                        .map(|(m, _)| m.free)
-                        .min()
-                        .unwrap(),
-                    total: observations[index].total,
-                };
+            let (memory, loaded, future, share, rank_policy) = if rank.is_unified() {
+                let (_, memory, unified_policy) = unified_host.unwrap();
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |n, (p, _)| {
                         fixed_bytes(p, true).and_then(|bytes| {
                             n.checked_add(bytes)
@@ -3949,7 +4233,7 @@ impl NativeModel {
                     other_future,
                     embedding_memory,
                 )?;
-                (memory, loaded, future, integrated)
+                (memory, loaded, future, integrated, unified_policy)
             } else {
                 (
                     observations[index],
@@ -3957,12 +4241,16 @@ impl NativeModel {
                         .max(initial[index].free.saturating_sub(observations[index].free)),
                     offload_bytes,
                     1,
+                    ServingMemoryBudget::for_device(
+                        options.memory_limit,
+                        rank.memory_class,
+                        observations[index].total,
+                    ),
                 )
             };
             if can_decline_locally
-                && options
-                    .memory_limit
-                    .and_then(|limit| limit.occupied_bytes(memory.total))
+                && rank_policy
+                    .occupied
                     .is_some_and(|limit| loaded.saturating_add(future) > limit)
             {
                 return Ok(CacheSizing::CandidateFits(false));
@@ -3971,9 +4259,9 @@ impl NativeModel {
                 limited_budget(
                     memory,
                     loaded,
-                    options.memory_limit,
+                    rank_policy,
                     reserve,
-                    rank.integrated,
+                    rank.is_unified(),
                     future,
                 )? / share,
             );
@@ -4004,17 +4292,44 @@ impl NativeModel {
         } else {
             None
         };
+        let draft_page_offset = draft_page_offset(&contract);
+        let stage1_target_pages = if zero_kv {
+            0
+        } else {
+            super::policy::automatic_stage1_kv_target_pages(
+                options.kv_cache_limit,
+                !device_pool_names.is_empty(),
+                options.pool_vram_limit.is_some(),
+                context,
+                active as u64,
+                page_width,
+                draft_page_offset,
+                minimum_pages,
+                ceiling.map(|c| c.maximum),
+                extent,
+            )
+        };
+        let enforce_stage1 = super::policy::enforces_context_before_concurrency(
+            options.kv_cache_limit,
+            active as u64,
+        );
+        let host_vmm_supported =
+            host_vmm_supported_for_cores(&self.ranks, cores, zero_kv, options.kv_cache_extend);
         let mut pool_host_charge = 0u64;
         if let Some(pool) = options.prefix_cache.pool.as_ref().filter(|_| !probe) {
-            let serving_pages = if automatic && self.cluster().is_none() {
-                target_pages.max(minimum_pages)
-            } else {
-                minimum_pages
-            };
+            let (serving_pages, _) = automatic_stage1_fit_pages(
+                automatic,
+                enforce_stage1,
+                options.kv_cache_extend,
+                host_vmm_supported && has_spillable_kv_plane(cores),
+                minimum_pages,
+                target_pages,
+                stage1_target_pages,
+            );
             let minimum = cores
                 .iter()
                 .map(|core| {
-                    row_backing_bytes(core, 1 + active as u64 * width)?
+                    row_backing_bytes(core, execution_rows)?
                         .checked_add(bytes(core, 1, serving_pages)?)
                         .and_then(|n| n.checked_add(min_device_pool_bytes(core).ok()?))
                         .ok_or_else(|| invalid("minimum cache footprint overflow"))
@@ -4042,7 +4357,7 @@ impl NativeModel {
                     .zip(&minimum)
                     .zip(&self.ranks)
                     .map(|((&available, &minimum), rank)| {
-                        (available.saturating_sub(minimum), rank.integrated)
+                        (available.saturating_sub(minimum), rank.is_unified())
                     })
                     .collect(),
             };
@@ -4080,7 +4395,7 @@ impl NativeModel {
             };
             for ((available, charge), rank) in available.iter_mut().zip(charges).zip(&self.ranks) {
                 *available = available.saturating_sub(charge);
-                if rank.integrated {
+                if rank.is_unified() {
                     pool_host_charge = pool_host_charge.saturating_add(charge);
                 }
             }
@@ -4094,9 +4409,6 @@ impl NativeModel {
                 .as_ref()
                 .is_some_and(|exec| !exec.async_transfers.is_empty())
         });
-        let draft_page_offset = draft_page_offset(&contract);
-        let host_vmm_supported =
-            host_vmm_supported_for_cores(&self.ranks, cores, zero_kv, options.kv_cache_extend);
         let used_host_before_async = host_future.saturating_add(pool_host_charge);
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
@@ -4104,7 +4416,6 @@ impl NativeModel {
             0
         };
         let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
-            let execution_rows = 1 + active as u64 * width;
             let mut reserve_vec = Vec::with_capacity(cores.len());
             for core in cores.iter() {
                 let req = row_backing_bytes(core, execution_rows)?
@@ -4137,7 +4448,7 @@ impl NativeModel {
             )
         };
         let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
-        let rank_integrated: Vec<bool> = self.ranks.iter().map(|r| r.integrated).collect();
+        let rank_integrated: Vec<bool> = self.ranks.iter().map(|r| r.is_unified()).collect();
         let discrete_ranks = rank_integrated.iter().filter(|&&i| !i).count();
         let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
             async_transfer_host_ram(
@@ -4151,7 +4462,7 @@ impl NativeModel {
         if discrete_ranks > 0 && has_async_transfers {
             let physical = host_ram_bytes().map(|s| s.free);
             for (rank, core) in self.ranks.iter().zip(cores.iter()) {
-                if rank.integrated
+                if rank.is_unified()
                     || core
                         .execution
                         .as_ref()
@@ -4269,7 +4580,7 @@ impl NativeModel {
                 .zip(cores.iter())
                 .enumerate()
             {
-                let (ram_avail, ram_total, local_ranks) = if rank.integrated {
+                let (ram_avail, ram_total, local_ranks) = if rank.is_unified() {
                     (
                         avail.saturating_sub(
                             min_kv_reserve[idx].saturating_add(min_pool_reserve[idx]),
@@ -4286,7 +4597,7 @@ impl NativeModel {
                     ram_total,
                     local_ranks,
                     options.pool_ram_limit,
-                    rank.integrated,
+                    rank.is_unified(),
                 );
                 *avail = avail.saturating_sub(planned.device_reserve);
                 async_transfer_host_total =
@@ -4367,7 +4678,6 @@ impl NativeModel {
             })?
         };
         let desired_l0_kv_reserve = if !device_pool_names.is_empty() {
-            let execution_rows = 1 + active as u64 * width;
             let mut reserve_vec = Vec::with_capacity(cores.len());
             for core in cores.iter() {
                 let req = row_backing_bytes(core, execution_rows)?
@@ -4379,7 +4689,7 @@ impl NativeModel {
         } else {
             Vec::new()
         };
-        let execution = 1 + active as u64 * width;
+        let execution = execution_rows;
         // Bound GPU page-table VRAM by the maximum number of owner ranks whose spillable KV
         // planes and continuation-row aliases map into any single destination GPU.
         let host_pt_budget = incoming_host_pt_budget(&self.ranks, cores, execution);
@@ -4394,7 +4704,7 @@ impl NativeModel {
                 .ranks
                 .iter()
                 .zip(&min_pool_reserve)
-                .filter(|(rank, _)| rank.integrated)
+                .filter(|(rank, _)| rank.is_unified())
                 .fold(0u64, |total, (_, &bytes)| total.saturating_add(bytes));
             let pool_host_free = capture_host_free(integrated_min)?;
             let preferred_reserve = compute_preferred_kv_reserve(
@@ -4409,7 +4719,7 @@ impl NativeModel {
                 minimum_pages,
                 ceiling,
                 preferred_tokens,
-                |rank, pages| capture_cost(self.ranks[rank].integrated, pages, pool_host_free),
+                |rank, pages| capture_cost(self.ranks[rank].is_unified(), pages, pool_host_free),
             )?;
             let pinned_tokens_floor = if zero_kv {
                 vec![0; cores.len()]
@@ -4425,7 +4735,7 @@ impl NativeModel {
                     ceiling,
                     &host_pt_budget,
                     |rank, pages| {
-                        capture_cost(self.ranks[rank].integrated, pages, pool_host_free)
+                        capture_cost(self.ranks[rank].is_unified(), pages, pool_host_free)
                     },
                 )?
             };
@@ -4468,7 +4778,7 @@ impl NativeModel {
                 .ok_or_else(|| invalid("agreed device pool footprint overflow"))?;
             for (budget, rank) in available.iter_mut().zip(&self.ranks) {
                 *budget = budget.saturating_sub(per_rank);
-                if rank.integrated {
+                if rank.is_unified() {
                     device_pool_integrated_bytes =
                         device_pool_integrated_bytes.saturating_add(per_rank);
                 }
@@ -4477,13 +4787,18 @@ impl NativeModel {
         let host_growth = capture_host_free(device_pool_integrated_bytes)?;
         let replicated_kv_allocs = replicated_kv_allocations(cores, &contract);
         if automatic {
-            // Multi-host proposals can shrink through agreement. A local rank checks the
-            // mandatory floor first. Single-host probes can check the shared target directly.
-            let pages = if probe && self.cluster().is_some() {
-                minimum_pages
-            } else {
-                target_pages.max(minimum_pages)
-            };
+            // Both single-host and multi-host ranks enforce Stage-1 sequence-length KV targets
+            // during `Probe` and `Allocate`, matching the footprint withheld from prefix-cache
+            // pool registration so infeasible slot counts step down before `pool::start`.
+            let (pages, host_extend_target_pages) = automatic_stage1_fit_pages(
+                true,
+                enforce_stage1,
+                options.kv_cache_extend,
+                l0_eligible,
+                minimum_pages,
+                target_pages,
+                stage1_target_pages,
+            );
             let mut fits = automatic_concurrency_candidate_fits(
                 cores,
                 &available,
@@ -4492,6 +4807,7 @@ impl NativeModel {
                     execution_rows,
                     pages,
                     minimum_pages,
+                    host_extend_target_pages,
                     extend: options.kv_cache_extend,
                     zero_kv,
                     host_vmm_supported,
@@ -4502,7 +4818,7 @@ impl NativeModel {
                     local_ranks: self.ranks.len(),
                     host_pt_budget: &host_pt_budget,
                 },
-                |idx, p| capture_cost(self.ranks[idx].integrated, p, host_growth),
+                |idx, p| capture_cost(self.ranks[idx].is_unified(), p, host_growth),
             )?;
             if probe {
                 return Ok(CacheSizing::CandidateFits(fits));
@@ -4541,7 +4857,7 @@ impl NativeModel {
             }
         }
         let capture_reserve = |rank: usize, pages: u64| -> Option<u64> {
-            capture_cost(self.ranks[rank].integrated, pages, host_growth)
+            capture_cost(self.ranks[rank].is_unified(), pages, host_growth)
         };
         let (mut local_rows, local_device_pages, _) = capacities(
             cores,
@@ -4601,7 +4917,11 @@ impl NativeModel {
         } else if ceiling.is_some_and(|limit| pages == limit.maximum) {
             match options.kv_cache_limit {
                 KvCacheLimit::Tokens(_) => "token limit".into(),
-                mode => mode.to_string(),
+                mode => super::policy::effective_kv_limit_label(
+                    mode,
+                    host_class,
+                    options.memory_limit,
+                ),
             }
         } else if pages == extent {
             "prepared extent".into()
@@ -4623,24 +4943,38 @@ impl NativeModel {
             gib(&loaded_bytes),
             gib(&available),
         );
-        match options
-            .memory_limit
-            .unwrap_or(MemoryLimit::Reserve(reserve - HEADROOM_BYTES))
+        if policy.shared_unified_ceiling() {
+            summary.push_str(" · shared unified limit 50% of GPU memory");
+        } else if options.memory_limit == Some(MemoryLimit::Greedy) {
+            summary.push_str(" · greedy");
+        }
+        match policy
+            .numeric
+            .unwrap_or(super::NumericMemoryLimit::Reserve(reserve - HEADROOM_BYTES))
         {
-            MemoryLimit::Reserve(0) => {}
-            MemoryLimit::Reserve(bytes) => {
-                summary.push_str(&format!(" · reserve {}", MemoryLimit::Bytes(bytes)));
+            super::NumericMemoryLimit::Reserve(0) => {}
+            super::NumericMemoryLimit::Reserve(bytes) => {
+                summary.push_str(&format!(
+                    " · reserve {}",
+                    super::NumericMemoryLimit::Bytes(bytes)
+                ));
             }
-            MemoryLimit::Bytes(bytes) => {
-                summary.push_str(&format!(" · limit {}", MemoryLimit::Bytes(bytes)));
+            super::NumericMemoryLimit::Bytes(bytes) => {
+                summary.push_str(&format!(
+                    " · limit {}",
+                    super::NumericMemoryLimit::Bytes(bytes)
+                ));
             }
-            MemoryLimit::Fraction(fraction) => {
+            super::NumericMemoryLimit::Fraction(fraction) => {
                 summary.push_str(&format!(" · limit {}% of GPU memory", fraction * 100.0));
             }
         }
         match options.kv_cache_limit {
-            KvCacheLimit::Auto if integrated > 0 => {
-                summary.push_str(&format!(" · KV auto-capped at {active} contexts"));
+            KvCacheLimit::Auto
+                if host_class.with_memory_limit(options.memory_limit)
+                    == DeviceMemoryClass::UnifiedShared =>
+            {
+                summary.push_str(&format!(" · KV auto-capped for {active} shared slots"));
             }
             KvCacheLimit::Auto | KvCacheLimit::Memory => {}
             KvCacheLimit::Tokens(tokens) => {
@@ -4673,7 +5007,9 @@ impl NativeModel {
         } else {
             None
         };
-        if zero_kv {
+        if stateless {
+            summary.push_str(" · stateless (no KV cache or state rows)");
+        } else if zero_kv {
             summary.push_str(&format!(" · {rows} state rows"));
         } else if local_device_pages < pages {
             summary.push_str(&format!(
@@ -4688,7 +5024,7 @@ impl NativeModel {
             ));
         }
         #[cfg(target_os = "linux")]
-        let meminfo_warning = if self.ranks.iter().any(|rank| rank.integrated) {
+        let meminfo_warning = if self.ranks.iter().any(|rank| rank.is_unified()) {
             LinuxMemInfo::read().and_then(|info| {
                 append_integrated_meminfo(&mut summary, info, limiting == "memory")
             })
@@ -4701,7 +5037,9 @@ impl NativeModel {
             eprintln!("{warning}");
         }
         let capacity_publication = unsafe {
-            if zero_kv {
+            if stateless {
+                self.finalize_stateless_capacity(cores)?
+            } else if zero_kv {
                 self.allocate_state_rows_capacity(cores, progress, rows)?
             } else {
                 self.allocate_cache_capacity(
@@ -4723,10 +5061,44 @@ impl NativeModel {
         };
         Ok(CacheSizing::Allocated(PlannedHostBudgets {
             offload_host: planned_offload_host,
+            integrated_memory,
             max_sequence_pages,
             async_transfer_host_caps,
             capacity_publication,
         }))
+    }
+
+    /// Finalize a stateless `GraphOperation::ENCODE` core with zero continuation rows, zero KV
+    /// pages, and no `memory_capacity` publication.
+    fn finalize_stateless_capacity(
+        &mut self,
+        cores: &mut [Core],
+    ) -> Result<PendingCapacityPublication> {
+        for core in cores.iter() {
+            if core.allocations.iter().any(|a| {
+                a.sizing
+                    .as_ref()
+                    .is_some_and(|s| s.capacity == 0 || s.capacity == 1)
+            }) {
+                return Err(invalid(
+                    "stateless encode core cannot declare continuation-row or KV page allocations",
+                ));
+            }
+        }
+        for (rank, core) in self.ranks.iter_mut().zip(cores.iter_mut()) {
+            rank.cache = None;
+            rank.execution = core.execution.clone();
+            for allocation in &mut core.allocations {
+                allocation.sizing = None;
+            }
+        }
+        self.server_config["state_rows"] = 0u64.into();
+        self.server_config["snapshots"] = 0u64.into();
+        self.server_config["pages"] = 0u64.into();
+        Ok(PendingCapacityPublication {
+            targets: Vec::new(),
+            values: [0, 0],
+        })
     }
 
     /// Allocate only `Capacity::STATE_ROWS` storage for zero-KV models, leaving
@@ -5302,6 +5674,40 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn conservative_budget_charges_fixed_and_future_bytes_and_preserves_reserves() {
+        let gib = 1u64 << 30;
+        let total = 64 * gib;
+        let auto = ServingMemoryBudget::for_device(None, DeviceMemoryClass::UnifiedShared, total);
+        let greedy = ServingMemoryBudget::for_device(
+            Some(MemoryLimit::Greedy),
+            DeviceMemoryClass::UnifiedShared,
+            total,
+        );
+        let fraction = ServingMemoryBudget::for_device(
+            Some(MemoryLimit::Fraction(0.5)),
+            DeviceMemoryClass::UnifiedShared,
+            total,
+        );
+        let remaining = |policy, free, loaded| {
+            limited_budget(MemorySnapshot { free, total }, loaded, policy, gib, true, 2 * gib)
+        };
+        // With 10 GiB loaded and 2 GiB pending, the same 20 GiB remains in either launch order.
+        for free in [50 * gib, 32 * gib] {
+            assert_eq!(remaining(auto, free, 10 * gib).unwrap(), 20 * gib);
+        }
+        let safe = 16 * gib - gib - host_reserve_bytes(total) - 2 * gib;
+        assert_eq!(remaining(auto, 16 * gib, 10 * gib).unwrap(), safe);
+        assert_eq!(remaining(greedy, 16 * gib, 10 * gib).unwrap(), safe);
+        assert_eq!(remaining(fraction, 16 * gib, 10 * gib).unwrap(), 14 * gib);
+        assert_eq!(remaining(auto, 32 * gib, 30 * gib).unwrap(), 0);
+        let err = remaining(auto, 32 * gib, 30 * gib + 1).unwrap_err();
+        assert!(err.to_string().contains("--memory-limit greedy"));
+        assert!(remaining(greedy, 32 * gib, 30 * gib + 1).unwrap() > 0);
+        assert!(!remaining(fraction, 32 * gib, 30 * gib + 1).unwrap_err()
+            .to_string().contains("greedy"));
+    }
+
+    #[test]
     fn integrated_offload_host_budget_matches_small_soc_scaling_and_explicit_limits() {
         let mib = 1u64 << 20;
         let gib = 1u64 << 30;
@@ -5309,17 +5715,21 @@ pub(super) mod tests {
             free: 3 * gib,
             total: 8 * gib,
         };
-        // Default uses scaled 64 MiB + total/20 reserve.
-        assert_eq!(
-            integrated_offload_host_budget(orin8, 4 * gib, None, 512 * mib),
-            3 * gib - 512 * mib - (64 * mib + (8 * gib) / 20)
-        );
+        let orin =
+            |limit| ServingMemoryBudget::for_device(limit, DeviceMemoryClass::UnifiedDedicated, orin8.total);
+        // Integrated GPUs outside the Spark platform retain only the scaled host reserve.
+        for limit in [None, Some(MemoryLimit::Greedy)] {
+            assert_eq!(
+                integrated_offload_host_budget(orin8, 4 * gib, orin(limit), 512 * mib),
+                3 * gib - 512 * mib - (64 * mib + (8 * gib) / 20)
+            );
+        }
         // Explicit reserve replaces implicit host/system reserve.
         assert_eq!(
             integrated_offload_host_budget(
                 orin8,
                 4 * gib,
-                Some(MemoryLimit::Reserve(256 * mib)),
+                orin(Some(MemoryLimit::Reserve(256 * mib))),
                 512 * mib
             ),
             3 * gib - 256 * mib - 512 * mib
@@ -5329,14 +5739,14 @@ pub(super) mod tests {
             integrated_offload_host_budget(
                 orin8,
                 4 * gib,
-                Some(MemoryLimit::Bytes(6 * gib)),
+                orin(Some(MemoryLimit::Bytes(6 * gib))),
                 512 * mib
             ),
             2 * gib - 512 * mib
         );
 
         // Disk-only offload on integrated GPUs stays bounded at two streaming windows
-        // (`intake_slots(layout, 1)`) even when an explicit `--memory-limit` unlocks
+        // (`intake_slots(layout, 1)`) even when a numeric `--memory-limit` unlocks
         // extra unified memory, leaving the difference for GPU KV pages, while warm+disk
         // retains concurrency-scaled intake under the same explicit/SoC budget.
         let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 1 << 20)], 8 << 20)];
@@ -5351,7 +5761,7 @@ pub(super) mod tests {
             max_active: active,
             input_staging: 0,
             shard: None,
-            integrated: true,
+            integrated: Some(128 * gib),
             max_sequence_pages: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
@@ -5365,14 +5775,16 @@ pub(super) mod tests {
             total: 128 * gib,
         };
         let limit = Some(MemoryLimit::Bytes(100 * gib));
-        let initial_disk_budget = integrated_offload_host_budget(gb10, 20 * gib, limit, 0);
+        let policy =
+            ServingMemoryBudget::for_device(limit, DeviceMemoryClass::UnifiedDedicated, gb10.total);
+        let initial_disk_budget = integrated_offload_host_budget(gb10, 20 * gib, policy, 0);
         assert_eq!(initial_disk_budget, 80 * gib);
         let (disk_dev, disk_host) = disk_only
             .headroom_with_inputs_for_budget(1, &layout, inputs, None, initial_disk_budget)
             .unwrap();
         assert_eq!(disk_host, bounded);
         let kv_budget =
-            limited_budget(gb10, 20 * gib, limit, HEADROOM_BYTES, true, disk_dev + disk_host)
+            limited_budget(gb10, 20 * gib, policy, HEADROOM_BYTES, true, disk_dev + disk_host)
                 .unwrap();
         assert_eq!(kv_budget, 80 * gib - (disk_dev + bounded));
 
@@ -5381,19 +5793,131 @@ pub(super) mod tests {
             memory_bytes: Some(warm_bytes),
             ..disk_only
         };
-        let orin_warm_budget = integrated_offload_host_budget(orin8, 4 * gib, None, warm_bytes);
+        let orin_inputs = crate::offload::PrepareInputs {
+            integrated: Some(orin8.total),
+            ..inputs
+        };
+        let orin_warm_budget =
+            integrated_offload_host_budget(orin8, 4 * gib, orin(None), warm_bytes);
         let (_, warm_host) = warm_and_disk
-            .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
+            .headroom_with_inputs_for_budget(1, &layout, orin_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(warm_host, warm_bytes + bounded);
         let discrete_inputs = crate::offload::PrepareInputs {
-            integrated: false,
+            integrated: None,
             ..inputs
         };
         let (_, discrete_warm_host) = warm_and_disk
             .headroom_with_inputs_for_budget(1, &layout, discrete_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(discrete_warm_host, warm_bytes + full);
+
+        // Large-row (`row_slots >= 32`) private single-rank disk offload selects compact
+        // pageable intake (`max(64, row_slots)` slots, 0 GPU page-table charge) on `<= 16 GiB`
+        // integrated hosts while keeping 2-window registered pinned intake on `32 GiB` / `128 GiB`
+        // SM121 integrated hosts, and `plan_prefix_cache_overhead` agrees 100% with preparation.
+        let mut large_row = flare_selene::testing::geometry(128, &[("kv", 4096)], 57 * 4096);
+        for name in ["kv", "state"] {
+            large_row
+                .codec_fields
+                .push(flare_selene::geometry::CodecField {
+                    buffer: name.into(),
+                    offset: 0,
+                    length: if name == "kv" { 4096 } else { 57 * 4096 },
+                    encoding: 0,
+                });
+        }
+        let large_geom = [large_row];
+        let large_layout = flare_selene::Layout::new(&large_geom).unwrap();
+        assert_eq!(large_layout.row_slots(), 57);
+        let compact_bytes = 64 * large_layout.page_record_bytes;
+        let two_window_bytes = flare_selene::offload::intake_slots(&large_layout, 1) as u64
+            * large_layout.page_record_bytes;
+        assert_eq!(two_window_bytes, 242 * 4096);
+        let temp_dir =
+            std::env::temp_dir().join(format!("flare-memory-compact-agree-{}", std::process::id()));
+        for compression in [
+            crate::offload::KvCompression::Off,
+            crate::offload::KvCompression::Cpu,
+        ] {
+            let mut ranked = large_geom.clone();
+            ranked[0].placement = compression;
+            for (total_ram, budget, expect_compact) in [
+                (6_700_400_640, 2 * gib, true),
+                (8 * gib, 3 * gib, true),
+                (16 * gib, 6 * gib, true),
+                ((16 * gib) + 1, 6 * gib, false),
+                (32 * gib, 12 * gib, false),
+                (128 * gib, 8 * gib, false),
+                (128 * gib, 80 * gib, false),
+            ] {
+                let case_dir = temp_dir.join(format!("{compression}-{total_ram}-{budget}"));
+                let cfg = crate::offload::PrefixCacheOffload {
+                    compression,
+                    memory_bytes: Some(0),
+                    disk: Some(case_dir),
+                    disk_limit: Some(gib),
+                    ..Default::default()
+                };
+                let plan = plan_prefix_cache_overhead(
+                    &cfg,
+                    &ranked,
+                    1,
+                    8,
+                    0,
+                    0,
+                    None,
+                    Some(total_ram),
+                    NonZeroU64::new(256),
+                    64,
+                    |_| Ok(budget),
+                )
+                .unwrap();
+                let expected_tier = if expect_compact {
+                    compact_bytes
+                } else {
+                    two_window_bytes
+                };
+                let expected_dev = if expect_compact {
+                    6 << 20
+                } else {
+                    two_window_bytes.div_ceil(512) + (6 << 20)
+                };
+                assert_eq!(plan.tier_host, expected_tier);
+                assert_eq!(plan.device_bytes, expected_dev);
+
+                let registrar = flare_selene::testing::TrackingRegistrar::default();
+                let flare_selene::offload::Preparation::Store(prepared) =
+                    flare_selene::offload::prepare_with_inputs_budget(
+                        &cfg,
+                        [9; 32],
+                        ranked.to_vec(),
+                        vec![(0, 0)],
+                        crate::offload::PrepareInputs {
+                            max_active: 8,
+                            input_staging: 0,
+                            shard: None,
+                            integrated: Some(total_ram),
+                            max_sequence_pages: NonZeroU64::new(256),
+                        },
+                        Some(plan.tier_host),
+                        &registrar,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected prepared disk store");
+                };
+                let pool = prepared.memory_pool.as_ref().unwrap();
+                assert_eq!(pool.bytes(), plan.tier_host);
+                assert_eq!(pool.pageable(), expect_compact);
+                assert_eq!(pool.registered(), !expect_compact);
+                assert_eq!(
+                    registrar.calls.lock().unwrap().len(),
+                    usize::from(!expect_compact)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
@@ -5404,8 +5928,10 @@ pub(super) mod tests {
             total: 100 * gib,
         };
         let legacy = 5 * gib + HEADROOM_BYTES;
+        let policy =
+            |limit| ServingMemoryBudget::for_device(limit, DeviceMemoryClass::Discrete, memory.total);
         assert_eq!(
-            limited_budget(memory, 20 * gib, None, legacy, false, 0).unwrap(),
+            limited_budget(memory, 20 * gib, policy(None), legacy, false, 0).unwrap(),
             35 * gib - HEADROOM_BYTES
         );
         // An explicit limit replaces the default reserve without adding hidden headroom.
@@ -5413,7 +5939,7 @@ pub(super) mod tests {
             limited_budget(
                 memory,
                 20 * gib,
-                Some(MemoryLimit::Bytes(30 * gib)),
+                policy(Some(MemoryLimit::Bytes(30 * gib))),
                 legacy,
                 false,
                 gib
@@ -5425,7 +5951,7 @@ pub(super) mod tests {
             limited_budget(
                 memory,
                 20 * gib,
-                Some(MemoryLimit::Fraction(0.5)),
+                policy(Some(MemoryLimit::Fraction(0.5))),
                 legacy,
                 false,
                 0
@@ -5437,7 +5963,7 @@ pub(super) mod tests {
             limited_budget(
                 memory,
                 20 * gib,
-                Some(MemoryLimit::Reserve(10 * gib)),
+                policy(Some(MemoryLimit::Reserve(10 * gib))),
                 legacy,
                 false,
                 0
@@ -5454,7 +5980,7 @@ pub(super) mod tests {
             limited_budget(
                 busy,
                 20 * gib,
-                Some(MemoryLimit::Bytes(80 * gib)),
+                policy(Some(MemoryLimit::Bytes(80 * gib))),
                 legacy,
                 false,
                 0
@@ -5466,7 +5992,7 @@ pub(super) mod tests {
             limited_budget(
                 memory,
                 30 * gib,
-                Some(MemoryLimit::Bytes(30 * gib)),
+                policy(Some(MemoryLimit::Bytes(30 * gib))),
                 legacy,
                 false,
                 0
@@ -5478,7 +6004,7 @@ pub(super) mod tests {
             limited_budget(
                 memory,
                 30 * gib,
-                Some(MemoryLimit::Bytes(30 * gib - 1)),
+                policy(Some(MemoryLimit::Bytes(30 * gib - 1))),
                 legacy,
                 false,
                 0
@@ -5489,7 +6015,7 @@ pub(super) mod tests {
             limited_budget(
                 memory,
                 u64::MAX,
-                Some(MemoryLimit::Bytes(u64::MAX)),
+                policy(Some(MemoryLimit::Bytes(u64::MAX))),
                 legacy,
                 false,
                 1
@@ -5505,32 +6031,38 @@ pub(super) mod tests {
             free: 60 * gib,
             total: 100 * gib,
         };
-        // Explicit limit uses exact loaded + future allocations without hidden reserves.
-        assert_eq!(
-            limited_budget(
-                memory,
-                20 * gib,
-                Some(MemoryLimit::Bytes(40 * gib)),
-                HEADROOM_BYTES,
-                true,
-                8 * gib
-            )
-            .unwrap(),
-            12 * gib
-        );
-        // Without an explicit limit, retain default headroom, host allowance, and the 5% system share.
-        assert_eq!(
-            limited_budget(memory, 20 * gib, None, HEADROOM_BYTES, true, 8 * gib).unwrap(),
-            45 * gib - HEADROOM_BYTES
-        );
-        let plentiful = MemorySnapshot {
-            free: 120 * gib,
-            ..memory
+        let policy = |limit, memory_class| {
+            ServingMemoryBudget::for_device(limit, memory_class, memory.total)
         };
-        assert_eq!(
-            limited_budget(plentiful, 0, None, HEADROOM_BYTES, true, 0).unwrap(),
-            93 * gib - HEADROOM_BYTES
-        );
+        let plentiful = MemorySnapshot { free: 120 * gib, ..memory };
+        for memory_class in [
+            DeviceMemoryClass::UnifiedDedicated,
+            DeviceMemoryClass::UnifiedShared,
+        ] {
+            let shared = memory_class == DeviceMemoryClass::UnifiedShared;
+            let explicit = policy(Some(MemoryLimit::Bytes(40 * gib)), memory_class);
+            assert_eq!(
+                limited_budget(memory, 20 * gib, explicit, HEADROOM_BYTES, true, 8 * gib).unwrap(),
+                12 * gib
+            );
+            let auto = policy(None, memory_class);
+            assert_eq!(
+                limited_budget(memory, 20 * gib, auto, HEADROOM_BYTES, true, 8 * gib).unwrap(),
+                if shared {
+                    22 * gib
+                } else {
+                    45 * gib - HEADROOM_BYTES
+                }
+            );
+            assert_eq!(
+                limited_budget(plentiful, 0, auto, HEADROOM_BYTES, true, 0).unwrap(),
+                if shared {
+                    50 * gib
+                } else {
+                    93 * gib - HEADROOM_BYTES
+                }
+            );
+        }
     }
 
     #[test]
@@ -5559,18 +6091,42 @@ pub(super) mod tests {
                 region.kind = kind;
             }
             assert_eq!(
-                page_ceiling(KvCacheLimit::Memory, false, 1025, 3, &contract).unwrap(),
+                page_ceiling(
+                    KvCacheLimit::Memory,
+                    DeviceMemoryClass::Discrete,
+                    None,
+                    1025,
+                    3,
+                    &contract,
+                )
+                .unwrap(),
                 None
             );
             assert_eq!(
-                page_ceiling(KvCacheLimit::Context, false, 1025, 3, &contract).unwrap(),
+                page_ceiling(
+                    KvCacheLimit::Context,
+                    DeviceMemoryClass::Discrete,
+                    None,
+                    1025,
+                    3,
+                    &contract,
+                )
+                .unwrap(),
                 Some(PageLimit {
                     minimum: 9,
                     maximum: 15
                 })
             );
             assert_eq!(
-                page_ceiling(KvCacheLimit::Concurrency, false, 1025, 3, &contract).unwrap(),
+                page_ceiling(
+                    KvCacheLimit::Concurrency,
+                    DeviceMemoryClass::Discrete,
+                    None,
+                    1025,
+                    3,
+                    &contract,
+                )
+                .unwrap(),
                 Some(PageLimit {
                     minimum: 9,
                     maximum: 33
@@ -5579,9 +6135,39 @@ pub(super) mod tests {
         }
         let mut overflow = contract.clone();
         overflow.cache.page_tokens = 1;
-        assert!(page_ceiling(KvCacheLimit::Concurrency, false, u64::MAX, 64, &overflow).is_err());
-        assert!(page_ceiling(KvCacheLimit::Context, false, 0, 3, &contract).is_err());
-        assert!(page_ceiling(KvCacheLimit::Context, false, 1, 64, &contract).is_err());
+        assert!(
+            page_ceiling(
+                KvCacheLimit::Concurrency,
+                DeviceMemoryClass::Discrete,
+                None,
+                u64::MAX,
+                64,
+                &overflow,
+            )
+            .is_err()
+        );
+        assert!(
+            page_ceiling(
+                KvCacheLimit::Context,
+                DeviceMemoryClass::Discrete,
+                None,
+                0,
+                3,
+                &contract,
+            )
+            .is_err()
+        );
+        assert!(
+            page_ceiling(
+                KvCacheLimit::Context,
+                DeviceMemoryClass::Discrete,
+                None,
+                1,
+                64,
+                &contract,
+            )
+            .is_err()
+        );
     }
 
     pub(in crate::runtime_core) fn core(row_bytes: u64, page_bytes: u64, maximum_pages: u64) -> Core {
@@ -5626,7 +6212,17 @@ pub(super) mod tests {
 
     #[test]
     fn numeric_kv_counts_whole_logical_pages_across_requests_and_draft_storage() {
-        let limit = |tokens: &str| page_ceiling_for_draft(tokens.parse().unwrap(), false, 4096, 3, 64, 2);
+        let limit = |tokens: &str| {
+            page_ceiling_for_draft(
+                tokens.parse().unwrap(),
+                DeviceMemoryClass::Discrete,
+                None,
+                4096,
+                3,
+                64,
+                2,
+            )
+        };
         assert_eq!(
             limit("262145").unwrap(),
             Some(PageLimit {
@@ -5662,24 +6258,49 @@ pub(super) mod tests {
         // Uncompressed pool-only uses direct GPU puts (no private capture buffer),
         // so zero capture host budget still plans cleanly.
         let direct_cfg = crate::offload::PrefixCacheOffload {
-            pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
+            pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
             ..Default::default()
         };
-        assert!(plan_prefix_cache_overhead(
-            &direct_cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(0),
-        ).is_ok());
+        assert!(
+            plan_prefix_cache_overhead(
+                &direct_cfg,
+                &geometry,
+                1,
+                2,
+                0,
+                0,
+                None,
+                Some(128 << 30),
+                NonZeroU64::new(pages),
+                pages,
+                |_| Ok(0),
+            )
+            .is_ok()
+        );
 
         // Compressed pool-only requires a private capture buffer and fails with
         // Capacity before registration when the host budget is short.
         let cfg = crate::offload::PrefixCacheOffload {
             compression: crate::offload::KvCompression::Cpu,
-            pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
+            pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
             ..Default::default()
         };
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
-        let plan = |budget| plan_prefix_cache_overhead(
-            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
-        );
+        let plan = |budget| {
+            plan_prefix_cache_overhead(
+                &cfg,
+                &geometry,
+                1,
+                2,
+                0,
+                0,
+                None,
+                Some(128 << 30),
+                NonZeroU64::new(pages),
+                pages,
+                |_| Ok(budget),
+            )
+        };
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());
     }
@@ -5891,8 +6512,10 @@ pub(super) mod tests {
             Some(MemoryLimit::Reserve(4 * gib)),
             Some(MemoryLimit::Fraction(0.5)),
         ] {
+            let policy =
+                ServingMemoryBudget::for_device(limit, DeviceMemoryClass::Discrete, memory.total);
             let available =
-                limited_budget(memory, 4 * gib, limit, HEADROOM_BYTES, false, 0).unwrap();
+                limited_budget(memory, 4 * gib, policy, HEADROOM_BYTES, false, 0).unwrap();
             let before = capacities(&cores, &[available], 1, 1, 64, None, |_, _| Some(0)).unwrap();
             let budget = crate::offload::pool::Budget {
                 host: Ok(32 * gib),
@@ -6083,33 +6706,19 @@ pub(super) mod tests {
             owner.allocate(&p, &phase).unwrap();
             let memory = owner.memory_snapshot().unwrap();
             assert_eq!(memory.total, initial.total);
-            let loaded = fixed_bytes(&p, owner.integrated)
+            let loaded = fixed_bytes(&p, owner.is_unified())
                 .unwrap()
                 .max(initial.free.saturating_sub(memory.free));
-            assert!(
-                limited_budget(
-                    memory,
-                    loaded,
-                    Some(MemoryLimit::Bytes(loaded.saturating_sub(1))),
-                    0,
-                    owner.integrated,
-                    0
-                )
-                .is_err()
-            );
-            let cap = loaded + (16 << 20);
-            assert_eq!(
-                limited_budget(
-                    memory,
-                    loaded,
+            let remaining = |cap| {
+                let policy = ServingMemoryBudget::for_device(
                     Some(MemoryLimit::Bytes(cap)),
-                    0,
-                    owner.integrated,
-                    0
-                )
-                .unwrap(),
-                16 << 20
-            );
+                    owner.memory_class,
+                    memory.total,
+                );
+                limited_budget(memory, loaded, policy, 0, owner.is_unified(), 0)
+            };
+            assert!(remaining(loaded.saturating_sub(1)).is_err());
+            assert_eq!(remaining(loaded + (16 << 20)).unwrap(), 16 << 20);
         }
     }
 
@@ -6189,7 +6798,7 @@ pub(super) mod tests {
     #[test]
     fn async_transfer_device_reserve_accounts_for_pinned_host_page_tables() {
         use super::super::{
-            MemoryLimit, PoolMemoryLimit,
+            PoolMemoryLimit,
             protobuf::wire::{AsyncTransfer, Execution},
         };
 
@@ -6225,7 +6834,7 @@ pub(super) mod tests {
             200 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(160 * gib))),
+            Some(PoolMemoryLimit::bytes(160 * gib)),
             false,
         );
         assert_eq!(b160.host_cap, 160 * gib);
@@ -6242,7 +6851,7 @@ pub(super) mod tests {
             200 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            Some(PoolMemoryLimit::bytes(0)),
             false,
         );
         assert_eq!(b0.host_cap, 0);
@@ -6258,7 +6867,7 @@ pub(super) mod tests {
             100 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Reserve(20 * gib))),
+            Some(PoolMemoryLimit::reserve(20 * gib)),
             false,
         );
         assert_eq!(bres.host_cap, 80 * gib - bounce);
@@ -6275,7 +6884,7 @@ pub(super) mod tests {
             224 * gib,
             256 * gib,
             8,
-            Some(PoolMemoryLimit(MemoryLimit::Reserve(8 * gib))),
+            Some(PoolMemoryLimit::reserve(8 * gib)),
             false,
         );
         assert_eq!(b_tp8_res.host_cap, (224 * gib - 8 * bounce - 8 * gib) / 8);
@@ -6289,7 +6898,7 @@ pub(super) mod tests {
             224 * gib,
             256 * gib,
             8,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(64 * gib))),
+            Some(PoolMemoryLimit::bytes(64 * gib)),
             false,
         );
         assert_eq!(b_tp8_abs.host_cap, 8 * gib);
@@ -6306,7 +6915,7 @@ pub(super) mod tests {
             200 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            Some(PoolMemoryLimit::bytes(0)),
             false,
         );
         assert_eq!(b_align.device_reserve, ASYNC_TRANSFER_DEVICE_MARGIN_BYTES);
@@ -6336,7 +6945,7 @@ pub(super) mod tests {
             4 * gib,
             8 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            Some(PoolMemoryLimit::bytes(0)),
             false,
         );
         assert_eq!(b_low_ram.host_cap, 0);
@@ -6350,7 +6959,7 @@ pub(super) mod tests {
     #[test]
     fn integrated_async_transfer_deducts_full_unified_dram_and_avoids_double_spend() {
         use super::super::{
-            MemoryLimit, PoolMemoryLimit,
+            PoolMemoryLimit,
             protobuf::wire::{AsyncTransfer, Execution},
         };
 
@@ -6390,7 +6999,7 @@ pub(super) mod tests {
             avail_above_kv,
             128 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(16 * gib))),
+            Some(PoolMemoryLimit::bytes(16 * gib)),
             true,
         );
         assert_eq!(explicit_16g.host_cap, 16 * gib);
@@ -6409,7 +7018,7 @@ pub(super) mod tests {
             avail_above_kv,
             128 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(100 * gib))),
+            Some(PoolMemoryLimit::bytes(100 * gib)),
             true,
         );
         assert!(
@@ -6761,15 +7370,18 @@ SwapTotal:              0 kB
             };
             for limit in [
                 None,
+                Some(MemoryLimit::Greedy),
                 Some(MemoryLimit::Reserve(6 << 30)),
                 Some(MemoryLimit::Bytes(108 << 30)),
                 Some(MemoryLimit::Bytes(90 << 30)),
                 Some(MemoryLimit::Fraction(0.9)),
             ] {
+                let policy =
+                    ServingMemoryBudget::for_device(limit, DeviceMemoryClass::UnifiedShared, total);
                 let imm_kv =
-                    limited_budget(imm_mem, imm_loaded, limit, reserve, true, imm_future);
+                    limited_budget(imm_mem, imm_loaded, policy, reserve, true, imm_future);
                 let def_kv =
-                    limited_budget(def_mem, def_loaded, limit, reserve, true, def_future);
+                    limited_budget(def_mem, def_loaded, policy, reserve, true, def_future);
                 assert_eq!(
                     imm_kv.is_ok(),
                     def_kv.is_ok(),
@@ -6779,11 +7391,11 @@ SwapTotal:              0 kB
                     assert_eq!(a, b, "KV budget mismatch for limit={limit:?}");
                 }
                 let imm_offload =
-                    integrated_offload_host_budget(imm_mem, imm_loaded, limit, other_future);
+                    integrated_offload_host_budget(imm_mem, imm_loaded, policy, other_future);
                 let def_offload = integrated_offload_host_budget(
                     def_mem,
                     def_loaded,
-                    limit,
+                    policy,
                     other_future + deferred.deferred,
                 );
                 assert_eq!(
@@ -7273,6 +7885,7 @@ SwapTotal:              0 kB
         //     row cache to 1 GiB unified cap, defers row cache, and reports exact next threshold
         //     including scales (31 GiB).
         let uni_partial = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 90 * gib_u64,
                 total: 128 * gib_u64,
@@ -7330,6 +7943,7 @@ SwapTotal:              0 kB
         // 1b. Tight surplus (4 GiB < 10.5 GiB smallest table): 0/2 promoted, 1 GiB capped row
         //     cache, next threshold is 10.5 GiB.
         let uni_small = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 76 * gib_u64,
                 total: 128 * gib_u64,
@@ -7379,6 +7993,7 @@ SwapTotal:              0 kB
         let mut auto_explicit_all = LoadOptions::default();
         auto_explicit_all.embedding_table_cache_bytes = Some(32 * gib_u64);
         let uni_explicit_all = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 76 * gib_u64,
                 total: 128 * gib_u64,
@@ -7571,16 +8186,36 @@ Threads:\t48
             );
         }
 
-        // No warning when row cache is disabled or swap is below threshold.
-        assert_eq!(engram_swap_warning(1 << 30, 0, true), None);
-        assert_eq!(engram_swap_warning(0, 22 << 30, true), None);
+        // No warning when row cache and resident tables are absent or swap is below threshold.
         assert_eq!(
-            engram_swap_warning(ENGRAM_SWAP_WARN_THRESHOLD - 1, 22 << 30, true),
+            engram_startup_swap_warning(1 << 30, 0, 0, 0, ResidentSwapMode::FullRam, true),
+            None
+        );
+        assert_eq!(
+            engram_startup_swap_warning(0, 0, 0, 22 << 30, ResidentSwapMode::FullRam, true),
+            None
+        );
+        assert_eq!(
+            engram_startup_swap_warning(
+                ENGRAM_SWAP_WARN_THRESHOLD - 1,
+                0,
+                0,
+                22 << 30,
+                ResidentSwapMode::FullRam,
+                true,
+            ),
             None
         );
 
-        let integrated_warning = engram_swap_warning(1536 << 20, 22 << 30, true)
-            .expect("expected warning when VmSwap meets threshold with active row cache");
+        let integrated_warning = engram_startup_swap_warning(
+            1536 << 20,
+            0,
+            0,
+            22 << 30,
+            ResidentSwapMode::FullRam,
+            true,
+        )
+        .expect("expected warning when VmSwap meets threshold with active row cache");
         assert!(integrated_warning.contains("1536 MiB"), "{integrated_warning}");
         assert!(integrated_warning.contains("22528 MiB"), "{integrated_warning}");
         assert!(
@@ -7592,8 +8227,15 @@ Threads:\t48
             "{integrated_warning}"
         );
 
-        let discrete_warning = engram_swap_warning(1536 << 20, 22 << 30, false)
-            .expect("expected discrete warning when VmSwap meets threshold");
+        let discrete_warning = engram_startup_swap_warning(
+            1536 << 20,
+            0,
+            0,
+            22 << 30,
+            ResidentSwapMode::FullRam,
+            false,
+        )
+        .expect("expected discrete warning when VmSwap meets threshold");
         assert!(
             discrete_warning.contains("--embedding-table-cache-size"),
             "{discrete_warning}"
@@ -7602,6 +8244,211 @@ Threads:\t48
             !discrete_warning.contains("--memory-limit"),
             "{discrete_warning}"
         );
+
+        // /proc/meminfo system swap parsing for memfd shared-resident fast-path check.
+        assert_eq!(
+            parse_proc_meminfo_swap_used("SwapTotal:       8388608 kB\nSwapFree:        8388608 kB\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_proc_meminfo_swap_used("SwapTotal:       8388608 kB\nSwapFree:        7340032 kB\n"),
+            Some(1_048_576 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo_swap_used("SwapTotal: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn smaps_swapped_bytes_and_resident_engram_recovery_flow() {
+        let smaps_split = "\
+7f0000000000-7f0010000000 r--p 00000000 00:00 0
+Size:             262144 kB
+Swap:             512000 kB
+7f0010000000-7f0020000000 r--p 00000000 00:00 0
+Size:             262144 kB
+Swap:             256000 kB
+7f0030000000-7f0040000000 r--p 00000000 00:00 0
+Size:             262144 kB
+Swap:                  0 kB
+7f0050000000-7f0060000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+Swap:             100000 kB
+";
+        let ranges = [
+            // Spans two split VMAs (512000 + 256000 = 768000 KiB swapped).
+            (0x7f00_0000_0000usize, 0x2000_0000usize),
+            // Clean resident mapping (0 KiB swapped).
+            (0x7f00_3000_0000usize, 0x1000_0000usize),
+        ];
+        assert_eq!(
+            parse_smaps_swapped_bytes(smaps_split, &ranges),
+            ResidentSwapScan {
+                total_swapped_bytes: 768_000 * 1024,
+                needs_refault: vec![true, false],
+            }
+        );
+
+        // Two adjacent mappings merged into one VMA by the kernel must count
+        // the VMA's Swap bytes once, never 2x, while marking both ranges for re-fault.
+        let smaps_merged = "\
+7f0000000000-7f0020000000 r--p 00000000 00:00 0
+Size:             524288 kB
+Swap:             512000 kB
+";
+        let adjacent = [
+            (0x7f00_0000_0000usize, 0x1000_0000usize),
+            (0x7f00_1000_0000usize, 0x1000_0000usize),
+        ];
+        assert_eq!(
+            parse_smaps_swapped_bytes(smaps_merged, &adjacent),
+            ResidentSwapScan {
+                total_swapped_bytes: 512_000 * 1024,
+                needs_refault: vec![true, true],
+            }
+        );
+
+        // When cgroup-clamped host RAM has headroom, only swapped mappings are
+        // re-faulted and clearing swap yields 0 remaining swapped bytes.
+        let mut smaps_calls = 0usize;
+        let mut populated = Vec::new();
+        let remaining = recover_resident_engram_swap_with(
+            &ranges,
+            || {
+                smaps_calls += 1;
+                if smaps_calls == 1 {
+                    Some(smaps_split.to_string())
+                } else {
+                    Some(
+                        "\
+7f0000000000-7f0020000000 r--p 00000000 00:00 0
+Swap:                  0 kB
+7f0030000000-7f0040000000 r--p 00000000 00:00 0
+Swap:                  0 kB
+"
+                        .to_string(),
+                    )
+                }
+            },
+            || Some(4 << 30),
+            |idx| populated.push(idx),
+        );
+        assert_eq!(populated, vec![0]);
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            engram_startup_swap_warning(0, remaining, 188 << 30, 0, ResidentSwapMode::FullRam, false),
+            None
+        );
+
+        // When cgroup-clamped host RAM lacks headroom, skip re-fault and emit
+        // one consolidated resident warning even with row cache disabled.
+        let mut skipped_populate = Vec::new();
+        let remaining = recover_resident_engram_swap_with(
+            &ranges,
+            || Some(smaps_split.to_string()),
+            || Some(256 << 20),
+            |idx| skipped_populate.push(idx),
+        );
+        assert!(skipped_populate.is_empty());
+        assert_eq!(remaining, 768_000 * 1024);
+        let full_ram_warning = engram_startup_swap_warning(
+            remaining,
+            remaining,
+            188 << 30,
+            0,
+            ResidentSwapMode::FullRam,
+            false,
+        )
+        .expect("expected resident Engram swap warning when headroom is insufficient");
+        assert!(full_ram_warning.contains("750 MiB"), "{full_ram_warning}");
+        assert!(
+            full_ram_warning.contains("--embedding-table-storage disk"),
+            "{full_ram_warning}"
+        );
+        assert!(!full_ram_warning.contains("--memory-limit"), "{full_ram_warning}");
+
+        // Promoted disk / resident-scales mode must not tell an operator already in
+        // disk mode to pass `--embedding-table-storage disk`, and consolidates any
+        // active row cache into the same single warning.
+        let disk_promoted_warning = engram_startup_swap_warning(
+            1536 << 20,
+            1536 << 20,
+            40 << 30,
+            8 << 30,
+            ResidentSwapMode::DiskPromotedOrScales,
+            false,
+        )
+        .expect("expected consolidated warning in promoted disk mode");
+        assert!(
+            !disk_promoted_warning.contains("--embedding-table-storage disk"),
+            "{disk_promoted_warning}"
+        );
+        assert!(
+            disk_promoted_warning.contains("--embedding-table-cache-size"),
+            "{disk_promoted_warning}"
+        );
+        assert!(
+            disk_promoted_warning.contains("--no-embedding-table-resident-scales"),
+            "{disk_promoted_warning}"
+        );
+        assert!(
+            disk_promoted_warning.contains("8192 MiB embedding row cache"),
+            "{disk_promoted_warning}"
+        );
+
+        // Integrated GPU warning includes --memory-limit reserve guidance.
+        let integrated_warning = engram_startup_swap_warning(
+            1536 << 20,
+            1536 << 20,
+            188 << 30,
+            0,
+            ResidentSwapMode::FullRam,
+            true,
+        )
+        .expect("expected integrated resident swap warning");
+        assert!(integrated_warning.contains("--memory-limit"), "{integrated_warning}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_proc_self_smaps_matches_anonymous_mapping_and_recovers_cleanly() {
+        let page = crate::os::page_size();
+        let len = page * 4;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        unsafe {
+            std::ptr::write_volatile(ptr as *mut u8, 0x5A);
+        }
+        let range = (ptr as usize, len);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let addr_prefix = format!("{:x}-", range.0);
+        assert!(
+            smaps.lines().any(|line| {
+                line.split_whitespace()
+                    .next()
+                    .and_then(|span| span.split_once('-'))
+                    .and_then(|(s, e)| {
+                        Some((
+                            usize::from_str_radix(s, 16).ok()?,
+                            usize::from_str_radix(e, 16).ok()?,
+                        ))
+                    })
+                    .is_some_and(|(s, e)| s <= range.0 && e >= range.0 + len)
+            }),
+            "live mapping {addr_prefix} should appear in /proc/self/smaps"
+        );
+        let remaining = unsafe { recover_resident_engram_swap(&[range]) };
+        assert_eq!(remaining, 0);
+        unsafe {
+            libc::munmap(ptr, len);
+        }
     }
 
     #[test]
@@ -7858,7 +8705,8 @@ Threads:\t48
         // --kv-cache-extend 65536 agree on 512 logical pages (128 device + 384 host).
         let sp_ceiling = page_ceiling_for_draft(
             KvCacheLimit::Tokens(NonZeroU64::new(65_536).unwrap()),
-            false,
+            DeviceMemoryClass::Discrete,
+            None,
             131_072,
             1,
             128,
@@ -7950,7 +8798,8 @@ Threads:\t48
     fn zero_kv_state_rows_only_sizing_skips_kv_floor_and_returns_zero_pages() {
         let req = min_cache_requirement(
             KvCacheLimit::Memory,
-            false,
+            DeviceMemoryClass::Discrete,
+            None,
             512,
             4,
             1,
@@ -8997,6 +9846,7 @@ Threads:\t48
                 execution_rows: 5,
                 pages: 512,
                 minimum_pages: 512,
+                host_extend_target_pages: None,
                 extend: KvCacheExtend::Tokens(target_tokens),
                 zero_kv: false,
                 host_vmm_supported: true,
@@ -9021,6 +9871,7 @@ Threads:\t48
                 execution_rows: 4,
                 pages: 384,
                 minimum_pages: 384,
+                host_extend_target_pages: None,
                 extend: KvCacheExtend::Tokens(target_tokens),
                 zero_kv: false,
                 host_vmm_supported: true,
@@ -9044,6 +9895,7 @@ Threads:\t48
                 execution_rows: 4,
                 pages: 384,
                 minimum_pages: 384,
+                host_extend_target_pages: None,
                 extend: KvCacheExtend::Tokens(target_tokens),
                 zero_kv: false,
                 host_vmm_supported: true,
@@ -9086,6 +9938,7 @@ Threads:\t48
                 execution_rows: 5,
                 pages: 512,
                 minimum_pages: 512,
+                host_extend_target_pages: None,
                 extend: KvCacheExtend::Tokens(target_tokens),
                 zero_kv: false,
                 host_vmm_supported: true,
@@ -9108,6 +9961,7 @@ Threads:\t48
                 execution_rows: 2,
                 pages: 128,
                 minimum_pages: 128,
+                host_extend_target_pages: None,
                 extend: KvCacheExtend::Tokens(target_tokens),
                 zero_kv: false,
                 host_vmm_supported: true,
@@ -9544,7 +10398,8 @@ Threads:\t48
                 resolve_kv_cache_limit(
                     KvCacheLimit::Memory,
                     false,
-                    false,
+                    DeviceMemoryClass::Discrete,
+                    None,
                     context,
                     active,
                     logical_page_tokens,
@@ -9557,7 +10412,8 @@ Threads:\t48
             // Page ceiling uses logical_page_tokens=384 superpages.
             let ceiling_mem = page_ceiling_for_draft(
                 KvCacheLimit::Memory,
-                false,
+                DeviceMemoryClass::Discrete,
+                None,
                 context,
                 active,
                 logical_page_tokens,
@@ -9567,7 +10423,8 @@ Threads:\t48
             assert!(ceiling_mem.is_none());
             let ceiling_ctx = page_ceiling_for_draft(
                 KvCacheLimit::Context,
-                false,
+                DeviceMemoryClass::Discrete,
+                None,
                 context,
                 active,
                 logical_page_tokens,
@@ -9999,6 +10856,7 @@ Threads:\t48
             execution_rows: 4,
             pages: 128,
             minimum_pages: 64,
+            host_extend_target_pages: None,
             extend: KvCacheExtend::Tokens(std::num::NonZeroU64::new(512 * 128).unwrap()),
             zero_kv: false,
             host_vmm_supported: true,
@@ -10019,6 +10877,168 @@ Threads:\t48
                 |_, _| Some(0),
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn concurrency_before_context_sheds_down_to_two_then_holds_two_before_one() {
+        use super::super::policy::{
+            automatic_stage1_kv_target_pages, enforces_context_before_concurrency,
+        };
+        let mib = 1u64 << 20;
+        let gib = 1u64 << 30;
+        // Resident model: 128 Ki context, 64-token pages (2,048 pages = 8 GiB at 4 MiB/page),
+        // 512 MiB per state row.
+        let cores = [core(512 * mib, 4 * mib, 16_384)];
+        let context = 131_072u64;
+        let page_width = 64u64;
+        let pt = HostPtBudget::uniform(0);
+
+        let solve_slots = |budget_bytes: u64, c_max: u64| -> Option<u64> {
+            (1..=c_max).rev().find(|&slots| {
+                let min_pages = minimum_kv_pages(slots, page_width, None).unwrap();
+                if slots == 1 {
+                    let req = row_backing_bytes(&cores[0], 2).unwrap()
+                        + bytes(&cores[0], 1, min_pages).unwrap();
+                    return req <= budget_bytes;
+                }
+                let pages = if enforces_context_before_concurrency(KvCacheLimit::Auto, slots) {
+                    automatic_stage1_kv_target_pages(
+                        KvCacheLimit::Auto,
+                        false,
+                        false,
+                        context,
+                        slots,
+                        page_width,
+                        0,
+                        min_pages,
+                        None,
+                        16_384,
+                    )
+                } else {
+                    min_pages
+                };
+                candidate_fits_unreplicated(
+                    &cores,
+                    &[budget_bytes],
+                    AutomaticConcurrencyFitRequest {
+                        execution_rows: 1 + slots,
+                        pages,
+                        minimum_pages: min_pages,
+                        host_extend_target_pages: None,
+                        extend: KvCacheExtend::Auto,
+                        zero_kv: false,
+                        host_vmm_supported: false,
+                        page_width,
+                        virtual_pages: 16_384,
+                        ceiling: None,
+                        host_ram_available: 0,
+                        local_ranks: 1,
+                        host_pt_budget: &pt,
+                    },
+                    |_, _| Some(0),
+                )
+                .unwrap()
+            })
+        };
+
+        // 1. Stage 1: 12 GiB cache budget cannot hold C=8 (4.5 GiB rows + 11.5 GiB KV = 16 GiB),
+        //    steps down cleanly to C=4 (2.5 GiB rows + 9.5 GiB KV = 12 GiB), preserving full 128 Ki context!
+        assert_eq!(solve_slots(12 * gib, 8), Some(4));
+
+        // 2. Stage 2: 5 GiB cache budget cannot hold full 128 Ki context (8 GiB KV) even at C=3,
+        //    so concurrency drops to C=2 and HOLDS at C=2 (1.5 GiB rows + 3.5 GiB = 56 Ki KV >= 16 Ki floor)
+        //    instead of collapsing to C=1.
+        assert_eq!(solve_slots(5 * gib, 8), Some(2));
+
+        // 3. Stage 3: 2 GiB cache budget cannot hold C=2 floor (1.5 GiB rows + 1 GiB min KV = 2.5 GiB),
+        //    so survival fallback drops 2 -> 1 (1 GiB rows + 0.5 GiB min KV = 1.5 GiB <= 2 GiB).
+        assert_eq!(solve_slots(2 * gib, 8), Some(1));
+    }
+
+    #[test]
+    fn automatic_stage1_fit_pages_matches_probe_allocate_and_pool_withholding() {
+        let min_pages = 256;
+        let target_pages = 512;
+        let stage1_pages = 2_048;
+
+        // Disabled when concurrency is explicit or Stage 2 holds 2 slots (`!enforce_stage1`).
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                false,
+                true,
+                KvCacheExtend::Auto,
+                false,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (min_pages, None)
+        );
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                false,
+                KvCacheExtend::Auto,
+                false,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (min_pages, None)
+        );
+        // Stage 1 with Off/Auto requires stage1_pages in device memory.
+        for extend in [KvCacheExtend::Off, KvCacheExtend::Auto] {
+            assert_eq!(
+                automatic_stage1_fit_pages(
+                    true,
+                    true,
+                    extend,
+                    true,
+                    min_pages,
+                    target_pages,
+                    stage1_pages,
+                ),
+                (stage1_pages, None)
+            );
+        }
+        // Stage 1 with Ram uses host extension when spillable, and device memory when not.
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                true,
+                KvCacheExtend::Ram,
+                true,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (target_pages, Some(stage1_pages))
+        );
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                true,
+                KvCacheExtend::Ram,
+                false,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (stage1_pages, None)
+        );
+        // Stage 1 with explicit Tokens checks target_pages in VRAM (host target handled separately).
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                true,
+                KvCacheExtend::Tokens(NonZeroU64::new(262_144).unwrap()),
+                true,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (target_pages, None)
         );
     }
 
@@ -10294,5 +11314,48 @@ Threads:\t48
                 && err.contains("but only 12.00 GiB per rank are available"),
             "unexpected refusal message: {err}"
         );
+    }
+
+    #[test]
+    fn capacities_and_estimate_accept_stateless_encode_and_reject_mismatched_geometry() {
+        let mut stateless = core(0, 0, 0);
+        stateless.allocations.clear();
+        assert_eq!(
+            capacities(std::slice::from_ref(&stateless), &[16 << 30], 4, 0, 0, None, |_, _| Some(0))
+                .unwrap(),
+            (0, 0, 0)
+        );
+        let mut report = CacheEstimate::default();
+        let pages = estimate_post_pool_vram_kv_pages(
+            std::slice::from_ref(&stateless),
+            &[16 << 30],
+            &[24 << 30],
+            &[false],
+            4,
+            0,
+            0,
+            0,
+            0,
+            None,
+            32 << 30,
+            64 << 30,
+            &LoadOptions::default(),
+            Some(&mut report),
+        )
+        .unwrap();
+        assert_eq!(pages, 0);
+        assert_eq!(report.execution_rows, 0);
+        assert_eq!(report.snapshot_rows, 0);
+        assert_eq!(report.ranks.len(), 1);
+        assert_eq!(report.ranks[0].state_bytes, 0);
+        assert_eq!(report.ranks[0].kv_bytes, 0);
+
+        // A zero-KV core with positive width (diffusion) must still require a state-row allocation.
+        assert!(capacities(&[stateless], &[16 << 30], 4, 1, 0, None, |_, _| Some(0)).is_err());
+
+        // A zero-width request must reject a core that declares a state-row allocation.
+        let mut with_rows = core(4 << 20, 0, 0);
+        with_rows.allocations.retain(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0));
+        assert!(capacities(&[with_rows], &[16 << 30], 4, 0, 0, None, |_, _| Some(0)).is_err());
     }
 }

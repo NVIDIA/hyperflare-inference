@@ -7,7 +7,12 @@ use crate::Result;
 use crate::cuda::Stream;
 use std::ffi::c_void;
 
-pub(crate) const MODULE_NAME: &str = "queued_upload_sm89";
+pub(crate) const MODULE_NAME: &str = "queued_upload";
+pub(crate) const LEGACY_SM89_MODULE_NAME: &str = "queued_upload_sm89";
+
+pub(crate) fn is_module_name(name: &str) -> bool {
+    matches!(name, MODULE_NAME | LEGACY_SM89_MODULE_NAME)
+}
 
 pub(crate) struct QueuedCopy {
     function: usize,
@@ -82,7 +87,14 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    #[ignore = "requires an SM89 GPU on CUDA device 0"]
+    fn queued_upload_module_names_include_current_and_legacy_sm89() {
+        assert!(is_module_name(MODULE_NAME));
+        assert!(is_module_name(LEGACY_SM89_MODULE_NAME));
+        assert!(!is_module_name("kv_codec_gpu"));
+    }
+
+    #[test]
+    #[ignore = "requires an SM80, SM86, or SM89 GPU on CUDA device 0"]
     fn queued_rows_wait_for_exact_generation_and_copy_published_bytes() {
         const BYTES: usize = 8193;
         let driver = Driver::load().unwrap();
@@ -108,7 +120,7 @@ mod tests {
         {
             let stream = Stream::open(ctx as usize, device).unwrap();
             let image = std::fs::read(std::env::var_os("FLARE_TEST_QUEUED_UPLOAD_CUBIN")
-                .expect("set FLARE_TEST_QUEUED_UPLOAD_CUBIN to the prepared SM89 cubin")).unwrap();
+                .expect("set FLARE_TEST_QUEUED_UPLOAD_CUBIN to the prepared queued_upload cubin")).unwrap();
             let module = stream.load_module(&image).unwrap();
             let kernels = QueuedCopy::resolve(|name| module.function(name)).unwrap();
             let flag = stream.mapped_host_buffer(4).unwrap();

@@ -38,7 +38,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
-           "KV_MIGRATION_EDGE ", 11),
+           "KV_MIGRATION_EDGE ", 17),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
@@ -48,6 +48,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
            "GRAMMAR_DELIVERY_EDGE ", 20),
+          ("MultiRankGrammarDelivery",
+           "grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model",
+           "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
            "PARALLEL_PROTOCOL_EDGE ", 31)]
@@ -681,8 +684,25 @@ def main():
                  "    /\\ seq <= before.submitted\n"
                  "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
                  "CommitSeqMonotonic"),
+                ("MultiRankGrammarDelivery",
+                 "BeginRank(before, after, seq, r, constrained) ==\n"
+                 "    /\\ r \\in Ranks\n"
+                 "    /\\ constrained \\in BOOLEAN\n"
+                 "    /\\ seq \\in 1..MaxSeq\n"
+                 "    /\\ ~before.cancelled",
+                 "BeginRank(before, after, seq, r, constrained) ==\n"
+                 "    /\\ r \\in Ranks\n"
+                 "    /\\ constrained \\in BOOLEAN\n"
+                 "    /\\ seq \\in 1..MaxSeq",
+                 "NoLateActivationAfterCancelRelease"),
+                ("MultiRankGrammarDelivery",
+                 "           retired == (before.frameFinished[p] + aborted) = AllRanksMask",
+                 "           retired == before.frameFinished[p] = AllRanksMask",
+                 "DisjointFinishAbort"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
+                ("CacheOwnership", "before.done, Max(U(before, child), before.done), 0, 0>>,",
+                 "before.done, before.done, 0, 0>>,", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
                  "Advance(st, ceiling) == ceiling", "PendingUsesPhysicalCapacity"),
                 ("ResponseLifecycle", "rows[r].group = group /\\ Owned(rows[r])",
@@ -782,8 +802,8 @@ def main():
                  "                !.inD2h = 0])",
                  "FaultedDmaRetainsOwnership"),
                 ("KvMigration",
-                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in DevicePages",
-                 "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages",
+                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in DevicePages\n    /\\ UnaliasedHostFree(before) # {}",
+                 "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages\n    /\\ UnaliasedHostFree(before) # {}",
                  "MigrationRequiresQuiescence"),
                 ("KvMigration",
                  "CommitDemote(before, after) ==\n    /\\ before.migDir = 1\n    /\\ LET quiescent == before.cpPins = 1 /\\ before.lastUse <= before.done\n           unquiescent == before.cpPins # 1 \\/ before.lastUse > before.done\n       IN after = IF quiescent THEN [before EXCEPT",
@@ -805,6 +825,22 @@ def main():
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("KvMigration",
+                 "    /\\ before.ancPinned = 0\n    /\\ before.ancLastUse <= before.done",
+                 "    /\\ before.ancPinned = 0\n    /\\ TRUE",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "    /\\ before.ancPinned = 0\n    /\\ before.ancLastUse <= before.done",
+                 "    /\\ TRUE\n    /\\ before.ancLastUse <= before.done",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "    /\\ before.coldPinned = 0\n    /\\ before.coldLastUse <= before.done",
+                 "    /\\ before.coldPinned = 0\n    /\\ TRUE",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "    /\\ before.coldPinned = 0\n    /\\ before.coldLastUse <= before.done",
+                 "    /\\ TRUE\n    /\\ before.coldLastUse <= before.done",
+                 "MigrationRequiresQuiescence"),
                 ("ParallelProtocol",
                  "    /\\ LET hasReadyFrame == before.peerPhase[p] = \"Serving\"\n"
                  "                            /\\ before.peerPrepared[p] # 0\n"
@@ -926,6 +962,13 @@ def main():
                  "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",
                  "    let requires_empty_queue = requires_empty_queue;",
                  "DiffusionDenoise must not chain an output_bindings graph"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::check_completion_deadline_reports_first_expired_pending_frame", [
+                ("completion deadline check ignores expiry",
+                 "        (elapsed > timeout).then_some((frame, elapsed))",
+                 "        false.then_some((frame, elapsed))",
+                 "expired pending frame must fail completion deadline check"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
                 "execution::threaded::protocol_tests::rank_outputs_agree_only_when_every_all_rank_copy_is_identical", [
@@ -1071,6 +1114,56 @@ def main():
                  "                }",
                  "                let _ = migration_error;",
                  "close must report the drained KV migration error"),
+                ("threaded poll_ranks enforces deadline before draining completions",
+                 "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(completion) = self.local.poll()? {\n"
+                 "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
+                 "        }\n"
+                 "        self.drain_peer_replies()?;\n"
+                 "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
+                 "            let pending_count = self.pending.len();\n"
+                 "            if let Some(frame) = self.pending.front_mut() {\n"
+                 "                let now = self.watchdog_state.graph_now();\n"
+                 "                if frame\n"
+                 "                    .deadline\n"
+                 "                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "                {\n"
+                 "                    return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                        frame,\n"
+                 "                        self.local.manifest(),\n"
+                 "                        now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                        frame.deadline.stalled(now),\n"
+                 "                        pending_count,\n"
+                 "                    )));\n"
+                 "                }\n"
+                 "            }\n"
+                 "            return Ok(None);\n"
+                 "        };",
+                 "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        let pending_count = self.pending.len();\n"
+                 "        if let Some(frame) = self.pending.front_mut() {\n"
+                 "            let now = self.watchdog_state.graph_now();\n"
+                 "            if frame\n"
+                 "                .deadline\n"
+                 "                .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "            {\n"
+                 "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                    frame,\n"
+                 "                    self.local.manifest(),\n"
+                 "                    now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                    frame.deadline.stalled(now),\n"
+                 "                    pending_count,\n"
+                 "                )));\n"
+                 "            }\n"
+                 "        }\n"
+                 "        if let Some(completion) = self.local.poll()? {\n"
+                 "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
+                 "        }\n"
+                 "        self.drain_peer_replies()?;\n"
+                 "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
+                 "            return Ok(None);\n"
+                 "        };",
+                 "already-completed front frame must not time out"),
             ])
             check_mutations(
                 cargo,
@@ -1116,13 +1209,89 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
+                ("split drops child last_use fence",
+                 "last_use: child_last_use.max(ready_after),",
+                 "last_use: ready_after,",
+                 "compaction lost inherited last-use fence"),
+                ("evict_branch ignores retain_up_to_tokens boundary",
+                 "if node.prefix.consumed_tokens > retain_up_to_tokens",
+                 "if node.prefix.consumed_tokens >= retain_up_to_tokens",
+                 "evict_branch retired checkpoint at or below retain_up_to_tokens"),
+                ("evict_branch retires pinned ancestor",
+                 "if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {",
+                 "if !ready || child_count != 0 || !in_branch.contains(&id) {",
+                 "retired pinned checkpoint"),
+                ("evict_branch retires non-leaf ancestor",
+                 "if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {",
+                 "if !ready || pins != 0 || !in_branch.contains(&id) {",
+                 "evict_branch retired checkpoint with live children"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "cache::lifecycle_tests::evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins_and_inflation",
+                [
+                    ("evict_branch advances GDSF inflation_l",
+                     "let retired = self.retire_leaf_inner(id, only_child, None, false);",
+                     "let retired = self.retire_leaf_inner(id, only_child, None, true);",
+                     "evict_branch must not advance GDSF inflation_l"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[10][1], [
                 ("remap_tail_pages ignores last_use quiescence",
                  "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",
                  "        if !node.ready || node.pins != 0 {",
                  "remap_tail_pages accepted pinned or non-quiescent checkpoint"),
+                ("is_evictable_host_leaf ignores last_use quiescence",
+                 "            && node.last_use.max(node.ready_after) <= self.completed\n",
+                 "",
+                 "host_leaf_eviction_candidates victim must immediately free at least one unaliased host page"),
+                ("is_compactable_host_snapshot_ancestor ignores last_write_fence quiescence",
+                 "            && node.last_write_fence() <= self.completed\n",
+                 "",
+                 "compactable host-snapshot ancestor must immediately free at least one unaliased host page"),
+                ("is_compactable_host_snapshot_ancestor ignores pins",
+                 "            && node.pins == 0\n            && node.child_count == 1\n",
+                 "            && node.child_count == 1\n",
+                 "pinned or non-quiescent host-snapshot ancestor must not be compacted"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::tests::host_full_demotion_compaction_guards_and_deferred_alias_recovery",
+                [
+                    ("is_compactable_host_snapshot_ancestor ignores is_role_preserving",
+                     "            && !excluded.contains(&node.id)\n            && self.is_role_preserving(node)\n",
+                     "            && !excluded.contains(&node.id)\n",
+                     "non-role-preserving or preserve_boundary ancestor must not compact"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::host_full_demotion_compaction_refreshes_stale_subtree_heat_single_and_batch",
+                [
+                    ("reclaim_colder_host_pages_for_demotion skips post-compaction candidate_heat refresh",
+                     "        if candidate_heat_stale\n            && let Some(refreshed) = self.cache.demotion_heat_for(candidate)\n        {\n            candidate_heat = refreshed;\n        }",
+                     "        let _ = candidate_heat_stale;",
+                     "post-compaction candidate_heat refresh must prevent p from cannibalizing b"),
+                    ("compaction omits ancestor recording in evicted_ancestors for batch re-rank",
+                     "                    self.record_evicted_ancestors(\n                        ancestor_parent,\n                        ancestor_accessed,\n                        ancestor_protected,\n                        &mut rerank.evicted_ancestors,\n                    );",
+                     "                    let _ = (ancestor_parent, ancestor_accessed, ancestor_protected);",
+                     "re-ranked p with refreshed heat (false, 40) must not demote by evicting b or h_warm"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::tests::host_full_demotion_protects_own_hottest_descendant_and_equal_recency_anchor",
+                [
+                    ("is_strictly_colder_host_victim allows descendant cannibalization",
+                     "        if self.has_ancestor(node.id, candidate) {\n            return node.accessed < candidate_heat.subtree_accessed\n                && (!node_protected || candidate_heat.self_protected);\n        }",
+                     "",
+                     "single demotion must not cannibalize parent's own latest host-tier descendant"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[10][1], [
                 ("unconfirmed abort returns destination page",
                  "        if drained {\n            self.release_unaliased_destinations(&plan.pairs);",
@@ -1133,6 +1302,79 @@ def main():
                  "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan {\n            checkpoint,\n            pairs,\n            required_fence,\n        }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
                  "reserved destination still in free_pages"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::tests::concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error",
+                [
+                    ("resolve_split_target stops at direct child instead of walking chain",
+                     "        for ancestor_id in self.chain(child_id)? {",
+                     "        for ancestor_id in [child_id] {",
+                     "concurrent split of transferred ancestor must resolve holder along chain"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::cache_memory::tests::shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit",
+                [
+                    ("evict_within_page_limit ignores writable_page_limit",
+                     "                        let can_free_page = (node.child_count == 0\n                            && node.tail_pages.iter().any(|p| p.0 < writable_page_limit))\n                            || node.snapshot_backing_pages > 0;",
+                     "                        let can_free_page = (node.child_count == 0 && !node.tail_pages.is_empty())\n                            || node.snapshot_backing_pages > 0;",
+                     "direct scheduler.evict must filter by writable_page_limit on shared host-VMM"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error",
+                [
+                    ("finish_inbound skips split target resolution",
+                     "        let resolved_split_child = ticket.split_child.map(|child_id| {\n"
+                     "            self.cache\n"
+                     "                .resolve_split_target(child_id, key)\n"
+                     "                .unwrap_or(child_id)\n"
+                     "        });",
+                     "        let resolved_split_child = ticket.split_child;",
+                     "concurrent split must partition transferred compacted ancestors on resolved holder"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::kv_migration_commit_lenient_handles_concurrent_split_of_migrated_pages",
+                [
+                    ("kv migration lenient commit skips split tail-page check",
+                     "            match self.cache.try_remap_tail_pages(plan.checkpoint, &plan.pairs) {",
+                     "            match self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs).map(|()| true) {",
+                     "lenient migration commit must skip checkpoint whose migrated pages moved in a concurrent split"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::split_admission_succeeds_when_ensure_resources_compacts_lookup_ancestor_under_snapshot_pressure",
+                [
+                    ("split admission touches evicted lookup checkpoint",
+                     "        if touch_lookup\n"
+                     "            && let Some(id) = lookup.checkpoint\n"
+                     "            && self.cache.checkpoint(id).is_ok()\n"
+                     "        {",
+                     "        if let Some(id) = lookup.checkpoint {",
+                     "split admission must succeed when ensure_resources compacts lookup.checkpoint"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit",
+                [
+                    ("snapshot quote skips writable_page_limit on pure paged-KV shared host",
+                     "            let page_pressure = self.available_pages < keep_pages\n                && (!scheduler.snapshot_pages.is_empty() || scheduler.has_shared_host_kv());",
+                     "            let page_pressure =\n                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;",
+                     "pure paged-KV shared-host snapshot quote must evict writable VRAM victim, not host-VMM"),
+                ],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/server/runtime.rs",
@@ -1351,8 +1593,9 @@ def main():
                 ],
             )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
-                ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
-                 "_capacity: None,\n                admission: admitted,",
+                ("unread response admission",
+                 "_capacity: Some(capacity.clone()),\n                _handoff_pipeline: None,\n                admission: admitted,",
+                 "_capacity: None,\n                _handoff_pipeline: None,\n                admission: admitted,",
                  "retained output lost its admission reservation"),
                 ("unfinished producer admission", "_capacity: Some(capacity.clone()),\n                arrival_ns:",
                  "_capacity: None,\n                arrival_ns:",
@@ -1738,10 +1981,8 @@ def main():
                      "                }",
                      "released snapshot-aliased page must return directly to free_pages"),
                     ("reserved aliased page retained in free_pages",
-                     "                self.remove_free_page(PageId(page));\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
-                     "                let _ = page;\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                self.remove_free_page(PageId(page));\n",
+                     "",
                      "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
@@ -1914,6 +2155,51 @@ def main():
                      "                        return Err(error);\n"
                      "                    }",
                      "peer must exit to abandon immediately when wake tuning fails undrained"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::parallel_poll_ranks_harvests_completed_frame_past_timeout_and_refuses_expired_commit",
+                [
+                    ("parallel poll_ranks enforces deadline before draining completions",
+                     "        if let Some(completion) = self.local.poll()? {",
+                     "        if let Some(frame) = self.pending.front() {\n"
+                     "            let now = self.watchdog_state.graph_now();\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) {\n"
+                     "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                     "                    frame,\n"
+                     "                    self.local.manifest(),\n"
+                     "                    now.saturating_duration_since(frame.progress.deadline.dispatched),\n"
+                     "                    frame.progress.deadline.stalled(now),\n"
+                     "                    self.pending.len(),\n"
+                     "                )));\n"
+                     "            }\n"
+                     "        }\n"
+                     "        if let Some(completion) = self.local.poll()? {",
+                     "already-completed frame must be harvested after host pause"),
+                    ("parallel poll_ranks commits expired uncommitted frame",
+                     "            if !frame.completions.iter().all(Option::is_some)\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
+                     "            {\n"
+                     "                break;\n"
+                     "            }",
+                     "            if false {\n"
+                     "                break;\n"
+                     "            }",
+                     "expired uncommitted frame must not launch rank 0"),
+                    ("parallel poll_ranks commits tail behind expired incomplete head",
+                     "            if !frame.completions.iter().all(Option::is_some)\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
+                     "            {\n"
+                     "                break;\n"
+                     "            }\n"
+                     "            if frame.committed { continue; }\n"
+                     "            if !protocol::ready_to_commit(frame) { break; }",
+                     "            if frame.committed { continue; }\n"
+                     "            if !protocol::ready_to_commit(frame) { break; }\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) { break; }",
+                     "rank 0 must not launch Fence(2) behind expired incomplete Fence(1)"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

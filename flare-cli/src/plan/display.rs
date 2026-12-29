@@ -22,7 +22,14 @@ impl fmt::Display for Plan {
             writeln!(f, "Alias        {alias}")?;
         }
         let source = &self.source;
-        let version = source.version.as_deref().unwrap_or("local core");
+        let version = source
+            .version
+            .as_deref()
+            .unwrap_or(if source.remote == Some(true) {
+                "remote core"
+            } else {
+                "local core"
+            });
         let verified = if source.verified_weights {
             "metadata and weights"
         } else {
@@ -36,11 +43,26 @@ impl fmt::Display for Plan {
         if let (Some(repo), Some(rev), Some(commit)) =
             (&source.repository, &source.revision, &source.commit)
         {
-            writeln!(
-                f,
-                "Cached Hub   {repo}@{rev} · {commit} · TP {:?}",
-                source.cached_tp_sizes
-            )?;
+            if source.remote == Some(true) {
+                write!(f, "Remote Hub   {repo}@{rev} · {commit}")?;
+                if let Some(bytes) = source.download_bytes {
+                    write!(f, " · {} download", format_bytes(bytes))?;
+                    if let Some(files) = source.download_files {
+                        write!(
+                            f,
+                            " ({files} {})",
+                            if files == 1 { "file" } else { "files" }
+                        )?;
+                    }
+                }
+                writeln!(f)?;
+            } else {
+                writeln!(
+                    f,
+                    "Cached Hub   {repo}@{rev} · {commit} · TP {:?}",
+                    source.cached_tp_sizes
+                )?;
+            }
         }
         if let Some(id) = &self.deployment {
             let reason = self

@@ -231,6 +231,9 @@ fn config(args: &Args, gpus: Vec<[u8; 16]>) -> PoolConfig {
     PoolConfig {
         address: PoolAddress::Unix(args.socket.clone()),
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(args.world),
         gpu_uuids: gpus,
         export_slots: 2,
@@ -399,6 +402,8 @@ fn restore(client: &mut PoolClient, world: usize, history: &TestHistory) {
             part,
             pages: SCRATCH.iter().map(|p| PageId(*p)).collect(),
             slot: Some(StateSlotId(9)),
+            consume_ephemeral: false,
+            direct_history: None,
         },
     };
     if let Err(error) = client.fetch(fetch) {
@@ -440,6 +445,9 @@ fn agent(args: &Args) {
     let mut agent = RankAgent::start(AgentConfig {
         address: PoolAddress::Unix(args.socket.clone()),
         ca: None,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: scope(args.world),
         rank: args.rank,
         world: args.world,

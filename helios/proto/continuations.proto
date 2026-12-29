@@ -180,10 +180,21 @@ message GetContinuationRequest {
 
 message DeleteContinuationRequest {
   string continuation_id = 1;
+  // When true, eagerly evict unpinned GPU prefix-cache checkpoints on this
+  // continuation's branch strictly beyond `evict_stop_continuation_id` (or
+  // beyond `parent_continuation_id` when unset) without advancing GDSF
+  // cache-pressure inflation.
+  bool evict_prefix_cache = 2;
+  // Optional ancestor continuation boundary retained when `evict_prefix_cache`
+  // is true. Checkpoints at or below the shared prefix with this continuation
+  // remain intact.
+  string evict_stop_continuation_id = 3;
 }
 
 message DeleteContinuationResponse {
   bool deleted = 1;
+  uint64 evicted_checkpoints = 2;
+  uint64 evicted_pages = 3;
 }
 
 message AppendHeader {
@@ -195,6 +206,10 @@ message AppendHeader {
   repeated ToolDefinition tools = 6;
   map<string, float> core_parameters = 7;
   string cache_salt = 8;
+  // When true, keep newly published GPU checkpoints in VRAM only (suppressing
+  // host-tier offload offers) and eagerly evict checkpoints published beyond
+  // the parent prefix if the Append stream aborts or fails before completing.
+  bool ephemeral_prefix_cache = 9;
 }
 
 message AppendChunk {
@@ -247,6 +262,11 @@ message StartTurn {
   // `invalid_argument`. Absent or empty serves the level `GetCapabilities` reports as
   // `default_reasoning_effort`, or the encoder default when the core declares none.
   optional string reasoning_effort = 14;
+  // When true, keep newly published GPU checkpoints in VRAM only (suppressing
+  // host-tier offload offers) and eagerly evict checkpoints published beyond
+  // the matched parent prefix if the turn is cancelled or errors before saving
+  // a continuation.
+  bool ephemeral_prefix_cache = 15;
 }
 
 message CancelTurn {}

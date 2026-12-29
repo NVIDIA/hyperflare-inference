@@ -14,6 +14,8 @@ uint32_t flare_runtime_initialize(void);
 /* Snapshot strings are borrowed until flare_snapshot_destroy. Command input is
    copied before a call returns. */
 typedef struct flare_string { const char* data; size_t length; } flare_string;
+/* Release version borrowed for the lifetime of the process. */
+flare_string flare_app_version(void);
 enum {
     FLARE_IDLE = 0, FLARE_LOADING = 1, FLARE_READY = 2,
     FLARE_DRAINING = 3, FLARE_STOPPING = 4, FLARE_FAILED = 5,
@@ -150,6 +152,7 @@ typedef struct flare_model {
     uint32_t published_build;
     flare_string published_build_reason;
     flare_string update_commit, update_updated_at, installed_updated_at;
+    uint64_t downloads;
 } flare_model;
 typedef struct flare_model_update_check {
     uint64_t operation_id;
@@ -157,7 +160,8 @@ typedef struct flare_model_update_check {
 } flare_model_update_check;
 enum {
     FLARE_MODEL_CONTEXT = 1, FLARE_MODEL_PARAMETERS = 2,
-    FLARE_MODEL_REVISION_SIZE = 4, FLARE_MODEL_RANKS = 8
+    FLARE_MODEL_REVISION_SIZE = 4, FLARE_MODEL_RANKS = 8,
+    FLARE_MODEL_DOWNLOADS = 16
 };
 typedef struct flare_download {
     uint64_t operation_id;

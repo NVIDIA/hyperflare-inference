@@ -47,16 +47,15 @@ use crate::{
 const DEFAULT_JPEG_COMPRESSION: u8 = 85;
 const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-const UNSUPPORTED_STANDARD_IMAGE_FIELDS: [&str; 6] = [
+const UNSUPPORTED_STANDARD_IMAGE_FIELDS: [&str; 5] = [
     "quality",
     "style",
     "background",
     "moderation",
-    "partial_images",
     "input_fidelity",
 ];
 
-const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 15] = [
+const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 16] = [
     "model",
     "prompt",
     "size",
@@ -65,6 +64,7 @@ const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 15] = [
     "output_format",
     "output_compression",
     "stream",
+    "partial_images",
     "negative_prompt",
     "seed",
     "num_inference_steps",
@@ -112,6 +112,7 @@ struct DecodedImageRequest {
     output_format: OutputFormat,
     output_compression: u8,
     stream: bool,
+    partial_images: u8,
     seed: Option<u64>,
     total_steps: u32,
     core_parameters: CoreParameters,
@@ -539,6 +540,38 @@ fn decode_request(
         }
     };
 
+    let partial_images = match object.get("partial_images") {
+        None | Some(Value::Null) => 0u8,
+        Some(value) => {
+            let count = value
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&v| v <= super::diffusion_runtime::MAX_PARTIAL_IMAGES)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "partial_images must be an integer between 0 and {}",
+                            super::diffusion_runtime::MAX_PARTIAL_IMAGES
+                        ),
+                    )
+                })?;
+            if count > 0 && !capabilities.preview_images {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "partial_images is not supported",
+                ));
+            }
+            if count > 0 && !stream {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "partial_images requires stream=true",
+                ));
+            }
+            count
+        }
+    };
+
     let core_parameters = resolve_diffusion_core_parameters(contract, object)?;
 
     Ok(DecodedImageRequest {
@@ -550,6 +583,7 @@ fn decode_request(
         output_format,
         output_compression,
         stream,
+        partial_images,
         seed,
         total_steps,
         core_parameters,
@@ -696,36 +730,7 @@ pub(super) async fn read_request_body(
     body: axum::body::Body,
     limit: usize,
 ) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
-    match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, limit)).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => {
-            let mut too_large = err.to_string().contains("length limit exceeded");
-            let mut source = std::error::Error::source(&err);
-            while !too_large
-                && let Some(cause) = source
-            {
-                if cause.to_string().contains("length limit exceeded") {
-                    too_large = true;
-                }
-                source = cause.source();
-            }
-            if too_large {
-                Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds limit".into(),
-                ))
-            } else {
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("failed to read request body: {err}"),
-                ))
-            }
-        }
-        Err(_) => Err((
-            StatusCode::REQUEST_TIMEOUT,
-            "request body read timed out".into(),
-        )),
-    }
+    super::read_bounded_body(body, limit, BODY_READ_TIMEOUT).await
 }
 
 pub(super) fn with_request_id(mut response: Response, id: &str) -> Response {
@@ -894,6 +899,7 @@ pub(super) async fn generate(
             total_steps: decoded.total_steps,
             seed,
             core_parameters: decoded.core_parameters.clone(),
+            partial_images: decoded.partial_images,
         });
     }
 
@@ -981,6 +987,58 @@ pub(super) fn decode_raw_image(processor: &ImageProcessor, payload: &RawImagePay
     processor
         .decode_encoded(encoding, &payload.bytes)
         .map_err(|error| error.admission_context(AdmissionError::Image))
+}
+
+/// Decodes raw edit-request images one at a time, downscaling each image to fit
+/// `max_patch_cap` (and any smaller idempotent profile geometry via the profile's own
+/// `resized_rgb`) before decoding the next so peak host RAM never holds multiple
+/// full-resolution decode buffers simultaneously, while returning the original
+/// dimensions of the first image for `size: "auto"` resolution snapping.
+fn decode_and_fit_raw_images(
+    processor: &ImageProcessor,
+    raw_images: &[RawImagePayload],
+    max_patch_cap: usize,
+) -> Result<(Vec<RgbImage>, Option<(usize, usize)>)> {
+    let mut first_original_size = None;
+    let mut fitted_images = Vec::with_capacity(raw_images.len());
+    for payload in raw_images {
+        let image = decode_raw_image(processor, payload)?;
+        if first_original_size.is_none() {
+            first_original_size = Some((image.width(), image.height()));
+        }
+        let (target_w, target_h) =
+            fit_single_image_patches(processor, image.width(), image.height(), max_patch_cap)?;
+        let fitted = if image.width() == target_w && image.height() == target_h {
+            // When `fit_single_image_patches` did not bisect, shrink via the profile's own
+            // `resized_rgb` whenever `processor.geometry` shrinks the image idempotently,
+            // preserving profile-specific alpha compositing, CMYK handling, padding, and
+            // resizers. Profiles whose `resized_rgb` returns a different layout (such as
+            // Step's overview) or does not produce RGB8 (Radio, PaddedGrid) retain `image`.
+            if let Ok(geom) = processor.geometry(target_w, target_h)
+                && geom.width > 0
+                && geom.height > 0
+                && (geom.width as u128) * (geom.height as u128)
+                    < (target_w as u128) * (target_h as u128)
+                && processor.geometry(geom.width, geom.height).ok() == Some(geom)
+                && let Ok((resized_geom, pixels)) = processor.resized_rgb(&image)
+                && resized_geom == geom
+                && pixels.len() == resized_geom.width * resized_geom.height * 3
+            {
+                drop(image);
+                RgbImage::new(resized_geom.width, resized_geom.height, pixels)
+                    .map_err(|error| error.admission_context(AdmissionError::Image))?
+            } else {
+                image
+            }
+        } else {
+            let resized = crate::frontend::images::resize_bicubic(&image, target_w, target_h)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            drop(image);
+            resized
+        };
+        fitted_images.push(fitted);
+    }
+    Ok((fitted_images, first_original_size))
 }
 
 fn decode_base64_image_string(raw: &str, max_encoded_bytes: usize) -> Result<RawImagePayload> {
@@ -1220,7 +1278,7 @@ async fn parse_multipart_edit_payload(
                     fields.insert(name, Value::String(text));
                 }
             }
-            "n" | "output_compression" | "seed" | "num_inference_steps" => {
+            "n" | "output_compression" | "seed" | "num_inference_steps" | "partial_images" => {
                 let text = field.text().await.map_err(|error| {
                     Error::admission(
                         AdmissionError::Invalid,
@@ -1357,13 +1415,14 @@ fn fit_single_image_patches(
             "input image dimensions must be positive",
         ));
     }
+    let initial_geom = processor.geometry(width, height);
     if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
-        return processor
-            .geometry(width, height)
-            .map(|_| (width, height))
-            .map_err(|error| error.admission_context(AdmissionError::Image));
-    }
-    if let Ok(geom) = processor.geometry(width, height)
+        let geom = initial_geom
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+        if geom.patches <= max_patch_cap {
+            return Ok((width, height));
+        }
+    } else if let Ok(geom) = initial_geom
         && geom.patches <= max_patch_cap
     {
         return Ok((width, height));
@@ -1691,16 +1750,20 @@ pub(super) async fn edit(
 
     let prepared_result = tokio::task::spawn_blocking(move || -> Result<PreparedEditInputs> {
         let _permit = frontend_permit;
-        let decoded_images: Vec<RgbImage> = raw_images
-            .iter()
-            .map(|payload| decode_raw_image(&processor, payload))
-            .collect::<Result<Vec<_>>>()?;
+        let max_patch_cap = catalog
+            .vision_graphs
+            .last()
+            .map(|&(_, cap)| cap)
+            .or_else(|| config.contract.vision.patch_capacities.last().copied())
+            .unwrap_or(0);
+        let (decoded_images, first_original_size) =
+            decode_and_fit_raw_images(&processor, &raw_images, max_patch_cap)?;
 
         let (resolution_index, size_label) = if explicit_size {
             (initial_resolution_index, initial_size_label)
         } else {
-            let first = &decoded_images[0];
-            let source_size = format!("{}x{}", first.width(), first.height());
+            let (first_w, first_h) = first_original_size.expect("edits require at least one image");
+            let source_size = format!("{first_w}x{first_h}");
             resolve_size(&capabilities, Some(&source_size))?
         };
 
@@ -1717,12 +1780,6 @@ pub(super) async fn edit(
             max_prompt_tokens / 8
         };
         let reserved = base_tokens.saturating_add(headroom);
-        let max_patch_cap = catalog
-            .vision_graphs
-            .last()
-            .map(|&(_, cap)| cap)
-            .or_else(|| config.contract.vision.patch_capacities.last().copied())
-            .unwrap_or(0);
         let mut available_image_tokens = max_prompt_tokens
             .saturating_sub(reserved)
             .min(config.contract.vision.features_per_request);
@@ -1836,6 +1893,7 @@ pub(super) async fn edit(
             total_steps: decoded.total_steps,
             seed,
             core_parameters: decoded.core_parameters.clone(),
+            partial_images: decoded.partial_images,
         });
     }
 
@@ -1915,7 +1973,7 @@ async fn json_response(
             }
             Some((idx, event)) = next_optional_generation_event(&mut active), if remaining > 0 => {
                 match event {
-                    Some(DiffusionEvent::Progress { .. }) => {}
+                    Some(DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. }) => {}
                     Some(DiffusionEvent::Completed(image)) => {
                         remaining -= 1;
                         active[idx] = None;
@@ -2034,6 +2092,61 @@ fn stream_response(
                             .event(event_name)
                             .data(payload.to_string()),
                     );
+                }
+                Some(DiffusionEvent::Preview {
+                    step,
+                    total_steps,
+                    partial_image_index,
+                    image,
+                }) => {
+                    let preview_size = format!("{}x{}", image.width, image.height);
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        encode_image_b64(&image, output_format, output_compression)
+                    })
+                    .await;
+                    match encoded {
+                        Ok(Ok(b64)) => {
+                            let event_name = format!("{event_prefix}.partial_image");
+                            let payload = json!({
+                                "type": event_name,
+                                "index": idx,
+                                "partial_image_index": partial_image_index,
+                                "step": step,
+                                "total_steps": total_steps,
+                                "b64_json": b64,
+                                "created_at": unix_timestamp_secs(),
+                                "size": preview_size,
+                                "output_format": output_format.as_str(),
+                            });
+                            yield Ok(
+                                SseEvent::default()
+                                    .event(event_name)
+                                    .data(payload.to_string()),
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            let payload = Protocol::Chat.failure(&err);
+                            yield Ok(
+                                SseEvent::default()
+                                    .event("error")
+                                    .data(payload.to_string()),
+                            );
+                            break;
+                        }
+                        Err(_) => {
+                            let err = Error::execution(
+                                ExecutionError::Worker,
+                                "image encoding worker failed",
+                            );
+                            let payload = Protocol::Chat.failure(&err);
+                            yield Ok(
+                                SseEvent::default()
+                                    .event("error")
+                                    .data(payload.to_string()),
+                            );
+                            break;
+                        }
+                    }
                 }
                 Some(DiffusionEvent::Completed(image)) => {
                     active[idx] = None;
@@ -2310,12 +2423,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(ingress_permits)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -2337,6 +2452,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2959,6 +3075,7 @@ pub(crate) mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("prefill_servers", json!(["http://127.0.0.1:8001"])),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;
@@ -3026,6 +3143,8 @@ pub(crate) mod tests {
             iteration_bounds: None,
             video_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             image_outputs: variants
                 .iter()
@@ -3957,6 +4076,9 @@ pub(crate) mod tests {
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
@@ -3972,6 +4094,7 @@ pub(crate) mod tests {
                     total_steps: 3,
                     seed: 11,
                     core_parameters: Default::default(),
+                    partial_images: 0,
                 },
                 DiffusionRequest {
                     prompt_tokens: vec![b'd' as u32, b'o' as u32, b'g' as u32],
@@ -3982,6 +4105,7 @@ pub(crate) mod tests {
                     total_steps: 3,
                     seed: 22,
                     core_parameters: Default::default(),
+                    partial_images: 0,
                 },
             ])
             .unwrap();
@@ -4014,6 +4138,7 @@ pub(crate) mod tests {
                         assert_eq!(total_steps, 3);
                         steps.push(step);
                     }
+                    DiffusionEvent::Preview { .. } => {}
                     DiffusionEvent::Completed(img) => {
                         completed_image = Some(img);
                         break;
@@ -4095,12 +4220,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4122,6 +4249,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4640,12 +4768,14 @@ pub(crate) mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4667,6 +4797,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5330,12 +5461,14 @@ pub(crate) mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5357,6 +5490,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5770,12 +5904,14 @@ pub(crate) mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5797,6 +5933,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6103,12 +6240,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6130,6 +6269,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6285,12 +6425,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6312,6 +6454,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6320,7 +6463,8 @@ pub(crate) mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. All unsupported standard OpenAI Images fields must fail closed with unsupported_feature.
+        // 1. Unsupported standard OpenAI Images fields (plus partial_images on a core without
+        //    IMAGE_PREVIEW_RGB_U8 preview outputs) must fail closed with unsupported_feature.
         for (field, val) in [
             ("quality", json!("high")),
             ("style", json!("vivid")),
@@ -6686,12 +6830,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6713,6 +6859,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6933,12 +7080,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6960,6 +7109,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7184,12 +7334,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -7211,6 +7363,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7296,6 +7449,7 @@ pub(crate) mod tests {
             total_steps: 2,
             seed: 19,
             core_parameters: std::collections::BTreeMap::new(),
+            partial_images: 0,
         };
         let mut direct_gens = runtime.generate(vec![direct_req]).unwrap();
         let direct_deadline = Instant::now() + Duration::from_secs(3);
@@ -7554,10 +7708,12 @@ pub(crate) mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            websockets: Arc::default(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -7575,6 +7731,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let idle_state = state.clone();
@@ -7791,10 +7948,12 @@ pub(crate) mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            websockets: Arc::default(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -7812,6 +7971,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let idle_state = state.clone();
@@ -7919,6 +8079,684 @@ pub(crate) mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = idle_task.await;
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[test]
+    fn decode_and_fit_raw_images_downscales_per_image_and_preserves_multi_image_batches() {
+        use crate::frontend::images::{
+            ImageLimits, ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings,
+            QwenImageSettings,
+        };
+
+        let encode_rgb_png = |w: u32, h: u32, rgb: [u8; 3]| -> RawImagePayload {
+            let mut png_bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut data = Vec::with_capacity((w * h * 3) as usize);
+            for _ in 0..(w * h) {
+                data.extend_from_slice(&rgb);
+            }
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+            RawImagePayload {
+                bytes: png_bytes,
+                content_type: Some("image/png".into()),
+            }
+        };
+
+        let encode_rgba_png = |w: u32, h: u32, rgba: [u8; 4]| -> RawImagePayload {
+            let mut png_bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                data.extend_from_slice(&rgba);
+            }
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+            RawImagePayload {
+                bytes: png_bytes,
+                content_type: Some("image/png".into()),
+            }
+        };
+
+        // Case 1: Standard resizing profile where max_pixels fits inside max_patch_cap
+        // (matching real prepared cores): two 128x128 images exceed single-image
+        // max_input_pixels = 20_000 in raw pixels (32_768 > 20_000), yet the batch succeeds
+        // and each retained buffer is downscaled to the profile's idempotent geometry.
+        let resizing_qwen = QwenImageSettings {
+            min_pixels: 256,
+            max_pixels: 4_096,
+            position_side: 48,
+            image_token_id: 1,
+            video_token_id: 2,
+        };
+        let resizing_processor = ImageProcessor::load(
+            ImageSettings::Qwen(resizing_qwen.clone()),
+            ImageLimits {
+                max_input_pixels: 20_000,
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let expected_geom = resizing_processor.geometry(128, 128).unwrap();
+        assert!(expected_geom.width < 128 && expected_geom.height < 128);
+        let (fitted, first_size) = decode_and_fit_raw_images(
+            &resizing_processor,
+            &[
+                encode_rgb_png(128, 128, [128, 128, 128]),
+                encode_rgb_png(128, 128, [128, 128, 128]),
+            ],
+            64,
+        )
+        .unwrap();
+        assert_eq!(fitted.len(), 2);
+        assert_eq!(first_size, Some((128, 128)));
+        for img in &fitted {
+            assert_eq!(
+                (img.width(), img.height()),
+                (expected_geom.width, expected_geom.height)
+            );
+        }
+        assert_eq!(resizing_processor.preparation_counts().decoded_images, 2);
+
+        // Case 2: Bisection path where max_pixels exceeds max_patch_cap * patch_area.
+        let high_cap_qwen = QwenImageSettings {
+            min_pixels: 256,
+            max_pixels: 65_536,
+            position_side: 48,
+            image_token_id: 1,
+            video_token_id: 2,
+        };
+        let bisect_processor = ImageProcessor::load(
+            ImageSettings::Qwen(high_cap_qwen),
+            ImageLimits {
+                max_input_pixels: 20_000,
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let (bisected, first_size) = decode_and_fit_raw_images(
+            &bisect_processor,
+            &[
+                encode_rgb_png(128, 128, [128, 128, 128]),
+                encode_rgb_png(128, 128, [128, 128, 128]),
+            ],
+            16,
+        )
+        .unwrap();
+        assert_eq!(bisected.len(), 2);
+        assert_eq!(first_size, Some((128, 128)));
+        assert!(bisected[0].width() < 128 && bisected[0].height() < 128);
+
+        // Case 3: Small images below min_pixels are not upscaled by decode_and_fit_raw_images.
+        let (small_fitted, small_first) = decode_and_fit_raw_images(
+            &resizing_processor,
+            &[encode_rgb_png(12, 12, [128, 128, 128])],
+            64,
+        )
+        .unwrap();
+        assert_eq!(small_first, Some((12, 12)));
+        assert_eq!(
+            (small_fitted[0].width(), small_fitted[0].height()),
+            (12, 12)
+        );
+
+        // Case 4: Alpha compositing parity on MaxSidePatchMerge — transparent black RGBA pixels
+        // must composite onto white via the profile's resized_rgb rather than dropping alpha.
+        let max_side_processor = ImageProcessor::load(
+            ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                patch_size: 14,
+                spatial_merge_size: 2,
+                max_image_size: 56,
+                image_mean: [0.0, 0.0, 0.0],
+                image_std: [1.0, 1.0, 1.0],
+                image_token: "<image>".into(),
+                image_break_token: "<break>".into(),
+                image_end_token: "<end>".into(),
+            }),
+            ImageLimits {
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let transparent_payload = encode_rgba_png(112, 112, [0, 0, 0, 0]);
+        let raw_transparent = decode_raw_image(&max_side_processor, &transparent_payload).unwrap();
+        let (fitted_alpha, alpha_first) =
+            decode_and_fit_raw_images(&max_side_processor, &[transparent_payload], 64).unwrap();
+        assert_eq!(alpha_first, Some((112, 112)));
+        assert_eq!((fitted_alpha[0].width(), fitted_alpha[0].height()), (56, 56));
+        let expected_alpha = max_side_processor.process(&[raw_transparent]).unwrap();
+        let actual_alpha = max_side_processor.process(&fitted_alpha).unwrap();
+        assert_eq!(actual_alpha.pixel_values, expected_alpha.pixel_values);
+        // White-composited transparent pixels are 1.0 (not 0.0 from dropped alpha).
+        assert!(actual_alpha.pixel_values.iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        // Case 5: Padded-canvas parity on DeepSeek4 — a 2:1 image must keep its padded aspect
+        // ratio rather than stretching to (geom.width, geom.height).
+        let deepseek = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_patches_per_image: 4096,
+                max_total_patches: 8192,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let wide_payload = encode_rgb_png(2000, 1000, [200, 40, 20]);
+        let raw_wide = decode_raw_image(&deepseek, &wide_payload).unwrap();
+        let deepseek_geom = deepseek.geometry(2000, 1000).unwrap();
+        assert!(deepseek_geom.width < 2000 && deepseek_geom.height < 1000);
+        let (fitted_wide, wide_first) =
+            decode_and_fit_raw_images(&deepseek, &[wide_payload], 4096).unwrap();
+        assert_eq!(wide_first, Some((2000, 1000)));
+        assert_eq!(
+            (fitted_wide[0].width(), fitted_wide[0].height()),
+            (deepseek_geom.width, deepseek_geom.height)
+        );
+        let expected_wide = deepseek.process(&[raw_wide]).unwrap();
+        let actual_wide = deepseek.process(&fitted_wide).unwrap();
+        assert_eq!(actual_wide.pixel_values, expected_wide.pixel_values);
+
+        // Case 6: >200:1 aspect ratio on profiles without a 200:1 limit (Moonvit) downscales via
+        // bisection to fit max_patch_cap, while unshrinkable DeepSeek4 (2048x8) still fails with
+        // AdmissionError::Context.
+        let moonvit = ImageProcessor::load(
+            ImageSettings::Moonvit {},
+            ImageLimits {
+                max_patches_per_image: 4096,
+                max_total_patches: 8192,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let moonvit_initial = moonvit.geometry(4020, 20).unwrap();
+        assert!(moonvit_initial.patches > 256);
+        let (mw, mh) = fit_single_image_patches(&moonvit, 4020, 20, 256).unwrap();
+        let moonvit_fitted = moonvit.geometry(mw, mh).unwrap();
+        assert!(moonvit_fitted.patches <= 256);
+        assert!(mw < 4020);
+
+        let extreme_geom = deepseek.geometry(2048, 8).unwrap();
+        assert!(extreme_geom.patches > 1);
+        let err = fit_single_image_patches(&deepseek, 2048, 8, extreme_geom.patches - 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot fit prepared vision patch capacity"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_streaming_emits_partial_images_and_validates_partial_images_contract() {
+        let (manifest, config) =
+            super::super::diffusion_runtime::tests::test_preview_diffusion_manifest_and_config(
+                Vec::new(),
+            );
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                64,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(
+                        super::super::diffusion_runtime::tests::MockDiffusionExecutor::new(
+                            exec_manifest,
+                            Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                        ),
+                    )
+                },
+            )
+            .unwrap(),
+        );
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        assert!(capabilities.preview_images);
+        let frontend = Arc::new(raw_text_frontend());
+        let served_names = vec!["preview-diff".to_owned()];
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(4)),
+            websockets: Arc::default(),
+            max_body_bytes: 4 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 4,
+            run: super::super::run_id(),
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: "preview-diff".to_owned(),
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let app = router(state, &served_names, 4 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. /v1/models advertises flare.preview_images = true.
+        let (st, _, body) = send_json(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let models: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(models["data"][0]["flare"]["preview_images"], json!(true));
+
+        // 2. Rejections: non-streaming partial_images > 0 and out-of-range partial_images > 3.
+        let (st, _, body) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "cat", "size": "16x16", "partial_images": 2 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            "invalid_request"
+        );
+        let (st, _, body) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "cat", "size": "16x16", "stream": true, "partial_images": 4 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            "invalid_request"
+        );
+
+        // 2b. partial_images=0 is accepted on non-streaming requests.
+        let (st, _, body) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "cat", "size": "16x16", "num_inference_steps": 2, "seed": 5, "partial_images": 0 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+        let ok_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ok_json["data"].as_array().unwrap().len(), 1);
+
+        // 3. Streaming SSE with n=2 and partial_images=2 emits per-index partial_image events (8x8) before completed (16x16).
+        let (st, _, raw_sse) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cat",
+                "size": "16x16",
+                "n": 2,
+                "num_inference_steps": 4,
+                "seed": 77,
+                "stream": true,
+                "partial_images": 2,
+                "output_format": "png"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sse = String::from_utf8(raw_sse).unwrap();
+        let mut partial_events = Vec::new();
+        let mut completed_events = Vec::new();
+        for block in sse.split("\n\n") {
+            let mut ev_name = None;
+            let mut data = None;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event: ") {
+                    ev_name = Some(v.trim());
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    data = Some(v.trim());
+                }
+            }
+            if let (Some(name), Some(raw)) = (ev_name, data) {
+                let parsed: Value = serde_json::from_str(raw).unwrap();
+                if name == "image_generation.partial_image" {
+                    partial_events.push(parsed);
+                } else if name == "image_generation.completed" {
+                    completed_events.push(parsed);
+                }
+            }
+        }
+        assert_eq!(partial_events.len(), 4, "sse:\n{sse}");
+        assert_eq!(completed_events.len(), 2, "sse:\n{sse}");
+        for idx in 0..2u64 {
+            let per_idx: Vec<&Value> = partial_events
+                .iter()
+                .filter(|ev| ev["index"] == idx)
+                .collect();
+            assert_eq!(per_idx.len(), 2, "idx={idx} sse:\n{sse}");
+            assert_eq!(per_idx[0]["partial_image_index"], 0);
+            assert_eq!(per_idx[0]["step"], 2);
+            assert_eq!(per_idx[0]["size"], "8x8");
+            assert_eq!(per_idx[1]["partial_image_index"], 1);
+            assert_eq!(per_idx[1]["step"], 3);
+            assert_eq!(per_idx[1]["size"], "8x8");
+            for ev in per_idx {
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(ev["b64_json"].as_str().unwrap())
+                    .unwrap();
+                assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            }
+        }
+        let p0 = partial_events.iter().find(|ev| ev["index"] == 0 && ev["partial_image_index"] == 0).unwrap();
+        let p1 = partial_events.iter().find(|ev| ev["index"] == 1 && ev["partial_image_index"] == 0).unwrap();
+        assert_ne!(p0["b64_json"], p1["b64_json"], "batched n=2 previews must carry distinct per-row bytes");
+        assert!(completed_events.iter().all(|ev| ev["size"] == "16x16"));
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn multipart_image_edit_streams_partial_image_events() {
+        use crate::execution::{BufferDescriptor, Dtype, OutputReadback};
+        use crate::frontend::images::{
+            ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings,
+        };
+        use sha2::{Digest, Sha256};
+
+        let vocab: tokenizers::models::bpe::Vocab = (0u32..128)
+            .map(|b| {
+                let ch = match b {
+                    33..=126 => char::from_u32(b).unwrap(),
+                    0..=32 => char::from_u32(256 + b).unwrap(),
+                    _ => char::from_u32(256 + 33).unwrap(),
+                };
+                (ch.to_string(), b)
+            })
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens([
+                tokenizers::AddedToken::from("<|vision_start|>", true),
+                tokenizers::AddedToken::from("<|vision_end|>", true),
+                tokenizers::AddedToken::from("<|image_pad|>", true),
+                tokenizers::AddedToken::from("<|video_pad|>", true),
+            ])
+            .unwrap();
+        let image_pad_id = tokenizer.token_to_id("<|image_pad|>").unwrap();
+        let video_pad_id = tokenizer.token_to_id("<|video_pad|>").unwrap();
+        let vocab_size = tokenizer.get_vocab_size(true);
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-edit-preview-http-{}",
+            os_random_seed()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let tpl_path = dir.join("chat_template.jinja");
+        let raw_tok = tokenizer.to_string(false).unwrap().into_bytes();
+        let raw_tpl = concat!(
+            "{% for m in messages %}",
+            "{% if m.content is string %}{{ m.content }}",
+            "{% else %}{% for p in m.content %}",
+            "{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>",
+            "{% elif p.type == 'text' %}{{ p.text }}{% endif %}",
+            "{% endfor %}{% endif %}",
+            "{% endfor %}",
+        )
+        .as_bytes();
+        std::fs::write(&tok_path, &raw_tok).unwrap();
+        std::fs::write(&tpl_path, raw_tpl).unwrap();
+
+        let qwen_image_settings = QwenImageSettings {
+            min_pixels: 1024,
+            max_pixels: 16_777_216,
+            position_side: 48,
+            image_token_id: image_pad_id,
+            video_token_id: video_pad_id,
+        };
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: TokenizerSettings::default(),
+            eos_token_ids: Vec::new(),
+            template_encoding: crate::frontend::TemplateEncoding::default(),
+            image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+            video: None,
+        };
+        let frontend = Frontend::load_with_settings_unmarked(
+            FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&raw_tok)),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(crate::frontend::Asset {
+                    path: tpl_path,
+                    sha256: format!("{:x}", Sha256::digest(raw_tpl)),
+                    range: None,
+                }),
+            },
+            Map::new(),
+            &settings,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (mut manifest, mut config) =
+            test_diffusion_vision_manifest_and_config(1, Vec::new(), image_pad_id, vocab_size);
+        let denoise_indices: Vec<usize> = manifest
+            .graphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.kind == GraphKind::DiffusionDenoise)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!denoise_indices.is_empty());
+        for (k, &denoise_idx) in denoise_indices.iter().enumerate() {
+            let batch_cap = manifest.graphs[denoise_idx].batch_capacity;
+            let graph_name = manifest.graphs[denoise_idx].name.clone();
+            let buf_name = format!("preview_edit_{k}");
+            manifest.buffers.push(BufferDescriptor {
+                name: buf_name.clone(),
+                address: 0x9900_0000 + k * 0x10_0000,
+                dtype: Dtype::Uint8,
+                shape: vec![batch_cap, 8, 8, 3],
+                strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+                nbytes: batch_cap * 8 * 8 * 3,
+            });
+            manifest.graphs[denoise_idx].output_bindings.push(OutputReadback {
+                buffer_name: buf_name.clone(),
+                rank_zero_only: true,
+            });
+            config
+                .contract
+                .graphs
+                .iter_mut()
+                .find(|g| g.graph == graph_name)
+                .unwrap()
+                .outputs
+                .push(crate::model::contract::OutputBinding {
+                    buffer: buf_name,
+                    kind: crate::model::contract::OutputKind::ImagePreviewRgbU8,
+                    rate_hz: 0,
+                    default_variant: false,
+                });
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let declared =
+            crate::model::declared_control_tokens(&frontend, &config.contract.frontend).unwrap();
+        let frontend = Arc::new(frontend.with_controls(declared));
+        let image_processor = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::Qwen(qwen_image_settings),
+                ImageLimits::for_vision(&config.contract.vision, config.limits.max_sequence_tokens)
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                16,
+                64,
+                DiffusionPolicyConfig::default(),
+                move || Ok(MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb))),
+            )
+            .unwrap(),
+        );
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        assert!(capabilities.image_editing && capabilities.preview_images);
+        let served_names = vec!["edit-preview".to_owned()];
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: Some(image_processor),
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(4)),
+            websockets: Arc::default(),
+            max_body_bytes: 4 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 4,
+            run: super::super::run_id(),
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: "edit-preview".to_owned(),
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let app = router(state, &served_names, 4 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let square_png =
+            encode_image_bytes(32, 32, 3, &pattern_rgb(32, 32, 3), OutputFormat::Png, 90).unwrap();
+        let (st, _, raw_sse) = send_multipart(
+            addr,
+            "/v1/images/edits",
+            "bound-edit-preview",
+            &[
+                ("image", Some(("in.png", "image/png")), &square_png),
+                ("prompt", None, b"watercolor"),
+                ("size", None, b"16x16"),
+                ("num_inference_steps", None, b"4"),
+                ("seed", None, b"91"),
+                ("stream", None, b"true"),
+                ("partial_images", None, b"2"),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "sse={}", String::from_utf8_lossy(&raw_sse));
+        let sse = String::from_utf8(raw_sse).unwrap();
+        let mut partial_events = Vec::new();
+        let mut completed_events = Vec::new();
+        for block in sse.split("\n\n") {
+            let mut ev_name = None;
+            let mut data = None;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event: ") {
+                    ev_name = Some(v.trim());
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    data = Some(v.trim());
+                }
+            }
+            if let (Some(name), Some(raw)) = (ev_name, data) {
+                let parsed: Value = serde_json::from_str(raw).unwrap();
+                if name == "image_edit.partial_image" {
+                    partial_events.push(parsed);
+                } else if name == "image_edit.completed" {
+                    completed_events.push(parsed);
+                }
+            }
+        }
+        assert_eq!(partial_events.len(), 2, "sse:\n{sse}");
+        assert_eq!(completed_events.len(), 1, "sse:\n{sse}");
+        assert_eq!(partial_events[0]["partial_image_index"], 0);
+        assert_eq!(partial_events[0]["size"], "8x8");
+        assert_eq!(partial_events[1]["partial_image_index"], 1);
+        assert_eq!(partial_events[1]["size"], "8x8");
+        assert_eq!(completed_events[0]["size"], "16x16");
+
         serving.abort();
         let shutdown = runtime.close();
         assert!(shutdown.drained);

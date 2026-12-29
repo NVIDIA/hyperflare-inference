@@ -80,6 +80,54 @@ fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
     Ok((prompt, images))
 }
 
+fn parse_tool_definitions(value: &Json) -> Result<Vec<ToolDefinition>> {
+    let mut tools = Vec::new();
+    for tool in value
+        .as_array()
+        .ok_or_else(|| invalid("tools must be an array"))?
+    {
+        let function = tool.get("function").unwrap_or(tool);
+        let defer_loading = match function
+            .get("defer_loading")
+            .or_else(|| tool.get("defer_loading"))
+            .filter(|v| !v.is_null())
+        {
+            None => false,
+            Some(Json::Bool(value)) => *value,
+            Some(_) => return Err(invalid("tool defer_loading must be a boolean")),
+        };
+        tools.push(ToolDefinition {
+            name: function["name"]
+                .as_str()
+                .ok_or_else(|| invalid("tool requires a name"))?
+                .to_owned(),
+            description: function
+                .get("description")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("tool description must be text"))
+                })
+                .transpose()?,
+            parameters: function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
+            defer_loading,
+            strict: function
+                .get("strict")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| invalid("tool strict must be a boolean"))
+                })
+                .transpose()?,
+        });
+    }
+    Ok(tools)
+}
+
 fn tool_arguments(value: &Json) -> Result<String> {
     let parsed = if let Some(text) = value.as_str() {
         serde_json::from_str::<Json>(text)
@@ -235,43 +283,10 @@ fn conversation(
         "required" => ToolChoice::Required,
         _ => return Err(invalid("unsupported tool_choice")),
     };
-    let mut tools = Vec::new();
-    if let Some(value) = options.get("tools").filter(|v| !v.is_null()) {
-        for tool in value
-            .as_array()
-            .ok_or_else(|| invalid("tools must be an array"))?
-        {
-            let function = tool.get("function").unwrap_or(tool);
-            tools.push(ToolDefinition {
-                name: function["name"]
-                    .as_str()
-                    .ok_or_else(|| invalid("tool requires a name"))?
-                    .to_owned(),
-                description: function
-                    .get("description")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| invalid("tool description must be text"))
-                    })
-                    .transpose()?,
-                parameters: function
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
-                defer_loading: false,
-                strict: function
-                    .get("strict")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        v.as_bool()
-                            .ok_or_else(|| invalid("tool strict must be a boolean"))
-                    })
-                    .transpose()?,
-            });
-        }
-    }
+    let tools = match options.get("tools").filter(|v| !v.is_null()) {
+        Some(value) => parse_tool_definitions(value)?,
+        None => Vec::new(),
+    };
     if tool_choice == ToolChoice::Required && tools.is_empty() {
         return Err(invalid("required tool choice needs at least one tool"));
     }
@@ -309,11 +324,19 @@ fn conversation(
             return Err(invalid("images require user or tool messages"));
         }
         converted.push(match role {
-            "system" | "developer" => InputMessage::System {
-                content: prompt,
-                image_sources,
-                tools: None,
-            },
+            "system" | "developer" => {
+                let tools = message
+                    .get("tools")
+                    .filter(|v| !v.is_null())
+                    .map(parse_tool_definitions)
+                    .transpose()?
+                    .filter(|tools| !tools.is_empty());
+                InputMessage::System {
+                    content: prompt,
+                    image_sources,
+                    tools,
+                }
+            }
             "user" => InputMessage::User {
                 content: prompt,
                 image_sources,

@@ -530,9 +530,26 @@ pub(super) fn render_with_prefix(
             .unwrap_or(&[]);
         let content = message.get("content").unwrap_or(&Json::Null);
         match role {
-            "system" | "user" => {
-                let header = if role == "system" { prompt.tokens.system } else { prompt.tokens.user };
-                prompt.content(header, "", prompt.tokens.text, content, hints)?;
+            "system" => {
+                let added_tools = match message.get("tools").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(Json::Array(tools)) if !tools.is_empty() => Some(tools.as_slice()),
+                    Some(Json::Array(_)) => None,
+                    Some(_) => return Err(invalid("system message tools must be an array")),
+                };
+                let has_content = !matches!(content, Json::Null)
+                    && content != &Json::String(String::new())
+                    && content.as_array().is_none_or(|parts| !parts.is_empty());
+                if has_content || added_tools.is_none() {
+                    prompt.content(prompt.tokens.system, "", prompt.tokens.text, content, hints)?;
+                }
+                if let Some(tools) = added_tools {
+                    let body = declarations(tools)?;
+                    prompt.frame(prompt.tokens.system, "tool_declare", prompt.tokens.xml, &body)?;
+                }
+            }
+            "user" => {
+                prompt.content(prompt.tokens.user, "", prompt.tokens.text, content, hints)?;
             }
             "tool" => {
                 // A result's own name wins over the name of its call, as in tml-renderers.
@@ -744,5 +761,80 @@ mod tests {
             r#"{"name":"f","args":{"a":[1.5],"b":{"z":1,"y":1e20}}}"#
         );
         assert!(arguments("f", &serde_json::json!("[]")).is_err());
+    }
+
+    #[test]
+    fn mid_conversation_system_tools_render_tool_declare_frame() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-tml-deferred-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                [
+                    "<|message_user|>",
+                    "<|message_model|>",
+                    "<|message_system|>",
+                    "<|message_tool|>",
+                    "<|content_text|>",
+                    "<|content_thinking|>",
+                    "<|content_xml|>",
+                    "<|content_image|>",
+                    "<|content_invoke_tool_json|>",
+                    "<|content_tool_error|>",
+                    "<|end_message|>",
+                    "<|content_model_end_sampling|>",
+                ]
+                .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let path = root.join("tokenizer.json");
+        std::fs::write(&path, &tok_bytes).unwrap();
+        let eos = tokenizer.token_to_id("<|content_model_end_sampling|>").unwrap();
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens: Default::default(),
+                chat_template: None,
+            },
+            Map::new(),
+            &FrontendSettings {
+                prompt_encoder: PromptEncoder::TmlV0,
+                template_encoding: TemplateEncoding::Text,
+                eos_token_ids: vec![eos],
+                tokenizer: Default::default(),
+                image_placeholder_token_id: None,
+                image: None,
+                video: None,
+            },
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let messages = vec![
+            serde_json::json!({"role": "user", "content": "find weather tool"}),
+            serde_json::json!({
+                "role": "system",
+                "content": "",
+                "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object"}}}]
+            }),
+        ];
+        let rendered = render(&frontend, &messages, &Map::new()).unwrap();
+        assert!(rendered.text.contains("<|message_system|>tool_declare<|content_xml|>"));
+        assert!(rendered.text.contains("\"name\":\"get_weather\""));
     }
 }

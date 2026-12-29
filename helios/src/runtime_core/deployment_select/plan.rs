@@ -43,7 +43,7 @@ pub struct ServingEstimate {
     pub draft_pages_per_request: u64,
     pub preferred_kv_tokens: Option<u64>,
     pub host_kv_floor_pages: Option<u64>,
-    pub kv_limit: Option<crate::runtime_core::KvCacheLimit>,
+    pub kv_limit: Option<String>,
     pub minimum_kv_pages: u64,
     pub host_kv_pages: u64,
     pub device_kv_pages: u64,
@@ -82,6 +82,7 @@ pub(super) struct Budgets {
 }
 
 pub(super) struct UnifiedBudget {
+    pub memory_class: policy::DeviceMemoryClass,
     pub memory: MemorySnapshot,
     pub fixed: u64,
     pub pools: u64,
@@ -129,7 +130,9 @@ impl ServingProfile<'_> {
                 )));
             }
         }
-        let integrated: Vec<_> = devices.iter().map(|d| d.integrated).collect();
+        let integrated: Vec<_> = devices.iter().map(DeviceCapability::is_unified).collect();
+        let host_class =
+            policy::most_conservative_memory_class(devices.iter().map(|d| d.memory_class));
         let unified = integrated.contains(&true);
         if !options.embedding_table_share_from_config
             && let Some(reason) = options.embedding_share_requirement(unified)
@@ -176,7 +179,8 @@ impl ServingProfile<'_> {
         } else {
             memory::page_ceiling_for_draft(
                 options.kv_cache_limit,
-                unified,
+                host_class,
+                options.memory_limit,
                 cap.max_sequence_tokens,
                 active,
                 logical,
@@ -214,13 +218,16 @@ impl ServingProfile<'_> {
             )?;
             Ok((resolved, storage.promotion))
         };
+        let numeric_limit = options
+            .memory_limit
+            .and_then(crate::runtime_core::MemoryLimit::numeric);
         let mut detail = MemoryEstimate {
             device_headroom_bytes: memory::device_headroom(
-                options.memory_limit,
+                numeric_limit,
                 cap.serving_headroom_bytes(),
             ),
             host_reserve_bytes: budgets.unified.as_ref().map_or(0, |shared| {
-                memory::unified_reserve(shared.memory.total, true, options.memory_limit.is_some())
+                memory::unified_reserve(shared.memory.total, true, numeric_limit.is_some())
             }),
             prefix_device_bytes_per_rank: budgets.prefix.device_bytes,
             prefix_host_bytes: budgets.prefix.offload_host,
@@ -238,14 +245,17 @@ impl ServingProfile<'_> {
             let priority = model::unified_kv_priority_bytes(
                 self.cores,
                 &integrated,
+                shared.memory_class,
+                options.memory_limit,
                 options.kv_cache_limit,
                 options.max_concurrency,
-                cap.max_active as usize,
+                active as usize,
                 cap.max_sequence_tokens,
                 logical,
                 draft,
             );
             let plan = policy::plan_unified_memory(policy::UnifiedMemoryRequest {
+                memory_class: shared.memory_class,
                 memory: shared.memory,
                 memory_limit: options.memory_limit,
                 default_headroom: cap.serving_headroom_bytes(),
@@ -430,8 +440,13 @@ impl ServingProfile<'_> {
             preferred_kv_tokens: memory::preferred_kv_tokens(options, cap.has_device_pool),
             draft_pages_per_request: draft,
             host_kv_floor_pages,
-            kv_limit: (cap.page_tokens != 0)
-                .then(|| policy::effective_kv_mode(options.kv_cache_limit, unified)),
+            kv_limit: (cap.page_tokens != 0).then(|| {
+                policy::effective_kv_limit_label(
+                    options.kv_cache_limit,
+                    host_class,
+                    options.memory_limit,
+                )
+            }),
             minimum_kv_pages,
             device_kv_pages,
             host_kv_pages,
@@ -452,26 +467,117 @@ impl DeploymentCapabilities {
         let mut budgets = Budgets::default();
         let prepared = usize::try_from(self.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
-        let max = options.active_slots(prepared)? as u64;
+        let host_class =
+            policy::most_conservative_memory_class(devices.iter().map(|d| d.memory_class));
+        let max = if options.max_concurrency.is_some() {
+            options.active_slots(prepared)? as u64
+        } else {
+            let class_cap = policy::automatic_concurrency_ceiling(
+                host_class,
+                options.memory_limit,
+                prepared as u64,
+            );
+            if class_cap < prepared as u64 {
+                let effective_class = host_class.with_memory_limit(options.memory_limit);
+                budgets.concurrency_reason = Some(format!(
+                    "capped at {class_cap} of {prepared} for {effective_class} memory class"
+                ));
+            }
+            class_cap
+        };
         let min = if options.max_concurrency.is_some() {
             max
         } else {
             1
         };
-        let preferred = memory::preferred_kv_tokens(options, self.has_device_pool);
+        let (_, draft) = self.cache_geometry(options);
+        let logical = self.logical_page_tokens;
+        let virtual_pages = self
+            .ranks
+            .iter()
+            .flat_map(|r| &r.kv_planes)
+            .map(|p| p.maximum)
+            .min()
+            .unwrap_or(0);
+        let any_unified = devices.iter().any(DeviceCapability::is_unified);
         for active in (min..=max).rev() {
             trial.max_concurrency = Some(active as usize);
-            if active > min
-                && preferred.is_some()
-                && let Feasibility::Infeasible { reason, .. } =
-                    evaluate_memory(self, devices, host, None, &trial, preferred, None)?
-            {
-                budgets.concurrency_reason = Some(format!(
-                    "{active} requests with the preferred KV capacity: {reason}"
-                ));
-                continue;
+            let enforce_stage1 = options.max_concurrency.is_none()
+                && self.page_tokens > 0
+                && logical > 0
+                && policy::enforces_context_before_concurrency(options.kv_cache_limit, active);
+            if active > min && enforce_stage1 {
+                let ceiling = memory::page_ceiling_for_draft(
+                    options.kv_cache_limit,
+                    host_class,
+                    options.memory_limit,
+                    self.max_sequence_tokens,
+                    active,
+                    logical,
+                    draft,
+                )
+                .ok()
+                .flatten();
+                let min_pages =
+                    memory::minimum_kv_pages(active, self.page_tokens, ceiling).unwrap_or(0);
+                let target_pages = policy::automatic_stage1_kv_target_pages(
+                    options.kv_cache_limit,
+                    self.has_device_pool,
+                    options.pool_vram_limit.is_some(),
+                    self.max_sequence_tokens,
+                    active,
+                    logical,
+                    draft,
+                    min_pages,
+                    ceiling.map(|c| c.maximum),
+                    virtual_pages,
+                );
+                let target_tokens = target_pages.saturating_mul(logical);
+                let stage1_check = match options.kv_cache_extend {
+                    crate::runtime_core::KvCacheExtend::Tokens(_) => {
+                        memory::preferred_kv_tokens(options, self.has_device_pool)
+                            .map(|tokens| (Some(tokens), None))
+                    }
+                    crate::runtime_core::KvCacheExtend::Ram if !any_unified => {
+                        let preferred = memory::preferred_kv_tokens(options, self.has_device_pool);
+                        let host_target = std::num::NonZeroU64::new(target_tokens);
+                        (preferred.is_some() || host_target.is_some())
+                            .then_some((preferred, host_target))
+                    }
+                    crate::runtime_core::KvCacheExtend::Ram => None,
+                    crate::runtime_core::KvCacheExtend::Off
+                    | crate::runtime_core::KvCacheExtend::Auto => {
+                        Some((Some(target_tokens), None))
+                    }
+                };
+                if let Some((preferred, host_target)) = stage1_check
+                    && let Feasibility::Infeasible { reason, .. } = evaluate_memory(
+                        self,
+                        devices,
+                        host,
+                        None,
+                        &trial,
+                        preferred,
+                        host_target,
+                        None,
+                    )?
+                {
+                    budgets.concurrency_reason = Some(format!(
+                        "{active} requests with full-context KV target: {reason}"
+                    ));
+                    continue;
+                }
             }
-            match evaluate_memory(self, devices, host, None, &trial, None, Some(&mut budgets))? {
+            match evaluate_memory(
+                self,
+                devices,
+                host,
+                None,
+                &trial,
+                None,
+                None,
+                Some(&mut budgets),
+            )? {
                 Feasibility::Feasible => return Ok((active, budgets)),
                 Feasibility::Infeasible { reason, .. } if active == min => {
                     return Err(invalid(reason));

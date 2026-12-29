@@ -8,8 +8,8 @@
 
 use crate::model::{CoreCapabilities, Modality, ModelConfig};
 use axum::{
-    Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    Json, RequestExt, Router,
+    extract::{Path, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,12 +23,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+type ScopeProvider = Arc<dyn Fn() -> Option<super::runtime::PoolScopeInfo> + Send + Sync>;
+
 pub(super) struct ModelCatalog {
     card: Value,
     model_info: Value,
     names: HashSet<String>,
     ollama_model: Value,
     ollama_info: Value,
+    scope_provider: Option<ScopeProvider>,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
@@ -159,6 +162,7 @@ impl ModelCatalog {
             flare.insert("resolutions".into(), json!(resolutions));
             flare.insert("default_resolution".into(), json!(default_resolution));
             flare.insert("image_editing".into(), json!(capabilities.image_editing));
+            flare.insert("preview_images".into(), json!(capabilities.preview_images));
         }
         if produces_video {
             let video_variants: Vec<Value> = capabilities
@@ -188,6 +192,12 @@ impl ModelCatalog {
             flare.insert("default_video_size".into(), json!(default_video_size));
             flare.insert("default_video_seconds".into(), json!(default_video_seconds));
             flare.insert("video_i2v".into(), json!(capabilities.image_editing));
+        }
+        if let Some(dim) = capabilities.embedding_dim {
+            flare.insert("embedding_dim".into(), json!(dim));
+        }
+        if let Some(dim) = capabilities.score_dim {
+            flare.insert("score_dim".into(), json!(dim));
         }
         if let Some(bounds) = capabilities.iteration_bounds {
             flare.insert(
@@ -252,6 +262,10 @@ impl ModelCatalog {
             "video_generation"
         } else if capabilities.serves_audio_speech() {
             "audio_speech"
+        } else if capabilities.serves_embeddings() {
+            "embedding"
+        } else if capabilities.serves_rerank() {
+            "rerank"
         } else {
             "chat"
         };
@@ -276,6 +290,13 @@ impl ModelCatalog {
         if capabilities.serves_audio_speech() {
             supported_endpoints.push("/v1/audio/speech");
             supported_endpoints.push("/v1/audio/voices");
+        }
+        if capabilities.serves_embeddings() {
+            supported_endpoints.push("/v1/embeddings");
+        }
+        if capabilities.serves_rerank() {
+            supported_endpoints.push("/v1/rerank");
+            supported_endpoints.push("/rerank");
         }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
@@ -339,6 +360,12 @@ impl ModelCatalog {
         if capabilities.serves_audio_speech() {
             ollama_capabilities.push("audio_speech");
         }
+        if capabilities.serves_embeddings() {
+            ollama_capabilities.push("embedding");
+        }
+        if capabilities.serves_rerank() {
+            ollama_capabilities.push("rerank");
+        }
         let details = json!({
             "parent_model": "",
             "format": "flare",
@@ -374,7 +401,16 @@ impl ModelCatalog {
             names,
             ollama_model,
             ollama_info,
+            scope_provider: None,
         }
+    }
+
+    pub(super) fn with_scope_provider(
+        mut self,
+        provider: impl Fn() -> Option<super::runtime::PoolScopeInfo> + Send + Sync + 'static,
+    ) -> Self {
+        self.scope_provider = Some(Arc::new(provider));
+        self
     }
 
     pub(super) fn accepts(&self, name: &str) -> bool {
@@ -427,18 +463,51 @@ struct ShowRequest {
     _verbose: bool,
 }
 
+fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim().as_bytes();
+    essence.eq_ignore_ascii_case(b"application/json")
+        || (essence.len() > 17
+            && essence[..12].eq_ignore_ascii_case(b"application/")
+            && essence[essence.len() - 5..].eq_ignore_ascii_case(b"+json"))
+}
+
 async fn ollama_show(
     State(catalog): State<Arc<ModelCatalog>>,
-    request: Result<Json<ShowRequest>, JsonRejection>,
+    request: Request,
 ) -> Response {
-    let request = match request {
-        Ok(Json(request)) => request,
+    if !is_json_content_type(request.headers()) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error": "Expected request with `Content-Type: application/json`"})),
+        )
+            .into_response();
+    }
+    let body = match super::read_bounded_body(
+        request.into_limited_body(),
+        super::CONTROL_MAX_BODY_BYTES,
+        super::CONTROL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((status, message)) => {
+            return (status, Json(json!({"error": message}))).into_response();
+        }
+    };
+    let request: ShowRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
         Err(error) => {
-            let status = match error.status() {
-                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                status => status,
-            };
-            return (status, Json(json!({"error": error.body_text()}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
         }
     };
     if request.model.is_empty() {
@@ -466,7 +535,25 @@ async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
 }
 
 async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"data": [&catalog.model_info]}))
+    let mut entry = catalog.model_info.clone();
+    if let Some(provider) = catalog.scope_provider.clone()
+        && let Ok(Some(scope)) = tokio::task::spawn_blocking(move || provider()).await
+        && let Some(object) = entry.as_object_mut()
+    {
+        object.insert(
+            "flare".into(),
+            json!({
+                "selene": {
+                    "attached": scope.selene_attached,
+                    "ready": scope.selene_ready,
+                    "scope_id": scope.selene_scope_id.as_ref().map(|id| super::prefill_grpc::format_hex(id)),
+                    "offload_identity": scope.offload_identity.as_ref().map(|id| super::prefill_grpc::format_hex(id)),
+                    "compression": super::prefill_grpc::compression_label(scope.compression),
+                }
+            }),
+        );
+    }
+    Json(json!({"data": [entry]}))
 }
 
 pub(super) fn model_not_found_body(model: &str) -> Value {
@@ -861,6 +948,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ollama_show_enforces_control_body_limit_even_under_large_default_limit() {
+        let model = config();
+        let router = router::<()>(&model, &capabilities_for(&model), &["alias".into()], None)
+            .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let oversized = json!({"model": "x".repeat(super::super::CONTROL_MAX_BODY_BYTES + 128)});
+            let (status, _) = request(address, "POST", "/api/show", &oversized.to_string());
+            assert_eq!(status, 413);
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn http_discovery_and_lookup_share_cards_and_handle_repository_ids() {
         let aliases = [
             "alias",
@@ -942,6 +1047,8 @@ mod tests {
             preview_images: false,
             image_outputs: vec![],
             audio_outputs: vec![],
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             video_outputs: vec![crate::model::VideoOutputVariant {
                 graph_name: "decode_720p".into(),

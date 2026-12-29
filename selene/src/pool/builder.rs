@@ -74,7 +74,7 @@ pub struct PreparedPool {
     pub agent: Option<RankAgent>,
     pub records: Option<DeferredRecords>,
     pub identity: Identity,
-    listener: Option<(std::net::TcpListener, [u8; 16])>,
+    listener: Option<(crate::shard::PeerListeners, [u8; 16])>,
     peer_count: usize,
     layout: Layout,
     copier: Arc<Mutex<Copier>>,
@@ -142,15 +142,23 @@ impl PoolBuilder<'_> {
             Some(kind) => crate::Error::caused_by(error.to_string(), std::io::Error::from(*kind)),
             None => error,
         };
+        let address = pool_address(&options.address)?;
+        // Cap active claims per client so granted claims * WINDOW_CREDITS stays
+        // within the per-rank copier QUEUE_DEPTH (16) and never starves tail claims past
+        // Selene's progress timeout under CopyEngineGate contention.
+        let claim_slots = 4;
         let config = PoolConfig {
-            address: pool_address(&options.address)?,
+            address,
             ca: options.ca.clone(),
+            cert: options.cert.clone(),
+            key: options.key.clone(),
+            token_file: options.token_file.clone(),
             scope,
             gpu_uuids: peers
                 .as_ref()
                 .map_or(gpu_uuids, |peers| peers.gpu_uuids.clone()),
             export_slots: 2,
-            claim_slots: 8,
+            claim_slots,
 
             registration_context,
             approve: Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
@@ -164,6 +172,9 @@ impl PoolBuilder<'_> {
                 let agent = RankAgent::start(AgentConfig {
                     address: config.address,
                     ca: config.ca,
+                    cert: config.cert,
+                    key: config.key,
+                    token_file: config.token_file,
                     scope: config.scope,
                     rank: peers.rank,
                     world: all_ranks.len(),
@@ -270,7 +281,7 @@ impl PreparedPool {
             _ => &[],
         }
     }
-    pub fn take_listener(&mut self) -> Option<(std::net::TcpListener, [u8; 16])> {
+    pub fn take_listener(&mut self) -> Option<(crate::shard::PeerListeners, [u8; 16])> {
         self.listener.take()
     }
     pub(crate) fn peer_count(&self) -> usize {
@@ -293,14 +304,23 @@ impl PreparedPool {
         local: Option<Box<dyn crate::store::TierStore>>,
         drain_on_shutdown: std::time::Duration,
     ) -> Result<Box<dyn HostStore>> {
-        self.attach_inner(local, drain_on_shutdown, false)
+        self.attach_inner(local, drain_on_shutdown, false, false)
+    }
+
+    pub(crate) fn attach_with_compression(
+        self,
+        local: Option<Box<dyn crate::store::TierStore>>,
+        drain_on_shutdown: std::time::Duration,
+        compression_enabled: bool,
+    ) -> Result<Box<dyn HostStore>> {
+        self.attach_inner(local, drain_on_shutdown, false, compression_enabled)
     }
 
     pub(crate) fn attach_direct(
         self,
         drain_on_shutdown: std::time::Duration,
     ) -> Result<Box<dyn HostStore>> {
-        self.attach_inner(None, drain_on_shutdown, true)
+        self.attach_inner(None, drain_on_shutdown, true, false)
     }
 
     fn attach_inner(
@@ -308,7 +328,9 @@ impl PreparedPool {
         local: Option<Box<dyn crate::store::TierStore>>,
         drain_on_shutdown: std::time::Duration,
         direct_gpu_put: bool,
+        compression_enabled: bool,
     ) -> Result<Box<dyn HostStore>> {
+        let multi_host_ranks = self.peer_count > 0;
         let mut store = PooledStore::new(
             super::local::Tiers::new(local),
             self.client
@@ -319,6 +341,8 @@ impl PreparedPool {
         if direct_gpu_put {
             store.enable_direct_gpu_put();
         }
+        store.set_compression_enabled(compression_enabled);
+        store.set_multi_host_ranks(multi_host_ranks);
         store.decode = self
             .copier
             .lock()

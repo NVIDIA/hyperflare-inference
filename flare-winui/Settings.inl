@@ -59,7 +59,8 @@
     void runtime_memory_mode_changed() {
         if(runtime_settings_applying_)return;
         double previous=control<Slider>(L"RuntimeMemoryValue").Value();
-        if(runtime_memory_mode_==3)runtime_memory_percent_=previous;else if(runtime_memory_mode_!=0)runtime_memory_gib_=previous;
+        if(runtime_memory_mode_==3)runtime_memory_percent_=previous;
+        else if(runtime_memory_mode_==1||runtime_memory_mode_==2)runtime_memory_gib_=previous;
         int mode=control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex();
         runtime_settings_applying_=true;
         runtime_memory_slider(mode,mode==3?runtime_memory_percent_:std::max(mode==1?0.125:0.0,runtime_memory_gib_));
@@ -145,7 +146,7 @@
         bool disk=control<ToggleSwitch>(L"RuntimePrefixDiskEnabled").IsOn();
         for(auto name:{L"RuntimePrefixBrowse",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixDrain"})control<Control>(name).IsEnabled(disk&&editing);
         int memory=control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex();
-        control<StackPanel>(L"RuntimeMemorySliderPanel").Visibility(memory?Visibility::Visible:Visibility::Collapsed);
+        control<StackPanel>(L"RuntimeMemorySliderPanel").Visibility(memory>=1&&memory<=3?Visibility::Visible:Visibility::Collapsed);
         auto memoryValue=runtime_decimal(control<Slider>(L"RuntimeMemoryValue").Value());
         text(L"RuntimeMemoryLabel",memoryValue+(memory==3?L"% of total GPU memory":memory==2?L" GiB kept free":L" GiB occupied limit"));
         control<NumberBox>(L"RuntimeConcurrency").IsEnabled(editing&&!control<ToggleSwitch>(L"RuntimeConcurrencyAuto").IsOn());
@@ -194,10 +195,12 @@
             control<ComboBox>(L"RuntimeHostMode").SelectedIndex(host==L"127.0.0.1"?0:host==L"0.0.0.0"?1:2);
             control<NumberBox>(L"RuntimePort").Value(value.port);
             auto memory=runtime_original_[L"memory"];auto first=memory.find_first_not_of(L" \t\r\n\f\v");if(first==std::wstring::npos)memory.clear();else memory.erase(0,first);
-            int mode=memory.empty()?0:memory.front()==L'-'?2:memory.find_first_of(L"KkMmGgTtBb")!=std::wstring::npos?1:3;
-            double displayed=mode==3?std::stod(memory)*100:mode?runtime_size_gib(memory):2;
-            if(mode==3)runtime_memory_percent_=displayed;else runtime_memory_gib_=displayed;
-            control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex(mode);runtime_memory_slider(mode,displayed);
+            if(!memory.empty())memory.erase(memory.find_last_not_of(L" \t\r\n\f\v")+1);
+            int mode=memory.empty()?0:memory==L"greedy"?4:memory.front()==L'-'?2:memory.find_first_of(L"KkMmGgTtBb")!=std::wstring::npos?1:3;
+            if(mode==3)runtime_memory_percent_=std::stod(memory)*100;
+            else if(mode==1||mode==2)runtime_memory_gib_=runtime_size_gib(memory);
+            control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex(mode);
+            runtime_memory_slider(mode,mode==3?runtime_memory_percent_:runtime_memory_gib_);
             auto kv=runtime_original_[L"kv"];
             int kvMode=kv==L"context"?1:kv==L"concurrency"?2:kv==L"memory"?0:3;
             control<ComboBox>(L"RuntimeKvLimit").SelectedIndex(kvMode);
@@ -244,7 +247,7 @@
             value.gpu=runtime_gpu_value();
             int memory=control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex();
             double amount=control<Slider>(L"RuntimeMemoryValue").Value();
-            auto memoryText=memory==0?L"":memory==3?runtime_decimal(amount/100):std::wstring(memory==2?L"-":L"")+runtime_decimal(amount)+L"GiB";
+            auto memoryText=memory==0?L"":memory==4?L"greedy":memory==3?runtime_decimal(amount/100):std::wstring(memory==2?L"-":L"")+runtime_decimal(amount)+L"GiB";
             value.memory_limit=store(runtime_preserve(L"memory",memoryText));
             int kv=control<ComboBox>(L"RuntimeKvLimit").SelectedIndex();
             auto kvLimit=kv==3?std::wstring(control<TextBox>(L"RuntimeKvTokens").Text()):kv==1?L"context":kv==2?L"concurrency":L"memory";

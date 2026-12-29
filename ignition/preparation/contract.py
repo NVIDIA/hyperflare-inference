@@ -4,6 +4,7 @@
 
 """Semantic host uploads and persistent-state dependencies of prepared programs."""
 
+from collections.abc import Mapping
 from enum import IntEnum
 import math
 import numbers
@@ -158,6 +159,12 @@ _VALID_OUTPUT_KINDS = frozenset({
     p.TEXT_TOKENS,
     p.LOGPROBS,
     p.PROMPT_LOGPROBS,
+    p.EMBEDDING_F32,
+    p.SCORE_F32,
+})
+_ENCODE_GRAPH_OPS = frozenset({
+    p.ENCODE,
+    "ENCODE",
 })
 _DIFFUSION_GRAPH_OPS = frozenset({
     p.DIFFUSION_ENCODE,
@@ -299,6 +306,45 @@ def diffusion_inputs(kind, *, core_parameters=(), core_parameter_indexing=p.SUBM
     return result
 
 
+def encode_inputs(*, core_parameters=(), core_parameter_indexing=p.SUBMISSION_ROW):
+    """Uploads for stateless GraphOperation::ENCODE graphs."""
+    if core_parameter_indexing not in (p.SUBMISSION_ROW, p.REQUEST_ROW, p.ACTIVE_ROW):
+        raise ValueError("core_parameter_indexing must be SUBMISSION_ROW, REQUEST_ROW, or ACTIVE_ROW")
+    b = binding
+    values = [
+        b("row_slot_ids", p.REQUEST_SLOT, padding=-1),
+        b("row_generations", p.REQUEST_GENERATION),
+        b("live_rows", p.LIVE_ROWS, p.SCALAR),
+        b("query_lengths", p.QUERY_LENGTH),
+        b("token_ids", p.PROMPT_TOKEN, p.PACKED_TOKEN),
+        b("positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
+        b("prefill_positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
+        b("shared_prefix_length", p.SHARED_PREFIX_LENGTH, p.SCALAR),
+    ]
+    result = {v["buffer"]: v for v in values}
+    if isinstance(core_parameters, dict):
+        items = list(core_parameters.items())
+    else:
+        items = []
+        for entry in core_parameters:
+            if isinstance(entry, dict):
+                param_name = entry.get("name")
+                if not isinstance(param_name, str) or not param_name:
+                    raise ValueError("core parameter entry requires a nonempty string name")
+                items.append((param_name, param_name))
+            elif isinstance(entry, str) and entry:
+                items.append((entry, entry))
+            else:
+                raise ValueError("core_parameters entries must be nonempty strings or core_parameter dicts")
+    for buffer_name, param_name in items:
+        if not isinstance(buffer_name, str) or not buffer_name or not isinstance(param_name, str) or not param_name:
+            raise ValueError("core parameter buffer and parameter names must be nonempty strings")
+        if buffer_name in result:
+            raise ValueError(f"core parameter buffer {buffer_name!r} collides with an encode input")
+        result[buffer_name] = b(buffer_name, p.CORE_PARAMETER, core_parameter_indexing, parameter=param_name)
+    return result
+
+
 def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=None, rows=1,
                     embedding_tables=(), outputs=None, buffers=None):
     """Bind semantic uploads and outputs to the captured catalog; omitted transfers retain device bytes."""
@@ -311,10 +357,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
         values = [selected[field] for field in signature.inputs if field in selected]
         states = (
             []
-            if kind in ("vision", "audio_encode") or continuation is None
+            if kind in ("vision", "audio_encode", "encode") or continuation is None
             else [dict(view=continuation, access=p.READ_WRITE)]
         )
-        if pending is not None and kind not in ("snapshot", "vision", "audio_encode", *_DIFFUSION_KINDS):
+        if pending is not None and kind not in ("snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS):
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
         if outputs is not None and name in outputs:
             graph_outputs = list(outputs[name])
@@ -326,13 +372,18 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             )
         else:
             graph_outputs = []
+        state_rows = (
+            0
+            if kind == "encode"
+            else (signature.token_capacity if rows is None and kind == "speculative" else (rows or 1))
+        )
         result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, outputs=graph_outputs,
             state=states, tuned_bindings=[],
-            state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
+            state_rows_per_request=state_rows,
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", *_DIFFUSION_KINDS) else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS) else None))
     return result
 
 
@@ -460,6 +511,57 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
+def encode_frontend(
+    *,
+    single_prefix_tokens=(),
+    single_suffix_tokens=(),
+    pair_prefix_tokens=(),
+    pair_query_prefix_tokens=(),
+    pair_doc_prefix_tokens=(),
+    pair_suffix_tokens=(),
+    default_instruction="",
+    allow_pretokenized=False,
+    rejected_tokens=(),
+):
+    """FrontendContract declaring recipe-owned framing slices for stateless ENCODE cores."""
+    if not isinstance(default_instruction, str):
+        raise TypeError("default_instruction must be a string")
+    if type(allow_pretokenized) is not bool:
+        raise TypeError("allow_pretokenized must be a bool")
+
+    def _token_list(values, label):
+        out = []
+        for value in values:
+            if not _is_int(value) or not 0 <= int(value) < (1 << 32):
+                raise ValueError(f"{label} entries must be uint32 token IDs")
+            out.append(int(value))
+        return out
+
+    encode_spec = dict(
+        single_prefix_tokens=_token_list(single_prefix_tokens, "single_prefix_tokens"),
+        single_suffix_tokens=_token_list(single_suffix_tokens, "single_suffix_tokens"),
+        pair_prefix_tokens=_token_list(pair_prefix_tokens, "pair_prefix_tokens"),
+        pair_query_prefix_tokens=_token_list(pair_query_prefix_tokens, "pair_query_prefix_tokens"),
+        pair_doc_prefix_tokens=_token_list(pair_doc_prefix_tokens, "pair_doc_prefix_tokens"),
+        pair_suffix_tokens=_token_list(pair_suffix_tokens, "pair_suffix_tokens"),
+        default_instruction=default_instruction,
+        allow_pretokenized=allow_pretokenized,
+    )
+    return dict(
+        tools=None,
+        reasoning=None,
+        image_preparation=None,
+        image_layout=None,
+        position_dimensions=0,
+        rejected_tokens=_token_list(rejected_tokens, "rejected_tokens"),
+        assistant_marker="",
+        message_end_markers=[],
+        prefix_boundary=None,
+        image_tokens=None,
+        encode=encode_spec,
+    )
+
+
 def speech_frontend(*, languages=(), default_language="", supports_instructions=False,
                     default_max_tokens_per_input_token=0, default_max_tokens_offset=0):
     """Declare speech conditioning and an optional output limit based on spoken input length."""
@@ -487,6 +589,67 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
     )
 
 
+_VISION_KEYS = frozenset({
+    "feature_slots",
+    "features_per_request",
+    "max_images",
+    "patches_per_feature",
+    "patch_capacities",
+    "patch_features",
+})
+_AUDIO_INPUT_KEYS = frozenset({
+    "feature_slots",
+    "sample_rate",
+    "channels",
+    "max_samples",
+    "supports_ref_text",
+})
+
+
+def disabled_vision() -> dict:
+    """Return a fresh six-field disabled VisionCapabilities mapping matching Helios."""
+    return {
+        "feature_slots": 0,
+        "features_per_request": 0,
+        "max_images": 0,
+        "patches_per_feature": 0,
+        "patch_capacities": [],
+        "patch_features": 0,
+    }
+
+
+def is_disabled_vision(vision) -> bool:
+    if vision is None:
+        return True
+    if not isinstance(vision, Mapping) or not set(vision.keys()) <= _VISION_KEYS:
+        return False
+    for field in (
+        "feature_slots",
+        "features_per_request",
+        "max_images",
+        "patches_per_feature",
+        "patch_features",
+    ):
+        value = vision.get(field, 0)
+        if not _is_int(value) or int(value) != 0:
+            return False
+    caps = vision.get("patch_capacities", ())
+    return isinstance(caps, (list, tuple)) and len(caps) == 0
+
+
+def is_disabled_audio_input(audio_input) -> bool:
+    if audio_input is None:
+        return True
+    if not isinstance(audio_input, Mapping) or not set(audio_input.keys()) <= _AUDIO_INPUT_KEYS:
+        return False
+    for field in ("feature_slots", "sample_rate", "channels", "max_samples"):
+        value = audio_input.get(field, 0)
+        if not _is_int(value) or int(value) != 0:
+            return False
+    supports = audio_input.get("supports_ref_text", False)
+    return type(supports) is bool and not supports
+
+
 def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
     """Build a version-3 `ModelContract` dict.
@@ -497,11 +660,14 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
     resolved_input_vocabulary = vocabulary if input_vocabulary is None else input_vocabulary
     has_text = any(graph.get("kind") in _TEXT_FORWARD_GRAPH_OPS for graph in graphs)
     has_diffusion = any(graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs)
+    has_encode = any(graph.get("kind") in _ENCODE_GRAPH_OPS for graph in graphs)
+    if has_encode and (has_text or has_diffusion):
+        raise ValueError("stateless encode graphs cannot be mixed with text or diffusion graphs")
     if (iteration_bounds is not None) != has_diffusion:
         if has_diffusion:
             raise ValueError("diffusion model_contract requires iteration_bounds")
         raise ValueError("iteration_bounds is only valid on a diffusion model_contract")
-    if has_text or not has_diffusion:
+    if has_text or (not has_diffusion and not has_encode):
         if not vocabulary or not page_tokens:
             raise ValueError("text-generation model_contract requires positive vocabulary and page_tokens")
     if has_diffusion:
@@ -509,11 +675,19 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("diffusion model_contract requires positive input_vocabulary")
         if page_tokens == 0 and page_tables:
             raise ValueError("page_tables requires positive page_tokens")
+    if has_encode:
+        if vocabulary != 0 or page_tokens != 0 or page_tables or regions or codec_layout is not None:
+            raise ValueError("encode model_contract requires vocabulary == 0 and zero-KV cache contract")
+        if not is_disabled_vision(vision):
+            raise ValueError("encode model_contract cannot enable vision")
+        if not is_disabled_audio_input(audio_input):
+            raise ValueError("encode model_contract cannot enable audio_input")
+        if not resolved_input_vocabulary:
+            raise ValueError("encode model_contract requires positive input_vocabulary")
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
-        vision={"feature_slots": 0, "patch_features": 0,
-                **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
+        vision={**disabled_vision(), **(vision or {})},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:

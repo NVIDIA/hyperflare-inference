@@ -359,8 +359,6 @@ struct Core {
     /// Per-node count of direct children whose subtree contains a `!locally_evictable` node
     /// (maintained when `!flat`; empty otherwise).
     blocked_children: HashMap<PrefixKey, u32>,
-    /// Monotonic counter incremented when any memory record's pin count transitions `1 -> 0`.
-    unpin_epoch: u64,
     /// Monotonic counter incremented whenever indexed record presence, readiness,
     /// or row presence changes (used by `CompositeStore` to cache `startable_spill_state`).
     record_epoch: u64,
@@ -396,8 +394,8 @@ struct Core {
     held: HashMap<PrefixKey, usize>,
     /// Records whose moves ended and that leave once nothing reads them.
     finishing: Vec<PrefixKey>,
-    /// Parents whose committed child made their row redundant, waiting for pins.
-    thinning: HashSet<PrefixKey>,
+    /// Parents whose committed child made their row redundant.
+    thinning: crate::shared::index::ThinningQueue,
     /// Checksum-backed holdings announced to the pool.
     announced: std::collections::HashSet<PrefixKey>,
     /// Announced records whose current local shape and role were acknowledged by
@@ -425,13 +423,13 @@ impl Core {
 
     fn new(identity: [u8; 32], pool: SlabPool, layout: Layout, flat: bool) -> Self {
         let pack_shares = pool.rank_parts().is_none() && layout.ranks.len() > 1;
+        let index = Index::new(layout.page_tokens);
         Self {
-            index: Index::new(layout.page_tokens),
+            index,
             pool,
             clean_slots: 0,
             reclaimable_clean_slots: 0,
             blocked_children: HashMap::new(),
-            unpin_epoch: 0,
             record_epoch: 0,
             #[cfg(test)]
             ancestry_walk_steps: std::cell::Cell::new(0),
@@ -457,7 +455,7 @@ impl Core {
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
-            thinning: HashSet::new(),
+            thinning: crate::shared::index::ThinningQueue::default(),
             announced: Default::default(),
             persisted_in_pool: HashMap::new(),
             evicted: Vec::new(),
@@ -715,20 +713,47 @@ impl Core {
         row: bool,
         durable: bool,
     ) -> Result<Option<MemoryRecord>> {
-        let needed = self.layout.record_slots(tail_pages, row);
+        let row_slots = if row { self.layout.row_slots() } else { 0 };
+        self.allocate_with_slots(
+            key,
+            parent,
+            bucket,
+            tail_pages,
+            tail_pages,
+            row_slots,
+            row,
+            durable,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_with_slots(
+        &mut self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        page_slots: usize,
+        row_slots: usize,
+        row: bool,
+        durable: bool,
+        packed: Option<Arc<PackedMemory>>,
+    ) -> Result<Option<MemoryRecord>> {
+        let needed = page_slots.saturating_add(if row { row_slots } else { 0 });
         let Some(mut slots) = self.allocate_slots(needed, row) else {
             return Ok(None);
         };
-        let row_slots = slots.split_off(tail_pages);
-        let page_slots = MemoryRecord::count_page_slots(&slots);
+        let row_slabs = slots.split_off(page_slots);
+        let actual_page_slots = MemoryRecord::count_page_slots(&slots);
         let record = MemoryRecord {
             capture_role: crate::CaptureRole::Endpoint,
             pages: slots,
-            page_slots,
-            row: row.then_some(row_slots),
+            page_slots: actual_page_slots,
+            row: row.then_some(row_slabs),
             durable,
             replication: Default::default(),
-            packed: None,
+            packed,
         };
         // The index requires a root's tail to cover its whole chain; a flat
         // store's roots hold only their checkpoint's tail, so their count is
@@ -1262,6 +1287,7 @@ impl Core {
     }
 
     fn release_removed(&mut self, nodes: &[Node<MemoryRecord>]) {
+        self.drain_collapsed_parents();
         if nodes.is_empty() {
             return;
         }
@@ -1483,8 +1509,10 @@ impl Core {
             return Err(invalid("the retirement still holds this host record"));
         }
         self.update_clean_slots(key, |core| core.index.unpin(key))?;
-        if self.index.node(key).is_none_or(|node| !node.pinned()) {
-            self.unpin_epoch += 1;
+        if !self.flat {
+            for key in self.index.drain_unpinned() {
+                self.thinning.wake_unpinned(&key);
+            }
         }
         #[cfg(any(debug_assertions, test))]
         self.assert_clean_slots_invariant();
@@ -1596,16 +1624,22 @@ impl Core {
     /// inside `self.thinning`), with `is_thinnable_row_node` checking
     /// `Index::has_row_below` in O((depth + |thinning|) * suffix_depth) worst case.
     fn has_uncounted_thinnable_row(&self, pinned: Option<PrefixKey>) -> bool {
+        let unpinned = self.index.unpinned_keys();
+        if self.thinning.ready_is_empty() && unpinned.is_empty() {
+            return false;
+        }
         if !self.flat {
             let mut cursor = pinned.and_then(|key| self.index.node(&key).and_then(|n| n.parent));
             while let Some(anc) = cursor {
-                if self.thinning.contains(&anc) && self.is_thinnable_row_node(&anc, pinned) {
+                if self.thinning.is_probe_candidate(&anc, unpinned)
+                    && self.is_thinnable_row_node(&anc, pinned)
+                {
                     return true;
                 }
                 cursor = self.index.node(&anc).and_then(|n| n.parent);
             }
         }
-        self.thinning.iter().any(|key| {
+        self.thinning.probe_candidates(unpinned).any(|key| {
             self.index.node(key).is_some_and(|node| {
                 (!self.locally_evictable(node) || (!self.flat && self.is_blocked(key)))
                     && self.is_thinnable_row_node(key, pinned)
@@ -2025,6 +2059,36 @@ impl Core {
         self.allocate(key, None, bucket, tail_pages, row, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_packed_record(
+        &mut self,
+        key: PrefixKey,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        first_page: u64,
+        page_slots: usize,
+        row_slots: usize,
+        row: bool,
+    ) -> Result<Option<MemoryRecord>> {
+        let placeholder = Arc::new(PackedMemory {
+            first_page,
+            page_count: tail_pages,
+            pages: Vec::new(),
+            row: None,
+        });
+        self.allocate_with_slots(
+            key,
+            None,
+            bucket,
+            tail_pages,
+            page_slots,
+            row_slots,
+            row,
+            true,
+            Some(placeholder),
+        )
+    }
+
     fn complete_record(&mut self, key: &PrefixKey, success: bool) -> Result<()> {
         if success && self.index.node(key).is_some_and(|node| !node.ready) {
             if self.pack_shares && self.index[key].location.packed.is_none() {
@@ -2050,8 +2114,13 @@ impl Core {
                 self.update_clean_slots(key, |core| core.index.set_ready(key, true))?;
                 self.record_epoch = self.record_epoch.wrapping_add(1);
             }
+            self.thinning.wake_writing(key);
             if let Some(parent) = self.index[key].parent {
-                self.thinning.insert(parent);
+                self.thinning.queue(parent);
+            }
+            if self.index[key].row {
+                self.thinning
+                    .wake_waiting_row_ancestors(&self.index, *key, |n| n.ready && n.row);
             }
             self.thin_rows();
             #[cfg(any(debug_assertions, test))]
@@ -2159,10 +2228,46 @@ impl Core {
             .saturating_sub(self.pool.intake_slots())
     }
 
+    #[cfg(test)]
+    fn thinning_contains(&self, key: &PrefixKey) -> bool {
+        self.thinning.contains(key)
+    }
+
+    #[cfg(test)]
+    fn thinning_total_len(&self) -> usize {
+        self.thinning.total_len()
+    }
+
+    #[cfg(test)]
+    fn thinning_all_in_index(&self) -> bool {
+        self.thinning.all_in_index(&self.index)
+    }
+
+    fn drain_collapsed_parents(&mut self) {
+        if self.flat {
+            let _ = self.index.drain_collapsed_parents();
+            return;
+        }
+        let collapsed: Vec<PrefixKey> = self.index.drain_collapsed_parents().collect();
+        for parent in collapsed {
+            self.thinning.wake_collapsed_parent(
+                &self.index,
+                parent,
+                |node| {
+                    node.row
+                        && node.parent.is_some()
+                        && node.location.capture_role == crate::CaptureRole::Endpoint
+                },
+                |node| node.ready && node.row,
+            );
+        }
+    }
+
     fn thin_rows_for(&mut self, headroom: usize) {
+        self.drain_collapsed_parents();
         // Intake slots belong to transfers, not checkpoint retention. Reclaim
         // redundant rows before an incoming record evicts reusable endpoints.
-        if self.free_retention_slots() > headroom {
+        if self.thinning.ready_is_empty() || self.free_retention_slots() > headroom {
             return;
         }
         // A single child does not prove its parent's row useless: a request that
@@ -2170,7 +2275,7 @@ impl Core {
         // differently) leaves the parent as the only resume point of the main
         // conversation. Reclaim the least recently used rows first, and only as
         // many as the headroom needs, so recently used parents keep theirs.
-        let mut queued = self.index.thinning_order(&mut self.thinning);
+        let mut queued = self.index.thinning_order(self.thinning.ready_mut());
         for key in queued.by_ref() {
             if !self.index[&key].row
                 || self.index[&key].location.capture_role != crate::CaptureRole::Endpoint
@@ -2180,17 +2285,25 @@ impl Core {
                 continue;
             }
             if !self.index.has_row_below(&key, |n| n.ready && n.row) {
-                self.thinning.insert(key);
+                self.thinning.defer_waiting_row(key);
                 continue;
             }
             if !self.thin(&key) {
-                self.thinning.insert(key);
+                if self.index.node(&key).is_some_and(|n| n.pinned()) {
+                    self.thinning.defer_pinned(key);
+                } else {
+                    debug_assert!(
+                        self.index.node(&key).is_some_and(|n| !n.ready),
+                        "unpinned ready memory record unexpectedly refused thin"
+                    );
+                    self.thinning.defer_writing(key);
+                }
             }
             if self.free_retention_slots() > headroom {
                 break;
             }
         }
-        self.thinning.extend(queued);
+        self.thinning.ready_mut().extend(queued);
     }
 
     fn mark_durable(&mut self, key: &PrefixKey) -> Result<()> {
@@ -2326,6 +2439,27 @@ impl Core {
             consumed_tokens: chain.consumed_tokens,
             resident_tokens: chain.resident_tokens,
             pages: chain.pages,
+            bytes,
+            tier: Tier::Dram,
+            pooled: false,
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
+            chain,
+        })
+    }
+
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if self.flat || history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.lookups += 1;
+        self.stats.hits += 1;
+        let bytes = self.layout.record_bytes(0);
+        Some(HostHit {
+            key: chain.key,
+            consumed_tokens: chain.consumed_tokens,
+            resident_tokens: chain.resident_tokens,
+            pages: 0,
             bytes,
             tier: Tier::Dram,
             pooled: false,
@@ -2737,6 +2871,7 @@ impl Core {
                                 self.index
                                     .set_ready(&key, true)
                                     .expect("refill holds the indexed record");
+                                self.thinning.wake_writing(&key);
                                 self.record_epoch = self.record_epoch.wrapping_add(1);
                                 self.unpin_record(&key).expect("refill owns a pin");
                                 events.push(StoreEvent::Stored {
@@ -2766,8 +2901,13 @@ impl Core {
             self.index
                 .set_ready(&key, true)
                 .expect("refill holds the indexed record");
+            self.thinning.wake_writing(&key);
             self.record_epoch = self.record_epoch.wrapping_add(1);
             self.unpin_record(&key).expect("refill owns a pin");
+            if result.is_ok() {
+                self.thinning
+                    .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+            }
             #[cfg(any(debug_assertions, test))]
             self.assert_clean_slots_invariant();
             result
@@ -3601,8 +3741,16 @@ impl MemoryStore {
                 }
             };
             let _ = self.core.index.set_ready(&rec.key, true);
+            self.core.thinning.wake_writing(&rec.key);
             self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
             let _ = self.core.unpin_record(&rec.key);
+            if result.is_ok() {
+                self.core.thinning.wake_waiting_row_ancestors(
+                    &self.core.index,
+                    rec.key,
+                    |n| n.ready && n.row,
+                );
+            }
             #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
             events.push(StoreEvent::Stored {
@@ -3752,6 +3900,31 @@ impl MemoryStore {
         row: bool,
     ) -> Result<Option<MemoryRecord>> {
         self.core.allocate_record(key, bucket, tail_pages, row)
+    }
+
+    /// Allocate physical slabs sized to a v4 packed record's compressed payload
+    /// (`page_slots` + optional `row_slots`), keeping logical `page_count` equal
+    /// to `tail_pages` until `complete_packed_record` populates the directory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_packed_record(
+        &mut self,
+        key: PrefixKey,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        first_page: u64,
+        page_slots: usize,
+        row_slots: usize,
+        row: bool,
+    ) -> Result<Option<MemoryRecord>> {
+        self.core.allocate_packed_record(
+            key,
+            bucket,
+            tail_pages,
+            first_page,
+            page_slots,
+            row_slots,
+            row,
+        )
     }
 
     /// Finish a record from `allocate_record`: on success it becomes ready and
@@ -3965,8 +4138,28 @@ impl MemoryStore {
         Ok(())
     }
 
+    pub(crate) fn pack_shares(&self) -> bool {
+        self.core.pack_shares
+    }
+
+    pub(crate) fn async_host_codec(&self) -> bool {
+        self.core.async_host_codec
+    }
+
+    pub(crate) fn codec_enabled(&self) -> bool {
+        self.core.codec_enabled
+    }
+
     pub(crate) fn unpin_epoch(&self) -> u64 {
-        self.core.unpin_epoch
+        self.core.index.unpin_epoch()
+    }
+
+    pub(crate) fn drain_unpinned(&mut self) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.core.index.drain_unpinned()
+    }
+
+    pub(crate) fn unpinned_keys(&self) -> &HashSet<PrefixKey> {
+        self.core.index.unpinned_keys()
     }
 
     pub(crate) fn record_epoch(&self) -> u64 {
@@ -4052,16 +4245,21 @@ impl MemoryStore {
             if let Some(mut notice) = notice
                 && let Some(node) = self.core.index.node(&done.owner).filter(|n| n.ready)
             {
-                notice.row = node.row;
-                a.sums.insert(
-                    done.owner,
-                    Arc::new(done.result.expect("hashing pinned slots cannot fail")),
-                );
-                a.view
-                    .announce(&notice, parent_of(&notice.key, notice.parent));
-                self.core.update_clean_slots(&done.owner, |core| {
-                    core.announced.insert(done.owner);
-                });
+                match done.result {
+                    Ok(sums) => {
+                        notice.row = node.row;
+                        a.sums.insert(done.owner, Arc::new(sums));
+                        a.view
+                            .announce(&notice, parent_of(&notice.key, notice.parent));
+                        self.core.update_clean_slots(&done.owner, |core| {
+                            core.announced.insert(done.owner);
+                        });
+                    }
+                    Err(_) => {
+                        // Suppress the failed announcement; pin release and any
+                        // queued rehash proceed below.
+                    }
+                }
             }
             let _ = self.core.unpin_record(&done.owner);
             if let Some(next) = pending_rehash {
@@ -4294,6 +4492,10 @@ impl HostStore for MemoryStore {
 
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
         self.core.lookup(history, resident, before)
+    }
+
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        self.core.lookup_row(history, key)
     }
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
@@ -5029,13 +5231,13 @@ mod tests {
         assert!(core.store(&child).unwrap());
         finish(&mut core);
         assert!(core.index[&parent.key].row);
-        assert!(core.thinning.contains(&parent.key));
+        assert!(core.thinning_contains(&parent.key));
         let before = core.pool.free_slots();
         core.unpin_record(&parent.key).unwrap();
         core.settle(&mut Vec::new());
         assert!(!core.index[&parent.key].row);
         assert_eq!(core.pool.free_slots(), before + core.layout.row_slots());
-        assert!(!core.thinning.contains(&parent.key));
+        assert!(!core.thinning_contains(&parent.key));
         assert_clean_slots(&core);
     }
 
@@ -5063,10 +5265,10 @@ mod tests {
                     }
                 }
                 assert!(
-                    core.thinning.iter().all(|key| core.index.contains(key)),
+                    core.thinning_all_in_index(),
                     "stale thinning keys after chain {salt}, explicit removal={remove_explicitly}"
                 );
-                assert!(core.thinning.len() <= core.index.len());
+                assert!(core.thinning_total_len() <= core.index.len());
                 assert_clean_slots(&core);
             }
         }
@@ -8842,7 +9044,7 @@ mod tests {
         spill_core.pin_record(&filler.key).unwrap();
         assert_eq!(spill_core.reclaimable_clean_slots(), 0);
         assert!(spill_core.index[&mid.key].row);
-        assert!(spill_core.thinning.contains(&mid.key));
+        assert!(spill_core.thinning_contains(&mid.key));
         assert!(
             spill_core.has_uncounted_thinnable_row(None),
             "unpersisted thinnable parent row must be recognized as uncounted thinnable capacity"
@@ -9028,7 +9230,7 @@ mod tests {
                         store.core.held.len(),
                         store.core.retiring.len(),
                         store.core.index.nodes().count(),
-                        store.core.thinning.len(),
+                        store.core.thinning.total_len(),
                         rows_before,
                         store.stats().progress,
                     );
@@ -9046,7 +9248,7 @@ mod tests {
                             store.core.held.len(),
                             store.core.retiring.len(),
                             store.core.index.nodes().count(),
-                            store.core.thinning.len(),
+                            store.core.thinning.total_len(),
                             rows_after,
                             store.stats().progress,
                         ),
@@ -9457,6 +9659,246 @@ mod tests {
         assert!(
             store.core.retirement_pinned_slots() * 5 <= 20 * 4,
             "retirement pins must stay bounded at <= 80% of retention capacity"
+        );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn lookup_row_restores_endpoint_row_without_copying_pages() {
+        let (mut store, _) = announced_store(16, 0, false);
+        let chain = history(4 * PT, 7);
+        let root = published(&chain, 2 * PT, None, 10, 1);
+        let child = published(&chain, 4 * PT, Some(2 * PT), 20, 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for cp in [&root, &child] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        let missing = chain.key_at(PT).unwrap();
+        assert!(store.lookup_row(&chain, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
+        let hit = store
+            .lookup_row(&chain, child.key)
+            .expect("lookup_row must find resident endpoint");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
+        assert_eq!(hit.key, child.key);
+        assert_eq!(hit.consumed_tokens, child.key.consumed_tokens);
+        assert_eq!(hit.resident_tokens, child.key.consumed_tokens);
+        assert_eq!(hit.pages, 0);
+        assert_eq!(hit.chain.nodes, vec![child.key]);
+        assert_eq!(hit.chain.skip_pages, 2);
+        assert_eq!(hit.bytes, store.core.layout.record_bytes(0));
+
+        // Fetch restores only the row with zero KV pages.
+        let ticket = InboundTicket {
+            key: child.key,
+            pages: Vec::new(),
+            slot: StateSlotId(9),
+        };
+        store.fetch(hit, ticket).unwrap();
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Fetched { key, result: Ok(_), .. } if *key == child.key)
+        });
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn flush_announcements_handles_failed_hash_unpins_preserves_rehash_and_continues() {
+        let (mut store, _) = announced_store(12, 0, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Store and ready record A without announcing yet, then inject a failed hash job
+        // alongside a pending rehash notice to verify error handling does not panic, releases
+        // the pin once, suppresses the failed announcement, and re-submits the pending rehash.
+        let chain_a = history(2 * PT, 71);
+        let cp_a = published(&chain_a, PT, None, 0, 0);
+        store_and_announce(&mut store, &[&cp_a]);
+        assert!(store.core.announced.contains(&cp_a.key));
+
+        // Reset announcement state on A to simulate a failed hash completion with a queued rehash.
+        store.core.announced.remove(&cp_a.key);
+        let failed_notice = {
+            let a = store.announce.as_mut().unwrap();
+            a.sums.remove(&cp_a.key);
+            NodeNotice {
+                key: cp_a.key,
+                parent: None,
+                bucket: cp_a.bucket,
+                tail_pages: 1,
+                row: true,
+                event: NodeEvent::Ready,
+            }
+        };
+        store.core.pin_record(&cp_a.key).unwrap();
+        assert_eq!(store.core.index.node(&cp_a.key).unwrap().pins(), 1);
+        {
+            let a = store.announce.as_mut().unwrap();
+            a.hashing.insert(
+                cp_a.key,
+                HashingState {
+                    in_flight: 1,
+                    notice: Some(failed_notice.clone()),
+                    rehash: Some(failed_notice),
+                },
+            );
+            assert!(a.hasher.submit(crate::pool::engine::hostfill::FillJob {
+                owner: cp_a.key,
+                window: 0,
+                work: Box::new(|| Err(Error::new("simulated hash failure"))),
+            }));
+        }
+
+        // Wait for the failed hash job to be consumed and trigger the preserved rehash.
+        let mut flushed_error = false;
+        while Instant::now() < deadline {
+            store.flush_announcements(&|_, parent| parent, &|_| None);
+            if !store.core.announced.contains(&cp_a.key)
+                && store
+                    .announce
+                    .as_ref()
+                    .unwrap()
+                    .hashing
+                    .get(&cp_a.key)
+                    .is_some_and(|s| s.in_flight == 1 && s.rehash.is_none())
+            {
+                flushed_error = true;
+                break;
+            }
+            if store.core.announced.contains(&cp_a.key) {
+                // Rehash already finished on a fast tick.
+                flushed_error = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            flushed_error,
+            "failed hash must be consumed without panicking and preserve pending rehash"
+        );
+        // Wait for the preserved rehash of A to complete and release its pin cleanly.
+        while !store.core.announced.contains(&cp_a.key) {
+            assert!(Instant::now() < deadline, "rehash of A did not complete");
+            store.flush_announcements(&|_, parent| parent, &|_| None);
+            std::thread::yield_now();
+        }
+        assert_eq!(store.core.index.node(&cp_a.key).unwrap().pins(), 0);
+
+        // Also verify a failed hash with no pending rehash suppresses announcement and leaves pins == 0.
+        store.core.announced.remove(&cp_a.key);
+        store.announce.as_mut().unwrap().sums.remove(&cp_a.key);
+        store.core.pin_record(&cp_a.key).unwrap();
+        {
+            let a = store.announce.as_mut().unwrap();
+            a.hashing.insert(
+                cp_a.key,
+                HashingState {
+                    in_flight: 1,
+                    notice: Some(NodeNotice {
+                        key: cp_a.key,
+                        parent: None,
+                        bucket: cp_a.bucket,
+                        tail_pages: 1,
+                        row: true,
+                        event: NodeEvent::Ready,
+                    }),
+                    rehash: None,
+                },
+            );
+            assert!(a.hasher.submit(crate::pool::engine::hostfill::FillJob {
+                owner: cp_a.key,
+                window: 0,
+                work: Box::new(|| Err(Error::new("simulated hash failure without rehash"))),
+            }));
+        }
+        while store
+            .announce
+            .as_ref()
+            .unwrap()
+            .hashing
+            .contains_key(&cp_a.key)
+        {
+            assert!(Instant::now() < deadline, "failed hash was not drained");
+            store.flush_announcements(&|_, parent| parent, &|_| None);
+            std::thread::yield_now();
+        }
+        assert!(!store.core.announced.contains(&cp_a.key));
+        assert!(
+            !store
+                .announce
+                .as_ref()
+                .unwrap()
+                .sums
+                .contains_key(&cp_a.key)
+        );
+        assert_eq!(store.core.index.node(&cp_a.key).unwrap().pins(), 0);
+
+        // A healthy subsequent record B still hashes and announces cleanly.
+        let chain_b = history(2 * PT, 72);
+        let cp_b = published(&chain_b, PT, None, 2, 1);
+        store_and_announce(&mut store, &[&cp_b]);
+        assert!(store.core.announced.contains(&cp_b.key));
+        assert!(
+            store
+                .announce
+                .as_ref()
+                .unwrap()
+                .sums
+                .contains_key(&cp_b.key)
+        );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn standalone_row_refill_wakes_waiting_row_ancestor() {
+        let (mut store, _) = announced_store(32, 0, false);
+        let chain = history(6 * PT, 91);
+        let root = published(&chain, 2 * PT, None, 10, 1);
+        let mid = published(&chain, 4 * PT, Some(2 * PT), 20, 2);
+        let mut leaf_no_row = published(&chain, 6 * PT, Some(4 * PT), 30, 3);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for cp in [&root, &mid, &leaf_no_row] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        // Drop `leaf`'s row so `mid` has a single ready page-only child and enters `waiting_row`.
+        // Wait for the background announcer hasher to release its pin on `leaf` first.
+        while store.core.index[&leaf_no_row.key].pinned() {
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(Instant::now() < deadline, "leaf remained pinned");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(store.core.drop_row(&leaf_no_row.key));
+        assert!(!store.core.index[&leaf_no_row.key].row);
+        store.core.thinning.queue(mid.key);
+        store.core.thin_rows_for(usize::MAX);
+        assert!(
+            store.core.index[&mid.key].row,
+            "mid must keep its row while its only child is page-only"
+        );
+        assert!(
+            store.core.thinning.waiting_row_contains(&mid.key),
+            "mid must park in waiting_row until a descendant gains a row"
+        );
+
+        // Reoffering `leaf` as a `Message` refills `leaf`'s row and must wake `mid`.
+        leaf_no_row.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&leaf_no_row).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == leaf_no_row.key)
+        });
+        assert!(store.core.index[&leaf_no_row.key].row);
+        assert!(store.core.index[&leaf_no_row.key].ready);
+
+        // Next pressure pass must reclaim `mid`'s now-redundant row without further captures.
+        store.core.thin_rows_for(usize::MAX);
+        assert!(
+            !store.core.index[&mid.key].row,
+            "successful row refill on child must wake waiting_row ancestor"
         );
         store.close().unwrap();
     }

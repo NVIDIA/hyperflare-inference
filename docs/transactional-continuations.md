@@ -11,7 +11,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 - **Single-port multiplexing:** `helios/src/server.rs` serves HTTP/1.1 routes
   (`/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`,
   and media endpoints) alongside HTTP/2 `tonic` gRPC routes on one listener
-  (`axum` with `http2`).
+  (`hyper_util::server::conn::auto` over `axum`).
 - **Shared Bearer authentication:** When a serving API key is configured,
   `authorize` verifies `Authorization: Bearer <key>` for gRPC requests as well
   as HTTP routes, returning `grpc-status: 16` (`UNAUTHENTICATED`) on missing or
@@ -27,9 +27,9 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 | --- | --- |
 | `GetCapabilities` | Reports loaded `model_id`, aliases, `max_model_len`, `vocab_size`, `max_concurrency`, `strict_tools`, `speculative_grammar_delivery`, `tool_parser_kind`, `allow_logprobs`, `core_parameters`, `default_max_tokens`, `prefill_chunk_size`, sleep state, vision capabilities (`supports_vision`, `max_image_bytes`, `max_images_per_prompt`), and the `reasoning_effort` vocabulary (`reasoning_efforts`, `default_reasoning_effort`): the core's declared list or, when the contract declares none, the levels its prompt encoder or prepared chat template implements, with the level a turn that names none is served. Both are empty when that frontend implements no level; a derived list is advisory and does not reject a turn. |
 | `CreateContinuation` | Creates an in-memory continuation record from initial messages, static tool schemas, `core_parameters`, `cache_salt`, and optional `reasoning_effort`, with optional zero-decode prompt prefill (`prefill: true`). |
-| `GetContinuation` / `DeleteContinuation` | Looks up or removes an in-memory continuation record. |
-| `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. `Append` inherits the parent continuation's resolved `reasoning_effort` template options so subsequent `require_exact_prefix` turns match the prefilled prefix. |
-| `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`, `reasoning_effort`) and `CancelTurn`. `StartTurn.reasoning_effort` resolves standard level names through the same ladders as the HTTP routes and fails with `invalid_argument` outside a core-declared vocabulary; a turn that names none is served the core-declared `default_reasoning_effort`, or the encoder default when the core declares none. |
+| `GetContinuation` / `DeleteContinuation` | Looks up or removes an in-memory continuation record. When `DeleteContinuation.evict_prefix_cache` is true, Helios also reaps cancelled requests and eagerly evicts unpinned GPU prefix-cache checkpoints along the deleted continuation's branch strictly beyond `evict_stop_continuation_id` (or `parent_continuation_id` when unset) without advancing GDSF cache-pressure inflation, returning `evicted_checkpoints` and `evicted_pages`. |
+| `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. `Append` inherits the parent continuation's resolved `reasoning_effort` template options so subsequent `require_exact_prefix` turns match the prefilled prefix. Setting `AppendHeader.ephemeral_prefix_cache = true` keeps newly published checkpoints in GPU VRAM only (suppressing host-tier offload offers), evicts superseded intermediate `flush_prefill` side-leaves once a later chunk or final prefill replaces them, and eagerly evicts checkpoints published beyond the parent prefix if the stream aborts or fails before completing. |
+| `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`, `reasoning_effort`, `ephemeral_prefix_cache`) and `CancelTurn`. Setting `StartTurn.ephemeral_prefix_cache = true` keeps newly published checkpoints in GPU VRAM only and eagerly evicts checkpoints published beyond the matched parent prefix if the turn is cancelled, disconnected, or errors before saving a continuation. `StartTurn.reasoning_effort` resolves standard level names through the same ladders as the HTTP routes and fails with `invalid_argument` outside a core-declared vocabulary; a turn that names none is served the core-declared `default_reasoning_effort`, or the encoder default when the core declares none. |
 
 ## Runtime execution invariants
 
@@ -57,9 +57,41 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   parent continuation's exact token prefix and fails closed with
   `failed_precondition` on any divergence, while `TurnStarted` reports both
   `parent_prefix_tokens` and KV `reused_tokens`. Persistent session transcripts
-  live on the client (`flare-code/src/session_store.rs`), and Selene's
-  `--prefix-cache-disk` matches replayed prefixes by token hash across server
-  restarts.
+  live on the client (`flare-code/src/session_store.rs`), one session per
+  versioned `<session_id>.json` manifest envelope (`{ "version": 1, "manifest": { ... } }`)
+  in a per-repository directory beside a generation-named
+  `<session_id>.transcript.<log_generation>.jsonl` log holding its fallback
+  transcript messages and turn checkpoints, one JSON entry per line. Saves
+  serialize per session with an advisory file lock. `save_session_delta` appends
+  only the newly added entries when the on-disk manifest matches the caller's
+  `SessionRevision` bound to the record being extended, and updates `user_turns`
+  incrementally from the appended slice. `save_session` and conflict fallbacks
+  write a complete new generation log through a temporary file and rename,
+  atomically rename the manifest to select that generation, and remove the
+  previous generation log only afterward. Loading validates every entry and the
+  message, checkpoint, and user-turn counts strictly within
+  `..manifest.log_bytes` (returning `CorruptSession` for a missing, short,
+  malformed, or unterminated entry inside that committed span, and retrying if a
+  writer replaced the manifest and retired the previous generation between
+  reading the manifest and opening its log). Bytes strictly beyond
+  `manifest.log_bytes` are ignored. Manifest and log writes use temporary-file
+  rename for atomicity against torn writes and process interruption, without
+  calling `sync_all`, so power-loss durability of the last save is not claimed.
+  A `<session_id>.json` without a `version` key whose embedded `session_id`
+  matches the filename stem is migrated to a versioned manifest plus log on
+  first load or listing; listing reads manifests only and skips unsupported or
+  invalid versioned files without touching transcript logs. Resuming a session,
+  through `--resume` or the session picker, paints the stored transcript and
+  accepts input before the session's server continuation is resolved: the
+  interactive client loads the record and leaves the continuation lookup or
+  rebuild (which reuses the stored continuation when the prefix and model match
+  and the server holds it, and otherwise prefills the fallback transcript) to a
+  background task, reports it as a `Resuming…` footer state, and sends a prompt
+  submitted in the meantime once the continuation resolves, or returns it to the
+  composer if the resolve fails. Until then the session refuses turns, forks,
+  probes, rewinds, `/btw`, and `/clear`, because all of them continue or replace
+  a continuation the server has not yet confirmed. Selene's `--prefix-cache-disk`
+  matches replayed prefixes by token hash across server restarts.
 - **Sleep drain:** `Worker::handle_sleep_inner` flushes pending outbound Selene
   publications and deferred stores before setting `draining_for_sleep` and
   unmapping VMM physical backing.
@@ -72,8 +104,23 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 
 - **Single-prefix pure-orchestrator trunk and direct full-context forks:**
   Session creation declares all tools once at token 0 (`scout`, `audit`,
-  `modify`, `read`, `edit`, `write`, `shell`, `finish`, plus `view_image` and
-  `finish.image_pins` when `GetCapabilities.supports_vision == true`). `flare-code` enables
+  `modify`, `read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image`
+  and `finish.image_pins` when `GetCapabilities.supports_vision == true`). The default
+  orchestrator system prompt names each specialist's callable tools from the same
+  capabilities, so a text-only core is never offered `view_image` or `image_pins`.
+  It also carries the working agreements the harness keeps with the user — an
+  exact reported failure before diagnosis, no substitute evidence for what was
+  requested, causal claims grounded in inspected source, runtime state, or logs,
+  and the reporting form for blocked work — and the prose rules for writing that
+  stands without the conversation, which the prompt applies to every sentence
+  written for the user: chat answers, status and blocked reports, generated
+  artifacts, documentation, comments, commit messages, and PR text. Those rules
+  cover writing addressed to the user; a specialist's brief or report back to
+  the parent agent is not user-facing and follows the shared-context rule
+  instead. Specialist forks inherit both with the shared prefix, so `modify`
+  writes artifacts, comments, commit messages, and PR text under the same rules
+  the orchestrator answers and reports under.
+  `flare-code` enables
   `ToolDefinition.strict = true` (and grammar-constrained compaction) only when
   `GetCapabilities` reports both `strict_tools == true` and
   `speculative_grammar_delivery == true` (in-graph speculative mask generation
@@ -91,7 +138,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
     argument is strict-grammar bounded at `maxLength: 600` characters so trunk
     delegation stays concise rather than duplicating inherited KV context):
     - `scout(question)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "shell",
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "shell",
       "finish"]`, `require_tool_call = true`) inside a kernel-enforced read-only
       bind mount over the repository source tree (with only `target/` writable
       via a discarded per-worker overlay so test builds still run without
@@ -102,14 +149,14 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       `pins`.
     - `audit(question)`: shares the same kernel-enforced read-only fork
       primitive as `scout` (`require_exact_prefix = true`, `allowed_tools =
-      ["read", "shell", "finish"]`, `require_tool_call = true`), paired with a
+      ["read", "grep", "shell", "finish"]`, `require_tool_call = true`), paired with a
       dedicated audit sub-mission prompt for targeted code review and invariant
       checking across named files, symbols, or stages, returning structured
       `file:line` findings and targeted `pins` without dumping whole files,
       editing, or prototyping. Multiple `audit` calls in one turn run
       concurrently off the same trunk continuation.
     - `modify(task)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "edit",
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "edit",
       "write", "shell", "finish"]`, `require_tool_call = true`) inside an
       isolated copy-on-write overlay. When a single worker succeeds
       (`success: true`), its accepted CoW overlay is applied to `repo_root`
@@ -129,6 +176,18 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       Multi-hunk Myers unified diffs inline up to 160 lines / 12 KiB into the
       tool result alongside the full changed-file summary (truncating larger
       greenfield diffs so trunk context stays compact).
+- **Worker file search:** `grep(pattern, path, glob, max_matches, offset)` searches
+  repository file contents in-process through ripgrep's own engines
+  (`grep-searcher` and `grep-regex`, single-threaded so results stay in path order)
+  and returns one `path:line:text` match per line, with the matched line clipped at
+  500 characters. Output stops at `max_matches` (default 50, maximum 500) or at
+  32 KiB, and a truncated result ends with a marker naming the limit that stopped
+  it; a search that finds nothing returns `no matches`, and `offset` pages past the
+  cap. The walk honors the repository's ignore files, skips hidden and binary files,
+  and follows the worker's overlay, so a `modify` worker also sees files it created
+  while a file deleted in its overlay is skipped. Like `read`, the search stays
+  inside the repository workspace: a path outside it or inside `.git/` is rejected,
+  and no safety screen runs.
 - **Repository guidance in message 0:** `flare-code/src/agents_md.rs` reads
   `AGENTS.md` from `repo_root` and up to eight ancestor directories, spending a
   shared 32 KiB budget from the repository root outward so only the least
@@ -140,13 +199,19 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   constructions and forked workers inherit the guidance with the shared prefix.
   `AGENTS.md` files in subdirectories are not searched because the trunk does
   not know which subdirectories a turn will touch; a worker that needs one reads
-  it with `read`.
+  it with `read`. Disk reads confine symlinks to the Git worktree (or to the
+  owning ancestor directory outside a worktree), reject `.git` components and
+  non-regular files, and on Unix enforce owner/root checks in world-writable or
+  unreadable ancestor directories; `/rewind` resolves every visited level inside
+  the worktree from `target_git_tree_oid` so `expected_fp` matches the restored
+  snapshot rather than the discarded working copy.
 - **Unbounded turn loops and loop guards:** The trunk turn loop and every
   worker loop run until a final assistant answer (or `finish` tool call in
   workers), user cancellation, `LoopGuard` within-turn repetition recovery
   (detecting 40+ char consecutive repeats x4, 12..39 char alphanumeric repeats
   x8 across reasoning, text, and streaming tool arguments, 16-word n-gram
-  cycles repeated 5 times, and low-novelty reasoning loops, falling back to a
+  cycles with at least 4 distinct ASCII-lowercased alphanumeric characters
+  repeated 5 times, and low-novelty reasoning loops, falling back to a
   user nudge whenever `strict_tools`, an `AnswerConstraint`, or the DeepSeek
   encoder forbids `continue_final_message`), cross-round identical and
   short-cycle tool-call detection (nudging on the 3rd match and ending cleanly
@@ -195,12 +260,31 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   TRANSACTION`, or `ACTIVE EDIT TRANSACTION`) followed by a trailing `Role::User`
   sub-mission prompt, keeping full conversation history,
   tool results, hydrated pins, and current-turn reasoning intact in KV cache
-  with zero duplicate worker base lineages. Workers eagerly delete their
-  previous intermediate continuation via `DeleteContinuation` on every round and
-  `Append` transition (retaining at most one live record per active worker) and
-  delete their final continuation on join, cancellation, or error. The trunk
-  likewise deletes superseded intermediate turn continuations after each
-  round's forks join and on cancellation or error, and automatically rebuilds
+  with zero duplicate worker base lineages. Workers set
+  `ephemeral_prefix_cache = true` on `StartTurn` and `AppendHeader` so worker
+  checkpoints stay in GPU VRAM (without triggering host-tier offload offers)
+  and abort/error cleanup immediately ejects checkpoints beyond the parent
+  prefix even when round 1 fails or cancels before producing a continuation
+  handle. Workers eagerly delete their previous intermediate continuation via
+  `DeleteContinuation(evict_prefix_cache = true, evict_stop_continuation_id =
+  next_continuation_id)` on every round and `Append` transition (retaining at
+  most one live record per active worker, keeping full VRAM reuse whenever the
+  previous continuation is an exact prefix of the next one, and immediately
+  evicting any diverged tail side-leaf so orphaned round leaves cannot block
+  final branch teardown) and delete their final continuation on join,
+  cancellation, user termination, or error via
+  `DeleteContinuation(evict_prefix_cache = true, evict_stop_continuation_id =
+  parent_continuation_id)`, immediately ejecting every unpinned checkpoint
+  along the worker's prefix chain strictly beyond the trunk parent (while
+  leaving live sibling branches intact, including siblings sharing an
+  intermediate prefix, until those siblings also exit) and restoring
+  single-child ancestor compaction on the trunk. Superseded intermediate
+  `Append(flush_prefill: true)` side-leaves are evicted as soon as a later
+  flush or final prefill replaces them, and unused `Append` continuations are
+  likewise deleted with `evict_prefix_cache = true` up to the active worker
+  continuation. The trunk likewise deletes
+  superseded intermediate turn continuations after each round's forks join and
+  on cancellation or error, and automatically rebuilds
   from the saved transcript via `CreateContinuation` if the server reports
   `not_found` after a restart or LRU eviction. Each saved `SessionRecord` also
   stores a SHA-256 `prefix_fingerprint` of message 0 and the static tool
@@ -260,23 +344,34 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   3+ concurrent tasks to stay simultaneously visible, with live `shell` output
   capped at `3` lines inside worker lanes so lane height stays steady across
   shell completions); 2 parallel tasks occupy twice the height of 1 task with
-  no duplicated fork badge or cross-task clipping. When settled, each lane
-  collapses to its four newest compact tool rows plus any older failed row and
-  a single `… N earlier tool call(s)` marker. Recorded worker rows stay intact,
-  so the bounds apply to rendering only. The TUI streams nested live worker
-  tool cards (`Read`, inline colored `Edit` diffs, live `Run` PTY output) under
-  each task, and supports `/btw` (a read-only off-thread side question runnable
-  even while a turn is active, forking directly from the same live trunk
-  continuation as active workers and pinning it against ephemeral cleanup until
-  the side question finishes without mutating session history), atomic
+  no duplicated fork badge or cross-task clipping. A worker lane whose model
+  round is in its reasoning phase ends its action log with a purple italic
+  `Thinking…` spinner row, taken from the reasoning transitions the worker
+  reports, so a worker running a tool or awaiting a tool result shows none. The
+  row sits outside the lane's row budget and is never elided; while thinking is
+  expanded with Ctrl-T, the newest three wrapped rows of that worker's
+  reasoning follow it in the run-log scrollback style, and leaving the phase
+  drops both. On `exec --json` streams, the same reasoning feed emits additive
+  `{"type":"worker_reasoning","fork_id":...,"worker_index":...,"tail":...}`
+  NDJSON records, each carrying at most `512` trailing characters at most once
+  every `100 ms` per reasoning worker alongside `worker_thinking` phase
+  transitions. When settled, each lane collapses to its four newest compact tool
+  rows plus any older failed row and a single `… N earlier tool call(s)` marker.
+  Recorded worker rows stay intact, so the bounds apply to rendering only. The
+  TUI streams nested live worker tool cards (`Read`, inline colored `Edit`
+  diffs, live `Run` PTY output) under each task, and supports `/btw` (a
+  read-only off-thread side question runnable even while a turn is active,
+  forking directly from the same live trunk continuation as active workers and
+  pinning it against ephemeral cleanup until the side question finishes without
+  mutating session history), atomic
   `/rewind` and `/fork` (using a private `GIT_INDEX_FILE`), `/clear`,
   `/status`, `/effort` (listing the reasoning-effort levels the connected server
   reports with the served level marked, or selecting another level for the rest
   of the session, shown beside the model name in the footer), interactive
   `/sessions` and bare `/resume` (with live substring
   filtering, relative timestamps, turn counts, and scrollback restoration),
-  interactive `/servers` (browsing all `_ai-gateway._tcp.local.` mDNS and
-  localhost Flare servers with live `GetCapabilities` probing, `Ctrl-R` rescan,
+  interactive `/servers` (browsing all `_ai-gateway._tcp.local.` mDNS Flare
+  servers with live `GetCapabilities` probing, `Ctrl-R` rescan,
   and live in-session server switching; startup auto-reconnects when the saved
   `(server, model)` pair is still advertised or opens an inline server picker
   when multiple servers are available), `/config` (toggling themes across 10 built-in dark, light, and
@@ -285,7 +380,20 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   thinking-trace expansion; footer telemetry; live worker pane height;
   compaction threshold; and `AGENTS.md` loading, persisted in
   `~/.config/flare-code/config.toml`), `Ctrl-T` thinking toggle, `LoopGuard`
-  repetition recovery, and `85%` schema-constrained context compaction. Because
+  repetition recovery, and `85%` schema-constrained partial tail-preserving
+  context compaction (retaining a recent atomic tool-group-aligned suffix
+  verbatim, summarizing only the evicted prefix—parenting off a matching live
+  prefix checkpoint when available or replaying with a safe abort boundary—with
+  a bounded reasoning-token cap and evicting prefix-cache teardown anchored at
+  the active trunk, requiring a parsed structured `CompactionSummary`,
+  appending a bounded deterministic removed-step ledger built from persisted
+  harness metadata for verified file edits, worker shell commands, inspected
+  files, and evicted requests, falling back to parented full-history compaction
+  when partial replay exceeds the gRPC message limit, lacks a known cache salt
+  and live prefix checkpoint, fails context admission, or cannot reclaim
+  headroom below the threshold, and preserving existing history with a warning
+  if summarization fails validation, exceeds context, or full compaction cannot
+  reclaim headroom). Because
   committed rows belong to the terminal, `Ctrl-T` re-renders only rows that
   have not been committed yet. A `shell` card follows its live output tail
   while it runs and, when the harness spills output past its head budget,

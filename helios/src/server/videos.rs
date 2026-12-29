@@ -985,11 +985,12 @@ pub(super) async fn create(
     Extension(model_catalog): Extension<Arc<models::ModelCatalog>>,
     request: Request,
 ) -> Response {
-    let req_id = format!(
-        "vid_{:x}_{:016}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let req_id = match super::random_id_hex() {
+        Ok(hex) => format!("vid_{hex}"),
+        Err(message) => {
+            return http::error(Protocol::Chat, StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+    };
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_VIDEOS]
         .fetch_add(1, Ordering::Relaxed);
     let ingress = request
@@ -1365,6 +1366,7 @@ pub(super) async fn create(
         total_steps: decoded.total_steps,
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
+        partial_images: 0,
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -1533,7 +1535,7 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_)) => {
+            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. }) => {
                 fail_job_blocking(
                     store,
                     id,
@@ -1935,6 +1937,8 @@ mod tests {
             preview_images: false,
             image_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             video_outputs: vec![
                 VideoOutputVariant {
@@ -2373,12 +2377,14 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: AtomicU64::new(1),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -2400,6 +2406,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2965,6 +2972,7 @@ mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: CoreParameters::default(),
+                partial_images: 0,
             }])
             .unwrap();
         let generation = gens.pop().unwrap();
@@ -3123,12 +3131,14 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: AtomicU64::new(1),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -3150,6 +3160,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let idle_state = state.clone();
@@ -3248,5 +3259,17 @@ mod tests {
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_video_ids_are_valid_128_bit_random_identifiers() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let id = format!("vid_{}", super::super::random_id_hex().unwrap());
+            assert_eq!(id.len(), 36);
+            assert!(id.starts_with("vid_"));
+            assert!(is_valid_video_id(&id));
+            assert!(seen.insert(id));
+        }
     }
 }
