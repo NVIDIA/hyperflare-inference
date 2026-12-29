@@ -11,10 +11,11 @@ from contextlib import closing
 import ctypes
 import errno
 import os
+import time
 
 from b12x.loader import DirectWeightSession, TensorRange
 
-from .checkpoint_source import BLOCK_BYTES, row_extent, tensor_dtype
+from .checkpoint_source import BLOCK_BYTES, HeldFile, row_extent, tensor_dtype
 
 _MFD_CLOEXEC = 1
 
@@ -44,8 +45,8 @@ def _create_memfd(name: str) -> int:
     return fd
 
 
-def chunks(offset, width, rows, source_stride, destination, destination_stride, expand):
-    """Partition rows without transferring source gaps or changing destination offsets."""
+def _validate_routed_geometry(offset, width, rows, source_stride, destination, destination_stride, expand):
+    """Validate signed bounds, expansion parity, and intra-record destination layout."""
     if any(type(value) is not int or value < 0 or value >= 1 << 63
            for value in (offset, width, rows, source_stride, destination, destination_stride)):
         raise ValueError("invalid routed checkpoint geometry")
@@ -56,6 +57,11 @@ def chunks(offset, width, rows, source_stride, destination, destination_stride, 
         raise ValueError("routed checkpoint extent overflows signed bounds")
     if rows > 1 and destination_stride < width * (1 + expand):
         raise ValueError("routed checkpoint destinations overlap")
+
+
+def chunks(offset, width, rows, source_stride, destination, destination_stride, expand):
+    """Partition rows without transferring source gaps or changing destination offsets."""
+    _validate_routed_geometry(offset, width, rows, source_stride, destination, destination_stride, expand)
     for column in range(0, width, BLOCK_BYTES):
         take = min(BLOCK_BYTES, width - column)
         count = 0
@@ -91,26 +97,66 @@ def destinations_overlap(left, right):
 class RemoteWeightSession(DirectWeightSession):
     """Keep b12x routing and native copies while replacing only checkpoint reads.
 
-    Source IDs identify authenticated remote files, never local descriptors. Only
-    received bounded buffers have a memory-backed descriptor, private to this session.
+    Source IDs identify authenticated files in rank zero's catalog. Admitted local
+    safetensors shards are opened with session-private O_DIRECT descriptors and read
+    through b12x's native batch reader with before/after identity checks; all other
+    shards stream through bounded memory-backed buffers private to this session.
     """
 
-    def __init__(self, source, manifest, *, device):
-        super().__init__(device=device, io_threads=1, read_mode="bounce")
+    def __init__(self, source, manifest, *, device, io_threads=None):
+        local_files = getattr(source, "local_files", None) or {}
+        names = tuple(source.name(manifest.snapshot / shard.path) for shard in manifest.shards)
+        has_local = any(name in local_files for name in names)
+        threads = (8 if has_local else 1) if io_threads is None else io_threads
+        super().__init__(device=device, io_threads=threads, read_mode="bounce")
+        self.source, self.checkpoint = source, manifest
+        self.names = names
+        self.ids = {name: index for index, name in enumerate(self.names)}
+        self.shards = {name: shard.path for name, shard in zip(self.names, manifest.shards, strict=True)}
+        self.local_fds = {}
         self.buffer_write = None
+        self.buffer_read = None
+        self._closed = False
+        self._executor = None
+        self._executor_workers = 0
+        self._reuse_executor = True
+        needs_remote_staging = any(name not in local_files for name in self.names)
         try:
-            self.source, self.checkpoint = source, manifest
-            self.names = tuple(source.name(manifest.snapshot / shard.path) for shard in manifest.shards)
-            self.ids = {name: index for index, name in enumerate(self.names)}
-            self.shards = {name: shard.path for name, shard in zip(self.names, manifest.shards, strict=True)}
-            self.buffer_write = _create_memfd("flare-checkpoint-read")
-            # Keep b12x's bounded bounce reader without writing every network block to NVMe.
-            self.buffer_read = os.open(f"/proc/self/fd/{self.buffer_write}", os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+            if needs_remote_staging:
+                self._open_staging_buffers()
+            for identifier, name in enumerate(self.names):
+                admitted = local_files.get(name)
+                if admitted is None:
+                    continue
+                fd = os.open(
+                    admitted.path,
+                    os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+                )
+                try:
+                    held = HeldFile(admitted.path, fd, admitted.identity, name)
+                    held.validate()
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self.local_fds[identifier] = held
         except BaseException:
-            if self.buffer_write is not None:
-                os.close(self.buffer_write)
+            self._close_local_fds()
+            self._close_staging_buffers()
             super()._close()
             raise
+
+    def _open_staging_buffers(self):
+        if self.buffer_read is not None and self.buffer_write is not None:
+            return
+        write_fd = _create_memfd("flare-checkpoint-read")
+        try:
+            # Keep b12x's bounded bounce reader without writing every network block to NVMe.
+            read_fd = os.open(f"/proc/self/fd/{write_fd}", os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+        except BaseException:
+            os.close(write_fd)
+            raise
+        self.buffer_write = write_fd
+        self.buffer_read = read_fd
 
     def manifest(self, path):
         name = self.source.name(path)
@@ -148,6 +194,10 @@ class RemoteWeightSession(DirectWeightSession):
         return values
 
     def _execute(self, records):
+        if getattr(self, "_closed", False):
+            raise RuntimeError("checkpoint weight session is already closed")
+        if getattr(self.source, "finished", False):
+            raise RuntimeError("checkpoint reader has already drained")
         if len(records) % 8:
             raise ValueError("invalid b12x checkpoint descriptor size")
         destinations = []
@@ -155,17 +205,25 @@ class RemoteWeightSession(DirectWeightSession):
             identifier, offset, width, pointer, transform, rows, source_stride, stride = records[index:index + 8]
             if transform not in (0, 1, 2) or rows < 1:
                 raise ValueError("unsupported b12x checkpoint transform")
+            if transform == 2:
+                if any(type(value) is not int or value < 0 or value >= 1 << 63
+                       for value in (width, rows, pointer, stride)):
+                    raise ValueError("invalid routed checkpoint geometry")
+                if pointer + (rows - 1) * stride + width >= 1 << 63:
+                    raise ValueError("routed checkpoint extent overflows signed bounds")
+                if width:
+                    if rows > 1 and stride < width:
+                        raise ValueError("routed checkpoint destinations overlap")
+                    destinations.append((pointer, width, rows, stride))
+                continue
+            _validate_routed_geometry(offset, width, rows, source_stride, pointer, stride, transform)
+            if type(identifier) is not int or identifier < 0 or identifier >= len(self.names):
+                raise ValueError("unknown remote checkpoint source ID")
+            size = self.source.files[self.names[identifier]]["bytes"]
+            if offset + (rows - 1) * source_stride + width > size:
+                raise ValueError("routed checkpoint view exceeds its source file")
             if width:
-                written = width * (1 + (transform == 1))
-                if rows > 1 and stride < written:
-                    raise ValueError("routed checkpoint destinations overlap")
-                destinations.append((pointer, written, rows, stride))
-            if transform != 2:
-                if identifier >= len(self.names):
-                    raise ValueError("unknown remote checkpoint source ID")
-                size = self.source.files[self.names[identifier]]["bytes"]
-                if offset + (rows - 1) * source_stride + width > size:
-                    raise ValueError("routed checkpoint view exceeds its source file")
+                destinations.append((pointer, width * (1 + transform), rows, stride))
         destinations.sort()
         for index, previous in enumerate(destinations):
             end = previous[0] + previous[1] + (previous[2] - 1) * previous[3]
@@ -174,8 +232,44 @@ class RemoteWeightSession(DirectWeightSession):
                     break
                 if destinations_overlap(previous, following):
                     raise ValueError("overlapping checkpoint destinations require an explicit dependency")
+        local_fds = getattr(self, "local_fds", None) or {}
+        local_records = array("Q")
+        local_ids = set()
+        local_bytes = 0
+        local_count = 0
+        remote_indices = []
+        for index in range(0, len(records), 8):
+            identifier, offset, width, pointer, transform, rows, source_stride, destination_stride = records[index:index + 8]
+            if transform != 2 and identifier in local_fds:
+                if width == 0:
+                    continue
+                held = local_fds[identifier]
+                local_ids.add(identifier)
+                local_bytes += width * rows
+                local_count += 1
+                local_records.extend((held.descriptor, offset, width, pointer, transform, rows,
+                                      source_stride, destination_stride))
+            else:
+                remote_indices.append(index)
+
+        if any(records[index + 4] != 2 for index in remote_indices) and getattr(self, "buffer_read", None) is None:
+            self._open_staging_buffers()
+
+        if local_records:
+            for identifier in sorted(local_ids):
+                local_fds[identifier].validate()
+            started = time.monotonic()
+            super()._execute(local_records)
+            finished = time.monotonic()
+            for identifier in sorted(local_ids):
+                local_fds[identifier].validate()
+            self.source.record_local_read(local_bytes, requests=local_count, started=started, finished=finished)
+
+        if not remote_indices:
+            return
+
         def requests():
-            for index in range(0, len(records), 8):
+            for index in remote_indices:
                 identifier, offset, width, pointer, transform, rows, source_stride, destination_stride = records[index:index + 8]
                 if transform == 2:
                     # These records name owned CPU scalar storage, not a checkpoint source ID.
@@ -194,14 +288,32 @@ class RemoteWeightSession(DirectWeightSession):
                     super()._execute(record)
                     continue
                 os.ftruncate(self.buffer_write, len(content))
+                view = memoryview(content)
                 written = 0
-                while written < len(content):
-                    size = os.pwrite(self.buffer_write, content[written:], written)
+                while written < len(view):
+                    size = os.pwrite(self.buffer_write, view[written:], written)
                     if size <= 0:
                         raise OSError("checkpoint transfer buffer write did not advance")
                     written += size
                 # The synchronous native reader owns all destination and buffer access until it returns.
                 super()._execute(record)
+
+    def _acquire_executor(self, workers):
+        if getattr(self, "_reuse_executor", False):
+            existing = getattr(self, "_executor", None)
+            if existing is None or getattr(self, "_executor_workers", 0) != workers:
+                self._release_executor()
+                self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read")
+                self._executor_workers = workers
+            return self._executor, False
+        return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read"), True
+
+    def _release_executor(self, *, cancel_futures=False):
+        executor = getattr(self, "_executor", None)
+        self._executor = None
+        self._executor_workers = 0
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=cancel_futures)
 
     def _prefetch(self, requests):
         """Hold at most one bounded read per channel; native destination writes stay serial."""
@@ -211,39 +323,70 @@ class RemoteWeightSession(DirectWeightSession):
                 yield record, None if request is None else self.source.read(*request)
             return
         pending = deque()
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read") as executor:
-            try:
-                exhausted = False
-                while pending or not exhausted:
-                    while len(pending) < workers and not exhausted:
-                        item = next(requests, None)
-                        if item is None:
-                            exhausted = True
-                        else:
-                            request, record = item
-                            pending.append((record, None if request is None else executor.submit(self.source.read, *request)))
-                    if pending:
-                        record, future = pending[0]
-                        content = None if future is None else future.result()
-                        yield record, content
-                        # Retain the slot through the synchronous GPU copy before replacing its buffer.
-                        pending.popleft()
-                        del content, future
-            finally:
+        executor, owns_executor = self._acquire_executor(workers)
+        try:
+            exhausted = False
+            while pending or not exhausted:
+                while len(pending) < workers and not exhausted:
+                    item = next(requests, None)
+                    if item is None:
+                        exhausted = True
+                    else:
+                        request, record = item
+                        pending.append((record, None if request is None else executor.submit(self.source.read, *request)))
                 if pending:
-                    self.source.abort_reads()
-                    for _, future in pending:
-                        if future is not None:
-                            future.cancel()
+                    record, future = pending[0]
+                    content = None if future is None else future.result()
+                    yield record, content
+                    # Retain the slot through the synchronous GPU copy before replacing its buffer.
+                    pending.popleft()
+                    del content, future
+        finally:
+            if pending:
+                self.source.abort_reads()
+                if not owns_executor and getattr(self, "_executor", None) is executor:
+                    self._executor = None
+                    self._executor_workers = 0
+                    owns_executor = True
+            if owns_executor:
+                executor.shutdown(wait=True, cancel_futures=bool(pending))
 
     def stats(self, *, flush=True):
         result = super().stats(flush=flush)
         result["remote_source"] = self.source.report()
         return result
 
-    def _close(self):
+    def _close_local_fds(self):
+        local_fds = getattr(self, "local_fds", None)
+        if not local_fds:
+            return
+        for held in local_fds.values():
+            try:
+                os.close(held.descriptor)
+            except OSError:
+                pass
+        local_fds.clear()
+
+    def _close_staging_buffers(self):
+        buffer_read = getattr(self, "buffer_read", None)
+        buffer_write = getattr(self, "buffer_write", None)
+        self.buffer_read = None
+        self.buffer_write = None
         try:
+            if buffer_read is not None:
+                os.close(buffer_read)
+        finally:
+            if buffer_write is not None:
+                os.close(buffer_write)
+
+    def _close(self):
+        self._closed = True
+        try:
+            self._reuse_executor = False
+            self._release_executor()
             super()._close()
         finally:
-            os.close(self.buffer_read)
-            os.close(self.buffer_write)
+            try:
+                self._close_local_fds()
+            finally:
+                self._close_staging_buffers()

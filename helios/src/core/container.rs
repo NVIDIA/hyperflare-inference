@@ -95,10 +95,83 @@ fn io(context: &str, error: io::Error) -> crate::Error {
     invalid(format!("{context}: {error}"))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TensorSpan {
-    offset: u64,
-    len: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TensorSpan {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Validated safetensors container header parsed from raw header bytes.
+#[derive(Debug, Clone)]
+pub struct ParsedHeader {
+    pub data_start: u64,
+    pub data_len: u64,
+    pub format: String,
+    pub tensors: BTreeMap<String, TensorSpan>,
+}
+
+/// Validate raw safetensors header bytes against `data_start` and total container `file_size`.
+///
+/// Enforces zero-byte hygiene, duplicate-key rejection, `MAX_TENSORS`, U8 one-dimensional
+/// tensor metadata, alignment for non-padding tensors, and exact contiguous coverage of
+/// `file_size - data_start`.
+pub fn parse_header(header_bytes: &[u8], data_start: u64, file_size: u64) -> Result<ParsedHeader> {
+    if data_start > file_size {
+        return Err(invalid("core header exceeds file size"));
+    }
+    if header_bytes.contains(&0) {
+        return Err(invalid("core header contains a zero byte"));
+    }
+    let raw: RawHeader = serde_json::from_slice(header_bytes)
+        .map_err(|e| invalid(format!("invalid core header: {e}")))?;
+    let data_len = file_size - data_start;
+    let mut spans: Vec<(String, u64, u64)> = Vec::with_capacity(raw.tensors.len());
+    for (name, tensor) in raw.tensors {
+        let [begin, end] = tensor.data_offsets[..] else {
+            return Err(invalid(format!(
+                "tensor {name:?} requires two data offsets"
+            )));
+        };
+        if tensor.dtype != "U8" {
+            return Err(invalid(format!("tensor {name:?} is not U8")));
+        }
+        if tensor.shape.len() != 1 || tensor.shape[0] != end.saturating_sub(begin) {
+            return Err(invalid(format!("tensor {name:?} is not one-dimensional")));
+        }
+        if begin > end || end > data_len {
+            return Err(invalid(format!("tensor {name:?} exceeds container data")));
+        }
+        if !name.starts_with(ALIGNMENT_PREFIX) && begin % ALIGNMENT != 0 {
+            return Err(invalid(format!("tensor {name:?} is not aligned")));
+        }
+        spans.push((name, begin, end - begin));
+    }
+    spans.sort_by_key(|(_, offset, _)| *offset);
+    let mut cursor = 0u64;
+    for (name, offset, len) in &spans {
+        if *offset != cursor {
+            return Err(invalid(format!(
+                "tensor {name:?} leaves a container gap or overlap"
+            )));
+        }
+        cursor = cursor
+            .checked_add(*len)
+            .ok_or_else(|| invalid("container extent overflow"))?;
+    }
+    if cursor != data_len {
+        return Err(invalid(
+            "container tensors do not cover the payload exactly",
+        ));
+    }
+    Ok(ParsedHeader {
+        data_start,
+        data_len,
+        format: raw.format,
+        tensors: spans
+            .into_iter()
+            .map(|(name, offset, len)| (name, TensorSpan { offset, len }))
+            .collect(),
+    })
 }
 
 /// A pinned byte slice inside one core file.
@@ -355,59 +428,13 @@ impl Container {
         let mut header = vec![0u8; header_len as usize];
         file.read_exact_at(&mut header, 8)
             .map_err(|e| io("read container header", e))?;
-        if header.contains(&0) {
-            return Err(invalid("core header contains a zero byte"));
-        }
-        let raw: RawHeader = serde_json::from_slice(&header)
-            .map_err(|e| invalid(format!("invalid core header: {e}")))?;
-        let data_len = size - data_start;
-        let mut spans: Vec<(String, u64, u64)> = Vec::with_capacity(raw.tensors.len());
-        for (name, tensor) in raw.tensors {
-            let [begin, end] = tensor.data_offsets[..] else {
-                return Err(invalid(format!(
-                    "tensor {name:?} requires two data offsets"
-                )));
-            };
-            if tensor.dtype != "U8" {
-                return Err(invalid(format!("tensor {name:?} is not U8")));
-            }
-            if tensor.shape.len() != 1 || tensor.shape[0] != end.saturating_sub(begin) {
-                return Err(invalid(format!("tensor {name:?} is not one-dimensional")));
-            }
-            if begin > end || end > data_len {
-                return Err(invalid(format!("tensor {name:?} exceeds container data")));
-            }
-            if !name.starts_with(ALIGNMENT_PREFIX) && begin % ALIGNMENT != 0 {
-                return Err(invalid(format!("tensor {name:?} is not aligned")));
-            }
-            spans.push((name, begin, end - begin));
-        }
-        spans.sort_by_key(|(_, offset, _)| *offset);
-        let mut cursor = 0u64;
-        for (name, offset, len) in &spans {
-            if *offset != cursor {
-                return Err(invalid(format!(
-                    "tensor {name:?} leaves a container gap or overlap"
-                )));
-            }
-            cursor = cursor
-                .checked_add(*len)
-                .ok_or_else(|| invalid("container extent overflow"))?;
-        }
-        if cursor != data_len {
-            return Err(invalid(
-                "container tensors do not cover the payload exactly",
-            ));
-        }
+        let parsed = parse_header(&header, data_start, size)?;
         Ok(Self {
             file,
-            data_start,
-            data_len,
-            format: raw.format,
-            tensors: spans
-                .into_iter()
-                .map(|(name, offset, len)| (name, TensorSpan { offset, len }))
-                .collect(),
+            data_start: parsed.data_start,
+            data_len: parsed.data_len,
+            format: parsed.format,
+            tensors: parsed.tensors,
         })
     }
 

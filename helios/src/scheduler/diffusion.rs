@@ -132,8 +132,19 @@ impl DiffusionGraphEntry {
 /// Media kind carried by a prepared `DiffusionDecode` output variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffusionOutputKind {
-    Image { channels: u8 },
-    Video { frames: u32, fps: u32, has_audio: bool },
+    Image {
+        channels: u8,
+    },
+    Video {
+        frames: u32,
+        fps: u32,
+        has_audio: bool,
+    },
+    Audio {
+        sample_rate: u32,
+        channels: u8,
+        samples_per_channel: usize,
+    },
 }
 
 /// Output geometry and latent patch-token count derived from a `DiffusionDecode` port.
@@ -150,10 +161,15 @@ impl DiffusionResolution {
         matches!(self.output_kind, DiffusionOutputKind::Video { .. })
     }
 
+    pub const fn is_audio(self) -> bool {
+        matches!(self.output_kind, DiffusionOutputKind::Audio { .. })
+    }
+
     pub const fn channels(self) -> u8 {
         match self.output_kind {
             DiffusionOutputKind::Image { channels } => channels,
             DiffusionOutputKind::Video { .. } => 0,
+            DiffusionOutputKind::Audio { channels, .. } => channels,
         }
     }
 
@@ -161,6 +177,7 @@ impl DiffusionResolution {
         match self.output_kind {
             DiffusionOutputKind::Image { .. } => 1,
             DiffusionOutputKind::Video { frames, .. } => frames,
+            DiffusionOutputKind::Audio { .. } => 0,
         }
     }
 
@@ -168,8 +185,18 @@ impl DiffusionResolution {
         match self.output_kind {
             DiffusionOutputKind::Image { .. } => 0,
             DiffusionOutputKind::Video { fps, .. } => fps,
+            DiffusionOutputKind::Audio { .. } => 0,
         }
     }
+}
+
+/// Validated `IMAGE_PREVIEW_RGB_U8` output port attached to a `DiffusionDenoise` graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewOutputSpec {
+    pub buffer: String,
+    pub width: u32,
+    pub height: u32,
+    pub batch_capacity: usize,
 }
 
 /// Validated diffusion graph catalog enumerated from an `ExecutionManifest`
@@ -182,12 +209,14 @@ pub struct DiffusionCatalog {
     pub resolutions: Vec<DiffusionResolution>,
     pub output_buffers: Vec<String>,
     pub audio_outputs: Vec<Option<crate::model::AudioOutputSpec>>,
+    pub preview_outputs: std::collections::HashMap<usize, PreviewOutputSpec>,
     pub image_variant_count: usize,
     pub min_steps: u32,
     pub max_steps: u32,
     pub default_steps: u32,
     pub default_resolution: usize,
     pub default_video_resolution: Option<usize>,
+    pub default_audio_resolution: Option<usize>,
     pub encode_graphs: Vec<DiffusionGraphEntry>,
     pub denoise_graphs: Vec<DiffusionGraphEntry>,
     pub decode_graphs: Vec<DiffusionGraphEntry>,
@@ -213,22 +242,32 @@ impl DiffusionCatalog {
         if state_rows < manifest.max_active || state_rows > REQUEST_LANES {
             return Err("diffusion catalog state_rows must cover max_active within 1..=64".into());
         }
-        if capabilities.image_outputs.is_empty() && capabilities.video_outputs.is_empty() {
+        let diffusion_audio_variants: Vec<_> = capabilities.diffusion_audio_outputs().collect();
+        if capabilities.image_outputs.is_empty()
+            && capabilities.video_outputs.is_empty()
+            && diffusion_audio_variants.is_empty()
+        {
             return Err(
-                "diffusion catalog declares no image or video output variants".into(),
+                "diffusion catalog declares no image, video, or audio output variants".into(),
             );
         }
 
         let image_variant_count = capabilities.image_outputs.len();
+        let video_variant_count = capabilities.video_outputs.len();
         let default_video_resolution = capabilities
             .default_video_output_index()
             .map(|idx| image_variant_count + idx);
+        let default_audio_resolution = capabilities
+            .default_diffusion_audio_output_index()
+            .map(|idx| image_variant_count + video_variant_count + idx);
         let default_resolution = capabilities
             .default_image_output_index()
             .or(default_video_resolution)
+            .or(default_audio_resolution)
             .ok_or("diffusion catalog lacks a default output variant")?;
 
-        let total_variants = image_variant_count + capabilities.video_outputs.len();
+        let total_variants =
+            image_variant_count + video_variant_count + diffusion_audio_variants.len();
         let mut resolutions = Vec::with_capacity(total_variants);
         let mut output_buffers = Vec::with_capacity(total_variants);
         let mut audio_outputs = Vec::with_capacity(total_variants);
@@ -305,10 +344,47 @@ impl DiffusionCatalog {
             audio_outputs.push(variant.audio.clone());
         }
 
+        capabilities.validate_unique_diffusion_audio_variants(manifest)?;
+        for variant in &diffusion_audio_variants {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("audio output variant references an unknown graph index")?;
+            if descriptor.kind != GraphKind::DiffusionDecode {
+                return Err(
+                    "diffusion catalog audio outputs must belong to diffusion_decode graphs".into(),
+                );
+            }
+            let res_idx = resolutions.len();
+            if decode_graph_to_variant.insert(variant.graph_index, res_idx).is_some() {
+                return Err(
+                    "diffusion_decode graph declares multiple primary output variants".into(),
+                );
+            }
+            resolutions.push(DiffusionResolution {
+                width: 0,
+                height: 0,
+                patch_tokens: variant.patch_tokens,
+                output_kind: DiffusionOutputKind::Audio {
+                    sample_rate: variant.sample_rate,
+                    channels: variant.channels,
+                    samples_per_channel: variant.max_samples_per_step,
+                },
+            });
+            output_buffers.push(variant.buffer.clone());
+            audio_outputs.push(Some(crate::model::AudioOutputSpec {
+                buffer: variant.buffer.clone(),
+                channels: variant.channels,
+                samples_per_channel: variant.max_samples_per_step,
+                sample_rate: variant.sample_rate,
+            }));
+        }
+
         let mut encode_graphs = Vec::new();
         let mut denoise_graphs = Vec::new();
         let mut decode_graphs = Vec::new();
         let mut vision_graphs = Vec::new();
+        let mut preview_outputs = std::collections::HashMap::new();
         let supports_vision = capabilities.image_editing;
         let mut seen_keys = HashSet::with_capacity(manifest.graphs.len());
 
@@ -365,6 +441,25 @@ impl DiffusionCatalog {
                         )
                         .into());
                     }
+                    let semantics = contract.graph(&graph.name)?;
+                    for output in &semantics.outputs {
+                        if output.kind == crate::model::contract::OutputKind::ImagePreviewRgbU8 {
+                            let buffer = manifest.buffer(&output.buffer)?;
+                            let (width, height) = output
+                                .kind
+                                .image_dimensions(&buffer.shape)
+                                .ok_or("invalid IMAGE_PREVIEW_RGB_U8 output buffer shape")?;
+                            preview_outputs.insert(
+                                graph_index,
+                                PreviewOutputSpec {
+                                    buffer: output.buffer.clone(),
+                                    width,
+                                    height,
+                                    batch_capacity: graph.batch_capacity,
+                                },
+                            );
+                        }
+                    }
                     let profile = u32::try_from(graph.token_capacity)
                         .map_err(|_| "diffusion_denoise token_capacity exceeds u32")?;
                     DiffusionGraphEntry {
@@ -387,7 +482,7 @@ impl DiffusionCatalog {
                         .copied()
                         .ok_or_else(|| {
                             format!(
-                                "diffusion_decode graph {} lacks an image or video output binding",
+                                "diffusion_decode graph {} lacks an image, video, or audio output binding",
                                 graph.name
                             )
                         })?;
@@ -431,22 +526,51 @@ impl DiffusionCatalog {
             VisionCapabilities::disabled()
         };
         for (res_idx, res) in resolutions.iter().enumerate() {
+            let variant_label = match res.output_kind {
+                DiffusionOutputKind::Audio {
+                    sample_rate,
+                    channels,
+                    samples_per_channel,
+                } => format!("audio {sample_rate}Hz/{channels}ch/{samples_per_channel}"),
+                DiffusionOutputKind::Image { .. } | DiffusionOutputKind::Video { .. } => {
+                    format!("{}x{}", res.width, res.height)
+                }
+            };
             if !denoise_graphs
                 .iter()
                 .any(|g| g.token_capacity as u64 == res.patch_tokens)
             {
                 return Err(format!(
-                    "declared resolution {}x{} lacks a diffusion_denoise graph for {} patch tokens",
-                    res.width, res.height, res.patch_tokens
+                    "declared variant {variant_label} lacks a diffusion_denoise graph for {} patch tokens",
+                    res.patch_tokens
                 )
                 .into());
             }
             if !decode_graphs.iter().any(|g| g.profile == res_idx as u32) {
                 return Err(format!(
-                    "declared resolution {}x{} lacks a diffusion_decode graph",
-                    res.width, res.height
+                    "declared variant {variant_label} lacks a diffusion_decode graph"
                 )
                 .into());
+            }
+        }
+
+        // Enforce consistent preview declarations across all denoise batch sizes for a given profile.
+        let mut profile_preview_dims: std::collections::HashMap<u32, Option<(u32, u32)>> =
+            std::collections::HashMap::new();
+        for g in &denoise_graphs {
+            let dims = preview_outputs
+                .get(&g.graph_index)
+                .map(|spec| (spec.width, spec.height));
+            if let Some(&existing) = profile_preview_dims.get(&g.profile) {
+                if existing != dims {
+                    return Err(format!(
+                        "inconsistent IMAGE_PREVIEW_RGB_U8 declarations across diffusion_denoise batch sizes for {} patch tokens",
+                        g.profile
+                    )
+                    .into());
+                }
+            } else {
+                profile_preview_dims.insert(g.profile, dims);
             }
         }
 
@@ -470,12 +594,14 @@ impl DiffusionCatalog {
             resolutions,
             output_buffers,
             audio_outputs,
+            preview_outputs,
             image_variant_count,
             min_steps: bounds.min_steps,
             max_steps: bounds.max_steps,
             default_steps: bounds.default_steps,
             default_resolution,
             default_video_resolution,
+            default_audio_resolution,
             encode_graphs,
             denoise_graphs,
             decode_graphs,
@@ -522,8 +648,31 @@ impl DiffusionCatalog {
         self.audio_outputs.get(resolution_index).and_then(Option::as_ref)
     }
 
+    pub fn preview_output(&self, graph_index: usize) -> Option<&PreviewOutputSpec> {
+        self.preview_outputs.get(&graph_index)
+    }
+
+    pub fn supports_preview_for_resolution(&self, resolution_index: usize) -> bool {
+        let Some(res) = self.resolutions.get(resolution_index) else {
+            return false;
+        };
+        if res.is_video() {
+            return false;
+        }
+        let Ok(profile) = u32::try_from(res.patch_tokens) else {
+            return false;
+        };
+        let mut graphs = self.denoise_graphs_for_profile(profile).peekable();
+        graphs.peek().is_some()
+            && graphs.all(|g| self.preview_outputs.contains_key(&g.graph_index))
+    }
+
     pub fn has_video_variants(&self) -> bool {
         self.default_video_resolution.is_some()
+    }
+
+    pub fn has_audio_variants(&self) -> bool {
+        self.default_audio_resolution.is_some()
     }
 
     pub fn max_prompt_tokens(&self) -> usize {
@@ -705,6 +854,7 @@ impl DiffusionPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffusionCompletionEvent {
     pub handle: RequestHandle,
+    pub row: usize,
     pub kind: GraphKind,
     pub completed_steps: u32,
     pub total_steps: u32,
@@ -900,6 +1050,7 @@ impl RequestScheduler {
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),
+            shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),
             rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
@@ -1853,7 +2004,7 @@ impl RequestScheduler {
         let now_ns = self.now_ns;
         let mut events = Vec::with_capacity(submission.step.lanes.len());
         let mut freed_image_slots = Vec::new();
-        for lane in &submission.step.lanes {
+        for (row, lane) in submission.step.lanes.iter().enumerate() {
             let record = &records[lane.slot];
             let failed = record.status == 3;
             let slot = &mut self.slots[lane.slot];
@@ -1887,6 +2038,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1902,6 +2054,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1933,6 +2086,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1953,6 +2107,7 @@ impl RequestScheduler {
                                 .get_or_insert_with(|| ServicePrice::initial(1.0));
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: 0,
                                 total_steps: lane.total_steps,
@@ -1984,6 +2139,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps,
                                 total_steps: lane.total_steps,
@@ -2000,6 +2156,7 @@ impl RequestScheduler {
                             }
                             events.push(DiffusionCompletionEvent {
                                 handle: lane.handle,
+                                row,
                                 kind: submission.step.kind,
                                 completed_steps: req.completed_steps,
                                 total_steps: req.spec.total_steps,
@@ -2017,6 +2174,7 @@ impl RequestScheduler {
                         }
                         events.push(DiffusionCompletionEvent {
                             handle: lane.handle,
+                            row,
                             kind: submission.step.kind,
                             completed_steps: req.completed_steps,
                             total_steps: req.spec.total_steps,
@@ -2037,6 +2195,7 @@ impl RequestScheduler {
                 }
                 events.push(DiffusionCompletionEvent {
                     handle: lane.handle,
+                    row,
                     kind: submission.step.kind,
                     completed_steps: ret.completed_steps,
                     total_steps: ret.total_steps,

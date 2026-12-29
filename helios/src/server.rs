@@ -843,6 +843,45 @@ impl HttpState {
         })
     }
 
+    fn supports_audio_diffusion(&self) -> std::result::Result<(), Error> {
+        if self.capabilities.default_diffusion_audio_output().is_some()
+            && self
+                .runtime
+                .diffusion_catalog()
+                .is_some_and(|catalog| catalog.has_audio_variants())
+        {
+            Ok(())
+        } else {
+            Err(Error::admission(
+                AdmissionError::Feature,
+                "diffusion audio generation is not supported by this model core",
+            ))
+        }
+    }
+
+    fn generate_audio_diffusion(
+        &self,
+        request: DiffusionRequest,
+    ) -> std::result::Result<DiffusionGeneration, Error> {
+        self.supports_audio_diffusion()?;
+        let mut gens = match &self.runtime {
+            ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
+            ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+            ServingRuntime::Encode(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "diffusion audio generation is not supported by this model core",
+                ));
+            }
+        };
+        gens.pop().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Worker,
+                "diffusion runtime returned no generation handle for audio request",
+            )
+        })
+    }
+
     /// Records the generated-token counter, retaining one sample at or before the window start.
     fn sample_generated(&self) {
         let now = Instant::now();
@@ -985,6 +1024,19 @@ impl From<&str> for StartFailure {
         Error::from(message).into()
     }
 }
+
+pub(super) fn validate_encode_http_capabilities(
+    encode_only: bool,
+    capabilities: &crate::model::CoreCapabilities,
+) -> Result<()> {
+    if encode_only && !capabilities.serves_embeddings() && !capabilities.serves_rerank() {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "encode-only HTTP server requires an EMBEDDING_F32 output or scalar (S=1) SCORE_F32 output",
+        ));
+    }
+    Ok(())
+}
 impl Server {
     /// # Safety
     /// The caller owns stable, exclusive prepared resources until close confirms
@@ -1047,6 +1099,7 @@ impl Server {
         let encode_only = has_encode && !has_text && !has_diffusion;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        validate_encode_http_capabilities(encode_only, &capabilities)?;
         let images = probe_video_input_capabilities(
             &mut capabilities,
             images,
@@ -1165,8 +1218,8 @@ impl Server {
             {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-                Some(Arc::new(crate::grammar::GrammarCompiler::new(
-                    frontend.tokenizer(),
+                Some(Arc::new(crate::grammar::GrammarCompiler::from_normalized(
+                    frontend.shared_tokenizer(),
                     model.contract.vocabulary,
                     &model.eos_token_ids,
                     &delimiters,
@@ -1174,6 +1227,11 @@ impl Server {
             } else {
                 None
             };
+            // Return the temporary vocabulary and trie-building pages before
+            // the executor pins its input and completion frames.
+            if grammar.is_some() {
+                flare_eos::trim_host_heap();
+            }
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,
@@ -2390,7 +2448,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     for (name, help, value) in [
         (
             "http_inflight_requests",
-            "Reserved HTTP admission slots; a batch holds one slot per generation.",
+            "Reserved HTTP admission slots held from ingress until the response delivery stream finishes or drops (a batch holds one slot per generation); may remain non-zero briefly after flare_active_requests drops to zero.",
             state.ingress_capacity - state.ingress_slots.available_permits(),
         ),
         (

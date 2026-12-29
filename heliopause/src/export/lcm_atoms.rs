@@ -1517,8 +1517,10 @@ fn rewrite_rank_body(
     if atoms.is_empty() {
         return Ok(body);
     }
-    body.prepared_weights = None;
-    body.compressed_prepared_weights = None;
+    // Preserve `prepared_weights` / `compressed_prepared_weights` across LCM atom
+    // rewriting: allocation indices, offsets, shapes, strides, and reconstructed
+    // bytes are unchanged, so `PreparedWeightImporter` can read back every view
+    // directly from the rewritten plain and strided initializers.
 
     // Build per-atom matchers so every sidecar record binds 1-to-1 against an
     // authenticated initializer or strided initializer in `rank`.
@@ -3110,6 +3112,26 @@ mod tests {
                     node_count: 1,
                     ..Default::default()
                 }],
+                prepared_weights: Some(pwire::PreparedWeightCatalog {
+                    version: 1,
+                    views: vec![pwire::PreparedWeightView {
+                        name: "weights.all".into(),
+                        group: "misc".into(),
+                        dtype: "uint8".into(),
+                        element_bytes: 1,
+                        shape: vec![buf.len() as u64],
+                        stride: vec![1],
+                        layout_type: String::new(),
+                        allocation: 0,
+                        offset: 0,
+                        nbytes: buf.len() as u64,
+                        packing: None,
+                        sources: vec![],
+                        padding: vec![],
+                        statistics_domain: String::new(),
+                    }],
+                    unavailable: vec![],
+                }),
                 ..Default::default()
             };
             publish_ranks.push(PublishRank {
@@ -3526,8 +3548,11 @@ mod tests {
                     &mut global_resource_ids,
                 )
                 .unwrap();
-                assert!(rank.prepared_weights.is_none());
-                assert!(rank.compressed_prepared_weights.is_none());
+                assert!(
+                    rank.prepared_weights.is_some() || rank.compressed_prepared_weights.is_some(),
+                    "LCM-assembled rank {} should preserve PreparedWeightCatalog",
+                    rank.rank
+                );
             }
             if dep.tensor_parallel == 1 {
                 let actual = reconstruct_allocation(

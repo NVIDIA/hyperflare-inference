@@ -191,8 +191,7 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone diffusion `AUDIO_PCM_F32`
-(without a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+`VIDEO_RGB_U8` is designed, not implemented.
 
 ### Autoregressive speech and voice cloning
 
@@ -299,12 +298,19 @@ negative-image `ValueSource` bindings: guidance-distilled diffusion models
 require a single conditioning pass, and undistilled classifier-free guidance
 (CFG) cores synthesize their unconditional baseline (`""` or `[image, ""]`)
 inside the prepared `DIFFUSION_ENCODE` graph rather than extending the runtime
-ABI with CFG-only negative inputs. Each `DIFFUSION_DECODE` graph sets
+ABI with CFG-only negative inputs. `DIFFUSION_DENOISE` graphs may optionally
+declare one `IMAGE_PREVIEW_RGB_U8` (`uint8 [B, Hp, Wp, 3]`) output matched 1:1
+by `ExecutionGraph.output_bindings` (uniformly across all batch capacities for
+a given latent `patch_tokens` profile, and across all image profiles when
+enabled so `flare.preview_images` holds for every advertised image resolution)
+to stream intermediate preview frames when callers request `partial_images`
+(`1..=3`) with `stream: true`. Each `DIFFUSION_DECODE` graph sets
 `token_capacity` to its latent `patch_tokens` matching the corresponding
-`DIFFUSION_DENOISE` graph and declares either an image output (`IMAGE_RGB_U8`
-or `IMAGE_RGBA_U8`) or a video output (`VIDEO_NV12_U8`, optionally paired with
-a co-emitted `AUDIO_PCM_F32` buffer on the same decode graph) as
-`OutputBinding` entries matched 1:1 by `ExecutionGraph.output_bindings`. All
+`DIFFUSION_DENOISE` graph and declares an image output (`IMAGE_RGB_U8` or
+`IMAGE_RGBA_U8`), a video output (`VIDEO_NV12_U8`, optionally paired with a
+co-emitted `AUDIO_PCM_F32` buffer on the same decode graph), or a standalone
+audio output (`AUDIO_PCM_F32`, served on `/v1/audio/speech`) as `OutputBinding`
+entries matched 1:1 by `ExecutionGraph.output_bindings`. All
 stochastic noise generation, schedule arithmetic, classifier-free guidance,
 sampler updates, and RGB or BT.709 limited-range NV12 uint8 conversion execute
 inside captured CUDA graphs. For `VIDEO_NV12_U8` (`rank_zero_only = true`),
@@ -466,7 +472,13 @@ separators, assistant boundaries, and reasoning terminal markers (matching the
 declared tool opener) are explicit data. Single-token reasoning delimiters act
 only when emitted as that token (the first close token ends reasoning, later
 close tokens drop as protocol markup, plain-text spellings stay text, and
-structured answers stay opaque).
+structured answers stay opaque). In an `XTML` response channel, genuine
+control-token sequences other than `<|close|>response<|sep|>` (and a dropped
+stray `<|close|>think<|sep|>`) fail output parsing without emitting control
+bytes, natural EOS rejects trailing incomplete control sequences, output limits
+and user stops discard partial trailing control prefixes, and string stops
+matching inside a declared protocol control token omit the clipped control
+prefix and its logprob entry while preserving ordinary text.
 
 `FrontendContract.reasoning_effort` (`EnumValues`) declares the strings the core
 accepts for the request `reasoning_effort` option and, through `default_value`,
@@ -589,7 +601,10 @@ generation stops only on core EOS IDs). Header
 controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
 the recipient suffix, continuation begins inside the prepared body, and
 structured-output grammars preserve frames while constraining user answers and
-allowing registered tool recipients.
+allowing registered tool recipients. Forced `tool_choice` overlays a stricter
+decode-time grammar (forbidding `to=user`, enforcing closed `<atem:parameter>`
+tags, and forbidding trailing frame-resume headers before EOS); see
+[the native inference APIs](../docs/api.md).
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination

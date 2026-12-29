@@ -140,9 +140,10 @@ Decode skips remote prefill delegation and executes locally for:
 ## Failure policy and load balancing
 
 - When multiple `--prefill-server` URLs are configured, Decode selects the
-  backend with the lowest in-flight count and retries once against a different
-  backend on transient gRPC failures (`Unavailable`, `DeadlineExceeded`,
-  `ResourceExhausted`, `Aborted`).
+  untried backend with the lowest in-flight count, rotates round-robin across
+  equal-load ties (with separate cursors for primary and retry selection), and
+  fails over across remaining untried backends on transient gRPC failures
+  (`Unavailable`, `DeadlineExceeded`, `ResourceExhausted`, `Aborted`).
 - `--prefill-handoff-policy fallback` (default): RPC failures, scope
   mismatches, or Selene claim misses fall back to local prefill on Decode and
   increment `flare_handoff_fallback_total` and

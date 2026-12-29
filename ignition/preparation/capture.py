@@ -9,7 +9,7 @@ import os
 import threading
 import traceback
 import weakref
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from time import monotonic
 
@@ -17,7 +17,15 @@ import torch
 
 from ignition.progress import graph_catalog, phase
 
-from .aot import _CACHING_ALLOCATOR_SMALL_SIZE, BindingMismatch, ForwardCache, allocation_order
+from .aot import (
+    _CACHING_ALLOCATOR_SMALL_SIZE,
+    BindingMismatch,
+    DeferredCompositeForward,
+    ForwardCache,
+    _capture_stage_template_cache,
+    _retire_composite_after_capture,
+    allocation_order,
+)
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .host_memory import release_unused
@@ -1023,6 +1031,38 @@ def _staged_pool_prime_sizes(compiled, *, trim_cublas):
     return tuple(sizes)
 
 
+def _collective_runtimes(collective):
+    if collective is None:
+        return ()
+    if (isinstance(collective, Sequence)
+            and not isinstance(collective, (str, bytes, bytearray))
+            and not hasattr(collective, "capture")):
+        # Several roles can share one non-reentrant channel. Distinct channels may compare equal.
+        runtimes = tuple({id(runtime): runtime for runtime in collective if runtime is not None}.values())
+    else:
+        runtimes = (collective,)
+    for runtime in runtimes:
+        if not callable(getattr(runtime, "capture", None)):
+            raise TypeError(f"collective requires runtimes with a callable capture method, got {type(runtime).__name__}")
+    return runtimes
+
+
+@contextmanager
+def _enter_all(contexts):
+    with ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        yield
+
+
+def _trim_unused_storage(warmup_storage):
+    if (hasattr(warmup_storage, "trim_unused")
+            and not getattr(warmup_storage, "_retention_scope", False)
+            and not getattr(warmup_storage, "_retained_storage_depth", 0)
+            and not getattr(warmup_storage, "_nested_pool_depth", 0)):
+        warmup_storage.trim_unused()
+
+
 @_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
@@ -1031,8 +1071,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      report_catalog=True, retain_forwards=False, compile_options=None,
                      cycle_compiled_warmup=False,
                      compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
-    """Retain compiled resources and capture with an optional b12x IPC runtime.
+    """Retain compiled resources and capture with optional collective runtimes.
 
+    ``collective`` accepts one runtime, a sequence of runtimes, or ``None``.
+    Compiled warmup and each graph enter each distinct runtime once in first-use
+    order, skipping ``None`` and repeated references to the same runtime.
     Persistent state and graph outputs must live in caller-owned storage.
     Only graph-local intermediates may use the shared graph memory pool;
     serving replays variants serially and may choose them in any order.
@@ -1053,6 +1096,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     warmup passes instead of holding one outer retention scope across all compiled
     forwards (no-op when the caller already holds ``retain_transient_backing()``).
     """
+    collectives = _collective_runtimes(collective)
     if (report_catalog and progress is not None and not getattr(session, "_graph_catalog_reported", False)
             and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)):
         graph_catalog(progress, (signatures[name] for name in functions))
@@ -1061,6 +1105,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     if len(set(names)) != len(names) or not set(names) <= functions.keys():
         raise ValueError("capture selection must name distinct prepared forwards")
     _check_capture_stream_available(device=device, stream=stream)
+    _trim_unused_storage(warmup_storage)
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     retain = getattr(warmup_storage, "retain_transient_backing", None)
@@ -1138,7 +1183,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 else:
                     compiled_warmup = warmup
                     retention = retain()
-                with retention, warmup_wait(collective, coordinator):
+                with retention, _enter_all(warmup_wait(runtime, coordinator) for runtime in collectives):
                     with torch.cuda.stream(warm):
                         prepare_kwargs = dict(progress=progress, coordinator=coordinator,
                                               materialize=materialize, warmup=compiled_warmup, before_run=before_run)
@@ -1217,6 +1262,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     with torch.cuda.graph(probe_graph, stream=stream):
                         probe_buf.zero_()
                     del probe_graph, probe_buf
+            _trim_unused_storage(warmup_storage)
             if trim_cublas:
                 target_ws_pool = warmup_storage.cublas_workspace_pool()
                 scratch_pool = warmup_pool if warmup_pool is not None else target_ws_pool
@@ -1269,24 +1315,31 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             ordered_names = _capture_order(names, compiled, coordinator)
             prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
             pool_primed = not prime_sizes
-            with phase(progress, label, total=len(names)) as stage:
-                for name in ordered_names:
+            stage_cache = None if retain_forwards else _capture_stage_template_cache(ordered_names, compiled)
+            stage_scope = nullcontext(None) if stage_cache is None else stage_cache
+            with stage_scope, phase(progress, label, total=len(names)) as stage:
+                for step, name in enumerate(ordered_names):
                     function = compiled.get(name, functions[name])
                     if hasattr(function, "materialize_for_capture"):
+                        materialize_kwargs = (
+                            {"template_cache": stage_cache, "step": step}
+                            if stage_cache is not None and isinstance(function, DeferredCompositeForward)
+                            else {}
+                        )
                         if before_run is not None:
                             warm.wait_stream(stream)
                             with torch.cuda.stream(warm):
-                                function = function.materialize_for_capture()
+                                function = function.materialize_for_capture(**materialize_kwargs)
                             stream.wait_stream(warm)
                         else:
-                            function = function.materialize_for_capture()
+                            function = function.materialize_for_capture(**materialize_kwargs)
                     if coordinator is not None:
                         coordinator.barrier(f"capture {name}", coordinator.ranks)
                     started = monotonic()
                     stream.wait_stream(torch.cuda.current_stream(device))
                     exporting = retain_graphs and warmup_storage is not None
                     graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                    communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                    communication = _enter_all(runtime.capture(stream=stream) for runtime in collectives) if collectives else nullcontext()
                     def memory_detail():
                         free, total = torch.cuda.mem_get_info(device)
                         allocated = torch.cuda.memory_allocated(device)
@@ -1367,7 +1420,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                         raise
                     if name in compiled and not retain_forwards:
-                        function.retire_after_capture()
+                        _retire_composite_after_capture(function, stage_cache=stage_cache, step=step)
                         compiled[name] = function
                         retired = True
                     stage.update(advance=1)
