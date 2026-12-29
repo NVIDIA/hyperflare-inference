@@ -5,12 +5,6 @@
     exclusion in runtime_core/stack_limit.rs as a proven portable bound or
     allowing automatic sizing to lower a printf-bearing core's recorded limit.
 
-[ ] Qualify Execution.grammar_delivery on a two-host RoCE deployment with an
-    exported multi-host TP core (single-host multi-GPU TP and multi-GPU socket
-    parallel mask replication/teardown are implemented and verified on multi-GPU
-    CUDA hardware; cross-host RoCE fabric latency and end-to-end exported TP
-    core serving remain to be measured on a two-host pair).
-
 [ ] Validate `eos::map_host` (#616) on 16 KiB and 64 KiB base-page ARM64 Linux
     kernels (4 KiB ARM64 Linux GB10 `flare run --prefix-cache-memory --prefix-cache-disk`
     THP `enabled=madvise, defrag=madvise` unfragmented/fragmented startup A/B
@@ -367,12 +361,18 @@
     and unmap or remap across hosts. Close when verified end to end on a
     multi-host RoCE cluster.
 
-[ ] Qualify cluster placement on a count-split GB10 partition that reports
-    co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
-    occupancy on the compute partition. Load and replay the TP4 core from #807
-    with --lossless-kv-compression gpu. Also qualify structured partition
-    placement on CUDA 13.1 and clustered cooperative replay with an effective
-    preferred cluster dimension (attribute 11).
+[ ] Qualify cluster placement on any count-split GB10 driver/partition build
+    that reports co-scheduled alignment 2 (physical GB10 SM121 with driver
+    580.196.07 / CUDA 13.0 driver API reports `smCount=48`,
+    `minSmPartitionSize=8`, `smCoscheduledAlignment=8`, passes all 8
+    `persistent_worker` Green Context CUDA tests across 2-way `40+8` and 3-way
+    `32+8+8` count-split partitions, achieves full cluster-4 occupancy of 20
+    and 16 active clusters respectively with live `cuLaunchKernelEx` cluster-4
+    execution, and increases 40-SM cluster-8 occupancy from 8 to 9 under
+    `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`). Load and replay the
+    TP4 core from #807 with --lossless-kv-compression gpu. Also qualify
+    structured partition placement on CUDA 13.1 and clustered cooperative replay
+    with an effective preferred cluster dimension (attribute 11).
 
 [ ] Qualify end-to-end HTTP GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
     with an exported `Execution.async_transfers` core on a physical

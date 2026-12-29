@@ -569,7 +569,19 @@ and RoCE device counters, HTTP 503 generation rejection and Orbit `sleeping L2`
 reporting across both ranks while sleeping, and repeated post-wake collective
 serving matching pre-sleep greedy output across two sleep/wake cycles (2/2 Orbit
 prompts token-exact; 2/3 HTTP prompts bit-exact, with the third diverging after
->160 characters at a single TP2 BF16 tie-break)). Not qualified: other recipes,
+>160 characters at a single TP2 BF16 tie-break)), plus end-to-end
+`Execution.grammar_delivery` serving on `Muse-Glimmer-1.5-30B-NVFP4`
+(`gb10-tp2-cluster`) over dual-rail ConnectX-7 RoCEv2 (`rocep1s0f0,roceP2p1s0f0`,
+driver `580.196.07`), covering single-request strict JSON-schema decoding
+(`json_itl = 5.79 ms/tok`, deterministic greedy repeat exact match across 309
+completion tokens), sustained 6-object strict JSON array generation
+(`121` JSON chunks, `json_itl = 3.89 ms/tok`), four-way concurrent mixed batches
+(two distinct strict JSON schemas plus two unconstrained requests with zero
+cross-lane mask bleed), mid-stream client disconnect during constrained JSON
+generation followed by clean post-cancel constrained recovery, and coordinated
+`SIGTERM` shutdown (`flare_mixed_grammar_decode_steps_total = 66`,
+`flare_grammar_readiness_wait_nanoseconds_total = 2,929,792` (`2.93 ms`
+cumulative wait)). Not qualified: other recipes,
 other rank counts, discrete-GPU multi-host physical RoCE level-1 sleep and wake
 (host RAM weight backup and H2D restore), live
 physical 3+/4-node `--roce-chain` with intermediate transit hops (multi-hop

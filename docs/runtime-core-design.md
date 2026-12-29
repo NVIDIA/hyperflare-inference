@@ -848,7 +848,15 @@ context (201) or invalid handle (400) permits one null-stream retry with the
 compute context still current. Missing or failed required queries reject the
 load. If setting a kernel-node attribute or instantiating a partitioned graph returns
 `CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
-partition geometry. This status does not trigger an occupancy retry.
+partition geometry. This status does not trigger an occupancy retry. On physical
+GB10 (SM121, 48 SMs, driver `580.196.07` / CUDA 13.0 driver API),
+`cuDeviceGetDevResource` reports `minSmPartitionSize = 8` and
+`smCoscheduledAlignment = 8`; count-split two-way (`40 + 8`) and three-way
+(`32 + 8 + 8`) partitions retain `compute_coscheduled_alignment = 8`, pass all
+eight `persistent_worker` Green Context CUDA tests, report full cluster-4
+occupancy (`20` and `16` active clusters respectively) with live cluster-4
+launches, and raise 40-SM cluster-8 occupancy from `8` to `9` under
+`CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`.
 
 Cooperative grid capacity in CTAs is `blocks_per_sm * usable_sms`, where
 `usable_sms = available_sms - kernel.reserve_sms` (`reserve_sms > 0` is valid
