@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, as_completed
 import hashlib
 import json
 import queue
@@ -23,6 +23,8 @@ from .prepared_weights import (
     PreparedCoreSource,
     PreparedWeightImporter,
 )
+
+_TRANSPORT_TEARDOWN_TIMEOUT = 5.0
 
 
 def _peer_catalog(importer: PreparedWeightImporter, rank: int) -> dict[str, Any]:
@@ -249,6 +251,96 @@ def _prep_scope_slice(manifest: Mapping[str, Any], target_scope: str) -> list[tu
     ]
 
 
+class _DaemonWorkerPool:
+    """Bounded daemon-thread worker pool without ThreadPoolExecutor atexit registration."""
+
+    def __init__(self, max_workers: int, *, thread_name_prefix: str):
+        self._lock = threading.Lock()
+        self._queue: queue.Queue = queue.Queue()
+        self._shutdown = False
+        self._threads = [
+            threading.Thread(
+                target=self._run,
+                name=f"{thread_name_prefix}_{index}",
+                daemon=True,
+            )
+            for index in range(max_workers)
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, arg = item
+            item = None
+            if not future.set_running_or_notify_cancel():
+                future = fn = arg = None
+                continue
+            try:
+                result = fn(arg)
+            except BaseException as exc:  # noqa: BLE001 - Propagate worker failures to caller future.
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+            finally:
+                future = fn = arg = None
+
+    def submit(self, fn, arg) -> Future:
+        future: Future = Future()
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._queue.put((future, fn, arg))
+        return future
+
+    def shutdown(
+        self,
+        *,
+        wait: bool = True,
+        cancel_futures: bool = False,
+        timeout: float | None = None,
+    ) -> bool:
+        pending: list[Future] = []
+        with self._lock:
+            already_shutdown = self._shutdown
+            self._shutdown = True
+            sentinels = 0
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        sentinels += 1
+                    else:
+                        pending.append(item[0])
+            if not already_shutdown:
+                for _ in self._threads:
+                    self._queue.put(None)
+            elif sentinels:
+                for _ in range(sentinels):
+                    self._queue.put(None)
+        for future in pending:
+            future.cancel()
+            future.set_running_or_notify_cancel()
+        if not wait:
+            return all(not thread.is_alive() for thread in self._threads)
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
+        for thread in self._threads:
+            if thread is threading.current_thread():
+                continue
+            if deadline is None:
+                thread.join()
+            else:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                thread.join(timeout=remaining)
+        return all(not thread.is_alive() for thread in self._threads)
+
+
 class RemotePreparedWeightImporter(PreparedWeightImporter):
     """Peer-side `PreparedWeightImporter` fetching verified spans over rank zero's fabric TCP channels."""
 
@@ -296,17 +388,18 @@ class RemotePreparedWeightImporter(PreparedWeightImporter):
         self.control_lock = threading.Lock()
         self.streams = 1
         self._used_fabric = False
-        self._pool: ThreadPoolExecutor | None = None
+        self._pool: _DaemonWorkerPool | None = None
         self.read_started: float | None = None
         self.read_finished: float | None = None
         self._draining = False
         self._read_closed = False
+        self._channel_sentinels_queued = False
         self.finished = False
         try:
             if admission.get("transport") is not None:
                 self._connect_fabric(fabric, admission["transport"], key, self._rank, identity, digest)
                 if self.streams > 1:
-                    self._pool = ThreadPoolExecutor(
+                    self._pool = _DaemonWorkerPool(
                         max_workers=self.streams,
                         thread_name_prefix=f"flare-prepared-rx-r{self._rank}",
                     )
@@ -347,13 +440,25 @@ class RemotePreparedWeightImporter(PreparedWeightImporter):
             self.channels.put((channel, stats))
 
     def _borrow_channel(self):
-        if self.channels is not None:
-            return self.channels.get()
+        channels = self.channels
+        if channels is not None:
+            item = channels.get()
+            if item is None:
+                raise RuntimeError("prepared weight reader has already drained")
+            return item
         return self.channel, self.control_stats
 
     def _return_channel(self, channel, stats):
-        if self.channels is not None:
-            self.channels.put((channel, stats))
+        channels = self.channels
+        if channels is not None:
+            channels.put((channel, stats))
+
+    def _shutdown_fabric_connections(self) -> None:
+        for connection in list(self.fabric_connections):
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _fetch_span_chunk(self, allocation: int, offset: int, nbytes: int) -> bytes:
         if self.finished or self._draining or self._read_closed:
@@ -361,6 +466,8 @@ class RemotePreparedWeightImporter(PreparedWeightImporter):
         if self.channels is not None:
             channel, stats = self._borrow_channel()
             try:
+                if self.finished or self._draining or self._read_closed:
+                    raise RuntimeError("prepared weight reader has already drained")
                 channel.send("read_span", read=dict(allocation=allocation, offset=offset, nbytes=nbytes))
                 _, data = channel.receive("data")
                 if len(data) != nbytes:
@@ -371,6 +478,8 @@ class RemotePreparedWeightImporter(PreparedWeightImporter):
                 self._return_channel(channel, stats)
         else:
             with self.control_lock:
+                if self.finished or self._draining or self._read_closed:
+                    raise RuntimeError("prepared weight reader has already drained")
                 self.channel.send("read_span", read=dict(allocation=allocation, offset=offset, nbytes=nbytes))
                 _, data = self.channel.receive("data")
                 if len(data) != nbytes:
@@ -437,14 +546,31 @@ class RemotePreparedWeightImporter(PreparedWeightImporter):
             (chunk_off, min(BLOCK_BYTES, nbytes - chunk_off))
             for chunk_off in range(0, nbytes, BLOCK_BYTES)
         ]
-        if len(chunks) > 1 and self._pool is not None:
+        pool = self._pool
+        if len(chunks) > 1 and pool is not None:
             def _copy_chunk(item):
                 rel_off, length = item
                 dst_view[rel_off : rel_off + length] = self._fetch_span_chunk(
                     allocation, offset + rel_off, length,
                 )
 
-            list(self._pool.map(_copy_chunk, chunks))
+            futures = [pool.submit(_copy_chunk, item) for item in chunks]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                self._read_closed = True
+                for future in futures:
+                    future.cancel()
+                self._shutdown_fabric_connections()
+                deadline = time.monotonic() + _TRANSPORT_TEARDOWN_TIMEOUT
+                for future in futures:
+                    if not future.cancelled():
+                        try:
+                            future.result(timeout=max(deadline - time.monotonic(), 0.0))
+                        except BaseException:
+                            pass
+                raise
         else:
             for rel_off, length in chunks:
                 dst_view[rel_off : rel_off + length] = self._fetch_span_chunk(
@@ -573,18 +699,32 @@ class RemotePreparedWeightImporter(PreparedWeightImporter):
         if not keep_transport:
             self.close_transport()
 
-    def close_transport(self):
-        if self._pool is not None:
-            self._pool.shutdown(wait=True)
+    def close_transport(self, *, timeout: float = _TRANSPORT_TEARDOWN_TIMEOUT):
+        self._read_closed = True
+        # Wake any worker blocked on a timeout-cleared fabric socket before joining the pool.
+        self._shutdown_fabric_connections()
+        channels = self.channels
+        if channels is not None and not self._channel_sentinels_queued:
+            self._channel_sentinels_queued = True
+            for _ in range(max(self.streams, 1)):
+                channels.put(None)
+        pool = self._pool
+        drained = True
+        if pool is not None:
+            drained = pool.shutdown(wait=True, cancel_futures=True, timeout=timeout)
+        # Close OS socket fds and release transport references only after workers have exited so
+        # a live worker cannot collide with a recycled fd or a premature GC close, and a follow-up
+        # close_transport() can finish joining and closing once workers unwind.
+        if drained:
             self._pool = None
-        for connection in self.fabric_connections:
-            try:
-                connection.close()
-            except OSError:
-                pass
-        self.fabric_connections.clear()
-        self.channel_stats.clear()
-        self.channels = None
+            for connection in list(self.fabric_connections):
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+            self.fabric_connections.clear()
+            self.channel_stats.clear()
+            self.channels = None
 
     def report(self) -> dict[str, Any]:
         seconds = (
