@@ -959,6 +959,117 @@ fn bind_metrics(address: Option<&str>) -> Result<Option<TcpListener>> {
     Ok(Some(listener))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptDisposition {
+    WouldBlock,
+    RetryImmediate,
+    RetryBackoff,
+    Fatal,
+}
+
+fn classify_metrics_accept_error(error: &io::Error) -> AcceptDisposition {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return AcceptDisposition::WouldBlock;
+    }
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) {
+        return AcceptDisposition::RetryImmediate;
+    }
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENONET)) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    AcceptDisposition::Fatal
+}
+
+fn serve_metrics_loop<F>(
+    mut accept: F,
+    commands: tokio::sync::mpsc::Sender<StoreCommand>,
+    pool_metrics: &Mutex<String>,
+    stop: &AtomicBool,
+    backoff: Duration,
+) where
+    F: FnMut() -> io::Result<std::net::TcpStream>,
+{
+    let mut store_text = String::new();
+    while !stop.load(Ordering::Acquire) {
+        match accept() {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                let mut request = [0; 1024];
+                let count = stream.read(&mut request).unwrap_or(0);
+                let (status, body) = if request[..count].starts_with(b"GET /metrics ") {
+                    ("200 OK", {
+                        // The owner builds the store's text at scrape time; if it does
+                        // not answer within 1 s, the last text is served again.
+                        let (reply, text) = std::sync::mpsc::channel();
+                        if let Some(fresh) = commands
+                            .try_send(StoreCommand::Metrics { reply })
+                            .ok()
+                            .and_then(|()| text.recv_timeout(Duration::from_secs(1)).ok())
+                        {
+                            store_text = fresh;
+                        }
+                        let mut body = store_text.clone();
+                        body.push_str(&pool_metrics.lock().unwrap());
+                        body
+                    })
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            Err(error) => match classify_metrics_accept_error(&error) {
+                AcceptDisposition::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                AcceptDisposition::RetryImmediate => {}
+                AcceptDisposition::RetryBackoff => {
+                    eprintln!("selene: warning: the metrics listener could not accept: {error}");
+                    if !backoff.is_zero() {
+                        thread::sleep(backoff);
+                    }
+                }
+                AcceptDisposition::Fatal => {
+                    eprintln!(
+                        "selene: warning: the metrics listener stopped after accept error: {error}"
+                    );
+                    break;
+                }
+            },
+        }
+    }
+}
+
 fn serve_metrics(
     listener: TcpListener,
     commands: tokio::sync::mpsc::Sender<StoreCommand>,
@@ -966,45 +1077,13 @@ fn serve_metrics(
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let mut store_text = String::new();
-        while !stop.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-                    let mut request = [0; 1024];
-                    let count = stream.read(&mut request).unwrap_or(0);
-                    let (status, body) = if request[..count].starts_with(b"GET /metrics ") {
-                        ("200 OK", {
-                            // The owner builds the store's text at scrape time; if it does
-                            // not answer within 1 s, the last text is served again.
-                            let (reply, text) = std::sync::mpsc::channel();
-                            if let Some(fresh) = commands
-                                .try_send(StoreCommand::Metrics { reply })
-                                .ok()
-                                .and_then(|()| text.recv_timeout(Duration::from_secs(1)).ok())
-                            {
-                                store_text = fresh;
-                            }
-                            let mut body = store_text.clone();
-                            body.push_str(&pool.metrics.lock().unwrap());
-                            body
-                        })
-                    } else {
-                        ("404 Not Found", String::new())
-                    };
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(_) => break,
-            }
-        }
+        serve_metrics_loop(
+            || listener.accept().map(|(stream, _)| stream),
+            commands,
+            &pool.metrics,
+            &stop,
+            Duration::from_millis(50),
+        );
     })
 }
 
@@ -1335,5 +1414,104 @@ mod tests {
         let _ = fs::remove_dir_all(base);
         let _ = fs::remove_dir_all(shm);
         let _ = fs::remove_file(name_lock);
+    }
+
+    #[test]
+    fn metrics_accept_error_classification_and_transient_recovery() {
+        assert_eq!(
+            classify_metrics_accept_error(&io::Error::from(io::ErrorKind::WouldBlock)),
+            AcceptDisposition::WouldBlock
+        );
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_metrics_accept_error(&io::Error::from(kind)),
+                AcceptDisposition::RetryImmediate
+            );
+        }
+        assert_eq!(
+            classify_metrics_accept_error(&io::Error::from(io::ErrorKind::OutOfMemory)),
+            AcceptDisposition::RetryBackoff
+        );
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM, libc::EPROTO] {
+            assert_eq!(
+                classify_metrics_accept_error(&io::Error::from_raw_os_error(errno)),
+                AcceptDisposition::RetryBackoff
+            );
+        }
+        assert_eq!(
+            classify_metrics_accept_error(&io::Error::from(io::ErrorKind::InvalidInput)),
+            AcceptDisposition::Fatal
+        );
+
+        // Verify the serving loop survives injected transient accept errors and serves
+        // a subsequent /metrics scrape cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (commands, _rx) = tokio::sync::mpsc::channel(4);
+        let pool_metrics = Arc::new(Mutex::new("selene_pool_test 1\n".to_owned()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let pool_metrics_worker = pool_metrics.clone();
+
+        let mut injected = std::collections::VecDeque::from([
+            io::Error::from(io::ErrorKind::Interrupted),
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+            io::Error::from(io::ErrorKind::ConnectionReset),
+            #[cfg(unix)]
+            io::Error::from_raw_os_error(libc::EMFILE),
+        ]);
+        let worker = thread::spawn(move || {
+            serve_metrics_loop(
+                || {
+                    if let Some(error) = injected.pop_front() {
+                        return Err(error);
+                    }
+                    listener.accept().map(|(stream, _)| stream)
+                },
+                commands,
+                &pool_metrics_worker,
+                &stop_worker,
+                Duration::from_millis(1),
+            );
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("selene_pool_test 1\n"), "{response}");
+
+        // Verify a non-transient accept error still stops the loop cleanly.
+        let (fatal_cmds, _fatal_rx) = tokio::sync::mpsc::channel(1);
+        let fatal_metrics = Mutex::new(String::new());
+        let fatal_stop = AtomicBool::new(false);
+        let mut calls = 0usize;
+        serve_metrics_loop(
+            || {
+                calls += 1;
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            },
+            fatal_cmds,
+            &fatal_metrics,
+            &fatal_stop,
+            Duration::from_millis(1),
+        );
+        assert_eq!(calls, 1);
     }
 }
