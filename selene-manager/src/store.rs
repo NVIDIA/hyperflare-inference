@@ -98,6 +98,10 @@ pub struct Location {
     /// Active reference count of disaggregated handoff consumers awaiting this
     /// DRAM record. Zero for ordinary best-effort cache records.
     pub handoff_lease_count: u32,
+    /// Generation of the active handoff lease cycle (`0` when unleased).
+    /// In-flight `Get` operations capture this epoch on admission so a stale
+    /// settlement cannot release a subsequent lease cycle on the same key.
+    pub handoff_lease_epoch: u64,
     /// True for volatile consume-once handoff records: DRAM-only, never written
     /// to NVMe, excluded from general Lookups, and deleted on first Get finish
     /// or lease expiry.
@@ -688,6 +692,14 @@ pub struct GetRequest {
 
 const WRITEBACK_WORKERS: usize = 4;
 
+struct HandoffGet {
+    namespace: NamespaceId,
+    endpoint: Key,
+    claimed_ephemeral: bool,
+    consume_ephemeral: bool,
+    lease_epoch: u64,
+}
+
 pub struct Store {
     config: Config,
     local: Local,
@@ -718,8 +730,9 @@ pub struct Store {
     handoff_leased_bytes: u64,
     inflight_handoff_lease_bytes: u64,
     next_handoff_lease_deadline: Option<Instant>,
+    next_handoff_lease_epoch: u64,
     ephemeral_records: HashSet<(NamespaceId, Key)>,
-    handoff_gets: HashMap<(u64, u64), (NamespaceId, Key, bool)>,
+    handoff_gets: HashMap<(u64, u64), HandoffGet>,
     retired_records: Vec<(NamespaceId, Key, Location)>,
     pending_puts: HashMap<u64, VecDeque<PendingPut>>,
     writeback_waiters: VecDeque<WritebackWaiter>,
@@ -1050,6 +1063,7 @@ impl Store {
             handoff_leased_bytes: 0,
             inflight_handoff_lease_bytes: 0,
             next_handoff_lease_deadline: None,
+            next_handoff_lease_epoch: 0,
             ephemeral_records: HashSet::new(),
             handoff_gets: HashMap::new(),
             retired_records: Vec::new(),
@@ -1108,6 +1122,7 @@ impl Store {
                             nvme_bytes: bytes,
                             handoff_lease_until: None,
                             handoff_lease_count: 0,
+                            handoff_lease_epoch: 0,
                             handoff_ephemeral: false,
                             handoff_consumed: false,
                             handoff_claiming: 0,
@@ -2271,6 +2286,11 @@ impl Store {
             <= limit
     }
 
+    fn next_handoff_lease_epoch(&mut self) -> u64 {
+        self.next_handoff_lease_epoch = self.next_handoff_lease_epoch.wrapping_add(1).max(1);
+        self.next_handoff_lease_epoch
+    }
+
     fn set_handoff_lease(
         &mut self,
         id: NamespaceId,
@@ -2282,17 +2302,20 @@ impl Store {
             return false;
         }
         self.expire_handoff_leases(now);
-        let Some(additional_bytes) = self
+        let Some((additional_bytes, needs_epoch)) = self
             .namespaces
             .get(&id)
             .and_then(|ns| ns.tree.node(&key))
             .filter(|node| node.location.memory.is_some() && !node.location.is_dead())
             .map(|node| {
-                if node.location.handoff_leased(now) {
+                let bytes = if node.location.handoff_leased(now) {
                     0
                 } else {
                     node.location.bytes
-                }
+                };
+                let needs_epoch = node.location.handoff_lease_count == 0
+                    || node.location.handoff_lease_epoch == 0;
+                (bytes, needs_epoch)
             })
         else {
             return false;
@@ -2300,6 +2323,7 @@ impl Store {
         if additional_bytes > 0 && !self.can_grant_handoff_lease(now, additional_bytes) {
             return false;
         }
+        let new_epoch = needs_epoch.then(|| self.next_handoff_lease_epoch());
         let deadline = now + Duration::from_millis(u64::from(lease_ms));
         let tracked = if let Some(node) = self
             .namespaces
@@ -2313,6 +2337,9 @@ impl Store {
             node.location.handoff_lease_until = Some(final_deadline);
             node.location.handoff_lease_count =
                 node.location.handoff_lease_count.saturating_add(1);
+            if let Some(epoch) = new_epoch {
+                node.location.handoff_lease_epoch = epoch;
+            }
             Some((node.location.bytes, final_deadline))
         } else {
             None
@@ -2325,7 +2352,10 @@ impl Store {
         }
     }
 
-    fn release_handoff_lease(&mut self, id: NamespaceId, key: Key) -> bool {
+    fn release_handoff_lease(&mut self, id: NamespaceId, key: Key, expected_epoch: u64) -> bool {
+        if expected_epoch == 0 {
+            return false;
+        }
         let Some(node) = self
             .namespaces
             .get_mut(&id)
@@ -2333,11 +2363,15 @@ impl Store {
         else {
             return self.untrack_handoff_lease(id, key);
         };
+        if node.location.handoff_lease_epoch != expected_epoch {
+            return false;
+        }
         if node.location.handoff_lease_count > 1 {
             node.location.handoff_lease_count -= 1;
             return false;
         }
         node.location.handoff_lease_count = 0;
+        node.location.handoff_lease_epoch = 0;
         let had = node.location.handoff_lease_until.take().is_some();
         let removed = self.untrack_handoff_lease(id, key);
         removed || had
@@ -2388,6 +2422,7 @@ impl Store {
                     if expired_deadline || node.location.memory.is_none() {
                         node.location.handoff_lease_until = None;
                         node.location.handoff_lease_count = 0;
+                        node.location.handoff_lease_epoch = 0;
                     }
                     let live_ephemeral = expired_deadline
                         && node.location.handoff_ephemeral
@@ -3728,6 +3763,7 @@ impl Store {
         node.location.memory = None;
         node.location.handoff_lease_until = None;
         node.location.handoff_lease_count = 0;
+        node.location.handoff_lease_epoch = 0;
         node.location.bytes = bytes;
         self.sync_node_nvme_charge(id, key);
         self.delta(id, CatalogKind::Changed, key);
@@ -4928,6 +4964,11 @@ impl Store {
         }
         let now = Instant::now();
         let has_dram_lease = handoff_lease_ms > 0 && memory.is_some();
+        let initial_lease_epoch = if has_dram_lease {
+            self.next_handoff_lease_epoch()
+        } else {
+            0
+        };
         let location = Location {
             header: header.clone(),
             memory,
@@ -4944,6 +4985,7 @@ impl Store {
             handoff_lease_until: has_dram_lease
                 .then(|| now + Duration::from_millis(u64::from(handoff_lease_ms))),
             handoff_lease_count: u32::from(has_dram_lease),
+            handoff_lease_epoch: initial_lease_epoch,
             handoff_ephemeral: ephemeral,
             handoff_consumed: false,
             handoff_claiming: 0,
@@ -4978,6 +5020,9 @@ impl Store {
                     new_location.handoff_lease_count = new_location
                         .handoff_lease_count
                         .saturating_add(node.location.handoff_lease_count);
+                    if node.location.handoff_lease_epoch != 0 {
+                        new_location.handoff_lease_epoch = node.location.handoff_lease_epoch;
+                    }
                     final_lease_until = new_location.handoff_lease_until;
                 }
                 new_location.nvme_bytes = new_location.desired_nvme_bytes(row);
@@ -5233,25 +5278,36 @@ impl Store {
             }
         }
         if let Some(&key) = pages.last() {
-            let (is_ephemeral, track_handoff) = self
+            let (is_ephemeral, lease_epoch) = self
                 .namespaces
                 .get_mut(&id)
                 .and_then(|ns| ns.tree.node_mut(&key))
-                .map_or((false, false), |node| {
+                .map_or((false, 0), |node| {
                     let eph = node.location.handoff_ephemeral;
                     if eph {
                         node.location.handoff_claiming =
                             node.location.handoff_claiming.saturating_add(1);
                     }
-                    (
-                        eph,
-                        eph || node.location.handoff_lease_count > 0
-                            || node.location.handoff_lease_until.is_some(),
-                    )
+                    let epoch = if node.location.handoff_lease_count > 0
+                        || node.location.handoff_lease_until.is_some()
+                    {
+                        node.location.handoff_lease_epoch
+                    } else {
+                        0
+                    };
+                    (eph, epoch)
                 });
-            if track_handoff {
-                self.handoff_gets
-                    .insert((connection, transfer), (id, key, request.consume_ephemeral));
+            if is_ephemeral || lease_epoch != 0 {
+                self.handoff_gets.insert(
+                    (connection, transfer),
+                    HandoffGet {
+                        namespace: id,
+                        endpoint: key,
+                        claimed_ephemeral: is_ephemeral,
+                        consume_ephemeral: is_ephemeral && request.consume_ephemeral,
+                        lease_epoch,
+                    },
+                );
             }
             if is_ephemeral {
                 self.promote_ancestors(id, key, false);
@@ -5650,22 +5706,25 @@ impl Store {
     }
 
     fn settle_handoff_get(&mut self, connection: u64, transfer: u64) {
-        if let Some((namespace, endpoint, consume_ephemeral)) =
-            self.handoff_gets.remove(&(connection, transfer))
-        {
-            if let Some(node) = self
-                .namespaces
-                .get_mut(&namespace)
-                .and_then(|ns| ns.tree.node_mut(&endpoint))
+        if let Some(handoff) = self.handoff_gets.remove(&(connection, transfer)) {
+            if handoff.claimed_ephemeral
+                && let Some(node) = self
+                    .namespaces
+                    .get_mut(&handoff.namespace)
+                    .and_then(|ns| ns.tree.node_mut(&handoff.endpoint))
             {
                 node.location.handoff_claiming = node.location.handoff_claiming.saturating_sub(1);
             }
-            let mut released_handoff = self.release_handoff_lease(namespace, endpoint);
-            if consume_ephemeral {
+            let mut released_handoff = self.release_handoff_lease(
+                handoff.namespace,
+                handoff.endpoint,
+                handoff.lease_epoch,
+            );
+            if handoff.consume_ephemeral {
                 let consumed_ephemeral = self
                     .namespaces
-                    .get_mut(&namespace)
-                    .and_then(|ns| ns.tree.node_mut(&endpoint))
+                    .get_mut(&handoff.namespace)
+                    .and_then(|ns| ns.tree.node_mut(&handoff.endpoint))
                     .is_some_and(|node| {
                         if node.location.handoff_ephemeral && !node.location.handoff_consumed {
                             node.location.handoff_consumed = true;
@@ -5676,10 +5735,12 @@ impl Store {
                     });
                 if consumed_ephemeral {
                     released_handoff = true;
-                    self.ephemeral_records.remove(&(namespace, endpoint));
+                    self.ephemeral_records
+                        .remove(&(handoff.namespace, handoff.endpoint));
                     self.metrics.ephemeral_consumed += 1;
-                    self.delta(namespace, CatalogKind::Removed, endpoint);
-                    self.pending_invalidated.insert((namespace, endpoint));
+                    self.delta(handoff.namespace, CatalogKind::Removed, handoff.endpoint);
+                    self.pending_invalidated
+                        .insert((handoff.namespace, handoff.endpoint));
                 }
             }
             self.prune_invalidated();
@@ -8507,6 +8568,7 @@ mod tests {
                 nvme_bytes: 0,
                 handoff_lease_until: None,
                 handoff_lease_count: 0,
+                handoff_lease_epoch: 0,
                 handoff_ephemeral: false,
                 handoff_consumed: false,
                 handoff_claiming: 0,
@@ -8676,6 +8738,7 @@ mod tests {
                     nvme_bytes,
                     handoff_lease_until: None,
                     handoff_lease_count: 0,
+                    handoff_lease_epoch: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
                     handoff_claiming: 0,
@@ -9552,6 +9615,7 @@ mod tests {
                     nvme_bytes: 0,
                     handoff_lease_until: None,
                     handoff_lease_count: 0,
+                    handoff_lease_epoch: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
                     handoff_claiming: 0,
@@ -9587,6 +9651,7 @@ mod tests {
                 nvme_bytes: 0,
                 handoff_lease_until: None,
                 handoff_lease_count: 0,
+                handoff_lease_epoch: 0,
                 handoff_ephemeral: false,
                 handoff_consumed: false,
                 handoff_claiming: 0,
@@ -10386,6 +10451,7 @@ mod tests {
                     nvme_bytes: header.length(true),
                     handoff_lease_until: None,
                     handoff_lease_count: 0,
+                    handoff_lease_epoch: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
                     handoff_claiming: 0,
@@ -10442,6 +10508,7 @@ mod tests {
                 nvme_bytes: bytes,
                 handoff_lease_until: None,
                 handoff_lease_count: 0,
+                handoff_lease_epoch: 0,
                 handoff_ephemeral: false,
                 handoff_consumed: false,
                 handoff_claiming: 0,
@@ -10703,6 +10770,7 @@ mod tests {
                     nvme_bytes: header.length(true),
                     handoff_lease_until: None,
                     handoff_lease_count: 0,
+                    handoff_lease_epoch: 0,
                     handoff_ephemeral: false,
                     handoff_consumed: false,
                     handoff_claiming: 0,
@@ -10941,6 +11009,7 @@ mod tests {
                         nvme_bytes,
                         handoff_lease_until: None,
                         handoff_lease_count: 0,
+                        handoff_lease_epoch: 0,
                         handoff_ephemeral: false,
                         handoff_consumed: false,
                         handoff_claiming: 0,
@@ -12968,6 +13037,7 @@ mod tests {
             nvme_bytes,
             handoff_lease_until: None,
             handoff_lease_count: 0,
+            handoff_lease_epoch: 0,
             handoff_ephemeral: false,
             handoff_consumed: false,
             handoff_claiming: 0,
@@ -15119,6 +15189,10 @@ mod tests {
         let mut req = root_put_request(id, key, chain_pages, CaptureRole::Endpoint);
         req.published_parent = parent;
         req.published_tail_pages = tail_pages;
+        commit_put_request(store, transfer, req);
+    }
+
+    fn commit_put_request(store: &mut Store, transfer: u64, req: PutRequest) {
         let mut rx = submit_and_dispatch(store, 1, transfer, req);
         store.flush_outboxes();
         let PutAnswer::Accept(_) = rx.try_recv().unwrap().unwrap() else {
@@ -15526,6 +15600,7 @@ mod tests {
                         nvme_bytes: disk_len,
                         handoff_lease_until: None,
                         handoff_lease_count: 0,
+                        handoff_lease_epoch: 0,
                         handoff_ephemeral: false,
                         handoff_consumed: false,
                         handoff_claiming: 0,
@@ -16537,5 +16612,430 @@ mod tests {
         let _ = fs::remove_dir_all(base);
         let _ = fs::remove_dir_all(directory);
         let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn stale_get_after_lease_expiry_does_not_release_new_handoff_lease() {
+        let mut store = RootTestStore::new("stale-get-after-lease-expiry", 512 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let k = Key {
+            consumed_tokens: 64,
+            digest: [0xA1; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, k, None, 1, 1);
+
+        let t0 = Instant::now();
+        assert!(store.set_handoff_lease(id, k, 100, t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+
+        // Two Gets start while lease #1 is active.
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(8);
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+        for (transfer, tx) in [(10, tx1), (11, tx2)] {
+            store.submit_get(
+                1,
+                transfer,
+                GetRequest {
+                    namespace: id,
+                    keys: vec![k],
+                    skip_pages: 0,
+                    expected_pages: 1,
+                    row: true,
+                    consume_ephemeral: false,
+                },
+                tx,
+            );
+        }
+        store.dispatch();
+
+        // Lease #1 expires before either Get settles.
+        let t1 = t0 + Duration::from_millis(200);
+        assert!(store.expire_handoff_leases(t1));
+        assert!(!store.namespaces[&id].tree[&k].location.handoff_leased(t1));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            0
+        );
+
+        // A second Prefill handoff acquires lease #2 on the same resident key.
+        assert!(store.set_handoff_lease(id, k, 5_000, t1));
+        assert!(store.namespaces[&id].tree[&k].location.handoff_leased(t1));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+        assert!(store.handoff_leased.contains_key(&(id, k)));
+
+        // Both stale Gets from lease #1 settle (one completes, one cancels).
+        // Neither may drop lease #2.
+        store.complete_get(1, 10);
+        assert!(
+            store.namespaces[&id].tree[&k].location.handoff_leased(t1),
+            "stale completed Get from expired lease #1 must not release lease #2"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+        assert!(store.handoff_leased.contains_key(&(id, k)));
+
+        store.cancel(1, 11);
+        assert!(
+            store.namespaces[&id].tree[&k].location.handoff_leased(t1),
+            "stale cancelled Get from expired lease #1 must not release lease #2"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+        assert!(store.handoff_leased.contains_key(&(id, k)));
+
+        // A Get admitted during lease #2 still releases lease #2 cleanly.
+        let (tx3, _rx3) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            12,
+            GetRequest {
+                namespace: id,
+                keys: vec![k],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: false,
+            },
+            tx3,
+        );
+        store.dispatch();
+        store.complete_get(1, 12);
+        assert!(!store.namespaces[&id].tree[&k].location.handoff_leased(t1));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            0
+        );
+        assert!(!store.handoff_leased.contains_key(&(id, k)));
+    }
+
+    #[test]
+    fn stale_get_after_release_does_not_release_subsequent_handoff_lease() {
+        let mut store = RootTestStore::new("stale-get-after-release", 512 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let k = Key {
+            consumed_tokens: 64,
+            digest: [0xA2; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, k, None, 1, 1);
+
+        let t0 = Instant::now();
+        assert!(store.set_handoff_lease(id, k, 5_000, t0));
+
+        // Two concurrent Gets start during lease #1 (count == 1).
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(8);
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+        for (transfer, tx) in [(20, tx1), (21, tx2)] {
+            store.submit_get(
+                1,
+                transfer,
+                GetRequest {
+                    namespace: id,
+                    keys: vec![k],
+                    skip_pages: 0,
+                    expected_pages: 1,
+                    row: true,
+                    consume_ephemeral: false,
+                },
+                tx,
+            );
+        }
+        store.dispatch();
+
+        // First Get releases lease #1.
+        store.complete_get(1, 20);
+        assert!(!store.namespaces[&id].tree[&k].location.handoff_leased(t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            0
+        );
+
+        // New handoff grants lease #2 while the second Get from lease #1 is still in flight.
+        assert!(store.set_handoff_lease(id, k, 5_000, t0));
+        assert!(store.namespaces[&id].tree[&k].location.handoff_leased(t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+
+        // Late settlement of the second Get from lease #1 must not drop lease #2.
+        store.complete_get(1, 21);
+        assert!(
+            store.namespaces[&id].tree[&k].location.handoff_leased(t0),
+            "stale Get from released lease #1 must not release lease #2"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+        assert!(store.handoff_leased.contains_key(&(id, k)));
+    }
+
+    #[test]
+    fn concurrent_gets_in_same_lease_epoch_decrement_normally() {
+        let mut store = RootTestStore::new("same-epoch-refcount", 512 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let k = Key {
+            consumed_tokens: 64,
+            digest: [0xA3; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, k, None, 1, 1);
+
+        let t0 = Instant::now();
+        // Grant lease A, then admit Get A before granting lease B so the test
+        // verifies that extending an active lease preserves its epoch.
+        assert!(store.set_handoff_lease(id, k, 5_000, t0));
+        let epoch_a = store.namespaces[&id].tree[&k].location.handoff_lease_epoch;
+        assert_ne!(epoch_a, 0);
+
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            30,
+            GetRequest {
+                namespace: id,
+                keys: vec![k],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: false,
+            },
+            tx1,
+        );
+        store.dispatch();
+
+        assert!(store.set_handoff_lease(id, k, 5_000, t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            2
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_epoch, epoch_a,
+            "extending an active lease must preserve its epoch"
+        );
+
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            31,
+            GetRequest {
+                namespace: id,
+                keys: vec![k],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: false,
+            },
+            tx2,
+        );
+        store.dispatch();
+
+        store.complete_get(1, 30);
+        assert!(store.namespaces[&id].tree[&k].location.handoff_leased(t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+        assert!(store.handoff_leased.contains_key(&(id, k)));
+
+        store.complete_get(1, 31);
+        assert!(!store.namespaces[&id].tree[&k].location.handoff_leased(t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            0
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_epoch,
+            0
+        );
+        assert!(!store.handoff_leased.contains_key(&(id, k)));
+    }
+
+    #[test]
+    fn replace_put_inherits_active_lease_epoch_for_inflight_get() {
+        let mut store = RootTestStore::new("replace-inherits-lease-epoch", 512 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let k = Key {
+            consumed_tokens: 64,
+            digest: [0xA4; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, k, None, 1, 1);
+
+        let t0 = Instant::now();
+        assert!(store.set_handoff_lease(id, k, 5_000, t0));
+        let epoch_before = store.namespaces[&id].tree[&k].location.handoff_lease_epoch;
+        assert_ne!(epoch_before, 0);
+
+        // Admit a Get during the active lease, then let deliver_get release the
+        // tree pin while the Get remains open waiting for complete_get.
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            40,
+            GetRequest {
+                namespace: id,
+                keys: vec![k],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: false,
+            },
+            tx1,
+        );
+        store.dispatch();
+        // Drop the row flag (as compaction does) and release tree pins so a
+        // replacement endpoint Put executes `PublishTarget::Replace` while Get
+        // 40 is still tracked in `handoff_gets`.
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .node_mut(&k)
+            .unwrap()
+            .row = false;
+        let _ = store.namespaces.get_mut(&id).unwrap().tree.unpin(&k);
+
+        commit_endpoint_put(&mut store, id, 2, k, None, 1, 1);
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_epoch, epoch_before,
+            "Replace over an actively leased record must inherit its lease epoch"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            1
+        );
+
+        store.complete_get(1, 40);
+        assert!(!store.namespaces[&id].tree[&k].location.handoff_leased(t0));
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_count,
+            0
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k].location.handoff_lease_epoch,
+            0
+        );
+        assert!(!store.handoff_leased.contains_key(&(id, k)));
+    }
+
+    #[test]
+    fn stale_consume_ephemeral_get_from_ordinary_lease_does_not_consume_later_ephemeral() {
+        let mut store = RootTestStore::new("stale-consume-ordinary-to-ephemeral", 512 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let k = Key {
+            consumed_tokens: 64,
+            digest: [0xA5; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, k, None, 1, 1);
+
+        let t0 = Instant::now();
+        assert!(store.set_handoff_lease(id, k, 100, t0));
+
+        // Admit a Get with `consume_ephemeral = true` against the ordinary leased record.
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            50,
+            GetRequest {
+                namespace: id,
+                keys: vec![k],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: true,
+            },
+            tx1,
+        );
+        store.dispatch();
+        // Drive window delivery through `GetAnswer::Done` (releasing pins and
+        // memory holds) while leaving transfer 50 open in `handoff_gets` until
+        // terminal `complete_get`.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        store.handle(StoreCommand::RequestWindow {
+            connection: 1,
+            transfer: 50,
+            reply,
+        });
+        let _ = answer.blocking_recv();
+        store.pump();
+        while rx1.try_recv().is_ok() {}
+
+        // Expire lease #1 and evict the ordinary record.
+        let t1 = t0 + Duration::from_millis(200);
+        assert!(store.expire_handoff_leases(t1));
+        assert!(store.evict_subtree(id, k) > 0);
+        assert!(store.namespaces[&id].tree.node(&k).is_none());
+
+        // Publish a fresh ephemeral record under the same key with its own lease.
+        let mut req = root_put_request(id, k, 1, CaptureRole::Endpoint);
+        req.ephemeral = true;
+        req.handoff_lease_ms = 5_000;
+        commit_put_request(&mut store, 2, req);
+        assert!(store.namespaces[&id].tree[&k].location.handoff_ephemeral);
+        assert!(store.ephemeral_records.contains(&(id, k)));
+
+        // Admit the real ephemeral consumer Get so `handoff_claiming == 1`.
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            51,
+            GetRequest {
+                namespace: id,
+                keys: vec![k],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: true,
+            },
+            tx2,
+        );
+        store.dispatch();
+        assert_eq!(store.namespaces[&id].tree[&k].location.handoff_claiming, 1);
+
+        // Settling the stale Get from the ordinary record must not decrement
+        // `handoff_claiming`, consume the ephemeral record, or drop its lease.
+        store.complete_get(1, 50);
+        let loc = &store.namespaces[&id].tree[&k].location;
+        assert_eq!(loc.handoff_claiming, 1);
+        assert!(!loc.handoff_consumed);
+        assert_eq!(loc.handoff_lease_count, 1);
+        assert!(loc.handoff_leased(Instant::now()));
+        assert!(store.ephemeral_records.contains(&(id, k)));
+
+        // Settling the real ephemeral Get consumes the record and releases its lease.
+        store.complete_get(1, 51);
+        assert!(
+            store.namespaces[&id]
+                .tree
+                .node(&k)
+                .is_none_or(|n| n.location.handoff_consumed && n.location.handoff_claiming == 0)
+        );
+        assert!(!store.ephemeral_records.contains(&(id, k)));
+        assert!(!store.handoff_leased.contains_key(&(id, k)));
     }
 }

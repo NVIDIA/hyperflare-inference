@@ -93,9 +93,11 @@ class FabricTransport:
 class FabricSource:
     """Serve the admitted rank/stream slots from a private loopback checkpoint source."""
 
-    def __init__(self, source, key, identity, world, *, ring, streams, chain=False):
+    def __init__(self, source, key, identity, world, *, ring, streams, chain=False,
+                 server_factory=SourceServer):
         self.source, self.key, self.identity = source, key, identity
         self.world, self.streams = world, streams
+        self.server_factory = server_factory
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.listener.settimeout(1)
         self.readers = {}
@@ -123,7 +125,7 @@ class FabricSource:
                     rank, stream = struct.unpack("<II", _exact(connection, 8))
                     if not 1 <= rank < self.world or not 0 <= stream < self.streams or (rank, stream) in self.readers:
                         raise ValueError("checkpoint channel is outside its admitted stream slots")
-                    reader = SourceServer(self.source, connection, self.key, rank, self.identity)
+                    reader = self.server_factory(self.source, connection, self.key, rank, self.identity)
                     self.readers[rank, stream] = reader
                     reader.thread.start()
                 except BaseException:

@@ -459,3 +459,80 @@ def test_recipe_declared_speculative_method_metadata_cli_display_and_planning():
     with pytest.raises(UsageError, match="does not prepare this proposal method"):
         undeclared = replace(params, speculation=replace(spec, method="other-method"))
         undeclared.validate(ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], root=undeclared, defaults=params))
+
+
+def test_capacity_relief_emits_image_concurrency_when_clamped_and_round_trips():
+    import shlex
+
+    alpha, _, _ = _recipes()
+    alpha_model = ResolvedModel(alpha, alpha.checkpoints[0])
+    ckpt = alpha.checkpoints[0]
+
+    # Build a vision recipe where max_concurrency=4, image_concurrency=4 fails capacity,
+    # and max_concurrency=2, image_concurrency=2 succeeds.
+    page_bytes = 128 * MIB
+    vision_costs = RankCosts(
+        state_row_bytes=0,
+        page_bytes=page_bytes,
+        graph_bytes=0,
+        vision_bytes=0,
+        vision_slot_bytes=1 * GIB,
+    )
+    vparams = RecipeParameters(
+        max_concurrency=4,
+        max_concurrency_limit=16,
+        prefill_chunk=4096,
+        reserve_bytes=0,
+        vision=VisionParameters(separable_encoder=True),
+    )
+    vrecipe = replace(
+        alpha,
+        parameters=vparams,
+        ranks=MappingProxyType({1: vision_costs}),
+        plain_ranks=MappingProxyType({1: vision_costs}),
+    )
+    vmodel = ResolvedModel(vrecipe, ckpt)
+
+    # alpha has 38 GiB weights + 4 GiB graphs (42 GiB fixed); at 80 GiB free (79 GiB supply after 1 GiB headroom),
+    # mc=2, ic=2 needs 42 + 2 + 32 = 76 GiB (fits) while mc=3 needs 42 + 3 + 48 = 93 GiB (fails).
+    tight_gpu = (planning.Gpu(0, "Tight", "GPU-0000", 96 * GIB, 80 * GIB, (12, 0)),)
+
+    # 1. Explicit --max-concurrency 4 --image-concurrency 4: clamping ic 4 -> 2 MUST emit both flags.
+    base_cli = ["export", "alpha-1b", "--max-concurrency", "4", "--image-concurrency", "4"]
+    args = parse_args(base_cli, recipes=(vrecipe,))
+    resolved = preparation.resolve_parameters(vmodel, args)
+    with pytest.raises(CapacityError) as exc:
+        planning.plan(vrecipe, ckpt, tight_gpu, selected=(0,), parameters=resolved,
+                      explicit_flags=frozenset({"--max-concurrency", "--image-concurrency"}))
+    msg = str(exc.value)
+    assert "--max-concurrency 2 --image-concurrency 2" in msg
+
+    # Every emitted relief option string MUST parse, pass validate(), and plan cleanly when appended.
+    assert "Options: " in msg
+    raw_options = msg.split("Options: ", 1)[1].rstrip(".").split(", ")
+    for opt in raw_options:
+        retry_args = parse_args([*base_cli, *shlex.split(opt)], recipes=(vrecipe,))
+        retry_params = preparation.resolve_parameters(vmodel, retry_args)
+        retry_plan = planning.plan(vrecipe, ckpt, tight_gpu, selected=(0,), parameters=retry_params)
+        assert retry_plan.fits
+
+    # 2. Unpinned image_concurrency (None) keeps single-flag --max-concurrency suggestion.
+    unpinned_cli = ["export", "alpha-1b", "--max-concurrency", "4"]
+    args_unpinned = parse_args(unpinned_cli, recipes=(vrecipe,))
+    resolved_unpinned = preparation.resolve_parameters(vmodel, args_unpinned)
+    with pytest.raises(CapacityError) as exc_unpinned:
+        planning.plan(vrecipe, ckpt, tight_gpu, selected=(0,), parameters=resolved_unpinned)
+    msg_unpinned = str(exc_unpinned.value)
+    assert "--max-concurrency 2" in msg_unpinned
+    assert "--max-concurrency 2 --image-concurrency" not in msg_unpinned
+
+    # 3. Explicit --image-concurrency 1 (already <= limit=2) keeps single-flag --max-concurrency 2.
+    low_ic_cli = ["export", "alpha-1b", "--max-concurrency", "4", "--image-concurrency", "1"]
+    args_low_ic = parse_args(low_ic_cli, recipes=(vrecipe,))
+    resolved_low_ic = preparation.resolve_parameters(vmodel, args_low_ic)
+    with pytest.raises(CapacityError) as exc_low_ic:
+        planning.plan(vrecipe, ckpt, tight_gpu, selected=(0,), parameters=resolved_low_ic)
+    msg_low_ic = str(exc_low_ic.value)
+    assert "--max-concurrency 2" in msg_low_ic
+    assert "--max-concurrency 2 --image-concurrency" not in msg_low_ic
+    assert alpha_model.checkpoint == ckpt

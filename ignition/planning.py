@@ -197,6 +197,18 @@ def format_gpus(indices) -> str:
     return ",".join(map(str, indices))
 
 
+def select_gpus(gpus: tuple[Gpu, ...], selected: tuple[int, ...], *, flag: str = "--gpus") -> tuple[Gpu, ...]:
+    """Resolve parsed GPU indices against each discovered device's reported index."""
+    by_index = {gpu.index: gpu for gpu in gpus}
+    if any(index not in by_index for index in selected):
+        available = format_gpus(sorted(by_index)) if by_index else "none"
+        raise UsageError(
+            f"{flag} {format_gpus(selected)} names a GPU this host does not have;"
+            f" available: {available}"
+        )
+    return tuple(by_index[index] for index in selected)
+
+
 @dataclass(frozen=True)
 class Plan:
     """Per-rank memory demand and supply for one checkpoint on selected GPUs."""
@@ -653,10 +665,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     supported = tuple(gpu for gpu in gpus if gpu.capability in capabilities)
     chosen = None
     if selected is not None:
-        if any(index >= len(gpus) for index in selected):
-            raise UsageError(f"--gpus {format_gpus(selected)} names a GPU this host does not have;"
-                             f" it has {len(gpus)}")
-        chosen = tuple(gpus[index] for index in selected)
+        chosen = select_gpus(gpus, selected)
         for gpu in chosen:
             if gpu.capability not in capabilities:
                 raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {architectures} device")
@@ -671,9 +680,16 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
             # before falling back to a generic capacity/GPU-count error.
             params.validate(replace(pre_context, gpus=chosen, world_size=len(chosen)))
             size = min(plan_sizes, key=lambda size: (size < len(chosen), size))
-            first = max(0, min(selected[0], len(gpus) - size))
-            example = format_gpus(range(first, first + size))
-            raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
+            pool = [gpu.index for gpu in supported]
+            if len(pool) >= size:
+                start = pool.index(selected[0])
+                first = max(0, min(start, len(pool) - size))
+                example = format_gpus(pool[first:first + size])
+                raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
+            raise CapacityError(
+                f"{checkpoint.alias} needs {sizes} {architectures} GPUs; "
+                f"{len(chosen)} selected and this host has {len(pool)}"
+            )
     elif len(supported) < plan_sizes[0]:
         raise CapacityError(f"{checkpoint.alias} needs {sizes} {architectures} GPUs; this host has {len(supported)}")
 

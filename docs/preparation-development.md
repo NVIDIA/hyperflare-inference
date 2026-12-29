@@ -77,7 +77,13 @@ capture- and side-stream cuBLAS workspaces are routed into
 granule trimming). During `export_model()`, Ignition marks both
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
 disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
-`"snapshot"` data. Inductor's
+`"snapshot"` data. At `capture_forwards` entry and after warmup (including the
+integrated-GPU low-window probe capture), `CoreStorage.trim_unused()` rotates
+`storage.pool` when wholly-inactive cached segments exist so `empty_cache()`
+unmaps those VMM granules while retired pools containing live tensors remain
+tracked in `_preparation_pools`; it raises `RuntimeError` if invoked inside
+capture, transient, retained, nested-pool, or external `use_mem_pool` scopes.
+Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
@@ -356,7 +362,16 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   (passing `pool=None` unbinds future allocations while retaining prior pools
   for `retire_declaration_pools()`).
 - `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
-  scope tighter per-worker and tuning-growth estimates without changing defaults.
+  scope tighter per-worker and tuning-growth estimates without changing defaults;
+  while `worker_device_bytes_override` is active on an integrated GPU,
+  `compiler_resources` lowers the `> 16 GiB` headroom floor to 2 GiB (while still
+  honoring larger explicit `headroom_bytes`), and a single-worker `CompilePool`
+  compiles in-process on a single-daemon-thread executor to reuse the parent CUDA
+  primary context instead of spawning a second context (evicting newly added
+  Inductor/Triton process caches and calling `release_unused(generation=0)` after
+  each forward, and cancelling unstarted queued forwards on shutdown without
+  registering an atexit join; an active in-process forward compile cannot be
+  preempted mid-forward).
 - `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra
   side streams for cuBLAS workspace seeding outside transient pools,
   `RecordedPreparationSession.set_skip_arena_aux_cublas_seed(skip=True)` omits
@@ -379,13 +394,16 @@ exchanges dependency-closed local keys and candidate materialization
 fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
 local groups first as a sharded batch before remainder batches (non-local ranks
 still join completion and failure relays). `ReplicaPreparation` scopes
-exchanges within each serving TP replica while sharding independent candidates
-across corresponding ranks of replicas. When `CollectivePreparation` spans
-distinct hosts, it also exchanges missing CuTe `.o` objects referenced by
-winning sharded `TuningRequirement.cute_programs` and reconciled
-`SelectionCache` records over the subgroup Gloo control group between compatible
-peers so hosts do not recompile remote-won CuTe kernels locally; single-host
-groups share `B12X_COMPILE_CACHE_DIR` and skip the exchange.
+collective and subgroup collective exchanges (including hybrid TP/DCP subgroups)
+within each serving TP replica while sharding independent local candidates
+across replicas (or across all ranks when devices and catalogs match) and
+propagating replica-zero operation rank scopes into `CollectivePreparation`
+before selection agreement. When `CollectivePreparation` spans distinct hosts,
+it also exchanges missing CuTe `.o` objects referenced by winning sharded
+`TuningRequirement.cute_programs` and reconciled `SelectionCache` records over
+the subgroup Gloo control group between compatible peers so hosts do not
+recompile remote-won CuTe kernels locally; single-host groups share
+`B12X_COMPILE_CACHE_DIR` and skip the exchange.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and

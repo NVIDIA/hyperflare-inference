@@ -460,7 +460,7 @@ def _format_help(group: ParameterGroup, dc_field, spec: ParamSpec, context: Para
         else:
             details.append(f"default: {default_value}")
 
-    if spec.tp_schedule and context.command == "export":
+    if spec.tp_schedule and context.command in ("export", "rebuild"):
         metavar = spec.metavar or "N"
         details.append(f"or TP:{metavar},... per-TP schedule with --tp")
 
@@ -550,7 +550,7 @@ class ParameterGroup:
                     "default": None,
                     "help": help_text,
                 }
-                if spec.tp_schedule and context.command == "export":
+                if spec.tp_schedule and context.command in ("export", "rebuild"):
                     metavar = spec.metavar or "N"
                     kwargs["type"] = _parse_tp_int_schedule_arg
                     kwargs["metavar"] = f"{metavar}|TP:{metavar},..."
@@ -639,9 +639,9 @@ class ParameterGroup:
         )
         if not isinstance(parsed, dict):
             return parsed, None
-        if context.command != "export":
+        if context.command not in ("export", "rebuild"):
             raise UsageError(
-                f"{flag} per-TP mapping is supported by ignition export with --tp only"
+                f"{flag} per-TP mapping is supported by ignition export or rebuild with --tp only"
             )
         validate_tp_int_schedule(parsed, tp_sizes=context.tp_sizes, flag=flag)
         target_tp = (
@@ -2037,13 +2037,20 @@ class RecipeParameters(ParameterGroup):
         options: list[str] = []
         for limit in range(self.max_concurrency - 1, 0, -1):
             candidate = replace(self, max_concurrency=limit)
+            clamped_images: int | None = None
             if candidate.vision is not None and candidate.vision.image_concurrency is not None:
-                candidate = replace(
-                    candidate,
-                    vision=replace(candidate.vision, image_concurrency=min(candidate.vision.image_concurrency, limit)),
-                )
+                clamped = min(candidate.vision.image_concurrency, limit)
+                if clamped != candidate.vision.image_concurrency:
+                    clamped_images = clamped
+                    candidate = replace(
+                        candidate,
+                        vision=replace(candidate.vision, image_concurrency=clamped),
+                    )
             if attempt(candidate) is not None:
-                options.append(f"--max-concurrency {limit}")
+                option = f"--max-concurrency {limit}"
+                if clamped_images is not None:
+                    option += f" --image-concurrency {clamped_images}"
+                options.append(option)
                 break
         if self.vision is not None:
             options.extend(self.vision.capacity_relief_options(attempt, ctx))
