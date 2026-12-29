@@ -163,11 +163,10 @@ fn help_exits_successfully_before_accessing_files() {
             let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
                 words.contains(
-                    "ranks in one process send uncompressed records directly to the pool (or through a capture buffer when compression is enabled)"
+                    "uncompressed single-process and separate rank processes send records directly to the pool; with compression enabled, single-process ranks use a capture buffer and separate rank processes only restore"
                 ),
                 "{help}"
             );
-            assert!(words.contains("Across rank processes, a pool without a local tier only restores"), "{help}");
             assert!(words.contains("Drain DRAM to local disk or the pool"), "{help}");
             assert!(help.contains("--host"), "{help}");
             assert!(help.contains("--port"), "{help}");

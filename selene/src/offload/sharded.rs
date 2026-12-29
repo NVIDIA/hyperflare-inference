@@ -65,19 +65,19 @@ impl Service {
     }
 
     fn join_timeout(mut self, timeout: Duration) -> Result<()> {
-        let started = Instant::now();
         // Wait for rank zero to drain and close the pool rank agent before releasing the
-        // peer's record service directory and transfers, matching `PooledStore::close()`.
+        // peer's record service directory and transfers, matching `PooledStore::close()`'s
+        // sequential `pool.close()` then `inner.close()`. Each phase gets its own `timeout`
+        // budget so a long pool shutdown drain cannot starve record-service teardown.
         if let Some(pool) = &mut self.pool {
             if let Err(error) = pool.wait_close(timeout) {
                 std::mem::forget(self);
                 return Err(invalid(error.to_string()));
             }
         }
-        let remaining = timeout.saturating_sub(started.elapsed());
         let result = match &self.finished {
             None => Ok(()),
-            Some(finished) => match finished.recv_timeout(remaining) {
+            Some(finished) => match finished.recv_timeout(timeout) {
                 Ok(result) => result,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     std::mem::forget(self);

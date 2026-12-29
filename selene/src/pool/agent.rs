@@ -649,9 +649,16 @@ impl Agent {
         if !self.greet().await {
             return Ok(());
         }
+        self.serve_loop().await
+    }
+
+    async fn serve_loop(&mut self) -> Result<()> {
         let mut backoff = FIRST_BACKOFF;
         let mut warned = false;
         loop {
+            if self.quarantined {
+                return Err(Error::new("the rank agent could not drain its transfers"));
+            }
             if self.stopping() || self.closing {
                 return Ok(());
             }
@@ -688,7 +695,7 @@ impl Agent {
             }
             // Whatever the attachment was doing is cancelled and drained before the next one.
             self.cancel_all();
-            if !self.drain().await {
+            if !self.drain().await || self.quarantined {
                 return Err(Error::new("the rank agent could not drain its transfers"));
             }
             if self.att.take().is_some() && !self.closing {
@@ -2207,14 +2214,14 @@ impl Agent {
         self.owed = kept;
     }
 
-    /// Wait for every transfer to end. `false` when stop was requested or the time ran
-    /// out; in the latter case the agent cannot show its copies stopped.
+    /// Wait for every transfer to end. `false` when the agent could not prove its
+    /// copies stopped (including if an earlier `wind_down` already quarantined it).
     async fn drain(&mut self) -> bool {
         let started = Instant::now();
         loop {
             self.events();
             if self.xfers.is_empty() && self.jobs.is_empty() && self.pending.is_empty() {
-                return true;
+                return !self.quarantined;
             }
             if started.elapsed() > CLOSE_TIMEOUT {
                 self.quarantine();
@@ -4671,5 +4678,27 @@ mod tests {
                 ..
             }) if error.contains("no state slot")
         ));
+    }
+
+    #[test]
+    fn quarantined_drain_stays_false_and_serve_loop_returns_err_on_close() {
+        let (_zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+        agent.quarantine();
+        assert!(agent.quarantined);
+        assert!(agent.xfers.is_empty() && agent.jobs.is_empty() && agent.pending.is_empty());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Even though `quarantine()` emptied `xfers`/`jobs`/`pending`, `drain()` must still
+        // report `false` and `serve_loop()` must return `Err` on both `self.closing` and `stop`.
+        assert!(!rt.block_on(agent.drain()));
+        agent.closing = true;
+        assert!(!rt.block_on(agent.drain()));
+        assert!(rt.block_on(agent.serve_loop()).is_err());
+        agent.closing = false;
+        agent.stop.store(true, Ordering::SeqCst);
+        assert!(rt.block_on(agent.serve_loop()).is_err());
     }
 }

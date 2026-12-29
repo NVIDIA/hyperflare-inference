@@ -833,19 +833,22 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         .0;
     let input_memory = input_memory_bytes(memory_bytes, input_staging != 0);
     let checkpoint_memory = memory_bytes - input_memory;
-    let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
-    let pool_only_mode = if effective.pool_only() {
-        if effective.pool_only_uses_capture_buffer() {
-            if local_pages.is_some() {
-                PoolOnlyMode::CaptureBuffer
-            } else {
-                PoolOnlyMode::None
-            }
-        } else if shard.is_none_or(|(rank, _)| rank == 0) {
-            PoolOnlyMode::DirectGpu
+    let single_process = shard.is_none();
+    let local_pages = geometry
+        .iter()
+        .map(|rank| rank.page_capacity)
+        .max()
+        .filter(|_| single_process);
+    let pool_only_mode = if !effective.pool_only() {
+        PoolOnlyMode::None
+    } else if effective.pool_only_uses_capture_buffer() {
+        if single_process {
+            PoolOnlyMode::CaptureBuffer
         } else {
             PoolOnlyMode::None
         }
+    } else if shard.is_none_or(|(rank, _)| rank == 0) {
+        PoolOnlyMode::DirectGpu
     } else {
         PoolOnlyMode::None
     };

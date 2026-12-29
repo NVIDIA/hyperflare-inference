@@ -1063,6 +1063,11 @@ async fn run_session(
             break;
         }
         if closing && engine.quiet() && pending_out.is_empty() {
+            if !engine.quarantined() {
+                // Signal peers before manager Goodbye so they exit cleanly instead of racing
+                // the manager's `RankClosing("rank 0 is gone")` notice.
+                engine.close_ranks();
+            }
             engine.goodbye();
             pending_out.extend(engine.take_out());
             let _ = drain_out(&mut pending_out, &tx);

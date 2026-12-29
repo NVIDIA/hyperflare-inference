@@ -1272,16 +1272,20 @@ impl Engine {
             return;
         }
         if !self.put_window_still_running(id, window) {
+            enum PeerReady {
+                Host(Option<Checksums>),
+                Gpu(wire::WindowSpec),
+            }
             let ready = self.writer.puts.get_mut(&id).and_then(|put| {
                 let (spec, _) = put.windows.get(&window)?;
                 Some(match &put.source {
-                    Source::Host(_) => Ok(put.out.host_sums.remove(&window)),
-                    Source::Gpu { .. } => Err(spec.clone()),
+                    Source::Host(_) => PeerReady::Host(put.out.host_sums.remove(&window)),
+                    Source::Gpu { .. } => PeerReady::Gpu(spec.clone()),
                 })
             });
             match ready {
-                Some(Ok(sums)) => self.window_filled(id, window, sums),
-                Some(Err(spec)) => match self.window_sums(spec, false) {
+                Some(PeerReady::Host(sums)) => self.window_filled(id, window, sums),
+                Some(PeerReady::Gpu(spec)) => match self.window_sums(spec, false) {
                     Ok(sums) => self.window_filled(id, window, Some(sums)),
                     Err(error) => self.fail_put(id, error),
                 },
