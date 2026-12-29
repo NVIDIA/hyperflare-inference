@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 #[cfg(test)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -573,6 +574,117 @@ pub(crate) fn lcm_atom_sources(output: &RankOutput) -> Result<Vec<(PathBuf, Stri
     Ok(sources)
 }
 
+fn hash_worker_limit(budget_depth: usize) -> usize {
+    (budget_depth / 2)
+        .max(1)
+        .min(helios_core::core::export::MAX_PAYLOAD_INSTALL_WORKERS)
+}
+
+fn hash_export_source(
+    path: &Path,
+    budget: &super::io::IoBudget,
+    reporter: &helios_core::startup::PhaseReporter,
+    cancelled: &AtomicBool,
+) -> Result<Option<(Source, super::io::Identity)>> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let file = Arc::new(super::io::open_read(path)?);
+    let before = super::io::Identity::of(&file)?;
+    let mut digest = Sha256::new();
+    let source = super::io::Source::from_file(file.clone(), 0, before.size)?;
+    let mut aborted = false;
+    budget
+        .scan(&source, |bytes| {
+            if cancelled.load(Ordering::Acquire) {
+                aborted = true;
+                return Err(invalid("rank export metadata scan cancelled"));
+            }
+            digest.update(bytes);
+            reporter.advance_progress(bytes.len() as u64, |completed, _| {
+                format!("{completed} bytes hashed")
+            });
+            Ok(())
+        })
+        .or_else(|err| if aborted { Ok(()) } else { Err(err) })?;
+    if aborted || cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if super::io::Identity::of(&file)? != before {
+        return Err(invalid("rank export source changed during metadata scan"));
+    }
+    let sha256 = format!("{:x}", digest.finalize());
+    let blob = path.file_name().and_then(|n| n.to_str()) == Some(&format!("{sha256}.safetensors"));
+    Ok(Some((
+        Source {
+            size: before.size,
+            sha256,
+            blob,
+            payload: None,
+            lcm_atom: None,
+        },
+        before,
+    )))
+}
+
+fn hash_export_sources(
+    paths: &[PathBuf],
+    budget: &super::io::IoBudget,
+    scan_phase: &helios_core::startup::Phase,
+) -> Result<(
+    BTreeMap<PathBuf, Source>,
+    BTreeMap<PathBuf, super::io::Identity>,
+    u64,
+)> {
+    let mut files = BTreeMap::new();
+    let mut identities = BTreeMap::new();
+    if paths.is_empty() {
+        return Ok((files, identities, 0));
+    }
+    let reporter = scan_phase.reporter();
+    let cancelled = AtomicBool::new(false);
+    let max_workers = hash_worker_limit(budget.depth);
+    let weights: Vec<u64> = if paths.len() > 1 && max_workers > 1 {
+        paths
+            .iter()
+            .map(|path| fs::symlink_metadata(path).map_or(0, |meta| meta.len()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let entries = helios_core::core::export::run_payload_workers(
+        paths.len(),
+        max_workers,
+        |index| weights.get(index).copied().unwrap_or(0),
+        |index| match hash_export_source(&paths[index], budget, &reporter, &cancelled) {
+            Ok(entry) => Ok(entry),
+            Err(error) => {
+                cancelled.store(true, Ordering::Release);
+                Err(error)
+            }
+        },
+        |error| invalid(format!("spawn rank export source hasher: {error}")),
+        || {
+            cancelled.store(true, Ordering::Release);
+            invalid("rank export source hasher panicked")
+        },
+    )?;
+    for (path, entry) in paths.iter().zip(entries) {
+        let (source, identity) =
+            entry.ok_or_else(|| invalid("rank export metadata scan cancelled"))?;
+        files.insert(path.clone(), source);
+        identities.insert(path.clone(), identity);
+    }
+    let hashed_bytes: u64 = files
+        .values()
+        .fold(0u64, |acc, src| acc.saturating_add(src.size));
+    Ok((files, identities, hashed_bytes))
+}
+
 pub(crate) fn send_rank(
     output: RankOutput,
     inventory: Value,
@@ -591,45 +703,17 @@ pub(crate) fn send_rank(
     let budget = super::io::IoBudget::for_ranks(1)?;
     let progress = helios_core::startup::StartupProgress::silent();
     let scan_phase = progress.phase("Hash rank export sources", None);
-    let mut hashed_bytes = 0;
-    let mut files = BTreeMap::new();
-    let mut identities = BTreeMap::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut source_paths = Vec::new();
     output.try_visit_source_paths(|source_path| -> Result<()> {
         let path = source_path.path();
-        if files.contains_key(path) {
-            return Ok(());
+        if seen_paths.insert(path.clone()) {
+            source_paths.push(path.clone());
         }
-        let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
-        let file = Arc::new(super::io::open_read(path)?);
-        let before = super::io::Identity::of(&file)?;
-        let mut digest = Sha256::new();
-        let source = super::io::Source::from_file(file.clone(), 0, file.metadata()?.len())?;
-        budget.scan(&source, |bytes| {
-            digest.update(bytes);
-            hashed_bytes += bytes.len() as u64;
-            scan_phase.advance(bytes.len() as u64);
-            scan_phase.detail(format!("{hashed_bytes} bytes hashed"));
-            Ok(())
-        })?;
-        if super::io::Identity::of(&file)? != before {
-            return Err(invalid("rank export source changed during metadata scan"));
-        }
-        let sha256 = format!("{:x}", digest.finalize());
-        let blob =
-            path.file_name().and_then(|n| n.to_str()) == Some(&format!("{sha256}.safetensors"));
-        files.insert(
-            path.clone(),
-            Source {
-                size: file.metadata()?.len(),
-                sha256,
-                blob,
-                payload: None,
-                lcm_atom: None,
-            },
-        );
-        identities.insert(path.clone(), before);
         Ok(())
     })?;
+    let (mut files, mut identities, hashed_bytes) =
+        hash_export_sources(&source_paths, &budget, &scan_phase)?;
     scan_phase.finish(format!(
         "{} files, {hashed_bytes} bytes hashed",
         files.len()
@@ -2935,5 +3019,172 @@ mod tests {
             "{truncated_err}"
         );
         let _ = peer_ch;
+    }
+
+    #[test]
+    fn parallel_hash_export_sources_matches_digests_and_rejects_missing_files() {
+        let directory = Directory::new();
+        let mut paths = Vec::new();
+        let mut expected = BTreeMap::new();
+        let mut expected_bytes = 0u64;
+        for i in 0..10usize {
+            let data: Vec<u8> = (0..(4096 + i * 1317))
+                .map(|b| ((b * 31 + i * 17) & 0xff) as u8)
+                .collect();
+            let digest = format!("{:x}", Sha256::digest(&data));
+            let is_blob = i % 3 == 0;
+            let filename = if is_blob {
+                format!("{digest}.safetensors")
+            } else {
+                format!("part-{i:02}.bin")
+            };
+            let path = directory.0.join(filename);
+            fs::write(&path, &data).unwrap();
+            expected_bytes += data.len() as u64;
+            expected.insert(path.clone(), (data.len() as u64, digest, is_blob));
+            paths.push(path);
+        }
+        let budget = super::super::io::IoBudget::for_ranks(1).unwrap();
+        let progress = helios_core::startup::StartupProgress::silent();
+        let phase = progress.phase("Hash test sources", None);
+        let (files, identities, hashed_bytes) =
+            hash_export_sources(&paths, &budget, &phase).unwrap();
+        assert_eq!(hashed_bytes, expected_bytes);
+        assert_eq!(files.len(), expected.len());
+        assert_eq!(identities.len(), expected.len());
+        for (path, (size, digest, is_blob)) in &expected {
+            let src = &files[path];
+            assert_eq!(src.size, *size);
+            assert_eq!(src.sha256, *digest);
+            assert_eq!(src.blob, *is_blob);
+            assert!(src.payload.is_none());
+            assert!(src.lcm_atom.is_none());
+            assert_eq!(identities[path].size, *size);
+        }
+
+        let (single_files, single_ids, single_bytes) =
+            hash_export_sources(&paths[..1], &budget, &phase).unwrap();
+        assert_eq!(single_files.len(), 1);
+        assert_eq!(single_ids.len(), 1);
+        assert_eq!(single_bytes, expected[&paths[0]].0);
+
+        let mut with_missing = paths.clone();
+        with_missing.insert(3, directory.0.join("does-not-exist.bin"));
+        assert!(hash_export_sources(&with_missing, &budget, &phase).is_err());
+
+        // Worker ceiling leaves read-ahead headroom below `budget.depth` and caps at
+        // `MAX_PAYLOAD_INSTALL_WORKERS`.
+        assert_eq!(hash_worker_limit(0), 1);
+        assert_eq!(hash_worker_limit(1), 1);
+        assert_eq!(hash_worker_limit(2), 1);
+        assert_eq!(hash_worker_limit(4), 2);
+        assert_eq!(hash_worker_limit(16), helios_core::core::export::MAX_PAYLOAD_INSTALL_WORKERS);
+        assert_eq!(hash_worker_limit(119), helios_core::core::export::MAX_PAYLOAD_INSTALL_WORKERS);
+
+        // Pre-cancelled scan returns `Ok(None)` without opening the file.
+        let cancelled = AtomicBool::new(true);
+        let reporter = phase.reporter();
+        assert!(
+            hash_export_source(
+                &directory.0.join("never-opened.bin"),
+                &budget,
+                &reporter,
+                &cancelled,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn multi_file_send_rank_hashes_concurrently_and_transfers_all_parts() {
+        let directory = Directory::new();
+        let src_dir = directory.0.join("src");
+        let dst_dir = directory.0.join("dst");
+        let cache_dir = directory.0.join("cache");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let mut parts = Vec::new();
+        let mut expected_bytes = Vec::new();
+        let mut offset = 0u64;
+        for i in 0..6usize {
+            let data: Vec<u8> = (0..(8192 + i * 2048 + 37))
+                .map(|b| ((b * 13 + i * 29) & 0xff) as u8)
+                .collect();
+            let path = src_dir.join(format!("shard-{i}.bin"));
+            fs::write(&path, &data).unwrap();
+            let len = data.len() as u64;
+            parts.push(super::super::FilePart {
+                offset,
+                source: super::super::FileSource {
+                    path,
+                    offset: 0,
+                    nbytes: len,
+                },
+            });
+            expected_bytes.push(data);
+            offset += len;
+        }
+        let rank_output = RankOutput {
+            payload_leases: Default::default(),
+            hardware: None,
+            index: super::super::wire::ModelIndex {
+                version: 4,
+                ranks: vec![Default::default()],
+                ..Default::default()
+            },
+            payload: parts,
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: None,
+            weight_payload: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+        };
+
+        let (control_root, control_peer) = sockets();
+        let (root_ch, peer_ch) = sockets();
+        let dest = dst_dir.join("rank1.sources");
+        let received = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                send_rank(
+                    rank_output.clone(),
+                    json!({"rank": 1}),
+                    control_peer.as_raw_fd(),
+                    vec![state(&peer_ch, false)],
+                )
+            });
+            let result = receive_ranks(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root_ch, true)],
+                    destination: dest.clone(),
+                }],
+                &cache_dir,
+                false,
+            );
+            sender.join().unwrap().unwrap();
+            result
+        })
+        .unwrap();
+
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].stats["files"].as_u64(), Some(6));
+        assert_eq!(received[0].output.payload.len(), 6);
+        for (part, expected) in received[0].output.payload.iter().zip(&expected_bytes) {
+            assert_eq!(fs::read(&part.source.path).unwrap(), *expected);
+        }
+        let leftover_partials: Vec<_> = fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".rank-blob-"))
+            .collect();
+        assert!(
+            leftover_partials.is_empty(),
+            "unexpected leftover partials: {leftover_partials:?}"
+        );
     }
 }

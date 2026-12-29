@@ -190,7 +190,12 @@ after model closure uses the full file-transfer budget.
 Rank transfers borrow established control and fabric sockets exclusively,
 retaining their Python owners until all native workers join (including error
 and cancellation paths) and returning authenticated sequence counters for
-Python to restore. Linux export workers issue batches with `io_uring` on
+Python to restore. Before transmitting its rank manifest, `send_rank` hashes
+independent non-cached external source files concurrently largest-first through
+`run_payload_workers`, bounded by `min(MAX_PAYLOAD_INSTALL_WORKERS, max(1,
+budget.depth / 2))` so concurrent `IoBudget::scan` readers retain shared
+read-ahead buffer headroom while `FileTransaction` preserves file-descriptor
+limits. Linux export workers issue batches with `io_uring` on
 `O_DIRECT` descriptors. If ring creation returns `EPERM`, `EACCES`, or `ENOSYS`,
 the worker uses synchronous `pread` and `pwrite` on the same direct descriptors.
 Other setup errors and transfer errors fail the export. Workers never resubmit
