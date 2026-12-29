@@ -339,6 +339,44 @@ def test_tensor_accounting_includes_packed_destinations_until_close(packed_stora
     assert allocated_tensor_bytes("cuda:0") == 512
 
 
+def test_allocated_tensor_bytes_resolves_unindexed_cuda_to_current_device(packed_storage, monkeypatch):
+    current = 0
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+
+    def fake_memory_allocated(device=None):
+        if device is None:
+            ordinal = current
+        else:
+            dev = torch.device(device)
+            if dev.type != "cuda":
+                return 0
+            ordinal = current if dev.index is None else dev.index
+        return 512 if ordinal == 0 else 1024
+
+    monkeypatch.setattr(torch.cuda, "memory_allocated", fake_memory_allocated)
+    packed_storage.device = 1
+    with packed_storage:
+        persistent_empty((19,), torch.uint8, "cuda:1")
+        persistent_empty((3,), torch.float32, "cuda:1")
+        packed_bytes = 256 + 12
+
+        current = 0
+        assert allocated_tensor_bytes() == 512
+        assert allocated_tensor_bytes("cuda") == 512
+        assert allocated_tensor_bytes(torch.device("cuda")) == 512
+        assert allocated_tensor_bytes("cuda:0") == 512
+        assert allocated_tensor_bytes(0) == 512
+        assert allocated_tensor_bytes("cuda:1") == 1024 + packed_bytes
+        assert allocated_tensor_bytes(1) == 1024 + packed_bytes
+
+        current = 1
+        assert allocated_tensor_bytes() == 1024 + packed_bytes
+        assert allocated_tensor_bytes("cuda") == 1024 + packed_bytes
+        assert allocated_tensor_bytes(torch.device("cuda")) == 1024 + packed_bytes
+        assert allocated_tensor_bytes("cuda:0") == 512
+        assert allocated_tensor_bytes("cpu") == 0
+
+
 def test_tensor_from_pointer_primary_and_dlpack_fallback_without_b12x(monkeypatch):
     import gc
     import sys
