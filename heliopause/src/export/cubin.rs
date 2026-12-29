@@ -3061,6 +3061,84 @@ fn verify_fat_cubin(
     Ok(())
 }
 
+const PARALLEL_CUBIN_MIN_ITEMS: usize = 4;
+const MAX_PARALLEL_CUBIN_WORKERS: usize = 8;
+
+fn default_cubin_workers(item_count: usize) -> usize {
+    if item_count < PARALLEL_CUBIN_MIN_ITEMS {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(MAX_PARALLEL_CUBIN_WORKERS)
+        .min(item_count)
+}
+
+/// Apply pure-Rust per-item work `op` over `items` using up to `max_workers` scoped threads with
+/// atomic work-stealing, preserving exact input index order and falling back to the calling thread
+/// when `max_workers <= 1` or thread creation fails.
+fn parallel_map_indexed<T, R, F>(items: &[T], max_workers: usize, op: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let count = items.len();
+    let workers = max_workers.min(count);
+    if workers <= 1 {
+        return items.iter().map(&op).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let per_worker = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        let op_ref = &op;
+        let next_ref = &next;
+        for idx in 1..workers {
+            let spawned = std::thread::Builder::new()
+                .name(format!("flare-cubin-{idx}"))
+                .spawn_scoped(scope, move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            break;
+                        }
+                        local.push((i, op_ref(&items[i])));
+                    }
+                    local
+                });
+            if let Ok(handle) = spawned {
+                handles.push(handle);
+            }
+        }
+        let mut main_local = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            main_local.push((i, op(&items[i])));
+        }
+        let mut buckets = Vec::with_capacity(handles.len() + 1);
+        buckets.push(main_local);
+        for handle in handles {
+            buckets.push(handle.join().expect("cubin inspection worker panicked"));
+        }
+        buckets
+    });
+    let mut slots: Vec<Option<R>> = (0..count).map(|_| None).collect();
+    for chunk in per_worker {
+        for (i, value) in chunk {
+            slots[i] = Some(value);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every cubin work item produced a result"))
+        .collect()
+}
+
 /// Link one bucket and return its verified, debug-stripped fat cubin, or the failure of every
 /// candidate target architecture when conversion, linking, or verification fails for all of them.
 ///
@@ -3072,19 +3150,20 @@ fn link_verified_fat_cubin<L: CubinLinker>(
     sm_arch: u32,
     input_flags: (u8, u32),
     items: &[ConsolidationCandidate],
+    max_workers: Option<usize>,
 ) -> Result<Vec<u8>, String> {
     // Admission already rejected every input `prepare_relocatable_cubin` refuses; an error here
     // leaves the bucket standalone.
-    let prepared = items
-        .iter()
-        .map(|item| {
-            Ok((
-                format!("{}.cubin", item.name),
-                prepare_relocatable_cubin(&item.image, &item.info)?,
-            ))
-        })
-        .collect::<ExportResult<Vec<_>>>()
-        .map_err(|error| format!("input conversion failed: {error}"))?;
+    let workers = max_workers.unwrap_or_else(|| default_cubin_workers(items.len()));
+    let prepared = parallel_map_indexed(items, workers, |item| {
+        Ok((
+            format!("{}.cubin", item.name),
+            prepare_relocatable_cubin(&item.image, &item.info)?,
+        ))
+    })
+    .into_iter()
+    .collect::<ExportResult<Vec<_>>>()
+    .map_err(|error| format!("input conversion failed: {error}"))?;
     let input_refs: Vec<(&str, &[u8])> = prepared
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
@@ -3123,6 +3202,20 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
     functions: &mut [wire::Function],
     linker: &L,
 ) -> ConsolidationStats {
+    consolidate_stateless_modules_with_workers(
+        discovered, modules, kernels, graphs, functions, linker, None,
+    )
+}
+
+fn consolidate_stateless_modules_with_workers<L: CubinLinker>(
+    discovered: &[String],
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    kernels: &mut [Kernel],
+    graphs: &[wire::GraphIndex],
+    functions: &mut [wire::Function],
+    linker: &L,
+    max_workers: Option<usize>,
+) -> ConsolidationStats {
     // Helios selects graphs and unloads completed tuning graphs by identity. Equal sets of
     // graph users preserve both decisions without reproducing the loader's selection policy.
     // Function IDs index the post-deduplication catalog, so count each module once per graph.
@@ -3147,7 +3240,13 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
     let (mut module_symbols, self_conflicting) = module_function_signatures(functions);
 
     type BucketKey = (u32, (u8, u32), bool, Vec<(String, u64, u64)>, Vec<usize>);
-    let mut by_arch: BTreeMap<BucketKey, Vec<ConsolidationCandidate>> = BTreeMap::new();
+    struct PendingInspection {
+        name: String,
+        graph_ids: Vec<usize>,
+        image: Arc<[u8]>,
+        signatures: HashMap<String, (Vec<u64>, Vec<(i32, i32)>)>,
+    }
+    let mut pending = Vec::new();
     for name in discovered {
         if self_conflicting.contains(name.as_str()) {
             continue;
@@ -3161,47 +3260,74 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
         if !image.starts_with(b"\x7fELF") {
             continue;
         }
-        let Ok(mut info) = inspect_for_consolidation(image) else {
-            continue;
-        };
-        let Some(sm_arch) = info.sm_arch else {
-            continue;
-        };
-        if info.is_stateful || info.has_undef_global_symbols || info.validate_relink_input().is_err() {
-            continue;
-        }
         let Some(signatures) = module_symbols.remove(name.as_str()) else {
             continue;
         };
-        // The linked image must retain this metadata in each table independently.
-        if !signatures
-            .iter()
-            .all(|(symbol, (sizes, _))| info.matches_kernel(symbol, sizes))
-        {
-            continue;
-        }
-        // A module the Helios stack analyzer rejects as a whole stays standalone so its
-        // rejection cannot extend to the kernels of a shared fat cubin.
-        let Ok(stack_needs) = helios_core::runtime_core::cubin_kernel_stack_needs(image) else {
-            continue;
-        };
-        // Helios also counts `.nv.local.<fn>` bytes, even for a zero-byte frame.
-        if !signatures.keys().all(|sym| {
-            matches!(stack_needs.get(sym), Some(&Some(bytes)) if bytes <= helios_core::runtime_core::MAX_KERNEL_STACK_BYTES)
-        }) {
-            continue;
-        }
-        let profile = std::mem::take(&mut info.reserved_smem_profile);
-        by_arch
-            .entry((sm_arch, info.link_flags(), info.mercury.is_some(), profile, graph_ids))
-            .or_default()
-            .push(ConsolidationCandidate {
-                name: name.clone(),
-                image: Arc::clone(image),
+        pending.push(PendingInspection {
+            name: name.clone(),
+            graph_ids,
+            image: Arc::clone(image),
+            signatures,
+        });
+    }
+
+    let inspect_workers = max_workers.unwrap_or_else(|| default_cubin_workers(pending.len()));
+    let inspected: Vec<Option<(BucketKey, ConsolidationCandidate)>> =
+        parallel_map_indexed(&pending, inspect_workers, |item| {
+            let Ok(mut info) = inspect_for_consolidation(&item.image) else {
+                return None;
+            };
+            let sm_arch = info.sm_arch?;
+            if info.is_stateful
+                || info.has_undef_global_symbols
+                || info.validate_relink_input().is_err()
+            {
+                return None;
+            }
+            // The linked image must retain this metadata in each table independently.
+            if !item
+                .signatures
+                .iter()
+                .all(|(symbol, (sizes, _))| info.matches_kernel(symbol, sizes))
+            {
+                return None;
+            }
+            // A module the Helios stack analyzer rejects as a whole stays standalone so its
+            // rejection cannot extend to the kernels of a shared fat cubin.
+            let Ok(stack_needs) = helios_core::runtime_core::cubin_kernel_stack_needs(&item.image)
+            else {
+                return None;
+            };
+            // Helios also counts `.nv.local.<fn>` bytes, even for a zero-byte frame.
+            if !item.signatures.keys().all(|sym| {
+                matches!(
+                    stack_needs.get(sym),
+                    Some(&Some(bytes)) if bytes <= helios_core::runtime_core::MAX_KERNEL_STACK_BYTES
+                )
+            }) {
+                return None;
+            }
+            let profile = std::mem::take(&mut info.reserved_smem_profile);
+            let key = (
+                sm_arch,
+                info.link_flags(),
+                info.mercury.is_some(),
+                profile,
+                item.graph_ids.clone(),
+            );
+            let candidate = ConsolidationCandidate {
+                name: item.name.clone(),
+                image: Arc::clone(&item.image),
                 info,
-                required_symbols: signatures.into_keys().collect(),
+                required_symbols: item.signatures.keys().cloned().collect(),
                 stack_needs,
-            });
+            };
+            Some((key, candidate))
+        });
+
+    let mut by_arch: BTreeMap<BucketKey, Vec<ConsolidationCandidate>> = BTreeMap::new();
+    for (key, candidate) in inspected.into_iter().flatten() {
+        by_arch.entry(key).or_default().push(candidate);
     }
 
     let mut stats = ConsolidationStats::default();
@@ -3260,6 +3386,7 @@ pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
                 sm_arch,
                 input_flags,
                 &bucket.items,
+                max_workers,
             ) {
                 Ok(cleaned) => cleaned,
                 Err(reason) => {
@@ -5947,6 +6074,97 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
         assert_eq!(functions[3].module, "fat-cubin-sm120-0");
         assert_eq!(functions[4].module, "mod-stateful");
         assert_eq!(functions[5].module, "explicit-mod");
+    }
+
+    #[test]
+    fn consolidate_parallel_inspection_and_prepare_matches_serial_bit_for_bit() {
+        let mut discovered = Vec::new();
+        let mut base_modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        let mut base_kernels = Vec::new();
+        let mut base_functions = Vec::new();
+
+        for i in 0..32usize {
+            let mod_name = format!("mod-{i:02}");
+            let sym_name = format!("kern_{i:02}");
+            let image = if i % 7 == 0 {
+                // Stateful module stays standalone.
+                consolidation_fixture_cubin(
+                    ET_EXEC,
+                    120,
+                    &[(b".nv.global", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 16, vec![])],
+                    &[&sym_name],
+                )
+            } else if i % 11 == 0 {
+                // Non-ELF bytes stay standalone.
+                b"not-an-elf-module".to_vec()
+            } else {
+                // Realistic stateless cubin with multiple kernels and section bytes.
+                let pad = vec![0u8; 64 * 1024];
+                consolidation_fixture_cubin(
+                    ET_EXEC,
+                    120,
+                    &[(b".debug_info", SHT_PROGBITS, 0, pad.len(), pad)],
+                    &[&sym_name],
+                )
+            };
+            discovered.push(mod_name.clone());
+            base_modules.insert(mod_name.clone(), Arc::from(image));
+            base_kernels.push(Kernel {
+                function: i + 1,
+                module: mod_name.clone(),
+                arguments: vec![],
+            });
+            base_functions.push(wire::Function {
+                module: mod_name,
+                symbol: sym_name,
+                parameter_sizes: vec![],
+                attributes: vec![],
+            });
+        }
+
+        let graphs = shared_graph(&base_functions);
+        let linker = MockMergeLinker {
+            fail_on_symbol: None,
+            drop_symbol: None,
+        };
+
+        let mut mods_serial = base_modules.clone();
+        let mut kerns_serial = base_kernels.clone();
+        let mut funcs_serial = base_functions.clone();
+        let stats_serial = consolidate_stateless_modules_with_workers(
+            &discovered,
+            &mut mods_serial,
+            &mut kerns_serial,
+            &graphs,
+            &mut funcs_serial,
+            &linker,
+            Some(1),
+        );
+
+        for workers in [4usize, 8] {
+            let mut mods_par = base_modules.clone();
+            let mut kerns_par = base_kernels.clone();
+            let mut funcs_par = base_functions.clone();
+            let stats_par = consolidate_stateless_modules_with_workers(
+                &discovered,
+                &mut mods_par,
+                &mut kerns_par,
+                &graphs,
+                &mut funcs_par,
+                &linker,
+                Some(workers),
+            );
+
+            assert_eq!(stats_par, stats_serial);
+            assert!(stats_par.consolidated_modules > 20, "{stats_par:?}");
+            assert!(stats_par.fat_cubins >= 1, "{stats_par:?}");
+            assert_eq!(mods_par, mods_serial);
+            assert_eq!(
+                kerns_par.iter().map(|k| (k.function, &k.module)).collect::<Vec<_>>(),
+                kerns_serial.iter().map(|k| (k.function, &k.module)).collect::<Vec<_>>(),
+            );
+            assert_eq!(funcs_par, funcs_serial);
+        }
     }
 
     #[test]
