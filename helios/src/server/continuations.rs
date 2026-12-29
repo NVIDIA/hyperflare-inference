@@ -114,15 +114,11 @@ impl StoreInner {
         tick
     }
 
-    fn evict_oldest(&mut self) -> bool {
-        let Some((_, oldest)) = self.lru.pop_first() else {
-            return false;
-        };
-        if let Some(removed) = self.entries.remove(&oldest) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
-            return true;
-        }
-        false
+    fn evict_oldest(&mut self) -> Option<Arc<ContinuationRecord>> {
+        let (_, oldest) = self.lru.pop_first()?;
+        let removed = self.entries.remove(&oldest)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+        Some(removed.record)
     }
 }
 
@@ -173,39 +169,45 @@ impl ContinuationStore {
             prefix_boundary_tokens: input.prefix_boundary_tokens,
         });
         let estimated_bytes = estimate_record_bytes(&record);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.max_entries == 0 || estimated_bytes > inner.max_bytes {
-            return Err(ContinuationError::TooLarge {
-                estimated_bytes,
-                max_bytes: inner.max_bytes,
-            });
-        }
-        if let Some(existing) = inner.entries.remove(&record.continuation_id) {
+        let mut evicted = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.max_entries == 0 || estimated_bytes > inner.max_bytes {
+                return Err(ContinuationError::TooLarge {
+                    estimated_bytes,
+                    max_bytes: inner.max_bytes,
+                });
+            }
+            if let Some(existing) = inner.entries.remove(&record.continuation_id) {
+                inner
+                    .lru
+                    .remove(&(existing.access_tick, record.continuation_id.clone()));
+                inner.total_bytes = inner.total_bytes.saturating_sub(existing.estimated_bytes);
+                evicted.push(existing.record);
+            }
+            while inner.entries.len() >= inner.max_entries
+                || inner.total_bytes.saturating_add(estimated_bytes) > inner.max_bytes
+            {
+                let Some(removed) = inner.evict_oldest() else {
+                    break;
+                };
+                evicted.push(removed);
+            }
+            let access_tick = inner.alloc_tick();
+            inner.total_bytes = inner.total_bytes.saturating_add(estimated_bytes);
             inner
                 .lru
-                .remove(&(existing.access_tick, record.continuation_id.clone()));
-            inner.total_bytes = inner.total_bytes.saturating_sub(existing.estimated_bytes);
+                .insert((access_tick, record.continuation_id.clone()));
+            inner.entries.insert(
+                record.continuation_id.clone(),
+                Entry {
+                    record: Arc::clone(&record),
+                    estimated_bytes,
+                    access_tick,
+                },
+            );
         }
-        while inner.entries.len() >= inner.max_entries
-            || inner.total_bytes.saturating_add(estimated_bytes) > inner.max_bytes
-        {
-            if !inner.evict_oldest() {
-                break;
-            }
-        }
-        let access_tick = inner.alloc_tick();
-        inner.total_bytes = inner.total_bytes.saturating_add(estimated_bytes);
-        inner
-            .lru
-            .insert((access_tick, record.continuation_id.clone()));
-        inner.entries.insert(
-            record.continuation_id.clone(),
-            Entry {
-                record: Arc::clone(&record),
-                estimated_bytes,
-                access_tick,
-            },
-        );
+        drop(evicted);
         Ok(record)
     }
 
@@ -264,6 +266,11 @@ fn estimate_record_bytes(record: &ContinuationRecord) -> usize {
     let mut bytes = std::mem::size_of::<ContinuationRecord>()
         + record.continuation_id.len()
         + record.parent_continuation_id.as_ref().map_or(0, String::len)
+        + record
+            .core_parameters
+            .iter()
+            .map(|(k, _)| std::mem::size_of::<(String, f32)>() + k.len())
+            .sum::<usize>()
         + record.cache_salt.as_ref().map_or(0, String::len)
         + record
             .template_options
@@ -285,9 +292,15 @@ fn estimate_record_bytes(record: &ContinuationRecord) -> usize {
     for tool in &record.tools {
         bytes += std::mem::size_of::<inference::Tool>()
             + tool.name.len()
+            + tool.namespace.as_ref().map_or(0, String::len)
+            + tool.namespace_description.as_ref().map_or(0, String::len)
             + tool.description.len()
             + tool.raw_parameters.as_ref().map_or(0, String::len)
-            + estimate_json_bytes(&tool.parameters);
+            + estimate_json_bytes(&tool.parameters)
+            + tool
+                .grammar
+                .as_ref()
+                .map_or(0, |grammar| grammar.syntax.len() + grammar.source.len());
     }
     bytes
 }
@@ -457,5 +470,90 @@ mod tests {
         let inserted = store.put(sample("cont-arc", "payload")).unwrap();
         let fetched = store.get("cont-arc").unwrap();
         assert!(Arc::ptr_eq(&inserted, &fetched));
+    }
+
+    #[test]
+    fn estimate_record_bytes_and_budget_include_core_parameters_and_tool_metadata() {
+        let baseline_store = ContinuationStore::with_limits(8, MAX_BYTES);
+        let baseline = baseline_store.put(sample("cont-base", "ok")).unwrap();
+        let baseline_bytes = estimate_record_bytes(&baseline);
+
+        let mut with_core_params = sample("cont-params", "ok");
+        with_core_params
+            .core_parameters
+            .insert("p".repeat(1_024), 1.0);
+        let params_record = baseline_store.put(with_core_params.clone()).unwrap();
+        let params_bytes = estimate_record_bytes(&params_record);
+        assert!(
+            params_bytes >= baseline_bytes + 1_024,
+            "expected core_parameters bytes to be counted: {params_bytes} vs {baseline_bytes}"
+        );
+
+        let mut with_tool_meta = sample("cont-tool", "ok");
+        with_tool_meta.tools.push(inference::Tool {
+            name: "run".to_owned(),
+            namespace: Some("n".repeat(512)),
+            namespace_description: Some("d".repeat(512)),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+            raw_parameters: None,
+            declared_parameters: false,
+            defer_loading: false,
+            strict: false,
+            custom: true,
+            grammar: Some(inference::ToolGrammar {
+                syntax: "s".repeat(256),
+                source: "g".repeat(2_048),
+            }),
+        });
+        let tool_record = baseline_store.put(with_tool_meta.clone()).unwrap();
+        let tool_bytes = estimate_record_bytes(&tool_record);
+        assert!(
+            tool_bytes >= baseline_bytes + 512 + 512 + 256 + 2_048,
+            "expected tool namespace and grammar bytes to be counted: {tool_bytes} vs {baseline_bytes}"
+        );
+
+        // A budget comfortably above baseline_bytes must reject both records as TooLarge.
+        let tight = ContinuationStore::with_limits(8, baseline_bytes + 512);
+        assert!(matches!(
+            tight.put(with_core_params),
+            Err(ContinuationError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            tight.put(with_tool_meta.clone()),
+            Err(ContinuationError::TooLarge { .. })
+        ));
+
+        // A budget that fits one tool-grammar record must evict the older one on the second insert.
+        let one_fit = ContinuationStore::with_limits(8, tool_bytes + 64);
+        let mut first_tool = with_tool_meta.clone();
+        first_tool.continuation_id = "cont-tool-1".to_owned();
+        let mut second_tool = with_tool_meta;
+        second_tool.continuation_id = "cont-tool-2".to_owned();
+        one_fit.put(first_tool).unwrap();
+        one_fit.put(second_tool).unwrap();
+        assert_eq!(one_fit.len(), 1);
+        assert!(one_fit.get("cont-tool-1").is_none());
+        assert!(one_fit.get("cont-tool-2").is_some());
+    }
+
+    #[test]
+    fn store_replacement_and_eviction_release_old_records() {
+        let store = ContinuationStore::with_limits(1, MAX_BYTES);
+        let original = store.put(sample("cont-1", "v1")).unwrap();
+        let weak_original = Arc::downgrade(&original);
+        drop(original);
+
+        let replaced = store.put(sample("cont-1", "v2")).unwrap();
+        assert!(weak_original.upgrade().is_none());
+        assert_eq!(store.len(), 1);
+        let weak_replaced = Arc::downgrade(&replaced);
+        drop(replaced);
+
+        let _evictor = store.put(sample("cont-2", "v3")).unwrap();
+        assert!(weak_replaced.upgrade().is_none());
+        assert_eq!(store.len(), 1);
+        assert!(store.get("cont-1").is_none());
+        assert!(store.get("cont-2").is_some());
     }
 }
