@@ -593,80 +593,24 @@ fn publish_inner(
                     "deployments/{}/rank-{}/{name}.safetensors",
                     body.deployment_id, rank_body.rank
                 );
-                let scratch = staging_name(&destination, &format!(".sealing-{}", rank_body.rank));
-                let mut output = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&scratch)
-                    .map_err(|e| io("create executable payload", e))?;
-                let mut stored_end = 0u64;
-                let mut plaintext_bytes = 0u64;
-                let mut spans = Vec::with_capacity(indices.len());
-                for position in indices {
-                    let resource = &rank.resources[position];
-                    executable_phase.detail(format!("compressing {}", resource.path.display()));
-                    let compressed = compress_stream(
-                        std::io::BufReader::new(
-                            File::open(&resource.path)
-                                .map_err(|e| io("open executable plaintext", e))?,
-                        ),
-                        resource.nbytes,
-                        &mut output,
-                    )?;
-                    stored_end = stored_end
-                        .checked_add(compressed.stored_nbytes)
-                        .ok_or_else(|| invalid("executable payload length overflow"))?;
-                    spans.push((
-                        resource_id,
-                        resource.nbytes,
-                        stored_end,
-                        compressed.chunk_sha256,
-                    ));
-                    resource_id += 1;
-                    plaintext_bytes += resource.nbytes;
-                }
-                output
-                    .sync_all()
-                    .map_err(|e| io("sync executable payload", e))?;
-                drop(output);
-                let payload_len = std::fs::metadata(&scratch)
-                    .map_err(|e| io("stat executable payload", e))?
-                    .len();
-                if payload_len != stored_end {
-                    return Err(invalid(
-                        "executable payload length disagrees with its stored ranges",
-                    ));
-                }
-                if payload_len == 0 {
-                    return Err(invalid("executable payload is empty"));
-                }
-                // Hash every fresh occurrence before deduplication. Identical rank groups
-                // share one companion; later occurrences still verify their bytes and length.
-                executable_phase.detail(format!("verifying and installing {payload_len} compressed bytes"));
-                let id = hash_file(&scratch, payload_len)?;
-                if !located.contains_key(&id) {
-                    install_path_bytes(
-                        &scratch,
-                        id,
-                        payload_len,
-                        &relative,
-                        &mut destination,
-                    )?;
-                    locations.push(wire::PayloadLocation {
-                        payload_id: id.as_bytes().to_vec(),
-                        file: relative.clone(),
-                        tensor: container::COMPANION_TENSOR.to_string(),
-                        external_repository_id: 0,
-                    });
-                    located.insert(id, ());
-                } else if published.get(&id).is_none_or(|payload| payload.nbytes != payload_len) {
-                    return Err(invalid(format!(
-                        "executable payload {} length differs from its first occurrence",
-                        id
-                    )));
-                }
-                std::fs::remove_file(&scratch).map_err(|e| io("remove sealed scratch", e))?;
-                executable_phase.advance_bytes(plaintext_bytes);
+                let mut publish_state = ExecutablePublishState {
+                    locations: &mut locations,
+                    located: &mut located,
+                    published: &published,
+                };
+                let group = publish_executable_group(
+                    &ExecutableGroup {
+                        resources: &rank.resources,
+                        indices: &indices,
+                        rank_id: rank_body.rank,
+                        relative: &relative,
+                    },
+                    &mut resource_id,
+                    &mut destination,
+                    &mut publish_state,
+                    &executable_phase,
+                )?;
+                let (id, payload_len, spans) = (group.id, group.nbytes, group.spans);
                 let descriptor = wire::PayloadDescriptor {
                     id: id.as_bytes().to_vec(),
                     nbytes: payload_len,
@@ -891,11 +835,9 @@ fn sync_parent(path: &Path) -> Result<(), crate::Error> {
     crate::core::cache::syncdir(parent)
 }
 
-fn staging_name(destination: &Destination<'_>, name: &str) -> PathBuf {
-    match destination {
-        Destination::Directory(root) => root.join(name),
-        Destination::Cache(_, staging) => staging.directory().join(name),
-    }
+fn next_temp_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn write_primary(
@@ -963,8 +905,500 @@ fn write_primary_to_file(
     Ok(nbytes)
 }
 
-fn hash_file(path: &Path, nbytes: u64) -> Result<PayloadId, crate::Error> {
-    hash_reader(File::open(path).map_err(|e| io("open payload", e))?, nbytes)
+/// Plaintext wave budget for parallel executable compression.
+///
+/// Peak RAM per multi-item wave includes this buffered output plus up to
+/// `MAX_PAYLOAD_INSTALL_WORKERS` concurrent zstd level-3 (`WINDOW_LOG = 23`)
+/// encoders, `schema::MAX_CHUNK` (4 MiB) `ChunkHasher` buffers, and 1 MiB input
+/// buffers (typically ~100-135 MiB `VmHWM` on compressible cubins/graphs, and
+/// higher on incompressible inputs).
+const EXECUTABLE_COMPRESS_WAVE_BYTES: u64 = 128 << 20;
+/// Individual executable resources above this plaintext size compress via a temp spill file.
+const EXECUTABLE_SPILL_THRESHOLD_BYTES: u64 = 32 << 20;
+
+type ExecutableSpan = (u64, u64, u64, Vec<Vec<u8>>);
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard is armed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Guards a temporary spill file and, for cache exports, its staging transaction lease.
+///
+/// Field declaration order is load-bearing: `file` drops before `_transaction` so the
+/// spill file is unlinked before its staging lock is released for `Root::collect()`.
+struct SpillFileGuard {
+    file: TempFileGuard,
+    _transaction: Option<crate::core::cache::Transaction>,
+}
+
+impl SpillFileGuard {
+    fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpillTarget<'a> {
+    Cache(&'a crate::core::cache::Root),
+    Directory(&'a Path),
+}
+
+fn create_spill_file(
+    target: SpillTarget<'_>,
+    rank_id: u32,
+    position: usize,
+) -> Result<(File, SpillFileGuard), crate::Error> {
+    match target {
+        SpillTarget::Cache(root) => {
+            let transaction = crate::core::cache::Transaction::begin(root)?;
+            let spill_path = transaction.staging_file("incoming")?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&spill_path)
+                .map_err(|e| io("create executable compression spill", e))?;
+            Ok((
+                file,
+                SpillFileGuard {
+                    file: TempFileGuard::new(spill_path),
+                    _transaction: Some(transaction),
+                },
+            ))
+        }
+        SpillTarget::Directory(dir) => {
+            let spill_path = dir.join(format!(
+                ".compress-r{rank_id}-{position}-{}-{}.tmp",
+                std::process::id(),
+                next_temp_id()
+            ));
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&spill_path)
+                .map_err(|e| io("create executable compression spill", e))?;
+            Ok((
+                file,
+                SpillFileGuard {
+                    file: TempFileGuard::new(spill_path),
+                    _transaction: None,
+                },
+            ))
+        }
+    }
+}
+
+enum CompressedExecutable {
+    Memory(Vec<u8>),
+    File(SpillFileGuard),
+}
+
+struct StreamingIoWriter<'a> {
+    inner: &'a mut crate::core::cache::StreamingPayloadWriter,
+    error: Option<crate::Error>,
+}
+
+impl<'a> StreamingIoWriter<'a> {
+    fn new(inner: &'a mut crate::core::cache::StreamingPayloadWriter) -> Self {
+        Self { inner, error: None }
+    }
+}
+
+impl Write for StreamingIoWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Err(error) = self.inner.write_all(bytes) {
+            self.error = Some(error);
+            return Err(std::io::Error::other("streaming payload write failed"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ExecutableGroup<'a> {
+    resources: &'a [PublishResource],
+    indices: &'a [usize],
+    rank_id: u32,
+    relative: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct ExecutableWaveLimits {
+    wave_bytes: u64,
+    spill_threshold: u64,
+}
+
+struct ExecutablePublishState<'a> {
+    locations: &'a mut Vec<wire::PayloadLocation>,
+    located: &'a mut BTreeMap<PayloadId, ()>,
+    published: &'a BTreeMap<PayloadId, PublishedPayload>,
+}
+
+struct ExecutableGroupResult {
+    id: PayloadId,
+    nbytes: u64,
+    spans: Vec<ExecutableSpan>,
+}
+
+fn compress_executable_group_with_limits(
+    group: &ExecutableGroup<'_>,
+    resource_id: &mut u64,
+    spill_target: SpillTarget<'_>,
+    writer: &mut dyn Write,
+    progress: &crate::startup::Phase,
+    limits: ExecutableWaveLimits,
+) -> Result<(u64, Vec<ExecutableSpan>), crate::Error> {
+    let resources = group.resources;
+    let indices = group.indices;
+    let rank_id = group.rank_id;
+    let wave_bytes = limits.wave_bytes;
+    let spill_threshold = limits.spill_threshold;
+    let mut stored_end = 0u64;
+    let mut spans = Vec::with_capacity(indices.len());
+    let mut cursor = 0usize;
+    while cursor < indices.len() {
+        let mut end = cursor;
+        let mut wave_mem_bytes = 0u64;
+        let mut wave_spills = 0usize;
+        while end < indices.len() {
+            let nbytes = resources[indices[end]].nbytes;
+            let spills = nbytes > spill_threshold;
+            let mem_cost = if spills { 0 } else { nbytes };
+            let spill_cost = usize::from(spills);
+            if end > cursor
+                && (wave_mem_bytes.saturating_add(mem_cost) > wave_bytes
+                    || wave_spills + spill_cost > MAX_PAYLOAD_INSTALL_WORKERS)
+            {
+                break;
+            }
+            wave_mem_bytes = wave_mem_bytes.saturating_add(mem_cost);
+            wave_spills += spill_cost;
+            end += 1;
+        }
+        let wave = &indices[cursor..end];
+        if wave.len() == 1 {
+            let resource = &resources[wave[0]];
+            progress.detail(format!("compressing {}", resource.path.display()));
+            let compressed = compress_stream(
+                std::io::BufReader::new(
+                    File::open(&resource.path)
+                        .map_err(|e| io("open executable plaintext", e))?,
+                ),
+                resource.nbytes,
+                writer,
+            )?;
+            stored_end = stored_end
+                .checked_add(compressed.stored_nbytes)
+                .ok_or_else(|| invalid("executable payload length overflow"))?;
+            spans.push((
+                *resource_id,
+                resource.nbytes,
+                stored_end,
+                compressed.chunk_sha256,
+            ));
+            *resource_id += 1;
+            progress.advance_bytes(resource.nbytes);
+        } else {
+            progress.detail(format!("compressing {} executables", wave.len()));
+            let weights: Vec<u64> = wave.iter().map(|&pos| resources[pos].nbytes).collect();
+            let compressed_wave = run_payload_workers(
+                wave.len(),
+                MAX_PAYLOAD_INSTALL_WORKERS,
+                |slot| weights[slot],
+                |slot| {
+                    let position = wave[slot];
+                    let resource = &resources[position];
+                    let reader = std::io::BufReader::new(
+                        File::open(&resource.path)
+                            .map_err(|e| io("open executable plaintext", e))?,
+                    );
+                    if resource.nbytes <= spill_threshold {
+                        let mut buffer = Vec::new();
+                        let compressed = compress_stream(reader, resource.nbytes, &mut buffer)?;
+                        Ok((CompressedExecutable::Memory(buffer), compressed))
+                    } else {
+                        let (file, guard) = create_spill_file(spill_target, rank_id, position)?;
+                        let mut buffered = std::io::BufWriter::with_capacity(
+                            container::IO_CHUNK,
+                            file,
+                        );
+                        let compressed = compress_stream(reader, resource.nbytes, &mut buffered)?;
+                        buffered
+                            .flush()
+                            .map_err(|e| io("flush executable compression spill", e))?;
+                        drop(buffered);
+                        Ok((CompressedExecutable::File(guard), compressed))
+                    }
+                },
+                |error| io("spawn executable compression worker", error),
+                || invalid("executable compression worker panicked"),
+            )?;
+            for (slot, (blob, compressed)) in compressed_wave.into_iter().enumerate() {
+                let resource = &resources[wave[slot]];
+                match blob {
+                    CompressedExecutable::Memory(bytes) => {
+                        if bytes.len() as u64 != compressed.stored_nbytes {
+                            return Err(invalid(
+                                "compressed executable length disagrees with recorded frame size",
+                            ));
+                        }
+                        writer
+                            .write_all(&bytes)
+                            .map_err(|e| io("write compressed executable", e))?;
+                    }
+                    CompressedExecutable::File(guard) => {
+                        let mut file = File::open(guard.path())
+                            .map_err(|e| io("open executable compression spill", e))?;
+                        let copied = std::io::copy(&mut file, writer)
+                            .map_err(|e| io("copy compressed executable spill", e))?;
+                        if copied != compressed.stored_nbytes {
+                            return Err(invalid(
+                                "compressed executable spill length disagrees with recorded frame size",
+                            ));
+                        }
+                    }
+                }
+                stored_end = stored_end
+                    .checked_add(compressed.stored_nbytes)
+                    .ok_or_else(|| invalid("executable payload length overflow"))?;
+                spans.push((
+                    *resource_id,
+                    resource.nbytes,
+                    stored_end,
+                    compressed.chunk_sha256,
+                ));
+                *resource_id += 1;
+                progress.advance_bytes(resource.nbytes);
+            }
+        }
+        cursor = end;
+    }
+    Ok((stored_end, spans))
+}
+
+fn publish_executable_group(
+    group: &ExecutableGroup<'_>,
+    resource_id: &mut u64,
+    destination: &mut Destination<'_>,
+    state: &mut ExecutablePublishState<'_>,
+    progress: &crate::startup::Phase,
+) -> Result<ExecutableGroupResult, crate::Error> {
+    let default_limits = ExecutableWaveLimits {
+        wave_bytes: EXECUTABLE_COMPRESS_WAVE_BYTES,
+        spill_threshold: EXECUTABLE_SPILL_THRESHOLD_BYTES,
+    };
+    match destination {
+        Destination::Cache(root, staging) => {
+            let mut compressed_meta = None;
+            let captured = root.capture_streaming_payload(|stream_writer| {
+                let mut adapter = StreamingIoWriter::new(stream_writer);
+                let result = compress_executable_group_with_limits(
+                    group,
+                    resource_id,
+                    SpillTarget::Cache(root),
+                    &mut adapter,
+                    progress,
+                    default_limits,
+                );
+                if let Some(error) = adapter.error.take() {
+                    return Err(error);
+                }
+                compressed_meta = Some(result?);
+                Ok(())
+            })?;
+            let (stored_end, spans) = compressed_meta
+                .ok_or_else(|| invalid("executable compression did not complete"))?;
+            let Some((object, payload_len)) = captured else {
+                return Err(invalid("executable payload is empty"));
+            };
+            if payload_len != stored_end {
+                return Err(invalid(
+                    "executable payload length disagrees with its stored ranges",
+                ));
+            }
+            let id = object.id();
+            if !state.located.contains_key(&id) {
+                staging.link(&object, group.relative)?;
+                state.locations.push(wire::PayloadLocation {
+                    payload_id: id.as_bytes().to_vec(),
+                    file: group.relative.to_string(),
+                    tensor: container::COMPANION_TENSOR.to_string(),
+                    external_repository_id: 0,
+                });
+                state.located.insert(id, ());
+            } else if state
+                .published
+                .get(&id)
+                .is_none_or(|payload| payload.nbytes != payload_len)
+            {
+                return Err(invalid(format!(
+                    "executable payload {} length differs from its first occurrence",
+                    id
+                )));
+            }
+            Ok(ExecutableGroupResult {
+                id,
+                nbytes: payload_len,
+                spans,
+            })
+        }
+        Destination::Directory(root) => {
+            let scratch_path = root.join(format!(
+                ".sealing-r{}-{}-{}-{}",
+                group.rank_id,
+                group.indices[0],
+                std::process::id(),
+                next_temp_id()
+            ));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&scratch_path)
+                .map_err(|e| io("create executable payload", e))?;
+            let mut scratch = TempFileGuard::new(scratch_path);
+            let placeholder = [0u8; container::ALIGNMENT as usize];
+            file.write_all(&placeholder)
+                .map_err(|e| io("write executable companion placeholder", e))?;
+            let mut buffered = std::io::BufWriter::with_capacity(container::IO_CHUNK, file);
+            let mut hasher = Sha256::new();
+            let (stored_end, spans) = {
+                let mut writer = HashingWriter {
+                    inner: &mut buffered,
+                    hasher: &mut hasher,
+                };
+                compress_executable_group_with_limits(
+                    group,
+                    resource_id,
+                    SpillTarget::Directory(root),
+                    &mut writer,
+                    progress,
+                    default_limits,
+                )?
+            };
+            buffered
+                .flush()
+                .map_err(|e| io("flush executable payload", e))?;
+            let mut file = buffered
+                .into_inner()
+                .map_err(|e| io("finish executable payload buffer", e.into_error()))?;
+            let total_len = file
+                .metadata()
+                .map_err(|e| io("stat executable payload", e))?
+                .len();
+            let payload_len = total_len
+                .checked_sub(container::ALIGNMENT)
+                .ok_or_else(|| invalid("executable companion shorter than header"))?;
+            if payload_len != stored_end {
+                return Err(invalid(
+                    "executable payload length disagrees with its stored ranges",
+                ));
+            }
+            if payload_len == 0 {
+                return Err(invalid("executable payload is empty"));
+            }
+            let id = PayloadId::from_bytes(hasher.finish());
+            if !state.located.contains_key(&id) {
+                progress.detail(format!(
+                    "verifying and installing {payload_len} compressed bytes"
+                ));
+                let prefix = container::companion_prefix(payload_len)?;
+                if prefix.len() as u64 != container::ALIGNMENT {
+                    return Err(invalid(format!(
+                        "companion prefix length {} differs from alignment {}",
+                        prefix.len(),
+                        container::ALIGNMENT
+                    )));
+                }
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| io("seek executable companion header", e))?;
+                file.write_all(&prefix)
+                    .map_err(|e| io("write executable companion header", e))?;
+                file.sync_all()
+                    .map_err(|e| io("sync executable companion", e))?;
+                drop(file);
+                let dest = root.join(group.relative);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| io("create payload directory", e))?;
+                }
+                match std::fs::hard_link(scratch.path(), &dest) {
+                    Ok(()) => {}
+                    Err(error) if crate::core::cache::is_hardlink_refusal(&error) => {
+                        crate::core::cache::rename_noreplace(scratch.path(), &dest)
+                            .map_err(|e| io("rename executable companion", e))?;
+                        scratch.disarm();
+                    }
+                    Err(error) => return Err(io("link executable companion", error)),
+                }
+                sync_parent(&dest)?;
+                // Verify the published companion on disk against the signed identity.
+                let verify = (|| -> Result<(), crate::Error> {
+                    let published_file = File::open(&dest).map_err(|e| io("open companion", e))?;
+                    let slice = Slice::new(
+                        std::sync::Arc::new(published_file),
+                        container_base(&dest)?,
+                        payload_len,
+                    )?;
+                    if slice.digest()? != id {
+                        return Err(invalid("payload bytes do not match their identity"));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = verify {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(error);
+                }
+                state.locations.push(wire::PayloadLocation {
+                    payload_id: id.as_bytes().to_vec(),
+                    file: group.relative.to_string(),
+                    tensor: container::COMPANION_TENSOR.to_string(),
+                    external_repository_id: 0,
+                });
+                state.located.insert(id, ());
+            } else {
+                drop(file);
+                if state
+                    .published
+                    .get(&id)
+                    .is_none_or(|payload| payload.nbytes != payload_len)
+                {
+                    return Err(invalid(format!(
+                        "executable payload {} length differs from its first occurrence",
+                        id
+                    )));
+                }
+            }
+            Ok(ExecutableGroupResult {
+                id,
+                nbytes: payload_len,
+                spans,
+            })
+        }
+    }
 }
 
 /// Merge adjacent initializer runs without changing their covered bytes or order.
@@ -1691,24 +2125,6 @@ fn install_payload(
     Ok(payload.id)
 }
 
-/// Install one staged compressed file by path (executable resources).
-fn install_path_bytes(
-    source: &Path,
-    id: PayloadId,
-    nbytes: u64,
-    relative: &str,
-    destination: &mut Destination<'_>,
-) -> Result<(), crate::Error> {
-    let payload = PublishPayload {
-        role: wire::PayloadRole::Kernels,
-        relative: relative.to_string(),
-        source: PayloadSource::from_file(source, nbytes),
-        id,
-        tensor: None,
-    };
-    install_payload_bytes(&payload, destination)
-}
-
 fn install_payload_bytes(
     payload: &PublishPayload,
     destination: &mut Destination<'_>,
@@ -1837,21 +2253,6 @@ fn write_verified_companion(
 fn container_base(path: &Path) -> Result<u64, crate::Error> {
     let container = container::Container::open(path)?;
     Ok(container.tensor(container::COMPANION_TENSOR)?.offset())
-}
-
-fn hash_reader(mut reader: impl Read, nbytes: u64) -> Result<PayloadId, crate::Error> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut remaining = nbytes;
-    while remaining > 0 {
-        let chunk = remaining.min(buffer.len() as u64) as usize;
-        reader
-            .read_exact(&mut buffer[..chunk])
-            .map_err(|e| io("read payload", e))?;
-        hasher.update(&buffer[..chunk]);
-        remaining -= chunk as u64;
-    }
-    Ok(PayloadId::from_bytes(hasher.finish()))
 }
 
 struct HashingWriter<'a, W: Write> {
@@ -2401,7 +2802,7 @@ mod tests {
     }
 
     #[test]
-    fn install_path_bytes_rechecks_the_reopened_pinned_slice() {
+    fn install_payload_bytes_rechecks_reopened_file_slice() {
         let root = scratch("path-recheck");
         let path = root.join("kernels.plain");
         let bytes = b"sealed executable bytes".to_vec();
@@ -2409,14 +2810,14 @@ mod tests {
         std::fs::write(&path, vec![0x5a; bytes.len()]).unwrap();
         let destination = root.join("core");
         let mut destination = Destination::Directory(&destination);
-        let error = install_path_bytes(
-            &path,
+        let payload = PublishPayload {
+            role: wire::PayloadRole::Kernels,
+            relative: "deployments/sm120-tp1/rank-0/kernels.safetensors".to_string(),
+            source: PayloadSource::from_file(&path, bytes.len() as u64),
             id,
-            bytes.len() as u64,
-            "deployments/sm120-tp1/rank-0/kernels.safetensors",
-            &mut destination,
-        )
-        .unwrap_err();
+            tensor: None,
+        };
+        let error = install_payload_bytes(&payload, &mut destination).unwrap_err();
         assert!(error.to_string().contains("bytes do not match the assigned identity"), "{error}");
         assert!(!root.join("core").exists());
         let _ = std::fs::remove_dir_all(root);
@@ -3839,6 +4240,425 @@ mod tests {
             .to_string();
         assert!(err.contains("do not match"), "unexpected error: {err}");
 
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn parallel_executable_compression_matches_serial_bytes_across_waves_and_spills() {
+        let work = scratch("parallel-exec-match");
+        let mut resources = Vec::new();
+        let mut plaintexts = Vec::new();
+        for idx in 0..19usize {
+            // Mix tiny, medium, and spill-sized inputs (> 16 KiB test threshold) to exercise
+            // both in-memory wave buffering, wave boundaries, and spill temp-file cleanup.
+            let len = match idx % 4 {
+                0 => 24 * 1024 + idx * 17,
+                1 => 9 * 1024 + idx * 31,
+                2 => 3 * 1024 + idx * 13,
+                _ => 512 + idx * 7,
+            };
+            let bytes: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(idx * 131)) & 0xff) as u8)
+                .collect();
+            let path = work.join(format!("res-{idx:02}.bin"));
+            std::fs::write(&path, &bytes).unwrap();
+            resources.push(PublishResource {
+                kind: wire::ExecutableKind::Cubin,
+                path,
+                nbytes: bytes.len() as u64,
+            });
+            plaintexts.push(bytes);
+        }
+
+        // Serial reference using compress_stream directly.
+        let mut serial_bytes = Vec::new();
+        let mut serial_spans = Vec::new();
+        let mut serial_end = 0u64;
+        for (idx, resource) in resources.iter().enumerate() {
+            let compressed = compress_stream(
+                std::io::BufReader::new(File::open(&resource.path).unwrap()),
+                resource.nbytes,
+                &mut serial_bytes,
+            )
+            .unwrap();
+            serial_end += compressed.stored_nbytes;
+            serial_spans.push((
+                idx as u64 + 1,
+                resource.nbytes,
+                serial_end,
+                compressed.chunk_sha256,
+            ));
+        }
+
+        // Parallel multi-wave with 24 KiB wave cap and 16 KiB spill threshold.
+        let staging_dir = work.join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let indices: Vec<usize> = (0..resources.len()).collect();
+        let group = ExecutableGroup {
+            resources: &resources,
+            indices: &indices,
+            rank_id: 0,
+            relative: "deployments/test/rank-0/kernels.safetensors",
+        };
+        let test_limits = ExecutableWaveLimits {
+            wave_bytes: 24 * 1024,
+            spill_threshold: 16 * 1024,
+        };
+        let mut parallel_bytes = Vec::new();
+        let mut resource_id = 1u64;
+        let progress = crate::startup::StartupProgress::silent();
+        let phase = progress.phase("test", None);
+        let (parallel_end, parallel_spans) = compress_executable_group_with_limits(
+            &group,
+            &mut resource_id,
+            SpillTarget::Directory(&staging_dir),
+            &mut parallel_bytes,
+            &phase,
+            ExecutableWaveLimits { ..test_limits },
+        )
+        .unwrap();
+
+        assert_eq!(parallel_bytes, serial_bytes);
+        assert_eq!(parallel_end, serial_end);
+        assert_eq!(parallel_spans, serial_spans);
+        assert_eq!(resource_id, resources.len() as u64 + 1);
+        assert_eq!(
+            std::fs::read_dir(&staging_dir).unwrap().count(),
+            0,
+            "all spill temp files must be cleaned up"
+        );
+
+        // Cache SpillTarget allocates spill files under staging/incoming via Transaction
+        // (outside staging/trees) so concurrent Root::collect() never sees uncoordinated
+        // temp files or fails with NotFound.
+        let cache_dir = work.join("cache-spill");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_root = crate::core::cache::Root::open(&cache_dir).unwrap();
+        {
+            let (_file, guard) = create_spill_file(SpillTarget::Cache(&cache_root), 0, 0).unwrap();
+            assert!(
+                guard.path().starts_with(cache_dir.join("staging").join("incoming")),
+                "cache spill must live under staging/incoming, got {}",
+                guard.path().display()
+            );
+            let trees = cache_dir.join("staging").join("trees");
+            if trees.exists() {
+                assert_eq!(
+                    std::fs::read_dir(&trees).unwrap().count(),
+                    0,
+                    "cache spill must not create files inside staging/trees"
+                );
+            }
+            // Concurrent GC while a leased spill exists succeeds without removing the leased file.
+            cache_root.collect().unwrap();
+            assert!(guard.path().exists(), "leased spill must survive Root::collect()");
+        }
+        cache_root.collect().unwrap();
+        let incoming = cache_dir.join("staging").join("incoming");
+        if incoming.exists() {
+            assert_eq!(
+                std::fs::read_dir(&incoming).unwrap().count(),
+                0,
+                "cache spill files must be unlinked on guard drop"
+            );
+        }
+        let mut cache_bytes = Vec::new();
+        let mut cache_res_id = 1u64;
+        let (cache_end, cache_spans) = compress_executable_group_with_limits(
+            &group,
+            &mut cache_res_id,
+            SpillTarget::Cache(&cache_root),
+            &mut cache_bytes,
+            &phase,
+            test_limits,
+        )
+        .unwrap();
+        assert_eq!(cache_bytes, serial_bytes);
+        assert_eq!(cache_end, serial_end);
+        assert_eq!(cache_spans, serial_spans);
+        assert_eq!(
+            std::fs::read_dir(&incoming).unwrap().count(),
+            0,
+            "all cache spill files must be cleaned up after compression"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn publish_executable_groups_to_cache_and_directory_dedup_and_clean_up() {
+        use crate::core::cache::Root;
+        use crate::core::protection::{self, Selection};
+        use crate::runtime_core::Publisher;
+        use ring::signature::KeyPair;
+
+        let work = scratch("exec-publish-cache-dir");
+        let inputs = work.join("inputs");
+        std::fs::create_dir_all(&inputs).unwrap();
+        let mut cubins: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for idx in 0..8usize {
+            let path = inputs.join(format!("cubin-{idx}.o"));
+            let data: Vec<u8> = (0..(12 * 1024 + idx * 97))
+                .map(|i| ((i.wrapping_mul(19) ^ (idx * 53)) & 0xff) as u8)
+                .collect();
+            std::fs::write(&path, &data).unwrap();
+            cubins.push((path, data));
+        }
+        let graph_path = inputs.join("graph-0.bin");
+        let graph_data = vec![0x42u8; 8192];
+        std::fs::write(&graph_path, &graph_data).unwrap();
+
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [77u8; 32];
+        let deployment_id = "sm121-tp2";
+        let build_request = |break_cubin_idx: Option<usize>| -> PublishRequest {
+            let make_resources = || {
+                let mut items: Vec<PublishResource> = cubins
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (path, data))| PublishResource {
+                        kind: wire::ExecutableKind::Cubin,
+                        path: if break_cubin_idx == Some(idx) {
+                            work.join("missing.o")
+                        } else {
+                            path.clone()
+                        },
+                        nbytes: data.len() as u64,
+                    })
+                    .collect();
+                items.push(PublishResource {
+                    kind: wire::ExecutableKind::Graph,
+                    path: graph_path.clone(),
+                    nbytes: graph_data.len() as u64,
+                });
+                items
+            };
+            let make_rank = |number: u32| wire::RankBody {
+                deployment_id: deployment_id.into(),
+                rank: number,
+                context: Some(crate::runtime_core::wire::Context::default()),
+                allocations: vec![wire::Allocation {
+                    name: "storage".into(),
+                    nbytes: 1,
+                    alignment: 256,
+                    address: Some(0x1000),
+                    memory: 0,
+                    sizing: None,
+                    relocations: vec![],
+                }],
+                modules: (0..cubins.len())
+                    .map(|idx| wire::Module {
+                        name: format!("kernel-{idx}"),
+                        cubin: idx as u32,
+                        globals: vec![],
+                    })
+                    .collect(),
+                functions: vec![wire::Function {
+                    module: "kernel-0".into(),
+                    symbol: "decode".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: cubins.len() as u32,
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            PublishRequest {
+                core: wire::CoreBody {
+                    format_version: schema::FORMAT_VERSION,
+                    core_id: core_id.to_vec(),
+                    model_identity: "model".into(),
+                    hardware_identity: "sm121".into(),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "example".into(),
+                        official_source: "https://huggingface.co/example/model".into(),
+                        development: false,
+                        license_name: String::new(),
+                        license_link: String::new(),
+                        ranks: 2,
+                    }),
+                    frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                    sampling_defaults: Some(
+                        crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                    ),
+                    payloads: vec![],
+                    assets: vec![],
+                    deployments: vec![],
+                },
+                payloads: vec![],
+                deployments: vec![PublishDeployment {
+                    body: wire::DeploymentBody {
+                        deployment_id: deployment_id.into(),
+                        architecture: vec![12, 1],
+                        tensor_parallel: 2,
+                        contract: Some(crate::runtime_core::wire::ServingContract::default()),
+                        ..Default::default()
+                    },
+                    ranks: (0..2)
+                        .map(|number| PublishRank {
+                            body: make_rank(number),
+                            payloads: vec![],
+                            resources: make_resources(),
+                        })
+                        .collect(),
+                    payloads: vec![],
+                }],
+                core_id,
+                public_key,
+                accepted: "example".into(),
+                no_weights: false,
+            }
+        };
+
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let verify_opened = |directory: &Path| {
+            let metadata = crate::core::reader::Metadata::open(directory).unwrap();
+            let verified = protection::verify(
+                &metadata.envelope,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment: 0,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let authorized = verified.authorize("example").unwrap();
+            let ranks = authorized.verified().ranks();
+            assert_eq!(ranks.len(), 2);
+            for rank in ranks {
+                assert_eq!(rank.resources.len(), cubins.len() + 1);
+                for (idx, (_, expected)) in cubins.iter().enumerate() {
+                    let resource = &rank.resources[idx];
+                    let stored = resource.stored.as_ref().unwrap();
+                    let files = metadata
+                        .payloads(authorized.verified().catalog(), [stored.payload_id.as_slice()])
+                        .unwrap();
+                    files.verify().unwrap();
+                    let mut bytes = vec![0u8; stored.nbytes as usize];
+                    files
+                        .get(&stored.payload_id)
+                        .unwrap()
+                        .read_at(stored.offset, &mut bytes)
+                        .unwrap();
+                    assert_eq!(
+                        authorized.open_resource(resource, &bytes).unwrap(),
+                        expected.as_slice()
+                    );
+                }
+                let graph_res = &rank.resources[cubins.len()];
+                let stored = graph_res.stored.as_ref().unwrap();
+                let files = metadata
+                    .payloads(authorized.verified().catalog(), [stored.payload_id.as_slice()])
+                    .unwrap();
+                files.verify().unwrap();
+                let mut bytes = vec![0u8; stored.nbytes as usize];
+                files
+                    .get(&stored.payload_id)
+                    .unwrap()
+                    .read_at(stored.offset, &mut bytes)
+                    .unwrap();
+                assert_eq!(
+                    authorized.open_resource(graph_res, &bytes).unwrap(),
+                    graph_data.as_slice()
+                );
+            }
+        };
+
+        let request = build_request(None);
+
+        // 1. Directory destination: multi-cubin parallel compression, cross-rank dedup,
+        // full round-trip verification, and zero leftover temp files.
+        let dir_out = work.join("dir-out");
+        std::fs::create_dir_all(&dir_out).unwrap();
+        let dir_pub = publish(&request, &key, Destination::Directory(&dir_out)).unwrap();
+        assert_eq!(dir_pub.payloads.len(), 2);
+        verify_opened(&dir_out);
+        for entry in std::fs::read_dir(&dir_out).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".sealing-") && !name.starts_with(".compress-"),
+                "leaked temp {name}"
+            );
+        }
+
+        // 2. Directory destination refuses to overwrite an existing companion file
+        // (without model.safetensors present, so preflight passes and publish_executable_group
+        // actually exercises the companion hardlink collision and scratch cleanup).
+        let collision_dir = work.join("dir-collision");
+        let existing_companion = collision_dir
+            .join("deployments")
+            .join(deployment_id)
+            .join("rank-0")
+            .join("kernels.safetensors");
+        std::fs::create_dir_all(existing_companion.parent().unwrap()).unwrap();
+        std::fs::write(&existing_companion, b"sentinel").unwrap();
+        let existing_err = publish(&request, &key, Destination::Directory(&collision_dir)).unwrap_err();
+        let err_text = existing_err.to_string();
+        assert!(
+            err_text.contains("link executable companion")
+                || err_text.contains("rename executable companion"),
+            "expected companion collision inside publish_executable_group, got: {err_text}"
+        );
+        assert_eq!(
+            std::fs::read(&existing_companion).unwrap(),
+            b"sentinel",
+            "pre-existing companion file must remain untouched"
+        );
+        for entry in std::fs::read_dir(&collision_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".sealing-") && !name.starts_with(".compress-"),
+                "leaked temp on collision {name}"
+            );
+        }
+
+        // 3. Cache destination (cold miss + warm hit): byte-identical PayloadIds to directory export.
+        let cache_root_dir = work.join("cache");
+        std::fs::create_dir_all(&cache_root_dir).unwrap();
+        let root = Root::open(&cache_root_dir).unwrap();
+        let mut staging1 = root.stage("model", "entry-1").unwrap();
+        let cache_pub1 = publish(&request, &key, Destination::Cache(&root, &mut staging1)).unwrap();
+        let entry1 = staging1.commit().unwrap();
+        verify_opened(entry1.directory());
+
+        let mut staging2 = root.stage("model", "entry-2").unwrap();
+        let cache_pub2 = publish(&request, &key, Destination::Cache(&root, &mut staging2)).unwrap();
+        let entry2 = staging2.commit().unwrap();
+        verify_opened(entry2.directory());
+
+        let dir_ids: Vec<_> = dir_pub.payloads.iter().map(|p| (p.id, p.nbytes)).collect();
+        let cache_ids1: Vec<_> = cache_pub1.payloads.iter().map(|p| (p.id, p.nbytes)).collect();
+        let cache_ids2: Vec<_> = cache_pub2.payloads.iter().map(|p| (p.id, p.nbytes)).collect();
+        assert_eq!(cache_ids1, dir_ids);
+        assert_eq!(cache_ids2, dir_ids);
+
+        // 4. Error path (missing plaintext file) cleans up temporary scratch files.
+        let err_dir = work.join("err-out");
+        std::fs::create_dir_all(&err_dir).unwrap();
+        let bad_request = build_request(Some(3));
+        assert!(publish(&bad_request, &key, Destination::Directory(&err_dir)).is_err());
+        for entry in std::fs::read_dir(&err_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".sealing-") && !name.starts_with(".compress-"),
+                "leaked temp on error {name}"
+            );
+        }
+
+        drop(entry1);
+        drop(entry2);
+        drop(root);
         let _ = std::fs::remove_dir_all(&work);
     }
 }

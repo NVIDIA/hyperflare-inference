@@ -205,8 +205,9 @@ creation; object installation, staging links, and location records serialize.
 `--no-weights` requires exact cached weight and tuned-weight payloads while
 allowing updated executable and initial-state payloads. Temporary uncompressed
 cubin/graph spans during rank assembly skip standalone digests and per-file
-`fsync` because executable sealing compresses, hashes, and syncs each rank
-archive before publication. Native stderr progress reports capture,
+`fsync` because executable sealing compresses each rank archive in bounded
+parallel zstd waves and streams, hashes, and syncs it in a single pass before
+publication. Native stderr progress reports capture,
 publication, and combination phases independently of Python; byte totals count
 plaintext executable or source-occurrence bytes rather than physical disk I/O.
 

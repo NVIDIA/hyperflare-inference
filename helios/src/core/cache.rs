@@ -5284,7 +5284,7 @@ fn is_symlink_loop(error: &io::Error) -> bool {
 
 /// True when `error` indicates the filesystem refused hardlink creation (cross-device, unsupported
 /// filesystem, link-count limit, or permission denial on a link-incapable mount).
-fn is_hardlink_refusal(error: &io::Error) -> bool {
+pub(crate) fn is_hardlink_refusal(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
         io::ErrorKind::CrossesDevices
