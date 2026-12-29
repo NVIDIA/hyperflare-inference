@@ -10,7 +10,12 @@ import multiprocessing
 import os
 from pathlib import Path
 import pickle
+import sys
 from tempfile import TemporaryDirectory
+import time
+
+_REPLICA_JOIN_TIMEOUT_SECONDS = 60.0
+_REPLICA_TERMINATE_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -247,6 +252,52 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
                 raise RuntimeError("a tuning replica continued beyond kernel preparation")
 
 
+def _close_prepared(prepared) -> None:
+    close = getattr(prepared, "close", None)
+    if not callable(close):
+        return
+    active = sys.exc_info()[1]
+    try:
+        close()
+    except Exception as close_error:
+        if active is None:
+            raise
+        active.add_note(f"cleanup prepared.close() also failed: {close_error}")
+
+
+def _shutdown_replicas(
+    processes, *, timeout: float = _REPLICA_TERMINATE_TIMEOUT_SECONDS
+) -> None:
+    live = []
+    for worker in processes:
+        if worker.is_alive():
+            live.append(worker)
+        else:
+            worker.join(timeout=0)
+    if not live:
+        return
+    for worker in live:
+        if worker.is_alive():
+            try:
+                worker.terminate()
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + timeout
+    for worker in live:
+        if worker.is_alive():
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        else:
+            worker.join(timeout=0)
+    survivors = [worker for worker in live if worker.is_alive()]
+    for worker in survivors:
+        try:
+            worker.kill()
+        except ProcessLookupError:
+            pass
+    for worker in survivors:
+        worker.join()
+
+
 def prepare_recipe(prepare, snapshot, plan, **options):
     """Prepare serving ranks while optional replicas contribute kernel candidates."""
     from contextlib import nullcontext
@@ -295,6 +346,8 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         values["checkpoint"] = replace(plan.checkpoint,
             scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes),
             online_quantized_device_bytes=dict(plan.checkpoint.online_quantized_device_bytes))
+        prepared = None
+        completed = False
         try:
             for replica in range(1, replicas):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]
@@ -308,17 +361,16 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                 processes.append(worker)
             with compile_scope:
                 prepared = prepare(snapshot, root, **options)
+            deadline = time.monotonic() + _REPLICA_JOIN_TIMEOUT_SECONDS
             for worker in processes:
-                worker.join(timeout=60)
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
                 if worker.exitcode != 0:
-                    prepared.close()
                     raise RuntimeError(f"tuning replica {worker.name} exited with {worker.exitcode}")
+            completed = True
             return prepared
         finally:
-            for worker in processes:
-                if worker.is_alive():
-                    worker.terminate()
-                worker.join(timeout=10)
-                if worker.is_alive():
-                    worker.kill()
-                    worker.join()
+            try:
+                if not completed and prepared is not None:
+                    _close_prepared(prepared)
+            finally:
+                _shutdown_replicas(processes, timeout=_REPLICA_TERMINATE_TIMEOUT_SECONDS)
