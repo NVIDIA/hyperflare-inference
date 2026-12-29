@@ -175,6 +175,19 @@ fn compile_strict_validators_with_raw_policy(
     Ok(validators)
 }
 
+fn compile_request_grammars(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+) -> Result<()> {
+    compile_strict_validators(compiler, request)?;
+    for tool in &request.tools {
+        if let Some(tool_grammar) = &tool.grammar {
+            compiler.compile_text(&tool_grammar.syntax, &tool_grammar.source)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_inference_cached(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
@@ -185,7 +198,8 @@ pub(super) fn prepare_inference_cached(
     count_only: bool,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
-    prepare_inference_with_images(
+    compile_request_grammars(compiler, request)?;
+    prepare_validated_inference(
         frontend,
         processor,
         compiler,
@@ -194,7 +208,6 @@ pub(super) fn prepare_inference_cached(
         index,
         count_only,
         input_store,
-        None,
     )
 }
 
@@ -208,14 +221,10 @@ pub(super) fn prepare_inference_with_images(
     index: usize,
     count_only: bool,
     input_store: Option<&flare_selene::input::InputStore>,
+    preserve_system_prefix: bool,
     image_cache: Option<&mut DecisionImageCache<'_>>,
 ) -> Result<PreparedInference> {
-    compile_strict_validators(compiler, request)?;
-    for tool in &request.tools {
-        if let Some(tool_grammar) = &tool.grammar {
-            compiler.compile_text(&tool_grammar.syntax, &tool_grammar.source)?;
-        }
-    }
+    compile_request_grammars(compiler, request)?;
     prepare_inference_inner(
         frontend,
         processor,
@@ -228,6 +237,7 @@ pub(super) fn prepare_inference_with_images(
         None,
         false,
         false,
+        preserve_system_prefix,
         image_cache,
     )
 }
@@ -270,7 +280,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
     prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
-        input_store, previous_prefix, capture_prefix, false, None)
+        input_store, previous_prefix, capture_prefix, false, false, None)
 }
 
 pub(super) fn prepare_for_tokenization(
@@ -282,7 +292,7 @@ pub(super) fn prepare_for_tokenization(
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
     prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
-        input_store, None, false, true, None)
+        input_store, None, false, true, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +308,7 @@ fn prepare_inference_inner(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
     allow_over_context: bool,
+    preserve_system_prefix: bool,
     image_cache: Option<&mut DecisionImageCache<'_>>,
 ) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
@@ -341,7 +352,8 @@ fn prepare_inference_inner(
     if let super::inference::Input::Conversation(messages) = &request.input {
         validate_media_parts(messages, processor, supports_chat_audio(config, frontend))?;
     }
-    let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let (normalized, raw, options) =
+        template_inputs_inner(frontend, request, index, preserve_system_prefix)?;
     let effective_continue = options
         .get("continue_final_message")
         .or_else(|| frontend.template_default("continue_final_message"));
@@ -1097,14 +1109,25 @@ fn lower_tool_additions(
 
 /// Lowers a request into the normalized messages and options its prompt encoder
 /// renders, or selects its raw prompt.
+#[cfg(test)]
 pub(super) fn template_inputs<'a>(
     frontend: &Frontend,
     request: &'a super::inference::Request,
     index: usize,
 ) -> Result<(Vec<Value>, Option<&'a super::inference::RawPrompt>, serde_json::Map<String, Value>)> {
+    template_inputs_inner(frontend, request, index, false)
+}
+
+fn template_inputs_inner<'a>(
+    frontend: &Frontend,
+    request: &'a super::inference::Request,
+    index: usize,
+    preserve_system_prefix: bool,
+) -> Result<(Vec<Value>, Option<&'a super::inference::RawPrompt>, serde_json::Map<String, Value>)> {
     use super::inference::{Constraint, Input, ToolChoice};
     let opts = &request.options;
-    let preserve_prefix_choice = matches!(request.tool_choice, ToolChoice::Allowed { .. });
+    let preserve_prefix_choice =
+        preserve_system_prefix || matches!(request.tool_choice, ToolChoice::Allowed { .. });
     // Encoders without their own tool-choice and response-format syntax receive
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
@@ -4465,8 +4488,8 @@ impl<'a> DecisionImageCache<'a> {
         }
         let index = self.urls.len();
         let key = format!("{DECISION_IMAGE_INTERN_PREFIX}{index}");
-        let real_json_len = json_string_encoded_len(url);
-        let key_json_len = json_string_encoded_len(&key);
+        let real_json_len = json_encoded_len(url);
+        let key_json_len = json_encoded_len(&key);
         self.urls.push(url);
         self.keys.push(key);
         self.real_json_lens.push(real_json_len);
@@ -4506,7 +4529,7 @@ impl<'a> DecisionImageCache<'a> {
     }
 }
 
-fn json_string_encoded_len(value: &str) -> usize {
+pub(super) fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     struct Counter(usize);
     impl std::io::Write for Counter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

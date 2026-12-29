@@ -37,6 +37,11 @@ enum Decision {
         instructions: Value,
         levels: Vec<Level>,
     },
+    Box {
+        #[serde(rename = "name")]
+        _name: Option<String>,
+        instructions: Value,
+    },
 }
 
 #[derive(Deserialize)]
@@ -218,13 +223,13 @@ pub(super) fn parse(body: Value) -> Result<(PromptContent, Vec<Question>)> {
     };
     let mut questions = Vec::new();
     for question in body.questions {
-        let (instructions, options) = match question {
+        let (instructions, kind) = match question {
             Decision::Predicate { instructions, .. } => (
                 parse_instructions(instructions)?,
-                vec![
+                QuestionKind::Options(vec![
                     json!({"value":false,"description":null}),
                     json!({"value":true,"description":null}),
-                ],
+                ]),
             ),
             Decision::Choice {
                 instructions,
@@ -247,7 +252,7 @@ pub(super) fn parse(body: Value) -> Result<(PromptContent, Vec<Question>)> {
                     .into_iter()
                     .map(|choice| json!({"value":choice.value,"description":choice.description}))
                     .collect();
-                (parse_instructions(instructions)?, options)
+                (parse_instructions(instructions)?, QuestionKind::Options(options))
             }
             Decision::Score {
                 instructions,
@@ -259,26 +264,32 @@ pub(super) fn parse(body: Value) -> Result<(PromptContent, Vec<Question>)> {
                 }
                 (
                     parse_instructions(instructions)?,
-                    levels
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, level)| {
-                            let description = match level.description {
-                                Some(description) => {
-                                    json!({"label":level.label,"description":description})
-                                }
-                                None => json!(level.label),
-                            };
-                            json!({"value":index,"description":description})
-                        })
-                        .collect(),
+                    QuestionKind::Options(
+                        levels
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, level)| {
+                                let description = match level.description {
+                                    Some(description) => {
+                                        json!({"label":level.label,"description":description})
+                                    }
+                                    None => json!(level.label),
+                                };
+                                json!({"value":index,"description":description})
+                            })
+                            .collect(),
+                    ),
                 )
             }
+            Decision::Box { instructions, .. } => {
+                let parsed = parse_instructions(instructions)?;
+                if !input.has_images() && !parsed.has_images() {
+                    return Err("box questions require at least one image".into());
+                }
+                (parsed, QuestionKind::Box)
+            }
         };
-        questions.push(Question {
-            instructions,
-            options,
-        });
+        questions.push(Question { instructions, kind });
     }
     Ok((input, questions))
 }
@@ -336,7 +347,7 @@ pub(super) fn answer(question: &Value, probabilities: &[f64], mass: f64) -> Valu
     }
 }
 
-pub(super) fn usage(tokens: [u64; 3]) -> Value {
+pub(super) fn usage(tokens: [u64; 4]) -> Value {
     json!({
         "input_tokens": tokens[0],
         "input_tokens_details": {
@@ -345,7 +356,7 @@ pub(super) fn usage(tokens: [u64; 3]) -> Value {
         },
         "output_tokens": tokens[2],
         "output_tokens_details": {
-            "reasoning_tokens": 0,
+            "reasoning_tokens": tokens[3],
         },
         "total_tokens": tokens[0] + tokens[2],
     })

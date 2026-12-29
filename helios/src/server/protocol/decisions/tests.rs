@@ -21,15 +21,21 @@ fn systemone_wire_fixtures_preserve_structured_values_and_false_true_order() {
         questions[0].instructions,
         PromptContent::Json(json!({"ask":["which?",true]}))
     );
+    let QuestionKind::Options(options) = &questions[0].kind else {
+        panic!("expected options");
+    };
     assert_eq!(
-        questions[0].options[0],
+        options[0],
         json!({"value":"billing","description":null})
     );
     let (_, questions) = parse_systemone(body(json!({"type":"noul","criteria":{
         "true":{"meaning":"yes"},"false":["no"]}})))
     .unwrap();
+    let QuestionKind::Options(options) = &questions[0].kind else {
+        panic!("expected options");
+    };
     assert_eq!(
-        questions[0].options,
+        options.as_slice(),
         [
             json!({"value":false,"description":["no"]}),
             json!({"value":true,"description":{"meaning":"yes"}})
@@ -41,7 +47,8 @@ fn systemone_wire_fixtures_preserve_structured_values_and_false_true_order() {
 fn systemone_schema_rejections_have_jev_details() {
     for question in [
         json!(null),
-        json!({"type":"box"}),
+        json!({"type":"unknown"}),
+        json!({"type":"box","criteria":["x"]}),
         json!({"type":"choice"}),
         json!({"type":"choice","criteria":{}}),
         json!({"type":"score","criteria":[null]}),
@@ -204,11 +211,11 @@ fn prompts_share_complete_state_messages_and_keep_option_names_literal() {
     let mut used = HashSet::new();
     let one = Question {
         instructions: PromptContent::Json(json!("first")),
-        options: vec![json!({"value":"photo","description":null})],
+        kind: QuestionKind::Options(vec![json!({"value":"photo","description":null})]),
     };
     let two = Question {
         instructions: PromptContent::Json(json!({"second":["q"]})),
-        options: vec![json!({"value":"x","description":"y"})],
+        kind: QuestionKind::Options(vec![json!({"value":"x","description":"y"})]),
     };
     let a = messages(
         &PromptContent::Json(json!({"z":1})),
@@ -434,7 +441,7 @@ fn contextual_labels_reject_prefix_retokenization_multi_token_and_special_ids() 
             &PromptContent::Json(json!("State")),
             &Question {
                 instructions: PromptContent::Json(json!("Which?")),
-                options: vec![json!({"value":true,"description":null})],
+                kind: QuestionKind::Options(vec![json!({"value":true,"description":null})]),
             },
             &["A".into()],
             &Map::new(),
@@ -467,7 +474,7 @@ fn contextual_labels_reject_prefix_retokenization_multi_token_and_special_ids() 
             &PromptContent::Json(json!("<think> <｜User｜> </think>")),
             &Question {
                 instructions: PromptContent::Json(json!("Which? <｜Assistant｜>")),
-                options: vec![json!({"value":true,"description":"<think>"})],
+                kind: QuestionKind::Options(vec![json!({"value":true,"description":"<think>"})]),
             },
             &["A".into()],
             &Map::new(),
@@ -581,10 +588,16 @@ fn decisions_normalization_preserves_typed_values_names_and_message_joining() {
     let original_questions = input["questions"].clone();
     let (state, questions) = adapter::parse(input).unwrap();
     assert_eq!(state, PromptContent::Json(json!("one\ntwo\n\nthree")));
-    assert_eq!(questions[1].options[0]["value"], false);
-    assert_eq!(questions[1].options[1]["value"], "false");
+    let QuestionKind::Options(choice_options) = &questions[1].kind else {
+        panic!("expected choice options");
+    };
+    assert_eq!(choice_options[0]["value"], false);
+    assert_eq!(choice_options[1]["value"], "false");
+    let QuestionKind::Options(score_options) = &questions[2].kind else {
+        panic!("expected score options");
+    };
     assert_eq!(
-        questions[2].options[1]["description"],
+        score_options[1]["description"],
         json!({"label":"Urgent","description":"Today"})
     );
     let answer = adapter::answer(&original_questions[1], &[0.75, 0.25], 0.4);
@@ -743,6 +756,246 @@ fn decisions_accept_data_url_images_in_input_and_question_instructions() {
 }
 
 #[test]
+fn box_questions_share_state_prefix_validate_images_and_parse_normalized_edges() {
+    use sha2::Digest;
+
+    let png = "data:image/png;base64,AA==";
+    let (_, sy_questions) = parse_systemone(json!({
+        "model": "local",
+        "state": {"photo": "img1"},
+        "assets": {"img1": {"type": "image", "format": "png", "data_base64": "AA=="}},
+        "questions": {
+            "present": {"type": "noul", "instructions": "is there a mug?"},
+            "mug": {"type": "box", "instructions": "the coffee mug in `photo`"}
+        }
+    }))
+    .unwrap();
+    assert!(sy_questions.iter().any(|q| matches!(q.kind, QuestionKind::Options(_))));
+    assert!(sy_questions.iter().any(|q| matches!(q.kind, QuestionKind::Box)));
+
+    assert!(
+        adapter::parse(decisions_body(json!({"type": "box", "instructions": "mug"}))).is_err()
+    );
+
+    let (dec_state, dec_questions) = adapter::parse(json!({
+        "model": "local",
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Kitchen photo"},
+                {"type": "input_image", "image_url": png}
+            ]
+        }],
+        "questions": [
+            {"type": "predicate", "name": "has_mug", "instructions": "Is there a mug?"},
+            {"type": "box", "name": "mug_box", "instructions": "Locate the mug"}
+        ]
+    }))
+    .unwrap();
+    assert!(matches!(dec_questions[1].kind, QuestionKind::Box));
+
+    let pred_msgs = messages(
+        &dec_state,
+        &dec_questions[0],
+        &["A".into(), "B".into()],
+        &Map::new(),
+        &mut HashSet::new(),
+        4096,
+    )
+    .unwrap();
+    let box_msgs = messages(
+        &dec_state,
+        &dec_questions[1],
+        &[],
+        &Map::new(),
+        &mut HashSet::new(),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(&pred_msgs[..3], &box_msgs[..3]);
+    assert!(
+        !box_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Select exactly one option")
+    );
+    assert!(
+        box_msgs[3]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("0 to 1000 scale")
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "flare-decision-box-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect();
+    alphabet.sort_unstable();
+    let vocab: tokenizers::models::bpe::Vocab = alphabet
+        .into_iter()
+        .enumerate()
+        .map(|(id, text)| (text, id as u32))
+        .collect();
+    let model = tokenizers::models::bpe::BPE::builder()
+        .vocab_and_merges(vocab, vec![])
+        .build()
+        .unwrap();
+    let mut tokenizer = tokenizers::Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(
+        tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+    ));
+    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    let bytes = tokenizer.to_string(false).unwrap().into_bytes();
+    let tok_path = root.join("tokenizer.json");
+    std::fs::write(&tok_path, &bytes).unwrap();
+    let tpl_path = root.join("template.jinja");
+    std::fs::write(&tpl_path, b"{% mark %}a").unwrap();
+    let settings = serde_json::from_value(json!({"tokenizer":{},"eos_token_ids":[]})).unwrap();
+    let frontend = crate::frontend::Frontend::load_with_settings(
+        crate::frontend::FrontendAssets {
+            tokenizer: crate::frontend::Asset {
+                path: tok_path,
+                range: None,
+                sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
+            },
+            tokens: Default::default(),
+            chat_template: Some(crate::frontend::Asset {
+                path: tpl_path,
+                range: None,
+                sha256: format!("{:x}", sha2::Sha256::digest(b"{% mark %}a")),
+            }),
+        },
+        Map::new(),
+        &settings,
+    )
+    .unwrap();
+
+    let json_text = r#"{"left":190,"top":200,"right":680,"bottom":660}"#;
+    let encoded = frontend.encode_ordinary(json_text).unwrap();
+    let mut digit_tokens = 0usize;
+    let logprobs: Vec<crate::server::token_spans::ReturnedLogprob> = encoded
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| {
+            let piece = frontend.decode(&[id], false).unwrap();
+            let lp = if piece.bytes().any(|b| b.is_ascii_digit()) {
+                digit_tokens += 1;
+                -0.1f32
+            } else {
+                -5.0f32
+            };
+            crate::server::token_spans::ReturnedLogprob {
+                value: crate::execution::TokenLogprobs {
+                    token: id,
+                    logprob: lp,
+                    top: vec![],
+                },
+                start: idx,
+                text_offset: idx,
+                silent: false,
+            }
+        })
+        .collect();
+    let parsed = parse_box_output(&frontend, json_text, &logprobs).unwrap();
+    assert!((parsed.left - 0.19).abs() < 1e-12);
+    assert!((parsed.top - 0.20).abs() < 1e-12);
+    assert!((parsed.right - 0.68).abs() < 1e-12);
+    assert!((parsed.bottom - 0.66).abs() < 1e-12);
+    let expected_conf = (digit_tokens as f64 * -0.1f64 / 4.0).exp();
+    assert!((parsed.confidence.unwrap() - expected_conf).abs() < 1e-6);
+
+    assert_eq!(
+        box_answer(None, parsed),
+        json!({
+            "type": "box",
+            "box": {"top": parsed.top, "bottom": parsed.bottom, "left": parsed.left, "right": parsed.right},
+            "confidence": parsed.confidence,
+        })
+    );
+    assert_eq!(
+        box_answer(Some(&json!("mug_box")), parsed),
+        json!({
+            "type": "box",
+            "name": "mug_box",
+            "box": {"top": parsed.top, "bottom": parsed.bottom, "left": parsed.left, "right": parsed.right},
+            "confidence": parsed.confidence,
+        })
+    );
+
+    let no_logprobs = parse_box_output(&frontend, json_text, &[]).unwrap();
+    assert_eq!(no_logprobs.confidence, None);
+
+    let bad_logprob = vec![crate::server::token_spans::ReturnedLogprob {
+        value: crate::execution::TokenLogprobs {
+            token: encoded[0],
+            logprob: f32::NAN,
+            top: vec![],
+        },
+        start: 0,
+        text_offset: 0,
+        silent: false,
+    }];
+    assert!(parse_box_output(&frontend, json_text, &bad_logprob).is_err());
+
+    let positive_logprob = vec![crate::server::token_spans::ReturnedLogprob {
+        value: crate::execution::TokenLogprobs {
+            token: encoded[0],
+            logprob: 0.25,
+            top: vec![],
+        },
+        start: 0,
+        text_offset: 0,
+        silent: false,
+    }];
+    assert!(parse_box_output(&frontend, json_text, &positive_logprob).is_err());
+
+    let truncated_err = parse_box_output_for_termination(
+        &frontend,
+        r#"{"left":190,"top":200"#,
+        &[],
+        crate::output::Termination::OutputLimit,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(truncated_err.contains("output token limit before completing JSON"));
+
+    let inverted_on_limit_err = parse_box_output_for_termination(
+        &frontend,
+        r#"{"left":680,"top":200,"right":190,"bottom":660}"#,
+        &[],
+        crate::output::Termination::OutputLimit,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(inverted_on_limit_err.contains("box coordinates must satisfy"));
+
+    assert!(
+        parse_box_output(
+            &frontend,
+            r#"{"left":680,"top":200,"right":190,"bottom":660}"#,
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        parse_box_output(
+            &frontend,
+            r#"{"left":0,"top":0,"right":1001,"bottom":500}"#,
+            &[],
+        )
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn decisions_limits_match_the_concrete_protocol_and_preserve_metadata_nullability() {
     for count in [0, 1, 64, 65] {
         let mut body = decisions_body(json!({"type":"predicate","instructions":"x"}));
@@ -862,10 +1115,10 @@ fn decisions_confidence_and_usage_do_not_adopt_jev_semantics_or_infer_cache_writ
         json!({"value":1,"label":"high","probability":0.75})
     );
     assert_eq!(
-        adapter::usage([20, 7, 3]),
+        adapter::usage([20, 7, 3, 2]),
         json!({"input_tokens":20,
         "input_tokens_details":{"cached_tokens":7,"cache_write_tokens":0},"output_tokens":3,
-        "output_tokens_details":{"reasoning_tokens":0},"total_tokens":23})
+        "output_tokens_details":{"reasoning_tokens":2},"total_tokens":23})
     );
 }
 
@@ -910,7 +1163,7 @@ fn interned_messages_replaces_large_urls_and_preserves_exact_json_size() {
         1024 * 1024,
     )
     .unwrap();
-    let compact_bytes = json_encoded_bytes(&compact);
+    let compact_bytes = request::json_encoded_len(&compact);
     assert!(
         compact_bytes < 1024,
         "expected compact interned messages (<1024 B), got {compact_bytes}"
@@ -924,7 +1177,7 @@ fn interned_messages_replaces_large_urls_and_preserves_exact_json_size() {
         1024 * 1024,
     )
     .unwrap();
-    assert_eq!(expanded_bytes, json_encoded_bytes(&resolved));
+    assert_eq!(expanded_bytes, request::json_encoded_len(&resolved));
     let state_key = compact[1]["content"][1]["image_url"]["url"]
         .as_str()
         .unwrap();

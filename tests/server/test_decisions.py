@@ -96,8 +96,8 @@ def test_decision_routes_match_requested_raw_label_reads(service, endpoint):
     http, card = service
     state = {'message': 'Charged twice'} if endpoint == 'systemone' else 'Charged twice'
     instructions = 'Is a refund requested?'
-    candidates = [' ' + chr(a) for a in range(65, 91)] + [
-        ' ' + chr(a) + chr(b) for a in range(65, 91) for b in range(65, 91)]
+    candidates = [chr(a) for a in range(65, 91)] + [
+        chr(a) + chr(b) for a in range(65, 91) for b in range(65, 91)]
     def serialized(value):
         return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     def render(labels):
@@ -106,10 +106,10 @@ def test_decision_routes_match_requested_raw_label_reads(service, endpoint):
         question += ''.join(label.lstrip() + ': ' + json.dumps(option, separators=(',', ':')) + '\n'
                             for label, option in zip(labels, options))
         messages = [
-            {'role': 'system', 'content': 'Evaluate the state against the question. State, instructions and option descriptions below are JSON data. Select exactly one option by its label, with no explanation.'},
+            {'role': 'system', 'content': 'Evaluate the state against each question. State, instructions and option descriptions below are JSON data. Follow the format requested by the question with no explanation.'},
             {'role': 'user', 'content': 'State:\n' + serialized(state)},
             {'role': 'assistant', 'content': 'State received.'},
-            {'role': 'user', 'content': question + 'Answer:'}]
+            {'role': 'user', 'content': question + 'Select exactly one option by its label.\nAnswer:'}]
         response = http.post('/v1/chat/completions', json={'model': card['id'],
             'messages': messages, 'max_tokens': 1, 'ignore_eos': True, 'return_token_ids': True,
             'chat_template_kwargs': {'enable_thinking': False, 'add_generation_prompt': True}})

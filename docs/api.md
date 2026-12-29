@@ -1612,26 +1612,33 @@ service with 4 slots and 4,096-token prefill chunk).
 
 `POST /v1/systemone` implements the
 [TypeSafe System One schema](https://api.typesafe.ai/openapi.json) for `noul`,
-`choice` (1–128 criteria), and `score` (1–10 nonnull levels) across 1–64 named
-questions over a string/object/array `state`, returning `model`, `answers`
+`choice` (1–128 criteria), `score` (1–10 nonnull levels), and `box` across 1–64
+named questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Decision scoring requires explicit-ID generation logprobs:
-a core whose manifest declares `logprob_token_ids` (non-zero
-`logprob_token_id_capacity`). Standard exported text cores include
-`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
-adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
-HTTP 400.
+unsupported cores). Option-scoring questions (`noul`, `choice`, `score`) require
+explicit-ID generation logprobs: a core whose manifest declares
+`logprob_token_ids` (non-zero `logprob_token_id_capacity`). Standard exported
+text cores include `logprob_token_ids` by default. `--prompt-logprobs` is not
+required; it only adds prompt-scoring graphs and buffers. Cores without
+`logprob_token_ids` return HTTP 400 on requests containing option-scoring
+questions, while pure-`box` requests do not require `logprob_token_ids` and read
+coordinate-token probabilities from standard sampled-token logprobs when
+available (`confidence: null` otherwise).
 Questions run sequentially after a shared state message (reusing prefix) with
-thinking disabled where supported, an `Answer:` cue, and verified single-token
-labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
-`logprob_token_ids`. PNG/JPEG image assets require
-`TypeSafe-Danger-Zone-Images: true`, a vision core, and
-base64 or uncompressed `multipart/form-data` (`request` JSON part first,
-uniquely named image parts each referenced once; `part` takes precedence over
-`data_base64`; unused assets are rejected; compressed multipart returns
-415). Box, audio/video, and custom question types are unsupported.
+thinking disabled where supported; `noul`, `choice`, and `score` use an
+`Answer:` cue and verified single-token labels (`A`..`Z`, `AA`..`ZZ`, no leading
+space) read via one-token `logprob_token_ids`. PNG/JPEG image assets and `box`
+questions require `TypeSafe-Danger-Zone-Images: true`, a vision core, and base64
+or uncompressed `multipart/form-data` (`request` JSON part first, uniquely named
+image parts each referenced once; `part` takes precedence over `data_base64`;
+unused assets are rejected; compressed multipart returns 415). `box` questions
+require at least one image and grammar support, decode grammar-constrained
+`0..=1000` top-left-origin integer edges normalized to `0..=1` (`left < right`,
+`top < bottom`), and report uncalibrated per-edge coordinate-token confidence
+(or `null` when logprobs are unavailable). Audio/video and custom question types
+are unsupported.
 
 ## Decisions
 
@@ -1639,22 +1646,29 @@ uniquely named image parts each referenced once; `part` takes precedence over
 protocol (`model`, text `input` or user text/`input_text`/`input_image`
 messages, nullable `safety_identifier` `<= 128` chars, 1–64 ordered
 `questions`: `predicate`, `choice` with 2–128 distinct string/boolean values,
-`score` with 2–10 labeled levels; `instructions` as text or a nonempty array of
-`input_text`/`input_image` parts; optional non-null `name`; 400 on unknown
-fields, non-user roles, remote image URLs, non-`auto` `detail`, or multipart).
-`input_image` accepts base64 PNG, JPEG, static WebP, and non-animated GIF data
-URLs (`data:image/<format>;base64,...`) with optional `detail: "auto"` or
-`null`, and requires a vision core. Choice/Score `confidence` is the winning
-label's full-vocabulary probability (uncalibrated). Usage sums logical prompt
-and generated read tokens (`input_tokens_details.cached_tokens`,
-`output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
+`score` with 2–10 labeled levels, and `box` requiring at least one image;
+`instructions` as text or a nonempty array of `input_text`/`input_image` parts;
+optional non-null `name`; 400 on unknown fields, non-user roles, remote image
+URLs, non-`auto` `detail`, or multipart). `input_image` accepts base64 PNG,
+JPEG, static WebP, and non-animated GIF data URLs
+(`data:image/<format>;base64,...`) with optional `detail: "auto"` or `null`,
+and requires a vision core. `box` questions require a vision core and grammar
+support, returning normalized `0..=1` `{top, bottom, left, right}` edges from
+top-left (`left < right`, `top < bottom`) with uncalibrated coordinate-token
+confidence (or `null` without logprobs). Choice/Score `confidence` is the
+winning label's full-vocabulary probability (uncalibrated). Usage sums logical
+prompt and generated read tokens (`input_tokens_details.cached_tokens`,
+`output_tokens_details.reasoning_tokens`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
-non-special token. Decision scoring requires the same explicit-ID generation
-logprob capability as `POST /v1/systemone`: a core whose manifest declares
-`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
-exported text cores include by default. `--prompt-logprobs` is not required,
-and cores without `logprob_token_ids` return HTTP 400.
+non-special token. Option-scoring questions (`predicate`, `choice`, `score`) require the same
+explicit-ID generation logprob capability as `POST /v1/systemone`: a core whose
+manifest declares `logprob_token_ids` (non-zero `logprob_token_id_capacity`),
+which standard exported text cores include by default. `--prompt-logprobs` is
+not required; cores without `logprob_token_ids` return HTTP 400 on requests
+containing option-scoring questions, while pure-`box` requests do not require
+`logprob_token_ids` and use standard sampled-token logprobs when available
+(`confidence: null` otherwise).
 
 ## Transactional continuations (HTTP/2 gRPC)
 

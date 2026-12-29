@@ -45,9 +45,43 @@ impl PromptContent {
 }
 
 #[derive(Debug)]
+enum QuestionKind {
+    Options(Vec<Value>),
+    Box,
+}
+
+#[derive(Debug)]
 struct Question {
     instructions: PromptContent,
-    options: Vec<Value>,
+    kind: QuestionKind,
+}
+
+const BOX_COORD_MAX: u32 = 1000;
+const BOX_COORD_SCALE: f64 = 1000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct BoxResult {
+    pub(super) top: f64,
+    pub(super) bottom: f64,
+    pub(super) left: f64,
+    pub(super) right: f64,
+    pub(super) confidence: Option<f64>,
+}
+
+enum PreparedQuestion {
+    Options(Prompt),
+    Box {
+        prompt: Prompt,
+        output: Option<crate::output::OutputConfig>,
+    },
+}
+
+enum ScoredAnswer {
+    Options {
+        probabilities: Vec<f64>,
+        mass: f64,
+    },
+    Box(BoxResult),
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,7 +140,7 @@ fn parse_systemone(
             ));
         }
         let criteria = &value["criteria"];
-        let options = match value["type"].as_str() {
+        let kind = match value["type"].as_str() {
             Some("noul") => {
                 if !criteria.is_null()
                     && !criteria.as_object().is_some_and(|map| {
@@ -115,20 +149,24 @@ fn parse_systemone(
                 {
                     return Err(invalid("noul criteria must define false and true"));
                 }
-                ["false", "true"]
-                    .into_iter()
-                    .map(|name| json!({"value":name == "true","description":criteria[name]}))
-                    .collect()
+                QuestionKind::Options(
+                    ["false", "true"]
+                        .into_iter()
+                        .map(|name| json!({"value":name == "true","description":criteria[name]}))
+                        .collect(),
+                )
             }
             Some("choice") => {
                 let criteria = criteria
                     .as_object()
                     .filter(|map| (1..=128).contains(&map.len()))
                     .ok_or_else(|| invalid("choice requires 1 through 128 named criteria"))?;
-                criteria
-                    .iter()
-                    .map(|(name, value)| json!({"value":name,"description":value}))
-                    .collect()
+                QuestionKind::Options(
+                    criteria
+                        .iter()
+                        .map(|(name, value)| json!({"value":name,"description":value}))
+                        .collect(),
+                )
             }
             Some("score") => {
                 let criteria = criteria
@@ -138,22 +176,30 @@ fn parse_systemone(
                 if criteria.iter().any(Value::is_null) {
                     return Err(invalid("score levels cannot be null"));
                 }
-                criteria
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| json!({"value":index,"description":value}))
-                    .collect()
+                QuestionKind::Options(
+                    criteria
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| json!({"value":index,"description":value}))
+                        .collect(),
+                )
             }
-            _ => return Err(invalid("question type must be noul, choice or score")),
+            Some("box") => {
+                if !criteria.is_null() {
+                    return Err(invalid("box questions do not accept criteria"));
+                }
+                QuestionKind::Box
+            }
+            _ => return Err(invalid("question type must be noul, choice, score or box")),
         };
         let question = Question {
             instructions: PromptContent::Json(instructions),
-            options,
+            kind,
         };
-        if question
-            .options
-            .iter()
-            .any(|option| !description(&option["description"]))
+        if let QuestionKind::Options(options) = &question.kind
+            && options
+                .iter()
+                .any(|option| !description(&option["description"]))
         {
             return Err(invalid(
                 "criteria descriptions must be text, objects, arrays or null",
@@ -225,6 +271,18 @@ pub(in crate::server) async fn generate(
             (input, questions, Map::new())
         } else {
             let (parsed, questions) = parse_systemone(body)?;
+            let has_box = questions
+                .iter()
+                .any(|question| matches!(question.kind, QuestionKind::Box));
+            if has_box && !images_enabled {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    protocol::Protocol::Chat.error(
+                        StatusCode::BAD_REQUEST,
+                        "box questions require TypeSafe-Danger-Zone-Images: true",
+                    ),
+                ));
+            }
             let assets = image_assets(
                 &parsed.assets,
                 parts,
@@ -237,6 +295,15 @@ pub(in crate::server) async fn generate(
                     protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
                 )
             })?;
+            if has_box && assets.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    protocol::Protocol::Chat.error(
+                        StatusCode::BAD_REQUEST,
+                        "box questions require at least one image",
+                    ),
+                ));
+            }
             (PromptContent::Json(parsed.state), questions, assets)
         };
         let mut prompts =
@@ -250,8 +317,12 @@ pub(in crate::server) async fn generate(
                     protocol::Protocol::Chat.failure(&error),
                 )
             })?;
-        for prompt in &mut prompts {
-            prompt.cache_write_policy = cache_write_policy;
+        for prepared in &mut prompts {
+            match prepared {
+                PreparedQuestion::Options(prompt) | PreparedQuestion::Box { prompt, .. } => {
+                    prompt.cache_write_policy = cache_write_policy;
+                }
+            }
         }
         Ok::<_, (StatusCode, Value)>((response_questions, prompts))
     })
@@ -277,8 +348,14 @@ pub(in crate::server) async fn generate(
                         .unwrap()
                         .iter()
                         .zip(scores)
-                        .map(|(question, (probabilities, mass))| {
-                            adapter::answer(question, &probabilities, mass)
+                        .map(|(question, scored)| match scored {
+                            ScoredAnswer::Options {
+                                probabilities,
+                                mass,
+                            } => adapter::answer(question, &probabilities, mass),
+                            ScoredAnswer::Box(result) => {
+                                box_answer(Some(&question["name"]), result)
+                            }
                         })
                         .collect(),
                 )
@@ -288,8 +365,14 @@ pub(in crate::server) async fn generate(
                     .unwrap()
                     .iter()
                     .zip(scores)
-                    .map(|((name, question), (probabilities, _))| {
-                        (name.clone(), systemone_answer(question, &probabilities))
+                    .map(|((name, question), scored)| {
+                        let answer = match scored {
+                            ScoredAnswer::Options { probabilities, .. } => {
+                                systemone_answer(question, &probabilities)
+                            }
+                            ScoredAnswer::Box(result) => box_answer(None, result),
+                        };
+                        (name.clone(), answer)
                     })
                     .collect();
                 Value::Object(answers)
@@ -785,41 +868,62 @@ fn interned_messages(
         &mut budget,
     )?;
     let mut question_parts = Vec::new();
-    text(&mut question_parts, "Question:\n");
-    append_prompt_content(
-        &mut question_parts,
-        instructions,
-        assets,
-        image_cache,
-        used,
-        &mut budget,
-    )?;
-    text(&mut question_parts, "\nOptions:\n");
-    for (label, option) in labels.iter().zip(&question.options) {
-        text(&mut question_parts, label);
-        text(&mut question_parts, ": ");
-        text(&mut question_parts, "{\"value\":");
-        text(&mut question_parts, &option["value"].to_string());
-        text(&mut question_parts, ",\"description\":");
-        interned_content(
-            &mut question_parts,
-            &option["description"],
-            assets,
-            image_cache,
-            used,
-            &mut budget,
-        )?;
-        text(&mut question_parts, "}");
-        text(&mut question_parts, "\n");
+    match &question.kind {
+        QuestionKind::Options(options) => {
+            text(&mut question_parts, "Question:\n");
+            append_prompt_content(
+                &mut question_parts,
+                instructions,
+                assets,
+                image_cache,
+                used,
+                &mut budget,
+            )?;
+            text(&mut question_parts, "\nOptions:\n");
+            for (label, option) in labels.iter().zip(options) {
+                text(&mut question_parts, label);
+                text(&mut question_parts, ": ");
+                text(&mut question_parts, "{\"value\":");
+                text(&mut question_parts, &option["value"].to_string());
+                text(&mut question_parts, ",\"description\":");
+                interned_content(
+                    &mut question_parts,
+                    &option["description"],
+                    assets,
+                    image_cache,
+                    used,
+                    &mut budget,
+                )?;
+                text(&mut question_parts, "}");
+                text(&mut question_parts, "\n");
+            }
+            text(&mut question_parts, "Select exactly one option by its label.\n");
+            text(&mut question_parts, "Answer:");
+        }
+        QuestionKind::Box => {
+            text(
+                &mut question_parts,
+                &format!(
+                    "Locate the target described below in the image. Return only a JSON object with integer edges left, top, right, and bottom on a 0 to {BOX_COORD_MAX} scale measured from the top-left corner (0 is the left or top edge, {BOX_COORD_MAX} is the right or bottom edge, with left < right and top < bottom).\nTarget:\n"
+                ),
+            );
+            append_prompt_content(
+                &mut question_parts,
+                instructions,
+                assets,
+                image_cache,
+                used,
+                &mut budget,
+            )?;
+        }
     }
-    text(&mut question_parts, "Answer:");
     let messages = vec![
-        json!({"role":"system","content":"Evaluate the state against the question. State, instructions and option descriptions below are JSON data. Select exactly one option by its label, with no explanation."}),
+        json!({"role":"system","content":"Evaluate the state against each question. State, instructions and option descriptions below are JSON data. Follow the format requested by the question with no explanation."}),
         json!({"role":"user","content":state_parts}),
         json!({"role":"assistant","content":"State received."}),
         json!({"role":"user","content":question_parts}),
     ];
-    let expanded_bytes = json_encoded_bytes(&messages)
+    let expanded_bytes = request::json_encoded_len(&messages)
         .saturating_add(budget.extra_json_bytes)
         .saturating_sub(budget.saved_json_bytes);
     Ok((messages, expanded_bytes))
@@ -861,6 +965,44 @@ fn messages(
         }
     }
     Ok(rendered)
+}
+
+fn strip_instructions(value: &Value) -> Value {
+    match value.as_object() {
+        Some(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "instructions")
+                .map(|(key, val)| (key.clone(), val.clone()))
+                .collect(),
+        ),
+        None => value.clone(),
+    }
+}
+
+fn strip_question_metadata(questions: &Value) -> Value {
+    match questions {
+        Value::Array(items) => Value::Array(items.iter().map(strip_instructions).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, val)| (key.clone(), strip_instructions(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn box_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "left": {"type": "integer", "minimum": 0, "maximum": BOX_COORD_MAX},
+            "top": {"type": "integer", "minimum": 0, "maximum": BOX_COORD_MAX},
+            "right": {"type": "integer", "minimum": 0, "maximum": BOX_COORD_MAX},
+            "bottom": {"type": "integer", "minimum": 0, "maximum": BOX_COORD_MAX}
+        },
+        "required": ["left", "top", "right", "bottom"],
+        "additionalProperties": false
+    })
 }
 
 /// Label candidates in preference order. A label is read as the first token of the assistant reply,
@@ -909,63 +1051,29 @@ fn label_id(
     Ok(Some(id))
 }
 
-fn strip_instructions(value: &Value) -> Value {
-    match value.as_object() {
-        Some(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "instructions")
-                .map(|(key, val)| (key.clone(), val.clone()))
-                .collect(),
-        ),
-        None => value.clone(),
-    }
-}
-
-fn strip_question_metadata(questions: &Value) -> Value {
-    match questions {
-        Value::Array(items) => Value::Array(items.iter().map(strip_instructions).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, val)| (key.clone(), strip_instructions(val)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-struct CountingWriter(usize);
-
-impl std::io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn json_encoded_bytes(value: &[Value]) -> usize {
-    let mut counter = CountingWriter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
-}
-
 fn prepare_questions(
     state: &HttpState,
     input: &PromptContent,
     questions: &[Question],
     assets: &Map<String, Value>,
-) -> Result<Vec<Prompt>> {
+) -> Result<Vec<PreparedQuestion>> {
     let (model, grammar) = state.text_runtime()?;
     let config = model.config();
-    if config.logprob_token_id_capacity == 0 {
+    let has_options = questions
+        .iter()
+        .any(|question| matches!(question.kind, QuestionKind::Options(_)));
+    let has_box = questions
+        .iter()
+        .any(|question| matches!(question.kind, QuestionKind::Box));
+    if has_options && config.logprob_token_id_capacity == 0 {
         return Err("logprob_token_ids are not available in this model core; re-export to enable decision scoring".into());
     }
     let has_images = !assets.is_empty()
         || input.has_images()
-        || questions.iter().any(|question| question.instructions.has_images());
-    if has_images && state.images.is_none() {
+        || questions
+            .iter()
+            .any(|question| question.instructions.has_images());
+    if (has_images || has_box) && state.images.is_none() {
         return Err("image inputs require a vision model core".into());
     }
     let options = json!({"enable_thinking":false,"add_generation_prompt":true})
@@ -980,98 +1088,165 @@ fn prepare_questions(
     let interned_assets = intern_assets(assets, &mut image_cache);
     let interned_input = intern_prompt_content(input, &mut image_cache);
     for question in questions {
-        if question.options.len() > config.logprob_token_id_capacity {
-            return Err("question exceeds this core's requested-ID capacity".into());
-        }
         let interned_instructions = intern_prompt_content(&question.instructions, &mut image_cache);
-        let mut labels = candidates[..question.options.len()].to_vec();
-        for pass in 0..2 {
-            let (messages, expanded_bytes) = interned_messages(
-                &interned_input,
-                question,
-                &interned_instructions,
-                &labels,
-                &interned_assets,
-                &image_cache,
-                &mut used,
-                state.max_body_bytes,
-            )?;
-            if expanded_bytes > state.max_body_bytes {
-                return Err("expanded decision prompt exceeds the request body limit".into());
-            }
-            let body = json!({"messages":messages,"max_tokens":1,"ignore_eos":true,
-                "logprobs":true,"chat_template_kwargs":options});
-            let mut decoded = protocol::decode(protocol::Protocol::Chat, body, false)?;
-            let crate::server::inference::Input::Conversation(conversation) =
-                &decoded.request.input
-            else {
-                unreachable!();
-            };
-            let mut normalized = inference::template_messages(
-                conversation,
-                decoded.request.tool_choice.clone(),
-                &decoded.request.checkpoint_hints,
-                !state.frontend.prompt_encoder().renders_tool_errors(),
-            )?;
-            state
-                .frontend
-                .normalize_inline_system_messages(&mut normalized)?;
-            let rendered = state
-                .frontend
-                .render_chat(&normalized, &decoded.request.options.template)?;
-            let mut ids = Vec::new();
-            let mut selected = Vec::new();
-            let choices = if pass == 0 { &candidates } else { &labels };
-            for label in choices {
-                if let Some(id) = label_id(
-                    &state.frontend,
-                    &rendered.token_ids,
-                    added_vocabulary,
-                    label,
-                    config.contract.vocabulary,
-                )? && !ids.contains(&id)
-                    && !config.eos_token_ids.contains(&id)
-                {
-                    ids.push(id);
-                    selected.push(label.clone());
-                    if ids.len() == question.options.len() {
-                        break;
+        match &question.kind {
+            QuestionKind::Options(question_options) => {
+                if question_options.len() > config.logprob_token_id_capacity {
+                    return Err("question exceeds this core's requested-ID capacity".into());
+                }
+                let mut labels = candidates[..question_options.len()].to_vec();
+                for pass in 0..2 {
+                    let (messages, expanded_bytes) = interned_messages(
+                        &interned_input,
+                        question,
+                        &interned_instructions,
+                        &labels,
+                        &interned_assets,
+                        &image_cache,
+                        &mut used,
+                        state.max_body_bytes,
+                    )?;
+                    if expanded_bytes > state.max_body_bytes {
+                        return Err("expanded decision prompt exceeds the request body limit".into());
                     }
+                    let body = json!({"messages":messages,"max_tokens":1,"ignore_eos":true,
+                        "logprobs":true,"chat_template_kwargs":options});
+                    let mut decoded = protocol::decode(protocol::Protocol::Chat, body, false)?;
+                    let crate::server::inference::Input::Conversation(conversation) =
+                        &decoded.request.input
+                    else {
+                        unreachable!();
+                    };
+                    let mut normalized = inference::template_messages(
+                        conversation,
+                        decoded.request.tool_choice.clone(),
+                        &decoded.request.checkpoint_hints,
+                        !state.frontend.prompt_encoder().renders_tool_errors(),
+                    )?;
+                    state
+                        .frontend
+                        .normalize_inline_system_messages(&mut normalized)?;
+                    let rendered = state
+                        .frontend
+                        .render_chat(&normalized, &decoded.request.options.template)?;
+                    let mut ids = Vec::new();
+                    let mut selected = Vec::new();
+                    let choices = if pass == 0 { &candidates } else { &labels };
+                    for label in choices {
+                        if let Some(id) = label_id(
+                            &state.frontend,
+                            &rendered.token_ids,
+                            added_vocabulary,
+                            label,
+                            config.contract.vocabulary,
+                        )? && !ids.contains(&id)
+                            && !config.eos_token_ids.contains(&id)
+                        {
+                            ids.push(id);
+                            selected.push(label.clone());
+                            if ids.len() == question_options.len() {
+                                break;
+                            }
+                        }
+                    }
+                    if ids.len() != question_options.len() {
+                        return Err(
+                            "insufficient distinct single-token decision labels after the rendered prompt"
+                                .into(),
+                        );
+                    }
+                    if pass == 0 {
+                        labels = selected;
+                        continue;
+                    }
+                    decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
+                    let prepared = request::prepare_inference_with_images(
+                        &state.frontend,
+                        state.images.as_deref(),
+                        grammar,
+                        config,
+                        &decoded.request,
+                        0,
+                        false,
+                        model.input_store(),
+                        true,
+                        Some(&mut image_cache),
+                    )?;
+                    if prepared.rendered_prompt != rendered.text
+                        || prepared.output.as_ref().is_none_or(|output| {
+                            output.content.start != crate::output::tagged::OutputStart::Content
+                        })
+                    {
+                        return Err(
+                            "decision scoring requires a nonthinking assistant generation prompt"
+                                .into(),
+                        );
+                    }
+                    crate::model::admission::validate_prompt(config, &prepared.prompt)?;
+                    prompts.push(PreparedQuestion::Options(prepared.prompt));
                 }
             }
-            if ids.len() != question.options.len() {
-                return Err(
-                    "insufficient distinct single-token decision labels after the rendered prompt"
-                        .into(),
-                );
-            }
-            if pass == 0 {
-                labels = selected;
-                continue;
-            }
-            decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_with_images(
-                &state.frontend,
-                state.images.as_deref(),
-                grammar,
-                config,
-                &decoded.request,
-                0,
-                false,
-                model.input_store(),
-                Some(&mut image_cache),
-            )?;
-            if prepared.rendered_prompt != rendered.text
-                || prepared.output.as_ref().is_none_or(|output| {
+            QuestionKind::Box => {
+                let (messages, expanded_bytes) = interned_messages(
+                    &interned_input,
+                    question,
+                    &interned_instructions,
+                    &[],
+                    &interned_assets,
+                    &image_cache,
+                    &mut used,
+                    state.max_body_bytes,
+                )?;
+                if expanded_bytes > state.max_body_bytes {
+                    return Err("expanded decision prompt exceeds the request body limit".into());
+                }
+                let mut body = json!({
+                    "messages": messages,
+                    "max_tokens": 128,
+                    "temperature": 0.0,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "box",
+                            "strict": true,
+                            "schema": box_schema()
+                        }
+                    },
+                    "chat_template_kwargs": options
+                });
+                if config.max_top_logprobs > 0 {
+                    body["logprobs"] = json!(true);
+                }
+                let decoded = protocol::decode(protocol::Protocol::Chat, body, false)?;
+                let prepared = request::prepare_inference_with_images(
+                    &state.frontend,
+                    state.images.as_deref(),
+                    grammar,
+                    config,
+                    &decoded.request,
+                    0,
+                    false,
+                    model.input_store(),
+                    true,
+                    Some(&mut image_cache),
+                )?;
+                if prepared.prompt.conditioned_inputs.is_empty() {
+                    return Err("box questions require at least one image".into());
+                }
+                if prepared.output.as_ref().is_none_or(|output| {
                     output.content.start != crate::output::tagged::OutputStart::Content
-                })
-            {
-                return Err(
-                    "decision scoring requires a nonthinking assistant generation prompt".into(),
-                );
+                }) {
+                    return Err(
+                        "decision scoring requires a nonthinking assistant generation prompt"
+                            .into(),
+                    );
+                }
+                crate::model::admission::validate_prompt(config, &prepared.prompt)?;
+                prompts.push(PreparedQuestion::Box {
+                    prompt: prepared.prompt,
+                    output: prepared.output,
+                });
             }
-            crate::model::admission::validate_prompt(config, &prepared.prompt)?;
-            prompts.push(prepared.prompt);
         }
     }
     if used.len() != assets.len() {
@@ -1080,64 +1255,267 @@ fn prepare_questions(
     Ok(prompts)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBox {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+#[cfg(test)]
+fn parse_box_output(
+    frontend: &crate::frontend::Frontend,
+    content: &str,
+    content_logprobs: &[crate::server::token_spans::ReturnedLogprob],
+) -> Result<BoxResult> {
+    parse_box_output_for_termination(
+        frontend,
+        content,
+        content_logprobs,
+        crate::output::Termination::Eos,
+    )
+}
+
+fn parse_box_output_for_termination(
+    frontend: &crate::frontend::Frontend,
+    content: &str,
+    content_logprobs: &[crate::server::token_spans::ReturnedLogprob],
+    termination: crate::output::Termination,
+) -> Result<BoxResult> {
+    let raw: RawBox = serde_json::from_str(content.trim()).map_err(|error| {
+        if termination == crate::output::Termination::OutputLimit {
+            Error::execution(
+                ExecutionError::Completion,
+                "box generation reached output token limit before completing JSON",
+            )
+        } else {
+            Error::execution(
+                ExecutionError::Completion,
+                format!("invalid box JSON output: {error}"),
+            )
+        }
+    })?;
+    if raw.left > BOX_COORD_MAX
+        || raw.top > BOX_COORD_MAX
+        || raw.right > BOX_COORD_MAX
+        || raw.bottom > BOX_COORD_MAX
+        || raw.left >= raw.right
+        || raw.top >= raw.bottom
+    {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            format!(
+                "box coordinates must satisfy 0 <= left < right <= {BOX_COORD_MAX} and 0 <= top < bottom <= {BOX_COORD_MAX}"
+            ),
+        ));
+    }
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for entry in content_logprobs {
+        let lp = f64::from(entry.value.logprob);
+        if !lp.is_finite() || lp > 0.0 {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "box generation returned an invalid logprob",
+            ));
+        }
+        let piece = frontend.decode(&[entry.value.token], false)?;
+        if piece.bytes().any(|byte| byte.is_ascii_digit()) {
+            sum += lp;
+            count += 1;
+        }
+    }
+    let confidence = (count > 0).then(|| (sum / 4.0).exp().clamp(0.0, 1.0));
+    Ok(BoxResult {
+        top: f64::from(raw.top) / BOX_COORD_SCALE,
+        bottom: f64::from(raw.bottom) / BOX_COORD_SCALE,
+        left: f64::from(raw.left) / BOX_COORD_SCALE,
+        right: f64::from(raw.right) / BOX_COORD_SCALE,
+        confidence,
+    })
+}
+
+fn collect_box_events(
+    events: Vec<crate::output::Event>,
+    content: &mut String,
+    content_logprobs: &mut Vec<crate::server::token_spans::ReturnedLogprob>,
+) {
+    for event in events {
+        match event {
+            crate::output::Event::Content(text) => content.push_str(&text),
+            crate::output::Event::ContentLogprobs(entries) => content_logprobs.extend(entries),
+            _ => {}
+        }
+    }
+}
+
 async fn score(
     state: &HttpState,
-    prompts: Vec<Prompt>,
-) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
+    prompts: Vec<PreparedQuestion>,
+) -> Result<(Vec<ScoredAnswer>, [u64; 4])> {
     let (model, _) = state.text_runtime()?;
     let mut answers = Vec::new();
-    let mut usage = [0; 3];
-    for prompt in prompts {
-        let ids = prompt.logprob_token_ids.clone();
-        let mut generation = model
-            .generate_for_output(vec![prompt], None)?
-            .remove(0);
-        let mut scores = None;
-        loop {
-            let Some(event) = generation.events.recv().await else {
-                generation.fail_output();
-                return Err(generation.failure());
-            };
-            match event {
-                GenerationEvent::LogprobToken(value) if scores.is_none() => {
-                    match probabilities(&ids, &value) {
-                        Ok(score) => scores = Some(score),
-                        Err(error) => {
+    let mut usage = [0; 4];
+    for prepared in prompts {
+        match prepared {
+            PreparedQuestion::Options(prompt) => {
+                let ids = prompt.logprob_token_ids.clone();
+                let mut generation = model.generate_for_output(vec![prompt], None)?.remove(0);
+                let mut scores = None;
+                loop {
+                    let Some(event) = generation.events.recv().await else {
+                        generation.fail_output();
+                        return Err(generation.failure());
+                    };
+                    match event {
+                        GenerationEvent::LogprobToken(value) if scores.is_none() => {
+                            match probabilities(&ids, &value) {
+                                Ok(score) => scores = Some(score),
+                                Err(error) => {
+                                    generation.fail_output();
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        GenerationEvent::Finished {
+                            prompt_tokens,
+                            generated_tokens,
+                            reused_prompt_tokens,
+                            ..
+                        } => {
+                            if generated_tokens != 1 || scores.is_none() {
+                                generation.fail_output();
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "decision read must return exactly one scored token",
+                                ));
+                            }
+                            generation.complete_output();
+                            usage[0] += prompt_tokens as u64;
+                            usage[1] += reused_prompt_tokens;
+                            usage[2] += u64::from(generated_tokens);
+                            let (probabilities, mass) = scores.unwrap();
+                            answers.push(ScoredAnswer::Options {
+                                probabilities,
+                                mass,
+                            });
+                            break;
+                        }
+                        GenerationEvent::AdmissionRejected(error)
+                        | GenerationEvent::Error(error) => {
                             generation.fail_output();
                             return Err(error);
                         }
+                        _ => {
+                            generation.fail_output();
+                            return Err(Error::execution(
+                                ExecutionError::Completion,
+                                "unexpected decision scoring event",
+                            ));
+                        }
                     }
                 }
-                GenerationEvent::Finished {
-                    prompt_tokens,
-                    generated_tokens,
-                    reused_prompt_tokens,
-                    ..
-                } => {
-                    if generated_tokens != 1 || scores.is_none() {
+            }
+            PreparedQuestion::Box { prompt, output } => {
+                let track_logprobs = prompt.logprobs;
+                let mut generation = model.generate_for_output(vec![prompt], None)?.remove(0);
+                let mut decoder =
+                    crate::server::output::Decoder::<crate::output::OutputPipeline>::new(
+                        &state.frontend,
+                        &model.config().eos_token_ids,
+                        output,
+                    );
+                if track_logprobs {
+                    decoder.track_logprobs(&state.frontend, true);
+                }
+                let mut content = String::new();
+                let mut content_logprobs = Vec::new();
+                loop {
+                    let Some(event) = generation.events.recv().await else {
                         generation.fail_output();
-                        return Err(Error::execution(
-                            ExecutionError::Completion,
-                            "decision read must return exactly one scored token",
-                        ));
+                        return Err(generation.failure());
+                    };
+                    match event {
+                        GenerationEvent::LogprobToken(value) => {
+                            match decoder.push_logprob(value) {
+                                Ok(events) => {
+                                    collect_box_events(events, &mut content, &mut content_logprobs);
+                                }
+                                Err(error) => {
+                                    generation.fail_output();
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        GenerationEvent::Token(token) => match decoder.push(token) {
+                            Ok(events) => {
+                                collect_box_events(events, &mut content, &mut content_logprobs);
+                            }
+                            Err(error) => {
+                                generation.fail_output();
+                                return Err(error);
+                            }
+                        },
+                        GenerationEvent::Finished {
+                            prompt_tokens,
+                            generated_tokens,
+                            reused_prompt_tokens,
+                            termination,
+                            ..
+                        } => {
+                            if matches!(
+                                termination,
+                                crate::output::Termination::Cancelled
+                                    | crate::output::Termination::ExecutionError
+                            ) {
+                                generation.fail_output();
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "box generation terminated before completion",
+                                ));
+                            }
+                            if let Err(error) = decoder.finish(termination).map(|events| {
+                                collect_box_events(events, &mut content, &mut content_logprobs);
+                            }) {
+                                generation.fail_output();
+                                return Err(error);
+                            }
+                            match parse_box_output_for_termination(
+                                &state.frontend,
+                                &content,
+                                &content_logprobs,
+                                termination,
+                            ) {
+                                Ok(result) => {
+                                    generation.complete_output();
+                                    usage[0] += prompt_tokens as u64;
+                                    usage[1] += reused_prompt_tokens;
+                                    usage[2] += u64::from(generated_tokens);
+                                    usage[3] += u64::from(decoder.reasoning_tokens());
+                                    answers.push(ScoredAnswer::Box(result));
+                                    break;
+                                }
+                                Err(error) => {
+                                    generation.fail_output();
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        GenerationEvent::AdmissionRejected(error)
+                        | GenerationEvent::Error(error) => {
+                            generation.fail_output();
+                            return Err(error);
+                        }
+                        _ => {
+                            generation.fail_output();
+                            return Err(Error::execution(
+                                ExecutionError::Completion,
+                                "unexpected decision scoring event",
+                            ));
+                        }
                     }
-                    generation.complete_output();
-                    usage[0] += prompt_tokens as u64;
-                    usage[1] += reused_prompt_tokens;
-                    usage[2] += u64::from(generated_tokens);
-                    answers.push(scores.unwrap());
-                    break;
-                }
-                GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => {
-                    generation.fail_output();
-                    return Err(error);
-                }
-                _ => {
-                    generation.fail_output();
-                    return Err(Error::execution(
-                        ExecutionError::Completion,
-                        "unexpected decision scoring event",
-                    ));
                 }
             }
         }
@@ -1246,6 +1624,23 @@ fn systemone_answer(question: &Value, probabilities: &[f64]) -> Value {
         }
         _ => unreachable!(),
     }
+}
+
+fn box_answer(name: Option<&Value>, result: BoxResult) -> Value {
+    let mut answer = json!({
+        "type": "box",
+        "box": {
+            "top": result.top,
+            "bottom": result.bottom,
+            "left": result.left,
+            "right": result.right,
+        },
+        "confidence": result.confidence,
+    });
+    if let Some(name) = name {
+        answer["name"] = name.clone();
+    }
+    answer
 }
 
 #[cfg(test)]

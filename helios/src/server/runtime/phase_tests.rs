@@ -29248,3 +29248,405 @@ async fn decisions_input_image_accepts_inline_images_and_reuses_request_image_ca
         1
     );
 }
+
+#[tokio::test]
+async fn decisions_and_systemone_box_share_prefix_use_output_pipeline_and_check_per_question_images() {
+    use axum::{Extension, body::to_bytes, extract::State};
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let png_url = format!("data:image/png;base64,{png_b64}");
+
+    let make_vision_state = |mode: u8| {
+        let template: &[u8] = if mode == 1 {
+            b"{% for m in messages %}{{ m.role }}:{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image_pad|>{% endif %}{% endfor %}{% endif %}\n{% mark %}{% endfor %}<|open|>response<|sep|>"
+        } else {
+            b"{% for m in messages %}{{ m.role }}:{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image_pad|>{% endif %}{% endfor %}{% endif %}\n{% mark %}{% endfor %}assistant:"
+        };
+        let (mut fixture, img_token_id, vid_token_id) = qwen_decision_fixture(
+            &format!("flare-decision-box-http-{mode}"),
+            &[
+                "<|open|>",
+                "<|close|>",
+                "<|sep|>",
+                "[TOOL_CALLS]",
+                "[ARGS]",
+                "[CALL_ID]",
+                "[THINK]",
+                "[/THINK]",
+            ],
+            template,
+        );
+        if mode == 1 {
+            fixture.config.contract.frontend.assistant_marker = "<|open|>response<|sep|>".into();
+            fixture.config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+                kind: crate::model::contract::ToolParserKind::Xtml,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            let controls = crate::model::declared_control_tokens(
+                &fixture.frontend,
+                &fixture.config.contract.frontend,
+            )
+            .unwrap();
+            fixture.frontend = fixture.frontend.with_controls(controls);
+        } else if mode == 2 {
+            fixture.config.contract.frontend.assistant_marker = "assistant:".into();
+            fixture.config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+                kind: crate::model::contract::ToolParserKind::DelimitedArgsJson,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: "[TOOL_CALLS]".into(),
+                close: String::new(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: "[CALL_ID]".into(),
+            });
+            fixture.config.contract.frontend.reasoning =
+                Some(crate::model::contract::ReasoningParser {
+                    kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+                    open: "[THINK]".into(),
+                    close: "[/THINK]".into(),
+                    wrapping_newlines: 0,
+                    terminal_markers: vec!["[TOOL_CALLS]".into()],
+                });
+            let controls = crate::model::declared_control_tokens(
+                &fixture.frontend,
+                &fixture.config.contract.frontend,
+            )
+            .unwrap();
+            fixture.frontend = fixture.frontend.with_controls(controls);
+        }
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut state = http_state_for(fixture, sender, None, &[]);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            if mode == 2 {
+                let (model, _) = s.text_runtime().unwrap();
+                let model = model.clone();
+                let delimiters = crate::model::reasoning_delimiter_tokens(
+                    &s.frontend,
+                    &model.config().contract.frontend,
+                )
+                .unwrap();
+                let grammar = Arc::new(
+                    crate::grammar::GrammarCompiler::new(
+                        s.frontend.tokenizer(),
+                        model.config().contract.vocabulary,
+                        &model.config().eos_token_ids,
+                        &delimiters,
+                    )
+                    .unwrap(),
+                );
+                s.runtime = super::super::ServingRuntime::Text {
+                    model,
+                    grammar: Some(grammar),
+                };
+            }
+            s.images = Some(qwen_decision_image_processor(img_token_id, vid_token_id));
+        }
+        (state, receiver)
+    };
+
+    let (state, receiver) = make_vision_state(0);
+    let payload = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Kitchen photo"},
+                {"type": "input_image", "image_url": png_url}
+            ]
+        }],
+        "questions": [
+            {"type": "predicate", "name": "has_mug", "instructions": "Is there a mug?"},
+            {"type": "box", "name": "mug_box", "instructions": "Locate the mug"}
+        ]
+    });
+    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/decisions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(payload.to_string()))
+        .unwrap();
+    let mut handle = tokio::spawn(super::super::protocol::decisions::generate(
+        State(state.clone()),
+        Extension(ingress),
+        request,
+    ));
+
+    let recv_task = tokio::task::spawn_blocking(move || {
+        let q1 = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .into_text();
+        (q1, receiver)
+    });
+    let (q1, receiver) = tokio::select! {
+        res = recv_task => res.unwrap(),
+        resp = &mut handle => {
+            let resp = resp.unwrap();
+            let status = resp.status();
+            let body = String::from_utf8_lossy(&to_bytes(resp.into_body(), 65536).await.unwrap()).into_owned();
+            panic!("decisions::generate returned early before q1 with {status}: {body}");
+        }
+    };
+    let q1_tokens = q1[0].prompt.tokens.clone();
+    let q1_ids = q1[0].prompt.logprob_token_ids.clone();
+    q1[0].notify_admission(Ok(()));
+    q1[0].emit(GenerationEvent::LogprobToken(
+        crate::execution::TokenLogprobs {
+            token: q1_ids[1],
+            logprob: -0.1,
+            top: vec![(q1_ids[0], -3.0), (q1_ids[1], -0.1)],
+        },
+    ));
+    q1[0].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: q1_tokens.len(),
+        generated_tokens: 1,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::OutputLimit,
+    });
+
+    let q2 = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .into_text()
+    })
+    .await
+    .unwrap();
+    let q2_tokens = q2[0].prompt.tokens.clone();
+    let prefix_end = q1[0].prompt.message_boundaries[2];
+    assert!(prefix_end > 0);
+    assert_eq!(q2[0].prompt.message_boundaries[2], prefix_end);
+    assert_eq!(&q1_tokens[..prefix_end], &q2_tokens[..prefix_end]);
+    assert!(q2[0].prompt.grammar.is_some());
+
+    let box_json = r#"{"left":190,"top":200,"right":680,"bottom":660}"#;
+    let box_tokens = state.frontend.encode_ordinary(box_json).unwrap();
+    q2[0].notify_admission(Ok(()));
+    for &tok in &box_tokens {
+        q2[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: tok,
+                logprob: -0.1,
+                top: vec![],
+            },
+        ));
+    }
+    q2[0].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: q2_tokens.len(),
+        generated_tokens: box_tokens.len() as u32,
+        reused_prompt_tokens: prefix_end as u64,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+
+    let response = handle.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["answers"][0]["type"], "predicate");
+    assert_eq!(body["answers"][1]["type"], "box");
+    assert_eq!(body["answers"][1]["name"], "mug_box");
+    assert!((body["answers"][1]["box"]["left"].as_f64().unwrap() - 0.19).abs() < 1e-12);
+    assert!((body["answers"][1]["box"]["bottom"].as_f64().unwrap() - 0.66).abs() < 1e-12);
+    assert!(body["answers"][1]["confidence"].as_f64().is_some());
+
+    let bad_sys_payload = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "state": "text only state",
+        "assets": {"img1": {"type": "image", "format": "png", "data_base64": png_b64}},
+        "questions": {
+            "other": {"type": "noul", "instructions": {"ref": "img1"}},
+            "mug": {"type": "box", "instructions": "find the mug"}
+        }
+    });
+    let ingress2 = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let bad_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/systemone")
+        .header("content-type", "application/json")
+        .header("typesafe-danger-zone-images", "true")
+        .body(axum::body::Body::from(bad_sys_payload.to_string()))
+        .unwrap();
+    let bad_resp = super::super::protocol::decisions::generate(
+        State(state),
+        Extension(ingress2),
+        bad_req,
+    )
+    .await;
+    assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bad_bytes = to_bytes(bad_resp.into_body(), 65536).await.unwrap();
+    let bad_body: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+    assert!(
+        bad_body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("box questions require at least one image")
+    );
+
+    let (xtml_state, xtml_rx) = make_vision_state(1);
+    let xtml_payload = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "input": [{
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": png_url}]
+        }],
+        "questions": [{"type": "box", "name": "xtml_box", "instructions": "Locate the mug"}]
+    });
+    let ingress3 = Arc::new(xtml_state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let xtml_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/decisions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(xtml_payload.to_string()))
+        .unwrap();
+    let mut xtml_handle = tokio::spawn(super::super::protocol::decisions::generate(
+        State(xtml_state.clone()),
+        Extension(ingress3),
+        xtml_req,
+    ));
+    let xtml_recv = tokio::task::spawn_blocking(move || {
+        xtml_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .into_text()
+    });
+    let xtml_q = tokio::select! {
+        res = xtml_recv => res.unwrap(),
+        resp = &mut xtml_handle => {
+            let resp = resp.unwrap();
+            let status = resp.status();
+            let body = String::from_utf8_lossy(&to_bytes(resp.into_body(), 65536).await.unwrap()).into_owned();
+            panic!("xtml decisions::generate returned early with {status}: {body}");
+        }
+    };
+    let xtml_json_tokens = xtml_state.frontend.encode_ordinary(box_json).unwrap();
+    let xtml_close_tokens = xtml_state
+        .frontend
+        .encode("<|close|>response<|sep|><|close|>message<|sep|>", false)
+        .unwrap();
+    let total_gen = (xtml_json_tokens.len() + xtml_close_tokens.len()) as u32;
+    xtml_q[0].notify_admission(Ok(()));
+    for &tok in xtml_json_tokens.iter().chain(xtml_close_tokens.iter()) {
+        xtml_q[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: tok,
+                logprob: -0.1,
+                top: vec![],
+            },
+        ));
+    }
+    xtml_q[0].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: xtml_q[0].prompt.tokens.len(),
+        generated_tokens: total_gen,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    let xtml_resp = xtml_handle.await.unwrap();
+    assert_eq!(xtml_resp.status(), axum::http::StatusCode::OK);
+    let xtml_bytes = to_bytes(xtml_resp.into_body(), 65536).await.unwrap();
+    let xtml_body: serde_json::Value = serde_json::from_slice(&xtml_bytes).unwrap();
+    assert_eq!(xtml_body["answers"][0]["type"], "box");
+    assert_eq!(xtml_body["answers"][0]["name"], "xtml_box");
+    assert!((xtml_body["answers"][0]["box"]["left"].as_f64().unwrap() - 0.19).abs() < 1e-12);
+    assert!((xtml_body["answers"][0]["box"]["right"].as_f64().unwrap() - 0.68).abs() < 1e-12);
+    assert!(xtml_body["answers"][0]["confidence"].as_f64().is_some());
+
+    let (delim_state, delim_rx) = make_vision_state(2);
+    let delim_payload = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "input": [{
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": png_url}]
+        }],
+        "questions": [{"type": "box", "name": "delim_box", "instructions": "Locate the mug"}]
+    });
+    let ingress4 = Arc::new(delim_state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let delim_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/decisions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(delim_payload.to_string()))
+        .unwrap();
+    let mut delim_handle = tokio::spawn(super::super::protocol::decisions::generate(
+        State(delim_state.clone()),
+        Extension(ingress4),
+        delim_req,
+    ));
+    let delim_recv = tokio::task::spawn_blocking(move || {
+        delim_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .into_text()
+    });
+    let delim_q = tokio::select! {
+        res = delim_recv => res.unwrap(),
+        resp = &mut delim_handle => {
+            let resp = resp.unwrap();
+            let status = resp.status();
+            let body = String::from_utf8_lossy(&to_bytes(resp.into_body(), 65536).await.unwrap()).into_owned();
+            panic!("delim decisions::generate returned early with {status}: {body}");
+        }
+    };
+    let think_tokens = delim_state
+        .frontend
+        .encode("[THINK]999[/THINK]", false)
+        .unwrap();
+    let delim_json_tokens = delim_state.frontend.encode_ordinary(box_json).unwrap();
+    let delim_gen = (think_tokens.len() + delim_json_tokens.len()) as u32;
+    delim_q[0].notify_admission(Ok(()));
+    for &tok in &think_tokens {
+        delim_q[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: tok,
+                logprob: -4.0,
+                top: vec![],
+            },
+        ));
+    }
+    for &tok in &delim_json_tokens {
+        delim_q[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: tok,
+                logprob: -0.1,
+                top: vec![],
+            },
+        ));
+    }
+    delim_q[0].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: delim_q[0].prompt.tokens.len(),
+        generated_tokens: delim_gen,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    let delim_resp = delim_handle.await.unwrap();
+    let delim_status = delim_resp.status();
+    let delim_bytes = to_bytes(delim_resp.into_body(), 65536).await.unwrap();
+    let delim_body: serde_json::Value = serde_json::from_slice(&delim_bytes).unwrap();
+    assert_eq!(delim_status, axum::http::StatusCode::OK, "{delim_body}");
+    assert_eq!(delim_body["answers"][0]["name"], "delim_box");
+    assert!((delim_body["answers"][0]["box"]["left"].as_f64().unwrap() - 0.19).abs() < 1e-12);
+    assert!(
+        delim_body["usage"]["output_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        delim_body["answers"][0]["confidence"].as_f64().unwrap(),
+        xtml_body["answers"][0]["confidence"].as_f64().unwrap()
+    );
+}
