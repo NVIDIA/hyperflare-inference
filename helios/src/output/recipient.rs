@@ -44,12 +44,6 @@ fn escape(text: &str) -> String {
 fn unescape(text: &str) -> String {
     text.replace("&lt;|", "<|").replace("&amp;", "&")
 }
-fn partial(text: &str, marker: &str) -> usize {
-    (1..marker.len())
-        .rev()
-        .find(|&n| text.ends_with(&marker[..n]))
-        .unwrap_or(0)
-}
 
 impl RecipientOutput {
     pub fn new(config: OutputConfig, control_tokens: Vec<(u32, String)>) -> Self {
@@ -109,7 +103,8 @@ impl RecipientOutput {
                 self.pending_text.drain(..at + marker.len());
                 self.pending_controls.pop_front();
             } else {
-                let visible = self.pending_text.len() - partial(&self.pending_text, marker);
+                let visible = self.pending_text.len()
+                    - super::tagged::partial_marker(&self.pending_text, &[marker.as_str()]);
                 encoded.push_str(&escape(&self.pending_text[..visible]));
                 self.pending_text.drain(..visible);
                 break;
@@ -202,11 +197,7 @@ impl RecipientOutput {
                             self.buffer.len()
                         } else {
                             self.buffer.len()
-                                - [END, TURN_END]
-                                    .into_iter()
-                                    .map(|m| partial(&self.buffer, m))
-                                    .max()
-                                    .unwrap_or(0)
+                                - super::tagged::partial_marker(&self.buffer, &[END, TURN_END])
                         }
                     });
                     if visible > 0 {
@@ -977,5 +968,30 @@ mod tests {
         assert_eq!(args["exhaust"], json!(999));
         assert_eq!(args["zip"], json!("12345"));
         assert_eq!(args["extra"], json!("88"));
+    }
+
+    #[test]
+    fn multibyte_control_marker_does_not_panic_when_split_across_chunks() {
+        let marker = "<｜ctrl｜>";
+        let mut p = RecipientOutput::new(
+            OutputConfig {
+                structured: false,
+                start: super::super::tagged::OutputStart::Content,
+                tools: vec![],
+            },
+            vec![(99, marker.into())],
+        );
+        p.push(Input::Token(99)).unwrap();
+        let mut events = p.push(Input::Text("hi<｜")).unwrap();
+        events.extend(p.push(Input::Text("ctrl｜>bye")).unwrap());
+        events.extend(p.finish(Termination::Eos).unwrap());
+        let content: String = events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Content(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, format!("hi{marker}bye"));
     }
 }
