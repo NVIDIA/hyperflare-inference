@@ -1520,8 +1520,10 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   rejected); prefix-cache keys isolate requests by `language_index` and a
   SHA-256 digest of the prepared `audio_reference` PCM; and Helios caches
   encoded `AUDIO_FEATURE_SLOT` entries across requests by that reference audio
-  digest (sharing warm slots concurrently, evicting idle slots LRU, and
-  invalidating on `POST /v1/cache/reset` or VMM sleep). On standalone diffusion
+  digest (sharing warm slots concurrently, evicting idle slots LRU, honoring
+  `Cache-Control: no-store` by skipping cache writes while still reading
+  already-warm slots, and invalidating on `POST /v1/cache/reset` or VMM
+  sleep). On standalone diffusion
   `AUDIO_PCM_F32` cores, requests run the core's `DIFFUSION_ENCODE` ->
   `DIFFUSION_DENOISE` (`default_steps`) -> `DIFFUSION_DECODE` schedule with
   optional `seed` (defaulting to OS entropy) and `core_parameters` (including

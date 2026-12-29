@@ -5848,7 +5848,7 @@ fn mixed_graphs_excluded_for_multimodal_prefill_requests() {
     // Audio-conditioned request: run Init + AudioEncode so it reaches Prefill.
     s.cancel(img_req).unwrap();
     let audio_req = add(&mut s, 30, 128, 8);
-    s.assign_audio_input(audio_req).unwrap();
+    s.assign_audio_input(audio_req, None).unwrap();
     let audio_init = s.phase_plan(GraphKind::Init, Some(audio_req));
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&audio_init, fence).unwrap();
@@ -17586,4 +17586,82 @@ fn decode_only_workload_does_not_loop_refresh_start_on_mixed_with_fresh_zero_fil
     assert_eq!(sel.freshness, CostFreshness::Stale);
     assert_eq!(sel.observed_at_ns, None);
     assert!(sel.retained_ns > 0);
+}
+
+#[test]
+fn audio_feature_slot_cache_honors_no_store_policy() {
+    use crate::cache::PrefixCacheWritePolicy;
+    let mut s = engine(4, false);
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        sampling_mode: SamplingMode::General,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        grammar_delivery: false,
+        estimated_duration_ns: 1000,
+        input_bindings: vec![],
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    s.measured_graph_durations(&graphs).unwrap();
+    s.set_audio_input_slots(2);
+
+    let d_private = [7u8; 32];
+    let d_warm = [8u8; 32];
+    let admit_with_policy = |sched: &mut RequestScheduler, tok: u32, policy: PrefixCacheWritePolicy| {
+        sched
+            .admit(RequestSpec {
+                prompt: vec![tok; 32],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 512,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                prefill_only: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: policy,
+            })
+            .unwrap()
+    };
+
+    // 1. Cold miss with NoStore must encode into an uncached Owned slot and return to Free on retirement.
+    let r_private = admit_with_policy(&mut s, 21, PrefixCacheWritePolicy::NoStore);
+    assert_eq!(s.assign_audio_input(r_private, Some(d_private)).unwrap(), 0);
+    assert!(s.request(r_private).unwrap().audio_encode_pending);
+    assert_eq!(step(&mut s, 0).step.kind, GraphKind::Init);
+    assert_eq!(step(&mut s, 0).step.kind, GraphKind::AudioEncode);
+    assert!(!s.request(r_private).unwrap().audio_encode_pending);
+    s.cancel(r_private).unwrap();
+    assert_eq!(s.free_audio_slot_count(), 2);
+
+    let r_followup = admit_with_policy(&mut s, 22, PrefixCacheWritePolicy::Default);
+    assert_eq!(s.assign_audio_input(r_followup, Some(d_private)).unwrap(), 0);
+    assert!(
+        s.request(r_followup).unwrap().audio_encode_pending,
+        "NoStore audio encode must not persist into Ready cache"
+    );
+    s.cancel(r_followup).unwrap();
+
+    // 2. Warm hit with NoStore may still read an existing Ready slot without creating new state.
+    let r_warm = admit_with_policy(&mut s, 23, PrefixCacheWritePolicy::Default);
+    assert_eq!(s.assign_audio_input(r_warm, Some(d_warm)).unwrap(), 0);
+    assert_eq!(step(&mut s, 0).step.kind, GraphKind::Init);
+    assert_eq!(step(&mut s, 0).step.kind, GraphKind::AudioEncode);
+    s.cancel(r_warm).unwrap();
+
+    let r_nostore_hit = admit_with_policy(&mut s, 24, PrefixCacheWritePolicy::NoStore);
+    assert_eq!(s.assign_audio_input(r_nostore_hit, Some(d_warm)).unwrap(), 0);
+    assert!(
+        !s.request(r_nostore_hit).unwrap().audio_encode_pending,
+        "NoStore request may reuse an already-warm Ready audio slot"
+    );
+    s.cancel(r_nostore_hit).unwrap();
 }

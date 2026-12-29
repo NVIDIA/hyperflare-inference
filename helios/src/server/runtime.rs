@@ -215,7 +215,6 @@ impl Prompt {
     /// with a reserved namespace prefix. Returns `None` for ordinary non-speech
     /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
     /// without allocating.
-    #[cfg(test)]
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
         self.derive_cache_salt_and_audio_digest().0
     }
@@ -248,38 +247,45 @@ impl Prompt {
             return (salt, None);
         }
         use sha2::{Digest, Sha256};
-        let mut salt_hasher = Sha256::new();
-        salt_hasher.update(b"flare.speech.prefix.v1\0");
-        match self.cache_salt() {
-            Some(salt) => {
-                salt_hasher.update([1u8]);
-                salt_hasher.update((salt.len() as u64).to_le_bytes());
-                salt_hasher.update(salt.as_bytes());
+        let mut salt_hasher = (override_salt.is_none()).then(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"flare.speech.prefix.v1\0");
+            match self.cache_salt() {
+                Some(salt) => {
+                    hasher.update([1u8]);
+                    hasher.update((salt.len() as u64).to_le_bytes());
+                    hasher.update(salt.as_bytes());
+                }
+                None => hasher.update([0u8]),
             }
-            None => salt_hasher.update([0u8]),
-        }
-        match self.data.language_index {
-            Some(lang) => {
-                salt_hasher.update([1u8]);
-                salt_hasher.update(lang.to_le_bytes());
+            match self.data.language_index {
+                Some(lang) => {
+                    hasher.update([1u8]);
+                    hasher.update(lang.to_le_bytes());
+                }
+                None => hasher.update([0u8]),
             }
-            None => salt_hasher.update([0u8]),
-        }
+            hasher
+        });
         let audio_digest = match &self.data.audio_reference {
             Some(audio) => {
                 let mut audio_hasher = Sha256::new();
                 audio_hasher.update(b"flare.audio_ref.v1\0");
-                salt_hasher.update([1u8]);
                 let sample_rate = audio.sample_rate.to_le_bytes();
                 let channels = [audio.channels];
                 let samples_per_channel = (audio.samples_per_channel as u64).to_le_bytes();
                 let planar_len = (audio.planar.len() as u64).to_le_bytes();
-                for hasher in [&mut salt_hasher, &mut audio_hasher] {
+                if let Some(hasher) = salt_hasher.as_mut() {
+                    hasher.update([1u8]);
                     hasher.update(sample_rate);
                     hasher.update(channels);
                     hasher.update(samples_per_channel);
                     hasher.update(planar_len);
                 }
+                audio_hasher.update(sample_rate);
+                audio_hasher.update(channels);
+                audio_hasher.update(samples_per_channel);
+                audio_hasher.update(planar_len);
                 let mut chunk = [0u8; 4096];
                 for samples in audio.planar.chunks(chunk.len() / 4) {
                     let mut offset = 0usize;
@@ -294,20 +300,24 @@ impl Prompt {
                         chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
                         offset += 4;
                     }
-                    salt_hasher.update(&chunk[..offset]);
+                    if let Some(hasher) = salt_hasher.as_mut() {
+                        hasher.update(&chunk[..offset]);
+                    }
                     audio_hasher.update(&chunk[..offset]);
                 }
                 Some(audio_hasher.finalize().into())
             }
             None => {
-                salt_hasher.update([0u8]);
+                if let Some(hasher) = salt_hasher.as_mut() {
+                    hasher.update([0u8]);
+                }
                 None
             }
         };
         if let Some(salt) = override_salt {
             return (Some(salt.to_owned()), audio_digest);
         }
-        let digest = salt_hasher.finalize();
+        let digest = salt_hasher.expect("salt_hasher created when override_salt is None").finalize();
         let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
         out.push_str(SPEECH_CACHE_SALT_PREFIX);
         for byte in digest {

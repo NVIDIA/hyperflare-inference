@@ -914,7 +914,6 @@ enum AudioSlotState {
     Free,
     Encoding {
         digest: Option<[u8; 32]>,
-        owner: RequestHandle,
     },
     Owned {
         active_refs: usize,
@@ -5568,6 +5567,7 @@ impl RequestScheduler {
         {
             return Err("audio reference must be assigned once before request initialization".into());
         }
+        let allow_cache = request.cache_write_policy.allows_gpu_checkpoints();
         if let Some(target) = digest
             && let Some((slot, AudioSlotState::Ready { active_refs, last_used, .. })) = self
                 .audio_slots
@@ -5575,9 +5575,11 @@ impl RequestScheduler {
                 .enumerate()
                 .find(|(_, state)| matches!(state, AudioSlotState::Ready { digest: d, .. } if *d == target))
         {
-            self.audio_slot_clock = self.audio_slot_clock.saturating_add(1);
             *active_refs += 1;
-            *last_used = self.audio_slot_clock;
+            if allow_cache {
+                self.audio_slot_clock = self.audio_slot_clock.saturating_add(1);
+                *last_used = self.audio_slot_clock;
+            }
             let request = self.request_mut(handle)?;
             request.audio_slot = Some(slot);
             request.audio_encode_pending = false;
@@ -5609,8 +5611,7 @@ impl RequestScheduler {
                 )
             })?;
         self.audio_slots[victim] = AudioSlotState::Encoding {
-            digest,
-            owner: handle,
+            digest: if allow_cache { digest } else { None },
         };
         let request = self.request_mut(handle)?;
         request.audio_slot = Some(victim);
@@ -6446,8 +6447,7 @@ impl RequestScheduler {
                         request.phase = request.prompt_phase();
                         if let Some(slot) = encoded_slot
                             && let Some(state) = self.audio_slots.get(slot).copied()
-                            && let AudioSlotState::Encoding { digest, owner } = state
-                            && owner == lane.request
+                            && let AudioSlotState::Encoding { digest } = state
                         {
                             self.audio_slots[slot] = match digest {
                                 Some(target)
