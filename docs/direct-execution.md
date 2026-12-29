@@ -47,8 +47,10 @@ return HTTP 500 with `prepared model reported device error N` and
 `flare_speculative_rounds_total{batch,width}` plus `flare_direct_*` counters,
 and retired requests log one summary line on stderr. `/v1/models` exposes
 `flare.core_parameters`; chat requests resolve `core_parameters` against
-defaults and ranges before prefix lookup (verified by CPU tests and SM120 GPU
-fixture tests in `tests/direct/test_core_parameters_cuda.py`).
+defaults and ranges before prefix lookup (qualified by CPU tests, SM120 GPU
+fixture tests in `tests/direct/test_core_parameters_cuda.py`, and full-recipe
+SM121 `--direct` serving with concurrent mixed-parameter requests and
+prefix-cache isolation; SM103 is not yet qualified).
 
 ## Design
 

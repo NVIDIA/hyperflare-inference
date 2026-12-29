@@ -1158,7 +1158,10 @@ supported.
   canonicalizes `-0.0` to `+0.0`, and hashes name + FP32 bits in declaration
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
-  tracked items in [TODO.txt](TODO.txt)). Starting `flare run` (or
+  qualified on pre-exported SM120 cores via `tests/server/test_core_parameters.py`
+  and on SM121 (GB10) across `ignition export`, `tests/server/test_core_parameters.py`,
+  and live `flare run` serving with co-batched mixed-parameter `batch >= 2` waves
+  and prefix-cache isolation; SM103 is not yet qualified). Starting `flare run` (or
   `flare orbit run`) with repeatable `--core-parameter NAME=VALUE` replaces the
   default applied when a request omits `NAME` (and reported by
   `flare.core_parameters[].default`); explicit per-request values still win and
