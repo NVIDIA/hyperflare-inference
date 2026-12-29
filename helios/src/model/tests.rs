@@ -2127,6 +2127,70 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
 }
 
 #[test]
+fn grammar_mask_cache_invalidates_after_device_cache_reset() {
+    for indexing in [InputIndexing::RequestRow, InputIndexing::ActiveRow] {
+        let (mut config, manifest, scheduler, admissions, mut step) = grammar_packing_fixture();
+        let words = config.contract.vocabulary.div_ceil(32);
+        step.lanes = [0, 3].map(|slot| step.lanes[slot].clone()).into();
+        for graph in &mut config.contract.graphs {
+            for binding in &mut graph.inputs {
+                if binding.buffer == "sampling_grammar_mask" {
+                    binding.indexing = indexing;
+                }
+            }
+        }
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        // First unconstrained pack uploads 0xFF bytes for both rows and caches them.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let initial: usize = inputs
+            .uploads()
+            .iter()
+            .filter(|u| u.buffer == "sampling_grammar_mask")
+            .map(|u| u.bytes.len())
+            .sum();
+        assert_eq!(initial, 2 * words * 4, "{indexing:?}: initial upload");
+        // Second unconstrained pack hits the cache.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        assert!(
+            !inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "sampling_grammar_mask"),
+            "{indexing:?}: cache hit before wake"
+        );
+        // After VMM wake invalidates device caches, the next unconstrained pack re-uploads 0xFF.
+        inputs.invalidate_device_caches();
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let mut reuploaded = 0usize;
+        for upload in inputs
+            .uploads()
+            .into_iter()
+            .filter(|u| u.buffer == "sampling_grammar_mask")
+        {
+            assert!(
+                upload.bytes.iter().all(|&b| b == 0xff),
+                "{indexing:?}: unconstrained re-upload must be all 0xFF"
+            );
+            reuploaded += upload.bytes.len();
+        }
+        assert_eq!(
+            reuploaded,
+            2 * words * 4,
+            "{indexing:?}: wake invalidation must re-upload both unconstrained rows"
+        );
+        // Steady-state caching resumes on the following step.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        assert!(
+            !inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "sampling_grammar_mask"),
+            "{indexing:?}: cache hit after post-wake re-upload"
+        );
+    }
+}
+
+#[test]
 #[cfg(any(feature = "runtime-core", feature = "frontend"))]
 fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata() {
     let mut config = config();

@@ -4680,7 +4680,19 @@ impl<'a> Worker<'a> {
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
         let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.sleep_peers(level, timeout)?;
+        let peer = match executor.sleep_peers(level, timeout) {
+            Ok(peer) => peer,
+            Err(err) => {
+                // `ParallelCoordinator::sleep_peers_inner` may wake already-sleeping peers on a
+                // recoverable peer rejection (`world >= 3`), zeroing their device mask buffers
+                // while rank zero stayed awake. Invalidate rank-0 upload-skip caches so resumed
+                // serving re-uploads unconstrained masks to every rank.
+                if matches!(err, Error::Admission(_)) {
+                    self.invalidate_wake_device_caches();
+                }
+                return Err(err);
+            }
+        };
         let local = match match host_vmm_chunk_bytes {
             Some(chunk_bytes) => controller.sleep_with_host_vmm(level, chunk_bytes),
             None => controller.sleep(level),
@@ -4712,6 +4724,9 @@ impl<'a> Worker<'a> {
                             ),
                         ));
                     }
+                    // Peers remapped and zeroed device buffers on wake; invalidate rank-0
+                    // host-side upload-skip caches so resumed serving re-uploads masks to peers.
+                    self.invalidate_wake_device_caches();
                 }
                 return Err(err);
             }
@@ -4750,6 +4765,17 @@ impl<'a> Worker<'a> {
             evicted_pages: reset.evicted_pages,
             warm_preserved_checkpoints: warm_prefixes,
         })
+    }
+
+    /// Invalidate host-side upload-skip caches (`grammar_row_mask_index`, `sampling_grammar_mask`)
+    /// after any local or remote rank wakes from VMM sleep and remaps/zeroes device buffers.
+    fn invalidate_wake_device_caches(&mut self) {
+        if let Some(grammar) = self.grammar_delivery.as_ref() {
+            grammar.invalidate_device_caches();
+        }
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_device_caches();
+        }
     }
 
     fn handle_wake<E: RuntimeExecutor>(
@@ -4846,6 +4872,7 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        self.invalidate_wake_device_caches();
         // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
         // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
         // replay across multi-host `Execution.async_transfers` ranks within the remaining wake

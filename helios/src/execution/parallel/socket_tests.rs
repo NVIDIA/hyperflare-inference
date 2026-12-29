@@ -2272,13 +2272,72 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
         }
     }
 
-    let manifest = pipelined_manifest();
+    let mut manifest = pipelined_manifest();
     let local_ctrl = MockControl::new();
     let peer_ctrl = MockControl::new();
     let peer_sleep = Arc::new(MockPeerSleep::new());
     let peer_sleep_for_thread: Arc<dyn SleepController> = peer_sleep.clone();
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
-    let pm = manifest.clone();
+    let commit_cap = manifest.completion_token_capacity;
+    let mb_words =
+        crate::grammar_delivery::mailbox_words(manifest.request_capacity(), commit_cap).unwrap();
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "gd_mailbox".into(),
+        address: 0x40_0000,
+        nbytes: mb_words * 8,
+        dtype: Dtype::Int64,
+        shape: vec![mb_words],
+        strides: vec![1],
+    });
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "gd_rmi".into(),
+        address: 0x50_0000,
+        nbytes: 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4],
+        strides: vec![1],
+    });
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "gd_masks".into(),
+        address: 0x60_0000,
+        nbytes: 4 * 2 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 2],
+        strides: vec![2, 1],
+    });
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: 2,
+        commit_token_capacity: commit_cap,
+        readiness_interval: None,
+    };
+    let coord_gd = crate::grammar_delivery::Controller::new_for_test(
+        gd_desc.clone(),
+        manifest.request_capacity(),
+        commit_cap,
+    )
+    .unwrap();
+    let peer_gd = crate::grammar_delivery::Controller::new_peer_for_test(
+        gd_desc,
+        manifest.request_capacity(),
+        commit_cap,
+    )
+    .unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: coord_gd,
+        rank: 0,
+        event: 0x1234,
+    });
+    let mut pm = manifest.clone();
+    pm.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: peer_gd.clone(),
+        rank: 0,
+        event: 0x5678,
+    });
     let pc = peer_ctrl.clone();
     let peer_thread = thread::spawn(move || {
         serve_rank_with_controller(
@@ -2316,10 +2375,12 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
     assert_eq!(slept_l1.reclaimed_bytes, 4 << 30);
     assert_eq!(slept_l1.kept_mapped_bytes, 64 << 20);
     assert_eq!(slept_l1.host_backup_bytes, 2 << 30);
+    assert_eq!(peer_gd.device_reset_epoch(), 0);
     let woken_l1 = coord
         .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
         .unwrap();
     assert_eq!(woken_l1.restored_bytes, 4 << 30);
+    assert_eq!(peer_gd.device_reset_epoch(), 1);
 
     coord.validate_peers_sleep(SleepLevel::Level2).unwrap();
     let slept_l2 = coord
@@ -2327,10 +2388,12 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
         .unwrap();
     assert_eq!(slept_l2.level, 2);
     assert_eq!(slept_l2.host_backup_bytes, 0);
+    assert_eq!(peer_gd.device_reset_epoch(), 1);
     let woken_l2 = coord
         .wake_peers(SleepLevel::Level2, Duration::from_secs(60))
         .unwrap();
     assert_eq!(woken_l2.restored_bytes, 4 << 30);
+    assert_eq!(peer_gd.device_reset_epoch(), 2);
 
     // Run another step after wake to prove the protocol stays aligned.
     assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));

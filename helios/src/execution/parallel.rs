@@ -2777,6 +2777,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let reply = match controller.wake() {
                         Ok(outcome) => {
+                            if let Some(grammar) = executor.manifest().grammar_delivery.as_ref() {
+                                grammar.controller.invalidate_device_caches();
+                            }
                             wake_tuning_state = WakeTuningState::Ready;
                             let mut out = Vec::with_capacity(9);
                             out.push(REPLY_OK);
