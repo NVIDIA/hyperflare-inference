@@ -216,3 +216,115 @@ def test_sign_promotes_the_identity_and_keeps_the_exported_license(tmp_path, mon
     assert (publisher.license_name, publisher.license_link) == ('apache-2.0', license_link)
     profile = json.loads((keys / 'publisher.json').read_text())[0]
     verify_signatures(output, Ed25519PublicKey.from_public_bytes(bytes(profile['public_key'])))
+
+
+@pytest.mark.parametrize('failure', [OSError('disk full'), KeyboardInterrupt()])
+def test_generate_rolls_back_directory_when_second_file_fails(tmp_path, monkeypatch, failure):
+    directory = tmp_path / 'keys'
+    password = b'fixture-passphrase-not-a-production-secret'
+    real_open = signing.os.open
+
+    def fail_profile_open(path, *args, **kwargs):
+        if os.fspath(path).endswith('publisher.json'):
+            raise failure
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(signing.os, 'open', fail_profile_open)
+    with pytest.raises(type(failure)):
+        signing.generate(directory, 'Example publisher', 'example', password)
+    assert not directory.exists()
+
+    # Retrying after rollback succeeds without FileExistsError.
+    monkeypatch.undo()
+    fingerprint = signing.generate(directory, 'Example publisher', 'example', password)
+    assert len(fingerprint) == 64
+    assert sorted(p.name for p in directory.iterdir()) == ['publisher.json', 'signing-key.pem']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX directory synchronization')
+def test_generate_fsyncs_directory_and_rolls_back_on_directory_sync_error(tmp_path, monkeypatch):
+    directory = tmp_path / 'keys'
+    password = b'fixture-passphrase-not-a-production-secret'
+    real_fsync = signing.os.fsync
+    synced_dirs = []
+
+    def record_fsync(descriptor):
+        info = signing.os.fstat(descriptor)
+        if signing.stat.S_ISDIR(info.st_mode):
+            synced_dirs.append((info.st_dev, info.st_ino))
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(signing.os, 'fsync', record_fsync)
+    signing.generate(directory, 'Example publisher', 'example', password)
+    dir_stat = directory.stat()
+    assert (dir_stat.st_dev, dir_stat.st_ino) in synced_dirs
+
+    failing_dir = tmp_path / 'keys-sync-fail'
+
+    def fail_dir_fsync(descriptor):
+        if signing.stat.S_ISDIR(signing.os.fstat(descriptor).st_mode):
+            raise OSError('directory sync failed')
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(signing.os, 'fsync', fail_dir_fsync)
+    with pytest.raises(OSError, match='directory sync failed'):
+        signing.generate(failing_dir, 'Example publisher', 'example', password)
+    assert not failing_dir.exists()
+
+
+def test_fdopen_failure_closes_descriptor_in_generate_and_change_password(tmp_path, monkeypatch):
+    import errno
+
+    password = b'fixture-passphrase-not-a-production-secret'
+    leaked_fds = []
+
+    def fail_fdopen(descriptor, *args, **kwargs):
+        leaked_fds.append(descriptor)
+        raise OSError('fdopen failed')
+
+    # 1. generate(): closes descriptor and removes newly created directory.
+    gen_dir = tmp_path / 'gen-fail'
+    monkeypatch.setattr(signing.os, 'fdopen', fail_fdopen)
+    with pytest.raises(OSError, match='fdopen failed'):
+        signing.generate(gen_dir, 'Example publisher', 'example', password)
+    assert not gen_dir.exists()
+    assert len(leaked_fds) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(leaked_fds[0])
+    assert exc_info.value.errno == errno.EBADF
+
+    # 2. change_password(): closes descriptor, removes temp file, and preserves original key.
+    monkeypatch.undo()
+    key_dir = tmp_path / 'keys'
+    signing.generate(key_dir, 'Example publisher', 'example', password)
+    key_path = key_dir / 'signing-key.pem'
+    original = key_path.read_bytes()
+    new_password = b'replacement-fixture-passphrase'
+    passwords = iter((password, new_password, new_password))
+    monkeypatch.setattr(signing, 'passphrase', lambda prompt: next(passwords))
+    leaked_fds.clear()
+    monkeypatch.setattr(signing.os, 'fdopen', fail_fdopen)
+    with pytest.raises(OSError, match='fdopen failed'):
+        signing.change_password(key_path)
+    assert len(leaked_fds) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(leaked_fds[0])
+    assert exc_info.value.errno == errno.EBADF
+    assert key_path.read_bytes() == original
+    assert sorted(p.name for p in key_dir.iterdir()) == ['publisher.json', 'signing-key.pem']
+
+    # 3. Close failure during fdopen rollback never masks the primary fdopen error.
+    real_close = signing.os.close
+    leaked_fds.clear()
+
+    def failing_close(fd):
+        real_close(fd)
+        if fd in leaked_fds:
+            raise OSError(errno.EBADF, 'close failed')
+
+    monkeypatch.setattr(signing.os, 'close', failing_close)
+    gen_dir2 = tmp_path / 'gen-close-fail'
+    with pytest.raises(OSError, match='fdopen failed'):
+        signing.generate(gen_dir2, 'Example publisher', 'example', password)
+    assert len(leaked_fds) == 1
+    assert not gen_dir2.exists()
