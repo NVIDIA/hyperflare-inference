@@ -795,9 +795,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   boundaries, completing normally with the first call (reader-paced cancel;
   may increment `flare_requests_cancelled_total` and include opening tokens in
   token IDs/logprobs). Parallel tool results with unique IDs matching the
-  preceding assistant message reorder to call order (text+images together;
-  missing/duplicate/unknown IDs keep supplied order; never cross another
-  assistant message).
+  preceding assistant message reorder to call order with their images.
+  Named standalone results stay in place. An anonymous result without an ID,
+  a missing call ID, a duplicate ID or an unknown ID preserves arrival order
+  for the batch. Results never cross another assistant message.
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
   Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, TMLv0, and
@@ -993,7 +994,15 @@ Output items keep stable IDs across SSE and WebSocket events
 `response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
 echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
-optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
+optional boolean `is_error`. A standalone `function_call_output` can omit
+`call_id` when it supplies a nonblank `name`. It remains a tool result without
+a matching call. A nonblank `namespace` qualifies the standalone name as
+`namespace__name`. Blank namespaces are rejected. An explicit `call_id`
+must be a string and pairs the result by ID regardless of `name`.
+Native DeepSeek renders the result content without a separate name field.
+For mixed standalone and paired results on Kimi K3 and K3.1, update the
+chat template in previously exported Cores to preserve paired tool names.
+Readable reasoning emits as `reasoning_text` with
 empty summary; opaque encrypted-only reasoning histories are rejected. Plaintext
 `agent_message` input items decode as user turns; `agent_message` items carrying
 `encrypted_content` are rejected.

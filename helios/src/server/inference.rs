@@ -577,6 +577,13 @@ fn order_tool_result_batch(messages: &mut [Value]) {
         if message["role"] != "tool" {
             continue;
         }
+        if message.get("tool_call_id").is_none()
+            && message["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            continue;
+        }
         let Some(id) = message.get("tool_call_id").and_then(Value::as_str) else {
             return;
         };
@@ -588,7 +595,7 @@ fn order_tool_result_batch(messages: &mut [Value]) {
         }
         slots.push((index, rank));
     }
-    // ID-less or ambiguous histories retain their template-defined behavior.
+    // Named standalone deliveries stay in their original slots.
     // Only complete messages move; intervening text and each payload stay intact.
     let mut results: Vec<_> = slots
         .iter()
@@ -700,6 +707,30 @@ mod tool_result_order_tests {
         );
         assert_eq!(reversed[2]["content"][1]["image_url"]["url"], "image:user");
         assert_eq!(reversed[3]["content"][0]["text"], "beta");
+    }
+
+    #[test]
+    fn standalone_delivery_stays_between_reordered_multimodal_results() {
+        let mut delivery = result(None, "delivery");
+        let Part::ToolResult { name, .. } = &mut delivery.parts[0] else {
+            unreachable!()
+        };
+        *name = Some("inbox".into());
+        let messages = lower(&[
+            calls(&[Some("a"), Some("b")]),
+            result(Some("b"), "beta"),
+            delivery,
+            result(Some("a"), "alpha"),
+        ]);
+        for (message, label) in messages[1..].iter().zip(["alpha", "delivery", "beta"]) {
+            assert_eq!(message["content"][0]["text"], label);
+            assert_eq!(
+                message["content"][1]["image_url"]["url"],
+                format!("image:{label}:1")
+            );
+        }
+        assert_eq!(messages[2]["name"], "inbox");
+        assert!(messages[2].get("tool_call_id").is_none());
     }
 
     #[test]

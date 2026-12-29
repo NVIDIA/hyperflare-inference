@@ -453,15 +453,34 @@ fn responses_messages(
                     arguments_source: None,
                 }],
             ),
-            "function_call_output" | "custom_tool_call_output" => (
-                Role::Tool,
-                vec![Part::ToolResult {
-                    id: Some(field(&item, "call_id")?.into()),
-                    name: None,
-                    content: plain_parts(&item["output"], Protocol::Responses)?,
-                    is_error: flag(&item, "is_error", false)?,
-                }],
-            ),
+            "function_call_output" | "custom_tool_call_output" => {
+                let standalone = kind == "function_call_output" && item.get("call_id").is_none();
+                let (id, name) = if standalone {
+                    let name = field(&item, "name")?;
+                    if name.trim().is_empty() {
+                        return Err("standalone function output requires a nonempty name".into());
+                    }
+                    if !present(&item, "output") {
+                        return Err("standalone function output is missing the output field".into());
+                    }
+                    let namespace = optional_id(&item, "namespace")?;
+                    if namespace.as_deref().is_some_and(|ns| ns.trim().is_empty()) {
+                        return Err("standalone function output requires a nonempty namespace when supplied".into());
+                    }
+                    (None, Some(qualified(name, namespace.as_deref())))
+                } else {
+                    (Some(field(&item, "call_id")?.into()), None)
+                };
+                (
+                    Role::Tool,
+                    vec![Part::ToolResult {
+                        id,
+                        name,
+                        content: plain_parts(&item["output"], Protocol::Responses)?,
+                        is_error: flag(&item, "is_error", false)?,
+                    }],
+                )
+            }
             "agent_message" => {
                 if present(&item, "author") {
                     field(&item, "author")?;
@@ -2853,6 +2872,118 @@ mod native_prompt_tests {
         let cut = messages.prompt.reasoning_cut.as_ref().unwrap();
         assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
         assert_eq!(cut.after, 16);
+    }
+
+    #[test]
+    fn responses_standalone_function_output_keeps_its_tool_role_without_a_call_id() {
+        let item = json!({
+            "type": "function_call_output", "namespace": "inbox", "name": "receive",
+            "output": [{"type": "input_text", "text": "delivery 831"}]
+        });
+        let decoded = decode(
+            Protocol::Responses,
+            json!({"input": [item, {"role": "user", "content": "Read it."}]}),
+            false,
+        )
+        .unwrap();
+        let template = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% mark %}{% endfor %}";
+        let deepseek = "<tool_result>delivery 831</tool_result>";
+        for (frontend, frame) in [
+            (
+                renderer(PromptEncoder::Jinja, Some(template), TemplateEncoding::Text).0,
+                "<tool>delivery 831",
+            ),
+            (native(PromptEncoder::DeepseekV4).0, deepseek),
+            (native(PromptEncoder::DeepseekV41).0, deepseek),
+            (
+                tml_frontend(true),
+                "<|message_tool|>inbox__receive<|content_text|>delivery 831",
+            ),
+        ] {
+            let (messages, _, options) =
+                crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+            assert_eq!(messages[0]["role"], "tool");
+            assert_eq!(messages[0]["name"], "inbox__receive");
+            assert!(messages[0].get("tool_call_id").is_none());
+            let prompt = frontend.render_chat(&messages, &options).unwrap();
+            assert!(prompt.text.contains(frame), "{}", prompt.text);
+            assert_eq!(
+                prompt.text.matches("delivery 831").count(),
+                1,
+                "{}",
+                prompt.text
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_mixed_results_keep_the_name_of_each_matched_call() {
+        let input = json!([
+            {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","name":"receive","output":"delivery"},
+            {"type":"function_call_output","call_id":"a","output":"answer"}
+        ]);
+        let decoded = decode(Protocol::Responses, json!({"input":input}), false).unwrap();
+        for template in [
+            include_str!("../../../tests/fixtures/templates/kimi3/chat_template.jinja"),
+            include_str!("../../../tests/fixtures/templates/kimi31/chat_template.jinja"),
+        ] {
+            let frontend = renderer(
+                PromptEncoder::Jinja,
+                Some(template),
+                TemplateEncoding::TokenSegments,
+            )
+            .0;
+            let (messages, _, options) =
+                crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+            let prompt = frontend.render_chat(&messages, &options).unwrap();
+            assert!(
+                prompt
+                    .text
+                    .contains(r#"tool="receive" index="1"<|sep|>delivery"#),
+                "{}",
+                prompt.text
+            );
+            assert!(
+                prompt
+                    .text
+                    .contains(r#"tool="lookup" index="2"<|sep|>answer"#),
+                "{}",
+                prompt.text
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_rejects_anonymous_tool_results_without_a_call_id() {
+        let (frontend, _, _) = native(PromptEncoder::DeepseekV41);
+        let messages = [json!({"role": "tool", "content": "data"})];
+        assert!(
+            frontend
+                .render_chat(&messages, &Default::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn responses_standalone_output_requires_a_name_and_an_absent_id() {
+        for item in [
+            json!({"type":"function_call_output","output":"data"}),
+            json!({"type":"function_call_output","name":"  ","output":"data"}),
+            json!({"type":"function_call_output","name":7,"output":"data"}),
+            json!({"type":"function_call_output","name":"receive"}),
+            json!({"type":"function_call_output","name":"receive","namespace":7,"output":"data"}),
+            json!({"type":"function_call_output","name":"receive","namespace":"","output":"data"}),
+            json!({"type":"function_call_output","name":"receive","namespace":"  ","output":"data"}),
+            json!({"type":"function_call_output","name":"receive","call_id":null,"output":"data"}),
+            json!({"type":"function_call_output","name":"receive","call_id":7,"output":"data"}),
+            json!({"type":"custom_tool_call_output","name":"receive","output":"data"}),
+        ] {
+            assert!(
+                decode(Protocol::Responses, json!({"input":[item]}), false).is_err(),
+                "{item}"
+            );
+        }
     }
 
     #[test]

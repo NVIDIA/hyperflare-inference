@@ -509,7 +509,9 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
     assert_eq!(err_ev["error"]["code"], "previous_response_not_found");
     assert_eq!(err_ev["error"]["param"], "previous_response_id");
 
-    // 3. Turn 2 on socket 1 chaining from turn1_id with delta function_call_output only.
+    // A standalone delivery shares the delta with the result of the pending call.
+    let delivery =
+        json!({"type":"function_call_output","name":"receive","output":"Use Fahrenheit."});
     ws.send(WsMessage::Text(
         json!({
             "type": "response.create",
@@ -517,7 +519,7 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
             "store": false,
             "previous_response_id": turn1_id,
             "instructions": "Be terse.",
-            "input": [{"type": "function_call_output", "call_id": call_id, "output": "65F"}],
+            "input": [delivery, {"type": "function_call_output", "call_id": call_id, "output": "65F"}],
             "tools": tools
         })
         .to_string()
@@ -529,6 +531,7 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
     loop {
         let ev = read_ws_json(&mut ws).await;
         let done = ev["type"] == "response.completed";
+        assert_ne!(ev["type"], "error", "{ev}");
         turn2_events.push(ev);
         if done {
             break;
@@ -569,6 +572,7 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
                 {"type": "message", "role": "user", "content": "Check NYC."},
                 output1[0],
                 output1[1],
+                delivery,
                 {"type": "function_call_output", "call_id": call_id, "output": "65F"}
             ],
             "tools": tools
