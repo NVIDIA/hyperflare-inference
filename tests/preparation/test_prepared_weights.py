@@ -705,6 +705,115 @@ def test_prepared_weight_importer_open_anchors_path_and_checks_envelope_digest(m
     assert closed_flags == [True]
 
 
+def test_prepared_weight_importer_open_closes_native_handle_on_post_open_failures(monkeypatch, tmp_path):
+    import flare_heliopause
+
+    base_meta = {
+        "source_path": str(tmp_path / "core"),
+        "core_id": "core-1",
+        "envelope_digest": "ab" * 32,
+        "model_identity": "org/model",
+        "hardware_identity": "sm120",
+        "deployment_id": "sm120-tp1",
+        "tensor_parallel": 1,
+        "architecture": [12, 0],
+        "ranks": [],
+        "assets": [],
+    }
+
+    def _run_case(metadata_fn, *, close_error: Exception | None = None, expected_digest=None):
+        closes: list[bool] = []
+
+        class _Native:
+            def metadata(self):
+                return metadata_fn()
+
+            def close(self):
+                closes.append(True)
+                if close_error is not None:
+                    raise close_error
+
+        monkeypatch.setattr(
+            flare_heliopause,
+            "export_open_prepared_core",
+            lambda *args, **kwargs: _Native(),
+        )
+        return closes
+
+    # 1. native.metadata() raises.
+    closes = _run_case(lambda: (_ for _ in ()).throw(RuntimeError("metadata boom")))
+    with pytest.raises(RuntimeError, match="metadata boom"):
+        PreparedWeightImporter.open("dummy", profiles=())
+    assert closes == [True]
+
+    # 2. json.loads() raises on invalid JSON.
+    closes = _run_case(lambda: "{not-json")
+    with pytest.raises(json.JSONDecodeError):
+        PreparedWeightImporter.open("dummy", profiles=())
+    assert closes == [True]
+
+    # 3. Path.resolve() raises OSError.
+    closes = _run_case(lambda: json.dumps(base_meta))
+    real_resolve = Path.resolve
+
+    def _boom_resolve(self, *args, **kwargs):
+        if str(self) == base_meta["source_path"]:
+            raise OSError("resolve failed")
+        return real_resolve(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _boom_resolve)
+        with pytest.raises(OSError, match="resolve failed"):
+            PreparedWeightImporter.open("dummy", profiles=())
+    assert closes == [True]
+
+    # 4. RankWeightCatalog.from_dict() raises inside __init__.
+    bad_rank_meta = {
+        **base_meta,
+        "ranks": [
+            {
+                "rank": 0,
+                "version": 1,
+                "views": [
+                    {
+                        "name": "bad_view",
+                        "dtype": "bfloat16",
+                        "element_bytes": 4,
+                        "shape": [4],
+                        "stride": [1],
+                        "allocation": 0,
+                        "offset": 0,
+                        "nbytes": 16,
+                    }
+                ],
+                "unavailable": [],
+                "external_extents": [],
+            }
+        ],
+    }
+    closes = _run_case(lambda: json.dumps(bad_rank_meta))
+    with pytest.raises(ValueError, match="disagrees with dtype"):
+        PreparedWeightImporter.open("dummy", profiles=())
+    assert closes == [True]
+
+    # 5. expected_envelope_digest mismatch closes native handle exactly once.
+    closes = _run_case(lambda: json.dumps(base_meta))
+    with pytest.raises(ValueError, match="envelope digest"):
+        PreparedWeightImporter.open("dummy", profiles=(), expected_envelope_digest="cd" * 32)
+    assert closes == [True]
+
+    # 6. Secondary close() failure preserves the primary exception and attaches a note.
+    closes = _run_case(
+        lambda: (_ for _ in ()).throw(RuntimeError("primary metadata error")),
+        close_error=OSError("secondary close error"),
+    )
+    with pytest.raises(RuntimeError, match="primary metadata error") as exc_info:
+        PreparedWeightImporter.open("dummy", profiles=())
+    assert closes == [True]
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("secondary close error" in note for note in notes), notes
+
+
 def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypatch, tmp_path):
     import contextlib
     import flare_heliopause

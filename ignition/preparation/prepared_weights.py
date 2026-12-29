@@ -666,34 +666,42 @@ class PreparedWeightImporter:
             load_ranks=bool(load_ranks),
             expected_envelope_digest=expected_envelope_digest,
         )
-        metadata = json.loads(native.metadata())
-        envelope_digest = str(metadata["envelope_digest"])
-        if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
-            native.close()
-            raise ValueError(
-                f"reopened core envelope digest {envelope_digest} does not match expected "
-                f"{expected_envelope_digest}"
+        try:
+            metadata = json.loads(native.metadata())
+            envelope_digest = str(metadata["envelope_digest"])
+            if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
+                raise ValueError(
+                    f"reopened core envelope digest {envelope_digest} does not match expected "
+                    f"{expected_envelope_digest}"
+                )
+            anchored_source = str(Path(metadata["source_path"]).resolve())
+            anchored_cache = None if cache_path is None else cache_path.resolve()
+            spec = PreparedCoreSource(
+                source=anchored_source,
+                profiles=normalized_profiles,
+                cache=anchored_cache,
+                deployment=metadata["deployment_id"],
+                tensor_parallel=int(metadata["tensor_parallel"]),
+                verify_payloads=bool(verify_payloads),
+                allow_initial_state=bool(allow_initial_state),
+                expected_envelope_digest=envelope_digest,
             )
-        anchored_source = str(Path(metadata["source_path"]).resolve())
-        anchored_cache = None if cache_path is None else cache_path.resolve()
-        spec = PreparedCoreSource(
-            source=anchored_source,
-            profiles=normalized_profiles,
-            cache=anchored_cache,
-            deployment=metadata["deployment_id"],
-            tensor_parallel=int(metadata["tensor_parallel"]),
-            verify_payloads=bool(verify_payloads),
-            allow_initial_state=bool(allow_initial_state),
-            expected_envelope_digest=envelope_digest,
-        )
-        return cls(
-            native,
-            spec,
-            metadata,
-            open_rank=rank,
-            load_payloads=load_payloads,
-            load_ranks=load_ranks,
-        )
+            return cls(
+                native,
+                spec,
+                metadata,
+                open_rank=rank,
+                load_payloads=load_payloads,
+                load_ranks=load_ranks,
+            )
+        except BaseException as exc:
+            try:
+                native.close()
+            except Exception as close_exc:
+                exc.add_note(
+                    f"cleanup close() failed after open() error: {type(close_exc).__name__}: {close_exc}"
+                )
+            raise
 
     def __reduce__(self):
         self._ensure_open()
@@ -707,10 +715,12 @@ class PreparedWeightImporter:
             raise RuntimeError("PreparedWeightImporter has been closed")
 
     def close(self) -> None:
-        if not self._closed and self._native is not None:
-            self._native.close()
+        native = self._native
+        was_closed = self._closed
         self._native = None
         self._closed = True
+        if not was_closed and native is not None:
+            native.close()
 
     def __enter__(self) -> PreparedWeightImporter:
         self._ensure_open()
