@@ -95,37 +95,51 @@ pub struct RankSupervisor {
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn retry_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn exited(peer: &OwnedFd) -> io::Result<bool> {
     let mut event = libc::pollfd {
         fd: peer.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: poll receives one initialized, live descriptor and does not retain it.
-    let result = unsafe { libc::poll(&mut event, 1, 0) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result != 0)
-    }
+    retry_eintr(|| {
+        event.revents = 0;
+        // SAFETY: poll receives one initialized, live descriptor and does not retain it.
+        let result = unsafe { libc::poll(&mut event, 1, 0) };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result != 0)
+        }
+    })
 }
 
 fn status(peer: &OwnedFd) -> io::Result<libc::siginfo_t> {
-    // SAFETY: waitid initializes siginfo without reaping; Python owns child reaping.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PIDFD,
-            peer.as_raw_fd() as u32,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(info)
-    }
+    retry_eintr(|| {
+        // SAFETY: waitid initializes siginfo without reaping; Python owns child reaping.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                peer.as_raw_fd() as u32,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(info)
+        }
+    })
 }
 
 fn terminate(peers: &[OwnedFd]) {
@@ -296,4 +310,59 @@ pub fn bind_parent_lifetime(expected_parent: i32) -> io::Result<()> {
         unsafe { libc::_exit(1) }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn retry_eintr_repeats_until_success_and_propagates_other_errors() {
+        let mut attempts = 0usize;
+        let value = retry_eintr(|| {
+            attempts += 1;
+            if attempts < 4 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 4);
+
+        let mut fail_attempts = 0usize;
+        let error = retry_eintr(|| -> io::Result<()> {
+            fail_attempts += 1;
+            if fail_attempts == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fail_attempts, 2);
+    }
+
+    #[test]
+    fn rank_supervisor_completes_coordinated_shutdown_for_exiting_child() {
+        // Keep the child blocked on stdin until begin_shutdown() registers coordinated
+        // shutdown, avoiding any timing race where the child exits early.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read _ || true"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn child rank");
+        let stdin = child.stdin.take().expect("child stdin pipe");
+        let supervisor = RankSupervisor::new(&[child.id() as i32]).expect("attach supervisor");
+        supervisor
+            .begin_shutdown(Duration::from_secs(5))
+            .expect("begin shutdown");
+        drop(stdin);
+        supervisor.finish_shutdown().expect("finish shutdown");
+        let exit = child.wait().expect("reap child");
+        assert!(exit.success(), "child exit status: {exit}");
+    }
 }
