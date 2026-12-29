@@ -2742,6 +2742,7 @@ impl NativeModel {
                         stage_progress,
                         slots,
                         planned.offload_host,
+                        planned.integrated_memory,
                         planned.max_sequence_pages,
                     )?;
                     Ok(ControlFlow::Break(PreparedRuntime {
@@ -3415,6 +3416,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        integrated: Option<u64>,
         max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
@@ -3453,7 +3455,6 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let integrated = self.ranks.iter().any(|rank| rank.is_unified());
         struct PhaseScanObserver(crate::startup::PhaseReporter);
         impl crate::offload::ScanObserver for PhaseScanObserver {
             fn start(&self, label: &str, total: usize) {
@@ -4325,7 +4326,9 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)).unwrap();
+                model
+                    .prepare_offload(&options, &progress, 1, None, None, Some(NonZeroU64::MIN))
+                    .unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -4336,8 +4339,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)) }.unwrap_err();
+        let error = unsafe {
+            model.prepare_offload(&options, &progress, 1, None, None, Some(NonZeroU64::MIN))
+        }
+        .unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
