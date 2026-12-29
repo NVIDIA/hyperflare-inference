@@ -326,13 +326,48 @@ offload, and async-transfer series. Key invariants:
   matches. Subtract the latter from `_count` to count longer matches.
 
   Other admission metrics include
+  `flare_host_cache_lookup_tokens_total` (uncached prompt tokens above each
+  admission's resident GPU prefix offered to host prefix store lookups, paired
+  with `flare_host_cache_reused_tokens_total`),
+  `flare_active_requests` (live physical model slots; decrements when the
+  scheduler retires the slot on generation
+  completion, before `flare_http_inflight_requests` releases its ingress
+  permit when the HTTP delivery stream finishes or drops),
   `flare_pending_requests` (waiting for first admission),
   `flare_parked_requests` (live RAII count of requests waiting for readmission
   after preemption, reasoning budget cut, speculative-grammar transition, TML
   frame guard transition, or failed/retried host restore;
   `flare_swapped_requests` is its KV-page preemption subset, so do not sum
   `parked + swapped`), and `flare_admission_rejections_total{reason}`
-  (`http_slots`, `generation_capacity`, `request_queue`).
+  (`http_slots`, `generation_capacity`, `request_queue`). `/metrics` is the
+  canonical live telemetry surface (engine stdout logs startup lines only and
+  does not print periodic stats lines).
+- **Prompt accounting.** `flare_prompt_tokens_cached_total` adds GPU reuse at
+  admission (`flare_cache_reused_tokens_total`) and host reuse on successful
+  restore (`flare_host_cache_reused_tokens_total`). These counts are disjoint
+  within each admission, and every readmission counts separately.
+  `flare_prompt_tokens_total` adds this cached total to
+  `flare_prefill_tokens_total`, which accrues as prefill steps finish, including
+  scored prefill. The ratio `delta(flare_prompt_tokens_cached_total) /
+  delta(flare_prompt_tokens_total)` measures the cached share of tokens counted
+  in a scrape window. Cancellation before prefill can leave reuse without any
+  corresponding prefill, and reuse and prefill can fall in different windows.
+  For the admission lookup reuse ratio, divide `delta(flare_prompt_tokens_cached_total)`
+  by `delta(flare_cache_lookup_tokens_total)`; this denominator excludes
+  `prompt_logprobs` requests. For successfully completed requests, use
+  `flare_request_prompt_tokens_sum` for total prompt tokens and
+  `flare_request_prefill_computed_tokens_sum` for prompt tokens not supplied
+  by prefix reuse at first admission.
+- **Generation accounting.** `flare_generated_tokens_total` counts tokens
+  committed by model steps, already clipped at EOS on the GPU, plus host-forced
+  reasoning-close tokens. `flare_emitted_tokens_total` equals
+  `flare_request_generated_tokens_sum`, the sum of `usage.completion_tokens`
+  across completed text generations. It excludes in-flight, cancelled
+  (including choices whose worker is cancelled by `parallel_tool_calls: false`
+  even when the HTTP response succeeds with `usage.completion_tokens`), and
+  failed requests. When a string stop, token stop, or TMLv0 frame guard cuts a
+  burst on the host, only the generated counter includes the discarded tail.
+  Usage can include EOS and matched stop tokens withheld from visible text.
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
@@ -370,11 +405,40 @@ offload, and async-transfer series. Key invariants:
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
   (HTTP admission to first offered answer or reasoning text).
-- **Configured draft length (Prometheus text only).** `flare_speculative_draft_tokens`
-  reports the maximum proposal depth of the selected speculative graphs before
-  any requests run, or zero with speculation disabled. The `depth` series of
-  `flare_speculative_drafts_total` cover completion storage capacity, which may
-  exceed the configured depth.
+- **Configured draft length and vLLM speculative-decoding aliases (Prometheus text only).**
+  `flare_speculative_draft_tokens` reports the maximum proposal depth of the
+  selected speculative graphs before any requests run, or zero with speculation
+  disabled. The `depth` series of `flare_speculative_drafts_total` cover
+  completion storage capacity, which may exceed the configured depth. When
+  speculative decoding is active (`flare_speculative_draft_tokens > 0` or
+  `flare_draft_request_rounds_total > 0`), `/metrics` emits five aliases for
+  `vllm bench serve`:
+
+  - `vllm:spec_decode_num_drafts_total` (`flare_draft_request_rounds_total`)
+  - `vllm:spec_decode_num_draft_tokens_total` (`flare_verification_draft_tokens_total`)
+  - `vllm:spec_decode_num_accepted_tokens_total` (`flare_accepted_draft_tokens_total`)
+  - `vllm:spec_decode_num_verified_tokens_total` (`flare_verification_draft_tokens_total`)
+  - `vllm:spec_decode_num_accepted_tokens_per_pos_total{position}` (accepted drafts
+    by zero-based position)
+
+  Each scrape reads all five aliases from one snapshot. They count live lanes
+  that advance generation in speculative and mixed graphs. They exclude retired
+  lanes, device errors and terminal no-ops. Offers are capped at the lane's
+  token budget minus one; accepted drafts are capped at that offer. The
+  per-position counts sum to the accepted token total. Non-speculative cores
+  omit all `vllm:spec_decode_*` series.
+
+  `/metrics` omits `vllm:spec_decode_num_draft_tokens_per_pos_total` because
+  `vllm bench serve` releases before [vLLM PR #67610](https://github.com/vllm-project/vllm/pull/67610)
+  match `"num_draft_tokens"` by substring. They count offered tokens twice if
+  both the scalar and per-position series are present. These releases divide
+  each position's accepted count by `vllm:spec_decode_num_drafts_total`, which
+  understates later positions when draft lengths vary. Clients with PR #67610
+  report exact scalar totals, acceptance rate and acceptance length, but report
+  `NaN` for per-position rates without the per-position offered series.
+  `flare_speculative_drafts_total` provides offered and accepted counts by
+  one-based depth and source for raw speculative graph outcomes, including
+  lanes retired after submission.
 - **Dashboard `DEPTH`.** `Δverification_drafts / Δverification_rounds` over the
   window (planned per-request draft lengths including zero-draft rounds,
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing
@@ -649,21 +713,22 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
   DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
-  Qwen/ChatML, GLM, TMLv0, and `DELIMITED_ARGS_JSON` constrain required and
-  named calls during generation even for non-strict tools. Non-strict arguments
-  still stream without schema validation. With DSML and `DELIMITED_ARGS_JSON`,
-  optional reasoning and whitespace may precede a forced call, but prose and
-  EOS cannot. In `"auto"` mode, prose may introduce a call without an answer
-  constraint; with `DELIMITED_ARGS_JSON`, Lark-constrained prose may also
-  precede a call (as well as tool-only and answer-only turns), while JSON
-  answers (`json_object` or `json_schema`) remain terminal. A forced choice
-  alone does not add a grammar for assistant continuations, custom token stops,
-  `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content` or
-  `OutputStart::ToolBody`), pre-opened DSML blocks (`OutputStart::ToolBody`),
-  Lark answers on DSML, Qwen/ChatML, and GLM, or DSML selected tool names
-  outside the wire identifier set (quotes, angle brackets, `&`, `\`, `｜`,
-  whitespace, control characters, or >256 bytes), which fall back to
-  unconstrained generation with post-completion validation.
+  Qwen/ChatML, GLM, TMLv0, ATEM, and `DELIMITED_ARGS_JSON` constrain required
+  and named calls during generation even for non-strict tools. Non-strict
+  arguments still stream without schema validation (ATEM enforces closed
+  `<atem:parameter>` tags while leaving parameter values unconstrained). With
+  DSML and `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede
+  a forced call, but prose and EOS cannot. In `"auto"` mode, prose may
+  introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
+  Lark-constrained prose may also precede a call (as well as tool-only and
+  answer-only turns), while JSON answers (`json_object` or `json_schema`)
+  remain terminal. A forced choice alone does not add a grammar for assistant
+  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
+  starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
+  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM,
+  or DSML selected tool names outside the wire identifier set (quotes, angle
+  brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
+  which fall back to unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
@@ -1303,11 +1368,17 @@ questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Questions run sequentially after a shared state message
-(reusing prefix) with thinking disabled where supported, an `Answer:` cue, and
-verified single-token labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via
-one-token `logprob_token_ids` (requires explicit-ID logprob inputs). PNG/JPEG
-image assets require `TypeSafe-Danger-Zone-Images: true`, a vision core, and
+unsupported cores). Decision scoring requires explicit-ID generation logprobs:
+a core whose manifest declares `logprob_token_ids` (non-zero
+`logprob_token_id_capacity`). Standard exported text cores include
+`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
+adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
+HTTP 400.
+Questions run sequentially after a shared state message (reusing prefix) with
+thinking disabled where supported, an `Answer:` cue, and verified single-token
+labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
+`logprob_token_ids`. PNG/JPEG image assets require
+`TypeSafe-Danger-Zone-Images: true`, a vision core, and
 base64 or uncompressed `multipart/form-data` (`request` JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
 `data_base64`; unused assets are rejected; compressed multipart returns
@@ -1326,7 +1397,11 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
-non-special token.
+non-special token. Decision scoring requires the same explicit-ID generation
+logprob capability as `POST /v1/systemone`: a core whose manifest declares
+`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
+exported text cores include by default. `--prompt-logprobs` is not required,
+and cores without `logprob_token_ids` return HTTP 400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 
